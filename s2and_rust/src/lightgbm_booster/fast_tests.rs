@@ -985,3 +985,82 @@ fn release_bundle_uses_native_fast_plans() {
         println!("{}: {}", path.display(), plan.kernel_name());
     }
 }
+
+/// Rows and expected raw margins written by an export script: `<prefix>.f64`
+/// holds row-major `f64` features, `<prefix>.raw` one margin per row.
+fn read_f64_file(path: &str) -> Vec<f64> {
+    let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("cannot read {path}: {error}"));
+    bytes
+        .chunks_exact(8)
+        .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
+        .collect()
+}
+
+/// Times one model's fast plan on exported production rows, scored in
+/// fill-sized batches with the fill's specialization, and checks every
+/// margin bit for bit against the export.
+///
+/// Set `S2AND_PAIRWISE_MODEL_DIR`, `S2AND_BENCH_MODEL` (`main` or
+/// `nameless`), `S2AND_BENCH_ROWS` (the export prefix), and optionally
+/// `S2AND_BENCH_NAN_FEATURES` (comma-separated positions).
+#[test]
+#[ignore = "benchmark"]
+fn bench_release_model_on_exported_rows() {
+    let root = std::path::PathBuf::from(std::env::var_os("S2AND_PAIRWISE_MODEL_DIR").unwrap());
+    let model_name = std::env::var("S2AND_BENCH_MODEL").unwrap();
+    let prefix = std::env::var("S2AND_BENCH_ROWS").unwrap();
+    let text = std::fs::read_to_string(root.join(format!("{model_name}.lgb"))).unwrap();
+    let booster = RustLightGBMBooster::from_model_text(&text).unwrap();
+    let plan = booster.fast_plan.as_ref().unwrap();
+    let width = booster.model.num_features;
+    let rows = read_f64_file(&format!("{prefix}.f64"));
+    let expected = read_f64_file(&format!("{prefix}.raw"));
+    let row_count = rows.len() / width;
+    assert_eq!(row_count, expected.len());
+    let nan_features: Vec<usize> = std::env::var("S2AND_BENCH_NAN_FEATURES")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|value| value.split(',').map(|item| item.parse().unwrap()).collect())
+        .unwrap_or_default();
+    let spec = booster.row_specialization(Vec::new(), nan_features);
+    const BATCH: usize = 1024;
+    let score_all = |specialized: bool| -> Vec<f64> {
+        let mut margins = Vec::with_capacity(row_count);
+        for batch in rows.chunks(BATCH * width) {
+            margins.extend(match (&spec, specialized) {
+                (Some(spec), true) => {
+                    plan.predict_rows_specialized(&booster.model, batch, false, spec)
+                }
+                _ => plan.predict_rows_tiled(&booster.model, batch, 1, false, TILE_ROWS_FOR_BENCH),
+            });
+        }
+        margins
+    };
+    for specialized in [false, true] {
+        let margins = score_all(specialized);
+        let mismatches = margins
+            .iter()
+            .zip(&expected)
+            .filter(|(actual, expected)| actual.to_bits() != expected.to_bits())
+            .count();
+        assert_eq!(mismatches, 0, "specialized={specialized}");
+        let passes = 7;
+        let mut best = f64::INFINITY;
+        for _ in 0..passes {
+            let start = std::time::Instant::now();
+            let margins = score_all(specialized);
+            std::hint::black_box(&margins);
+            best = best.min(start.elapsed().as_secs_f64());
+        }
+        let trees = booster.model.trees.len() as f64;
+        println!(
+            "{model_name} {} specialized={specialized} rows={row_count} best={best:.3}s ns/row={:.1} ns/tree={:.3} kernel={}",
+            prefix,
+            best * 1e9 / row_count as f64,
+            best * 1e9 / row_count as f64 / trees,
+            plan.kernel_name()
+        );
+    }
+}
+
+const TILE_ROWS_FOR_BENCH: usize = 256;

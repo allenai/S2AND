@@ -1181,15 +1181,14 @@ impl RustFeaturizer {
         feats[columns::COAUTHOR_SIMILARITY] = coauthors.gram_similarity;
         feats[columns::COAUTHOR_MATCH] = coauthors.name_match;
 
-        feats[columns::VENUE_OVERLAP] =
-            counter_jaccard_data(&p1.venue_ngrams, &p2.venue_ngrams, f64::INFINITY);
+        feats[columns::VENUE_OVERLAP] = dense_counter_jaccard(&p1.venue_ngrams, &p2.venue_ngrams);
         feats[columns::YEAR_DIFF] = year_diff(p1.year, p2.year, self.legacy_paper_years);
 
         feats[columns::TITLE_OVERLAP_WORDS] =
-            counter_jaccard_data(&p1.title_words, &p2.title_words, f64::INFINITY);
+            dense_counter_jaccard(&p1.title_words, &p2.title_words);
         if model_only_features {
             feats[columns::TITLE_OVERLAP_CHARS] =
-                counter_jaccard_data(&p1.title_chars, &p2.title_chars, f64::INFINITY);
+                dense_counter_jaccard(&p1.title_chars, &p2.title_chars);
         }
 
         let english_or_unknown_count = {
@@ -1234,7 +1233,7 @@ impl RustFeaturizer {
         feats[columns::SPECTER_COSINE_SIM] = specter_sim;
 
         feats[columns::JOURNAL_OVERLAP] =
-            counter_jaccard_data(&p1.journal_ngrams, &p2.journal_ngrams, f64::INFINITY);
+            dense_counter_jaccard(&p1.journal_ngrams, &p2.journal_ngrams);
         feats
     }
 
@@ -2576,6 +2575,20 @@ impl RustFeaturizer {
                 let mut signatures: HashMap<String, SignatureData> =
                     HashMap::with_capacity_and_hasher(computed_signatures.len(), Default::default());
                 signatures.extend(computed_signatures);
+                // Dense ids keep each field's hash order and equality, so pair
+                // features keep their bits; the id tables drop after this build.
+                let field_ids = |field: fn(&StagePaperPreprocessed) -> &Option<CounterData>| {
+                    DenseIds::build(
+                        computed_papers
+                            .par_iter()
+                            .filter_map(move |(_, paper)| field(paper).as_ref()),
+                    )
+                    .map_err(pyo3::exceptions::PyValueError::new_err)
+                };
+                let venue_ids = field_ids(|paper| &paper.venue_ngrams)?;
+                let title_word_ids = field_ids(|paper| &paper.title_words)?;
+                let title_char_ids = field_ids(|paper| &paper.title_chars)?;
+                let journal_ids = field_ids(|paper| &paper.journal_ngrams)?;
                 // Coauthor aggregates come in `computed_papers` order, and SPECTER
                 // rows are shared buffers, so nothing is removed from a map.
                 let paper_rows: Vec<(PaperId, PaperData)> = computed_papers
@@ -2588,14 +2601,14 @@ impl RustFeaturizer {
                         (
                             paper_id,
                             PaperData {
-                                venue_ngrams: paper.venue_ngrams,
-                                title_words: paper.title_words,
-                                title_chars: paper.title_chars,
+                                venue_ngrams: paper.venue_ngrams.map(|counter| venue_ids.dense(counter)),
+                                title_words: paper.title_words.map(|counter| title_word_ids.dense(counter)),
+                                title_chars: paper.title_chars.map(|counter| title_char_ids.dense(counter)),
                                 year: paper.year,
                                 has_abstract: paper.has_abstract,
                                 predicted_language: paper.predicted_language,
                                 language_reliability: paper.language_reliability,
-                                journal_ngrams: paper.journal_ngrams,
+                                journal_ngrams: paper.journal_ngrams.map(|counter| journal_ids.dense(counter)),
                                 coauthors,
                                 specter,
                                 specter_norm,

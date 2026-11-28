@@ -26,6 +26,7 @@ mod arrow_dataset;
 mod artifact_hash;
 mod coauthors;
 mod constraints;
+mod dense_counter;
 mod feature_schema;
 mod features;
 mod ingest_dataset;
@@ -58,6 +59,7 @@ use constraints::{
     middle_names_conflict,
 };
 use constraints::{constraint_names_conflict, same_prefix_tokens, ConstraintNameKey};
+use dense_counter::{dense_counter_jaccard, DenseCounter, DenseIds};
 use feature_schema::FULL_FEATURE_COUNT;
 use features::*;
 pub(crate) use ingest_dataset::*;
@@ -262,14 +264,16 @@ impl SignatureData {
 
 #[derive(Clone)]
 struct PaperData {
-    venue_ngrams: Option<CounterData>,
-    title_words: Option<CounterData>,
-    title_chars: Option<CounterData>,
+    // Counters with ids from the featurizer's `DenseIds`, one per field; only
+    // papers of one featurizer compare.
+    venue_ngrams: Option<DenseCounter>,
+    title_words: Option<DenseCounter>,
+    title_chars: Option<DenseCounter>,
     year: Option<i64>,
     has_abstract: bool,
     predicted_language: Option<String>,
     language_reliability: f64,
-    journal_ngrams: Option<CounterData>,
+    journal_ngrams: Option<DenseCounter>,
     coauthors: PaperCoauthors,
     specter: Option<arrow::buffer::ScalarBuffer<f32>>,
     specter_norm: Option<f64>,

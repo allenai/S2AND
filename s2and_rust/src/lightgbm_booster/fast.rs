@@ -666,12 +666,16 @@ struct PatternKey {
 /// Trees laid out for chained walks: each lane walks its own row through a
 /// chunk of consecutive trees without waiting for the other lanes.
 ///
-/// Nodes keep the breadth-first word layout of [`Lockstep`], with two changes:
-/// a leaf word points to the root of the next tree in its chunk (bits 32..64)
-/// and reads key offset 0, and each chunk ends with a sentinel that points to
-/// itself. A lane adds `values[index]` at every node it leaves: the leaf
-/// value at leaves, and `-0.0`, the exact additive identity, elsewhere. So
-/// each row still adds its leaf values in tree order.
+/// Nodes keep the breadth-first word layout of [`Lockstep`], with three
+/// changes. A leaf takes over the split of the next tree's root, when that
+/// root is internal and in the same chunk: its word is the root's word, so
+/// one step adds the leaf value and takes the root's split. Other leaf words
+/// point to the next tree's root, or to the chunk's sentinel after its last
+/// tree (bits 32..64), and read key offset 0. Each chunk ends with a sentinel
+/// that points to itself. A lane adds `values[index]` at every node it
+/// leaves: the leaf value at leaves, and `-0.0`, the exact additive identity,
+/// elsewhere. So each row still adds its leaf values in tree order, in one
+/// step fewer per tree.
 #[derive(Debug, Clone)]
 struct ChainedTrees {
     words: Vec<u64>,
@@ -782,11 +786,18 @@ impl Lockstep {
             for tree in chunk_first..chunk_end {
                 // The next tree's root, or this chunk's sentinel after the last tree.
                 let next_root = renumber(tree_end(tree));
+                // The root's split, with its children renumbered like every node.
+                let leaf_word = match nodes.get(tree_end(tree)) {
+                    Some(&root) if tree + 1 < chunk_end && root as u8 != LEAF_HI => {
+                        (root & 0xFFFF_FFFF) | (renumber((root >> 32) as usize) << 32)
+                    }
+                    _ => u64::from(LEAF_HI) | (next_root << 32),
+                };
                 let first_leaf = self.trees[tree].1;
                 for &word in &nodes[starts[tree]..tree_end(tree)] {
                     if word as u8 == LEAF_HI {
                         let leaf = usize::from((word >> 8) as u8);
-                        words.push(u64::from(LEAF_HI) | (next_root << 32));
+                        words.push(leaf_word);
                         values.push(self.leaves[first_leaf + leaf]);
                     } else {
                         words.push((word & 0xFFFF_FFFF) | (renumber((word >> 32) as usize) << 32));
@@ -809,7 +820,8 @@ impl Lockstep {
 
     /// Checks every invariant the chained walk's unchecked indexing relies on:
     /// within each chunk, every node but the sentinel points forward to a
-    /// node of the same chunk (internal nodes to a pair of them), the sentinel
+    /// node of the same chunk (split words, including leaves that took over a
+    /// root's split, to a pair of them), the sentinel
     /// points to itself, and every key offset leaves room for all lanes.
     fn chain_invariants_hold(&self, chained: &ChainedTrees) -> bool {
         let key_block = 2 * self.keys.num_features * LOCKSTEP_LANES;

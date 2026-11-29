@@ -7,6 +7,8 @@ import os
 os.environ.setdefault("OMP_NUM_THREADS", "2")
 # A known count stops the joblib physical-core probe, which costs about 2 s in each worker.
 os.environ.setdefault("LOKY_MAX_CPU_COUNT", str(os.cpu_count() or 1))
+# Email obfuscation needs a release HMAC key; tests use a fixed, test-only one.
+os.environ.setdefault("S2AND_EMAIL_HMAC_KEY", "test-only-email-hmac-key-0123456789abcdef")
 
 import random  # noqa: E402
 from collections.abc import Iterator  # noqa: E402

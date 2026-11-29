@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import os
 import json
 import os
 from itertools import product
@@ -44,7 +46,9 @@ def test_hashing_preserves_normalized_email_components(value: str | None) -> Non
         assert after == (None, None)
     else:
         assert before[1] is not None
-        assert after == (hashlib.sha256(before[0].encode()).hexdigest(), hashlib.sha256(before[1].encode()).hexdigest())
+        key = os.environ["S2AND_EMAIL_HMAC_KEY"].encode()
+        # The local part and the domain are keyed separately, so prefix and suffix equality survive.
+        assert after == tuple(hmac.new(key, part.encode(), hashlib.sha256).hexdigest() for part in before)
     assert hash_feature_email(result) == result
 
 
@@ -175,8 +179,9 @@ def test_scrub_text_emails_handles_unicode_dashes_and_malformed_at_dot() -> None
 def test_affiliation_email_followed_by_id(prefix: str, address: str, affiliation_id: str) -> None:
     # Mask the source addresses while preserving the missed cells' structure.
     cell = f"{prefix}{address}{affiliation_id}"
-    assert find_plaintext_emails(cell) == [address + affiliation_id]
-    assert scrub_text_emails(cell) == f"{prefix}{EMAIL_REDACTED_TOKEN}"
+    # The glued affiliation ID is not part of the address and stays in the published text.
+    assert find_plaintext_emails(cell) == [address]
+    assert scrub_text_emails(cell) == f"{prefix}{EMAIL_REDACTED_TOKEN}{affiliation_id}"
 
 
 @pytest.mark.parametrize(

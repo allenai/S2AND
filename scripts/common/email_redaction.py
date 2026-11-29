@@ -1,12 +1,27 @@
-"""Hash and scrub emails in source trees, and scan trees for plaintext emails."""
+"""Obfuscate emails in published data, and scan published trees for plaintext emails.
+
+Published datasets keep raw text; the only change is email obfuscation:
+
+- Free text (affiliations, names, titles, abstracts, venues): each detected address becomes
+  ``EMAIL_REDACTED_TOKEN``, a marker with no letters or digits, so text features ignore it.
+- Dedicated email fields (``email``, ``emails``, ``author_email``): HMAC-SHA256 with a
+  release-wide secret key, of the normalized local part and of the normalized domain
+  separately, so pair email features still compare prefixes and suffixes.
+
+Two detectors with different implementations guard publication: the scrubber's regular
+expression and an independent token scanner. The final scan fails on a finding from either.
+"""
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import hmac
 import json
+import os
 import re
 import tempfile
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,40 +37,114 @@ from s2and.text import email_prefix_suffix
 # Legacy 1.4 giant dataset names kept for backwards compatibility; release hashing
 # discovers datasets dynamically from replay_manifest.json and dataset directories.
 GIANT_DATASETS = ("a_khan", "a_silva", "h_wang", "j_smith", "s_gupta", "s_lee", "s_park")
-EMAIL_REDACTED_TOKEN = "[EMAIL_REDACTED]"
+# No letters or digits: text normalization removes it, so it adds no shared tokens or n-grams.
+EMAIL_REDACTED_TOKEN = "[***]"
+EMAIL_HMAC_KEY_ENV = "S2AND_EMAIL_HMAC_KEY"
+_MIN_EMAIL_HMAC_KEY_CHARS = 32
 _HASHED_EMAIL = re.compile(r"[0-9a-f]{64}@[0-9a-f]{64}|(?:hmac-sha256|sha256):[0-9a-f]{64}")
 
+# Top-level labels accepted after a space when an address lost its dots ("user@uni edu").
+# Two-letter country codes that are also common short words are left out.
+_SPACED_TLDS = frozenset(
+    "com org net edu gov mil int info biz ac co "
+    "ad ae af ag ai al ao ar au aw az ba bb bd bf bg bh bi bj bm bn bo br bs bt bw bz ca cc cd cf cg ch ci "
+    "ck cl cm cn cr cu cv cw cx cy cz de dj dk dm dz ec ee eg er es et eu fi fj fk fm fo fr ga gb gd ge gf "
+    "gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu ie il im iq ir je jm jo jp ke kg kh ki km "
+    "kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md mg mh mk ml mm mn mo mp mq mr ms mt mu "
+    "mv mw mx mz na nc ne nf ng ni nl np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps pt pw py qa re ro "
+    "rs ru rw sa sb sc sd se sg sh si sk sl sm sn sr ss st sv sx sy sz tc td tf tg th tj tk tl tm tn tr "
+    "tt tw tz ua ug uk uy uz va vc ve vg vi vn vu wf ws ye yt za zm zw".split()
+)
+
 # Use token boundaries instead of Unicode letter classes so contextual IDNA characters survive matching.
-_TOKEN_DELIMITERS = r'\s@\uff20<>()\[\]{}"“”‘’,;:/\\，；：、。！？〈〉《》「」『』【】（）'
+_TOKEN_DELIMITERS = r'\s@＠<>()\[\]{}"“”‘’,;:/\\，；：、。！？〈〉《》「」『』【】（）'
 _LOCAL_CHAR = rf"[^{_TOKEN_DELIMITERS}]"
 _DOMAIN_CHAR = rf"[^{_TOKEN_DELIMITERS}.!?]"
+# "@", fullwidth at, or a bracketed "[at]" / "(at)" / "{at}" / "<at>"; plain "at" words are not addresses.
+_AT = r"(?:[@＠]|[\[({<][ \t]*(?i:at)[ \t]*[\])}>])"
+_DOT = r"(?:\.|[ \t]*[\[({<][ \t]*(?i:dot)[ \t]*[\])}>][ \t]*)"
+_SPACED_TLD = r"(?i:" + "|".join(sorted(_SPACED_TLDS, key=lambda value: (-len(value), value))) + r")"
+_SPACED_TLD_LABEL = rf"[ \t]{_SPACED_TLD}(?!{_DOMAIN_CHAR})"
 _PLAINTEXT_EMAIL_RE = re.compile(
-    rf'(?:\{{[^{{}}@\uff20\r\n]+\}}|"[^"@\uff20\r\n]+"|(?<!{_LOCAL_CHAR}){_LOCAL_CHAR}++)'
-    rf"[@\uff20]\.?{_DOMAIN_CHAR}++(?:\.{_DOMAIN_CHAR}++)++"
+    # Local part: a {brace,group}, a "quoted" or (parenthesized) local, or a token that may end in a
+    # closing bracket or quote ("(kim)@", "name}@").
+    rf'(?:\{{[^{{}}@＠\r\n]+\}}|"[^"@＠\r\n]+"|\([^()@＠\r\n]+\)'
+    rf"|(?<!{_LOCAL_CHAR}){_LOCAL_CHAR}++[)\]}}\"'’]?)"
+    # Up to two spaces may surround the at-sign ("user @ uni.edu", "user@ uni.edu").
+    rf"[ \t]{{0,2}}{_AT}[ \t]{{0,2}}\.?{_DOMAIN_CHAR}++"
+    # Domain: dotted labels, optionally followed by space-separated top-level labels, or only
+    # space-separated top-level labels when the dots were lost ("user@uni edu", "user@snu ac kr").
+    rf"(?:(?:{_DOT}{_DOMAIN_CHAR}++)++(?:{_SPACED_TLD_LABEL})*|(?:{_SPACED_TLD_LABEL})++)"
 )
-# Avoid flagging chemical nanoparticle formulas like "Fe3O4@SiO2.The" in abstracts.
-_CHEMICAL_FORMULA_PREFIX_RE = re.compile(r"^[A-Z][a-z]?\d+(?:[A-Z][a-z]?\d*)*[@\uFF20](?:[A-Z][a-z]?\d*)+\.")
+# Avoid flagging chemical nanoparticle formulas like "Fe3O4@SiO2.The" in abstracts: both sides
+# are element formulas and the shell side carries a count. "X1@MIT.edu" is still an address.
+_CHEMICAL_FORMULA_PREFIX_RE = re.compile(r"^[A-Z][a-z]?\d+(?:[A-Z][a-z]?\d*)*[@＠](?=[A-Za-z]*\d)(?:[A-Z][a-z]?\d*)+\.")
+# An affiliation ID glued after the address ("user@uni.edu60032882") is kept, not scrubbed.
+_TRAILING_ID = re.compile(r"(?<=[^\W\d_]{2})\d+$")
 _JSON_ESCAPED_AT_RE = re.compile(r"\\u0040|\\uff20", re.IGNORECASE)
 _TEXT_SCAN_SUFFIXES = frozenset({".json", ".jsonl", ".tsv", ".csv", ".txt", ".md", ".yaml", ".yml", ".html"})
 _TEXT_SCAN_CHUNK_CHARS = 2 * 1024 * 1024
 _TEXT_SCAN_OVERLAP_CHARS = 512
+_AT_MARKER_HINT = re.compile(r"[@＠]|[\[({<][ \t]*(?i:at)[ \t]*[\])}>]")
+
+
+class EmailHmacKeyError(RuntimeError):
+    """Raised when email obfuscation needs the release HMAC key and none is configured."""
+
+
+def configure_email_hmac_key(key_file: Path | None) -> None:
+    """Load the release email HMAC key from ``key_file`` into this process, if given.
+
+    Without a file, the key comes from the ``S2AND_EMAIL_HMAC_KEY`` environment variable.
+    The key is never logged or written.
+    """
+    if key_file is None:
+        return
+    value = Path(key_file).read_text(encoding="utf-8").strip()
+    if len(value) < _MIN_EMAIL_HMAC_KEY_CHARS:
+        raise EmailHmacKeyError(f"Email HMAC key file holds fewer than {_MIN_EMAIL_HMAC_KEY_CHARS} characters")
+    os.environ[EMAIL_HMAC_KEY_ENV] = value
+
+
+def _email_hmac_key() -> bytes:
+    value = (os.environ.get(EMAIL_HMAC_KEY_ENV) or "").strip()
+    if len(value) < _MIN_EMAIL_HMAC_KEY_CHARS:
+        raise EmailHmacKeyError(
+            "Email obfuscation needs the release HMAC key: set S2AND_EMAIL_HMAC_KEY or pass "
+            f"--email-hmac-key-file (at least {_MIN_EMAIL_HMAC_KEY_CHARS} characters, kept secret, the same for "
+            "every intake run of one release)."
+        )
+    return value.encode("utf-8")
+
+
+def _hmac_hex(key: bytes, text: str) -> str:
+    return hmac.new(key, text.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def hash_feature_email(value: str | None) -> str | None:
-    """Preserve normalized email equality and malformed-value missingness.
+    """Obfuscate one dedicated email field with the release HMAC key.
+
+    The normalized local part and domain (``email_prefix_suffix``) are keyed separately and
+    joined by ``@``, so pair email features still compare prefixes and suffixes. A malformed
+    value becomes one keyed hash and stays missing evidence. Hashed values are returned as is.
 
     Args:
-        value: A raw email, existing component hash, or missing value.
+        value: A raw email, an existing hash, or a missing value.
 
     Returns:
-        Separate normalized component hashes, or a whole-value hash for malformed input.
+        ``<hmac(local)>@<hmac(domain)>``, ``hmac-sha256:<hmac(value)>`` for malformed input, or
+        ``value`` unchanged when it is missing or already hashed.
+
+    Raises:
+        EmailHmacKeyError: If no release key is configured.
     """
     if not value or _HASHED_EMAIL.fullmatch(value):
         return value
+    key = _email_hmac_key()
     local, domain = email_prefix_suffix(value)
     if local is None or domain is None:
-        return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
-    return "@".join(hashlib.sha256(part.encode("utf-8")).hexdigest() for part in (local, domain))
+        return "hmac-sha256:" + _hmac_hex(key, value)
+    return f"{_hmac_hex(key, local)}@{_hmac_hex(key, domain)}"
 
 
 def _is_real_plaintext_email(token: str) -> bool:
@@ -66,35 +155,123 @@ def _is_real_plaintext_email(token: str) -> bool:
     return True
 
 
-def scrub_text_emails(value: str | None, *, replacement: str = EMAIL_REDACTED_TOKEN) -> str | None:
-    """Replace plaintext email mentions in free text without touching existing hashes.
-
-    Handles dotted domains in any script, fullwidth ``＠``, brace-grouped and quoted
-    locals, and malformed ``user@.domain.tld`` variants. Redacts through the next delimiter.
-    """
-    if not value or ("@" not in value and "\uff20" not in value):
-        return value
-
-    def _replace(match: re.Match[str]) -> str:
-        token = match.group(0)
-        return replacement if _is_real_plaintext_email(token) else token
-
-    return _PLAINTEXT_EMAIL_RE.sub(_replace, value)
+def _split_trailing_id(token: str) -> tuple[str, str]:
+    """Return (address, glued numeric affiliation ID) for a matched token."""
+    last_label = re.split(r"[.\s\])}>]", token)[-1]
+    match = _TRAILING_ID.search(last_label)
+    if match is None:
+        return token, ""
+    cut = len(token) - len(match.group(0))
+    return token[:cut], token[cut:]
 
 
 def _find_plaintext_emails_with_offsets(text: str) -> list[tuple[int, int, str]]:
     found: list[tuple[int, int, str]] = []
-    if "@" not in text and "\uff20" not in text:
+    if not _AT_MARKER_HINT.search(text):
         return found
     for match in _PLAINTEXT_EMAIL_RE.finditer(text):
         token = match.group(0)
-        if _is_real_plaintext_email(token):
-            found.append((match.start(), match.end(), token))
+        if not _is_real_plaintext_email(token):
+            continue
+        address, _glued_id = _split_trailing_id(token)
+        found.append((match.start(), match.start() + len(address), address))
     return found
 
 
+def scrub_text_emails(value: str | None, *, replacement: str = EMAIL_REDACTED_TOKEN) -> str | None:
+    """Replace plaintext email mentions in free text, keeping everything else as written.
+
+    Handles dotted domains in any script, the fullwidth at-sign, bracketed ``[at]``/``[dot]``,
+    spaces around the at-sign, addresses whose dots were lost (``user@uni edu``), brace-grouped,
+    quoted and parenthesized locals, and malformed ``user@.domain.tld`` variants. Existing
+    hashes, chemical formulas and glued affiliation IDs are kept.
+    """
+    if not value:
+        return value
+    spans = _find_plaintext_emails_with_offsets(value)
+    if not spans:
+        return value
+    pieces: list[str] = []
+    position = 0
+    for start, end, _address in spans:
+        pieces.append(value[position:start])
+        pieces.append(replacement)
+        position = end
+    pieces.append(value[position:])
+    return "".join(pieces)
+
+
 def find_plaintext_emails(text: str) -> list[str]:
+    """Return the addresses the scrubber would replace in ``text``."""
     return [token for _, _, token in _find_plaintext_emails_with_offsets(text)]
+
+
+# Independent detector: tokenize around each at-sign instead of one regular expression, so a
+# form the scrubber's pattern misses is still caught by the final scan.
+_INDEPENDENT_STOP = frozenset(" \t\r\n\x0b\x0c,;:<>()[]{}\"'“”‘’，；：、。！？〈〉《》「」『』【】（）/\\|@")
+_INDEPENDENT_BRACKET_AT = re.compile(r"[\[({<]\s*(?i:at)\s*[\])}>]")
+_INDEPENDENT_BRACKET_DOT = re.compile(r"\s*[\[({<]\s*(?i:dot)\s*[\])}>]\s*")
+
+
+def independent_email_findings(text: str) -> list[str]:
+    """Return address-like tokens found by a tokenizer that shares no pattern with the scrubber."""
+    if "@" not in text and "＠" not in text and not _INDEPENDENT_BRACKET_AT.search(text):
+        return []
+    normalized = _INDEPENDENT_BRACKET_DOT.sub(".", text)
+    normalized = _INDEPENDENT_BRACKET_AT.sub("@", normalized).replace("＠", "@")
+    findings: list[str] = []
+    for at_index, character in enumerate(normalized):
+        if character != "@":
+            continue
+        left_end = at_index
+        for _ in range(2):
+            if left_end > 0 and normalized[left_end - 1] in " \t":
+                left_end -= 1
+        if left_end > 0 and normalized[left_end - 1] in ")]}\"'’":
+            left_end -= 1
+        left_start = left_end
+        while left_start > 0 and normalized[left_start - 1] not in _INDEPENDENT_STOP:
+            left_start -= 1
+        right_start = at_index + 1
+        for _ in range(2):
+            if right_start < len(normalized) and normalized[right_start] in " \t":
+                right_start += 1
+        right_end = right_start
+        while right_end < len(normalized) and normalized[right_end] not in _INDEPENDENT_STOP:
+            right_end += 1
+        left = normalized[left_start:left_end]
+        right = normalized[right_start:right_end].rstrip(".,;:!?")
+        if not any(c.isalnum() for c in left) or not right:
+            continue
+        labels = [label for label in right.split(".") if label]
+        domain_like = len(labels) >= 2 and any(c.isalpha() for c in labels[-1])
+        if not domain_like:
+            following = normalized[right_end:].lstrip(" \t").split(maxsplit=1)
+            next_word = following[0].strip(".,;:!?").lower() if following else ""
+            domain_like = bool(labels) and next_word in _SPACED_TLDS
+        if not domain_like:
+            continue
+        candidate = f"{left}@{right}"
+        if _is_real_plaintext_email(candidate):
+            findings.append(candidate)
+    return findings
+
+
+def text_email_findings(text: str) -> list[str]:
+    """Union of both detectors; the publication scan fails on any of these.
+
+    An independent finding that overlaps a scrubber finding is the same address and is not
+    reported twice.
+    """
+    found = find_plaintext_emails(text)
+    # The independent tokenizer rewrites the fullwidth at-sign; compare in that form.
+    covered = [address.replace("＠", "@") for address in found]
+    extra = [
+        token
+        for token in independent_email_findings(text)
+        if not any(token in address or address in token for address in covered)
+    ]
+    return [*found, *extra]
 
 
 def _atomic_temp_path(target: Path, suffix: str = ".email_hashing.tmp") -> Path:
@@ -439,6 +616,21 @@ def _type_contains_string(ftype: pa.DataType) -> bool:
     return False
 
 
+def _add_findings(
+    findings: list[dict[str, str]], tokens: list[str], *, rel_path: str, location: str, max_findings: int
+) -> None:
+    for token in tokens:
+        if len(findings) >= max_findings:
+            return
+        findings.append(
+            {
+                "path": rel_path,
+                "location": location,
+                "match_sha256": hashlib.sha256(token.encode("utf-8")).hexdigest()[:12],
+            }
+        )
+
+
 def _scan_nested_python_value(
     value: Any,
     *,
@@ -450,18 +642,17 @@ def _scan_nested_python_value(
     if value is None or len(findings) >= max_findings:
         return
     if isinstance(value, str):
-        if "@" not in value and "\uff20" not in value:
-            return
-        for match in find_plaintext_emails(value):
-            findings.append(
-                {
-                    "path": rel_path,
-                    "location": location,
-                    "match_sha256": hashlib.sha256(match.encode("utf-8")).hexdigest()[:12],
-                }
-            )
-            if len(findings) >= max_findings:
-                return
+        _add_findings(
+            findings, text_email_findings(value), rel_path=rel_path, location=location, max_findings=max_findings
+        )
+    elif isinstance(value, bytes):
+        _scan_nested_python_value(
+            value.decode("utf-8", errors="ignore"),
+            rel_path=rel_path,
+            location=location,
+            findings=findings,
+            max_findings=max_findings,
+        )
     elif isinstance(value, list | tuple):
         for item in value:
             _scan_nested_python_value(
@@ -470,12 +661,24 @@ def _scan_nested_python_value(
             if len(findings) >= max_findings:
                 return
     elif isinstance(value, dict):
-        for nested in value.values():
+        for key, nested in value.items():
+            for part in (key, nested):
+                _scan_nested_python_value(
+                    part, rel_path=rel_path, location=location, findings=findings, max_findings=max_findings
+                )
+                if len(findings) >= max_findings:
+                    return
+
+
+def _scan_schema_metadata(schema: pa.Schema, rel_path: str, findings: list[dict[str, str]], max_findings: int) -> None:
+    """Scan schema-level and field-level metadata, which table scans do not visit."""
+    metadata: list[tuple[str, dict[bytes, bytes] | None]] = [("schema_metadata", schema.metadata)]
+    metadata += [(f"field_metadata:{field.name}", field.metadata) for field in schema]
+    for location, values in metadata:
+        if values:
             _scan_nested_python_value(
-                nested, rel_path=rel_path, location=location, findings=findings, max_findings=max_findings
+                dict(values), rel_path=rel_path, location=location, findings=findings, max_findings=max_findings
             )
-            if len(findings) >= max_findings:
-                return
 
 
 def _scan_arrow_batch(batch: pa.RecordBatch, rel_path: str, findings: list[dict[str, str]], max_findings: int) -> None:
@@ -499,74 +702,121 @@ def _scan_arrow_batch(batch: pa.RecordBatch, rel_path: str, findings: list[dict[
                 return
 
 
-def scan_tree_for_plaintext_emails(root: Path, *, max_findings: int = 20) -> list[dict[str, str]]:
-    """Scan JSON, text, Arrow, and Parquet files under ``root`` for plaintext emails.
+def _scan_text_stream(
+    chunks: Iterator[str], *, rel_path: str, json_like: bool, findings: list[dict[str, str]], max_findings: int
+) -> None:
+    """Scan text in overlapping windows with both detectors."""
+    tail = ""
+    seen: set[str] = set()
+    for chunk_index, chunk in enumerate(chunks):
+        if len(findings) >= max_findings:
+            return
+        window = tail + chunk
+        scan_window = _JSON_ESCAPED_AT_RE.sub("@", window) if json_like else window
+        for token in text_email_findings(scan_window):
+            # Overlapping windows can see one address twice; report it once.
+            if token in seen:
+                continue
+            seen.add(token)
+            _add_findings(
+                findings, [token], rel_path=rel_path, location=f"chunk:{chunk_index}", max_findings=max_findings
+            )
+        tail = window[-_TEXT_SCAN_OVERLAP_CHARS:]
 
-    Returns compact findings without leaking raw email addresses. Deduplicates chunk-overlap
-    matches, handles JSON-escaped ``\\u0040``, and recursively inspects nested Arrow types
-    (including ``dictionary``, ``string_view``, ``list<struct>``, and ``map``).
+
+def _read_chunks(stream: Any) -> Iterator[str]:
+    while chunk := stream.read(_TEXT_SCAN_CHUNK_CHARS):
+        yield chunk
+
+
+# Binary formats whose bytes still carry text (name-count keys, model feature names): scan decoded bytes.
+_BINARY_TEXT_SUFFIXES = frozenset({".bin", ".lgb"})
+
+
+def _scan_kind(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in _TEXT_SCAN_SUFFIXES:
+        return "text"
+    if suffix == ".arrow":
+        return "arrow"
+    if suffix == ".parquet":
+        return "parquet"
+    if suffix == ".gz":
+        return "gzip"
+    if suffix in _BINARY_TEXT_SUFFIXES:
+        return "binary_text"
+    return "unclassified"
+
+
+def _scan_file(path: Path, rel_path: str, findings: list[dict[str, str]], max_findings: int, *, strict: bool) -> None:
+    kind = _scan_kind(path)
+    if kind == "text":
+        with path.open("r", encoding="utf-8", errors="ignore") as stream:
+            _scan_text_stream(
+                _read_chunks(stream),
+                rel_path=rel_path,
+                json_like=path.suffix.lower() in {".json", ".jsonl"},
+                findings=findings,
+                max_findings=max_findings,
+            )
+    elif kind == "binary_text":
+        with path.open("r", encoding="utf-8", errors="ignore") as stream:
+            _scan_text_stream(
+                _read_chunks(stream), rel_path=rel_path, json_like=False, findings=findings, max_findings=max_findings
+            )
+    elif kind == "gzip":
+        # Decompressed members are scanned as text; a compressed Arrow or Parquet file is rejected in strict mode.
+        inner_suffix = Path(path.stem).suffix.lower()
+        if strict and inner_suffix not in _TEXT_SCAN_SUFFIXES:
+            findings.append({"path": rel_path, "location": "unclassified compressed member", "match_sha256": ""})
+            return
+        with gzip.open(path, "rt", encoding="utf-8", errors="ignore") as stream:
+            _scan_text_stream(
+                _read_chunks(stream),
+                rel_path=rel_path,
+                json_like=inner_suffix in {".json", ".jsonl"},
+                findings=findings,
+                max_findings=max_findings,
+            )
+    elif kind == "arrow":
+        with pa.memory_map(str(path), "r") as source:
+            reader = pa.ipc.open_file(source)
+            _scan_schema_metadata(reader.schema, rel_path, findings, max_findings)
+            for batch_index in range(reader.num_record_batches):
+                _scan_arrow_batch(reader.get_batch(batch_index), rel_path, findings, max_findings)
+                if len(findings) >= max_findings:
+                    return
+    elif kind == "parquet":
+        parquet = pq.ParquetFile(path)
+        _scan_schema_metadata(parquet.schema_arrow, rel_path, findings, max_findings)
+        for batch in parquet.iter_batches():
+            _scan_arrow_batch(batch, rel_path, findings, max_findings)
+            if len(findings) >= max_findings:
+                return
+    elif strict:
+        findings.append({"path": rel_path, "location": "unclassified file type", "match_sha256": ""})
+
+
+def scan_tree_for_plaintext_emails(root: Path, *, max_findings: int = 20, strict: bool = False) -> list[dict[str, str]]:
+    """Scan every file under ``root`` for plaintext emails with both detectors.
+
+    Covers file names, JSON and other text (including JSON-escaped at-signs), gzip members,
+    Arrow and Parquet columns of any nested string type, and their schema and field metadata;
+    binary indexes and model files are scanned as decoded bytes. With ``strict``, any file
+    type outside that inventory is itself a finding, so publication cannot ship unread files.
+    Findings carry a short hash of the match, never the address.
     """
     root = root.resolve()
     findings: list[dict[str, str]] = []
     for path in sorted(root.rglob("*")):
         if len(findings) >= max_findings:
             break
-        if not path.is_file():
-            continue
-        suffix = path.suffix.lower()
         rel_path = path.relative_to(root).as_posix()
-        if suffix in _TEXT_SCAN_SUFFIXES:
-            with path.open("r", encoding="utf-8", errors="ignore") as stream:
-                tail = ""
-                window_start_offset = 0
-                seen_spans: set[tuple[int, int]] = set()
-                chunk_index = 0
-                while len(findings) < max_findings:
-                    chunk = stream.read(_TEXT_SCAN_CHUNK_CHARS)
-                    if not chunk:
-                        break
-                    window = tail + chunk
-                    if suffix in {".json", ".jsonl"} and (
-                        "\\u0040" in window or "\\u0040" in window.lower() or "\\uff20" in window.lower()
-                    ):
-                        scan_window = _JSON_ESCAPED_AT_RE.sub("@", window)
-                    else:
-                        scan_window = window
-                    if "@" in scan_window or "\uff20" in scan_window:
-                        for start, end, match in _find_plaintext_emails_with_offsets(scan_window):
-                            # Skip partial matches abutting the right boundary before next chunk is read.
-                            if len(chunk) == _TEXT_SCAN_CHUNK_CHARS and end == len(scan_window):
-                                continue
-                            abs_span = (window_start_offset + start, window_start_offset + end)
-                            if abs_span in seen_spans:
-                                continue
-                            seen_spans.add(abs_span)
-                            findings.append(
-                                {
-                                    "path": rel_path,
-                                    "location": f"chunk:{chunk_index}",
-                                    "match_sha256": hashlib.sha256(match.encode("utf-8")).hexdigest()[:12],
-                                }
-                            )
-                            if len(findings) >= max_findings:
-                                break
-                    next_tail_len = min(_TEXT_SCAN_OVERLAP_CHARS, len(window))
-                    window_start_offset += len(window) - next_tail_len
-                    tail = window[-next_tail_len:] if next_tail_len else ""
-                    chunk_index += 1
-        elif suffix == ".arrow":
-            with pa.memory_map(str(path), "r") as source:
-                reader = pa.ipc.open_file(source)
-                for batch_index in range(reader.num_record_batches):
-                    _scan_arrow_batch(reader.get_batch(batch_index), rel_path, findings, max_findings)
-                    if len(findings) >= max_findings:
-                        break
-        elif suffix == ".parquet":
-            parquet = pq.ParquetFile(path)
-            for batch in parquet.iter_batches():
-                _scan_arrow_batch(batch, rel_path, findings, max_findings)
-                if len(findings) >= max_findings:
-                    break
+        _add_findings(
+            findings, text_email_findings(rel_path), rel_path=rel_path, location="file name", max_findings=max_findings
+        )
+        if path.is_file():
+            _scan_file(path, rel_path, findings, max_findings, strict=strict)
     return findings
 
 

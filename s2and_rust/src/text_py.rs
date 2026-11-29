@@ -1,0 +1,39 @@
+//! Python entry points of free-text normalization and title language detection.
+//!
+//! `s2and.text` forwards to these, so intake writes the same normalized text and stored
+//! languages that the featurizer computes when Arrow inputs lack them.
+
+use pyo3::prelude::*;
+
+use crate::language_detection::detect_language_compat;
+use crate::text_compat::{normalize_text_compat_native, normalize_title_compat_native};
+
+/// Lowercase ASCII letters separated by single spaces (venues, affiliations, author names).
+#[pyfunction(name = "normalize_text", signature = (text))]
+fn py_normalize_text(text: Option<&str>) -> String {
+    normalize_text_compat_native(text.unwrap_or(""))
+}
+
+/// Lowercase ASCII letters and digits separated by single spaces (titles).
+#[pyfunction(name = "normalize_title", signature = (text))]
+fn py_normalize_title(text: Option<&str>) -> String {
+    normalize_title_compat_native(text.unwrap_or(""))
+}
+
+/// `(is_reliable, predicted_language, language_reliability)` for one raw title.
+#[pyfunction(name = "detect_language", signature = (text))]
+fn py_detect_language(text: Option<&str>) -> (bool, String, f64) {
+    let audit = detect_language_compat(text.unwrap_or(""));
+    (
+        audit.is_reliable,
+        audit.predicted_language,
+        audit.language_reliability,
+    )
+}
+
+pub(crate) fn add_to_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(py_normalize_text, module)?)?;
+    module.add_function(wrap_pyfunction!(py_normalize_title, module)?)?;
+    module.add_function(wrap_pyfunction!(py_detect_language, module)?)?;
+    Ok(())
+}

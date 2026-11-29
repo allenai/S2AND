@@ -50,6 +50,7 @@ mod retrieval_overlap;
 mod rust_featurizer;
 mod subblocking;
 mod text_compat;
+mod text_py;
 
 use arrow_batch_lookup::IndexedArrowReadStats;
 use arrow_dataset::{ArrowDataset, ArrowDatasetResources};
@@ -917,6 +918,7 @@ fn _s2and_rust(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     artifact_hash::add_to_module(m)?;
     name_normalization::add_to_module(m)?;
     name_rules_py::add_to_module(m)?;
+    text_py::add_to_module(m)?;
     m.add_function(wrap_pyfunction!(raw_arrow_labeled_candidate_plan, m)?)?;
     m.add_class::<RawArrowLabeledCandidatePlanner>()?;
     promoted_linker::add_to_module(m)?;

@@ -1,5 +1,4 @@
 import unittest
-from typing import Any
 
 import pytest
 
@@ -96,38 +95,46 @@ class TestClusterer(unittest.TestCase):
         assert not same_prefix_tokens("", "")
         assert first_names_name_compatible("", "alice", set()) is True
 
-    def test_detect_language_uses_cld2_reliable_confidence(self):
-        import s2and.text as text_module
+    def test_detect_language_maps_the_native_reliable_result(self):
+        import s2and.text.normalize as normalize_module
 
-        def fake_detect(_text: str, **kwargs: Any):
-            assert kwargs == {"isPlainText": True}
-            return True, None, [("ENGLISH", "en", 92, 0.0)]
+        class _Native:
+            @staticmethod
+            def detect_language(_text: str | None) -> tuple[bool, str, float]:
+                return True, "en", 0.92
 
         with pytest.MonkeyPatch.context() as monkeypatch:
-            monkeypatch.setattr(text_module.cld2, "detect", fake_detect)
+            monkeypatch.setattr(normalize_module, "_native", lambda: _Native())
             detection = detect_language("<b>hello world</b>")
 
-        assert detection.is_reliable is True
-        assert detection.is_english is True
-        assert detection.predicted_language == "en"
-        assert detection.language_reliability == pytest.approx(0.92)
+        assert detection == (True, True, "en", pytest.approx(0.92))
 
     def test_detect_language_keeps_unreliable_known_language_with_zero_reliability(self):
-        import s2and.text as text_module
+        import s2and.text.normalize as normalize_module
+
+        class _Native:
+            @staticmethod
+            def detect_language(_text: str | None) -> tuple[bool, str, float]:
+                return False, "fr", 0.0
 
         with pytest.MonkeyPatch.context() as monkeypatch:
-            monkeypatch.setattr(
-                text_module.cld2,
-                "detect",
-                lambda _text, **kwargs: (False, kwargs, [("FRENCH", "fr", 82, 0.0)]),
-            )
-
+            monkeypatch.setattr(normalize_module, "_native", lambda: _Native())
             detection = detect_language("bonjour monde")
 
         assert detection.is_reliable is False
         assert detection.is_english is False
         assert detection.predicted_language == "fr"
         assert detection.language_reliability == 0.0
+
+    def test_detect_language_with_the_vendored_detector(self):
+        detection = detect_language("A detailed study of neural networks and scientific discovery.")
+        assert detection.is_reliable is True
+        assert detection.is_english is True
+        assert detection.predicted_language == "en"
+        assert 0.0 < detection.language_reliability <= 1.0
+        assert tuple(detect_language("one")) == (False, False, "un", 0.0)
+        assert tuple(detect_language(None)) == (False, False, "un", 0.0)
+        assert tuple(detect_language("bad" + chr(0) + " control text")) == (False, False, "un", 0.0)
 
     def test_detect_language_returns_unknown_for_combining_marks_only_text(self):
         # str.isalpha counts general-category Letter (L*) characters only, so a
@@ -142,13 +149,15 @@ class TestClusterer(unittest.TestCase):
         assert detection.language_reliability == 0.0
 
 
-def test_cld2_unexpected_error_propagates(monkeypatch):
-    import s2and.text as text_module
+def test_native_unexpected_error_propagates(monkeypatch):
+    import s2and.text.normalize as normalize_module
 
-    def _raise_type_error(_text: str, **_kwargs: Any):
-        raise TypeError("bad cld2 state")
+    class _Native:
+        @staticmethod
+        def detect_language(_text: str | None) -> tuple[bool, str, float]:
+            raise TypeError("bad detector state")
 
-    monkeypatch.setattr(text_module.cld2, "detect", _raise_type_error)
+    monkeypatch.setattr(normalize_module, "_native", lambda: _Native())
 
-    with pytest.raises(TypeError, match="bad cld2 state"):
+    with pytest.raises(TypeError, match="bad detector state"):
         detect_language("hello world")

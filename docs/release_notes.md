@@ -159,6 +159,14 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
   checked when the extension first uses it. The count-run resume fingerprint (`normalizer_sha256`)
   now hashes the loaded extension's source digest and surname table, so any Rust edit starts a new
   count run instead of resuming an old one.
+- Free-text normalization and title language detection have one implementation, in the Rust
+  extension. `s2and.text.normalize_text`, `normalize_title` and `detect_language` keep their
+  signatures and results (`LanguageDetection` keeps its four fields) and forward to the code the
+  featurizer applies to Arrow text, with the extension's vendored CLD2 in plain-text mode. They
+  match the removed Python code on 423,000 production and benchmark titles, venues, journals,
+  author names and affiliations, and the benchmark and service-JSON converters write identical
+  Arrow files. The `pycld2` and `text-unidecode` dependencies and the `s2and.text.cld2` and
+  `s2and.text.unidecode` re-exports are removed.
 - `hyperopt` moved to the `train` extra, and `matplotlib`, `seaborn`, `shap` and `pillow`
   moved to the `plots` extra. Prediction needs neither. Install `s2and[train]` to train and
   `s2and[plots]` for the plots of `s2and.eval.pairwise_eval`. See [install](install.md#repo-checkout).

@@ -80,7 +80,6 @@ pub(crate) fn normalize_ascii_title_compat(text: &str) -> String {
     normalized
 }
 
-#[cfg(test)]
 pub(crate) fn normalize_text_compat_native(text: &str) -> String {
     normalize_text_compat_with_map(text, None)
 }
@@ -92,9 +91,21 @@ pub(crate) fn normalize_text_compat_from_map(
     normalize_text_compat_with_map(text, Some(unidecode_char_map))
 }
 
+/// Normalize a title with the packaged transliteration, keeping ASCII digits.
+pub(crate) fn normalize_title_compat_native(text: &str) -> String {
+    normalize_title_compat_with_map(text, None)
+}
+
 pub(crate) fn normalize_title_compat_from_map(
     text: &str,
     unidecode_char_map: &HashMap<char, String>,
+) -> String {
+    normalize_title_compat_with_map(text, Some(unidecode_char_map))
+}
+
+fn normalize_title_compat_with_map(
+    text: &str,
+    unidecode_char_map: Option<&HashMap<char, String>>,
 ) -> String {
     if text.is_empty() {
         return String::new();
@@ -110,8 +121,7 @@ pub(crate) fn normalize_title_compat_from_map(
             continue;
         }
         let mapped = unidecode_char_map
-            .get(&ch)
-            .map(String::as_str)
+            .and_then(|char_map| char_map.get(&ch).map(String::as_str))
             .unwrap_or_else(|| text_unidecode_char(ch));
         for mapped_ch in mapped.chars() {
             transliterated.push(mapped_ch.to_ascii_lowercase());

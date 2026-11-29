@@ -12,8 +12,6 @@ from typing import Any as Any
 from typing import NamedTuple as NamedTuple
 
 import numpy as np
-import pycld2 as cld2
-from text_unidecode import unidecode as unidecode
 
 from s2and.consts import NUMPY_NAN as NUMPY_NAN
 
@@ -95,7 +93,6 @@ __all__ = [
     "canonicalize_name_parts",
     "canonicalize_name_text",
     "cjk_given_name_for_constraint",
-    "cld2",
     "constraint_middle_tokens",
     "detect_language",
     "email_prefix_suffix",
@@ -122,7 +119,6 @@ __all__ = [
     "spelled_reading_forms",
     "surname_variant_map",
     "unicodedata",
-    "unidecode",
 ]
 
 

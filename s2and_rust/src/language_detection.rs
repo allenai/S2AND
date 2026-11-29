@@ -28,6 +28,8 @@ fn is_pycld2_rejected_control(ch: char) -> bool {
 
 pub(crate) struct LanguageDetectionAudit {
     pub(crate) predicted_language: String,
+    /// CLD2's own reliable flag for a known language; false for unknown text.
+    pub(crate) is_reliable: bool,
     pub(crate) language_reliability: f64,
 }
 
@@ -58,6 +60,7 @@ pub(crate) fn detect_language_compat(text: &str) -> LanguageDetectionAudit {
     };
     LanguageDetectionAudit {
         predicted_language,
+        is_reliable,
         language_reliability,
     }
 }
@@ -65,6 +68,7 @@ pub(crate) fn detect_language_compat(text: &str) -> LanguageDetectionAudit {
 fn unknown_language_detection() -> LanguageDetectionAudit {
     LanguageDetectionAudit {
         predicted_language: "un".to_string(),
+        is_reliable: false,
         language_reliability: 0.0,
     }
 }

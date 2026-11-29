@@ -2,10 +2,10 @@
 
 import logging
 import re
+from functools import cache
 from typing import Any, NamedTuple
 
-import pycld2 as cld2
-from text_unidecode import unidecode
+from s2and import runtime
 
 logger = logging.getLogger("s2and")
 
@@ -277,42 +277,39 @@ def _unknown_language_detection() -> LanguageDetection:
     return LanguageDetection(False, False, "un", 0.0)
 
 
+@cache
+def _native():  # noqa: ANN202 - the extension module has no stubs
+    """Load the extension on first use, so importing `s2and.text` stays light."""
+    return runtime.load_s2and_rust_extension()
+
+
+# A lone surrogate (from an escaped JSON string) cannot cross into Rust. The removed Python
+# normalizers read it as a separator and CLD2 rejected it, so do the same.
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
 def detect_language(text: str | None) -> LanguageDetection:
-    """Detect title language with CLD2 only.
+    """Detect title language with CLD2 only (the extension's vendored CLD2, plain-text mode).
 
     `predicted_language` is CLD2's top language code when known, even if CLD2
     does not mark the detection reliable. `language_reliability` is the CLD2
     top-language percent divided by 100, but only when CLD2 reports the top
-    language as reliable and known; otherwise it is 0.0.
+    language as reliable and known; otherwise it is 0.0. Text of one word or
+    less, text without letters, and text CLD2 rejects (control characters,
+    lone surrogates) is unknown.
     """
 
-    text = text or ""
-    if len(text.split()) <= 1:
-        return _unknown_language_detection()
-
-    if not [character.isupper() for character in text if character.isalpha()]:
-        return _unknown_language_detection()
-
     try:
-        # Titles are plain text. Pin the mode explicitly so Python matches the
-        # Rust detector instead of inheriting pycld2's HTML-aware default.
-        cld2_pred = cld2.detect(text, isPlainText=True)
-    except (UnicodeError, cld2.error):
-        logger.exception("cld2 language detection failed; using unknown language marker")
+        is_reliable, predicted_language, language_reliability = _native().detect_language(text)
+    except UnicodeEncodeError:
         return _unknown_language_detection()
-
-    top_language = cld2_pred[2][0]
-    predicted_language = str(top_language[1])
     if predicted_language == "un":
         return _unknown_language_detection()
-
-    is_reliable = bool(cld2_pred[0])
-    language_reliability = float(top_language[2]) / 100.0 if is_reliable else 0.0
     return LanguageDetection(
-        is_reliable=is_reliable,
+        is_reliable=bool(is_reliable),
         is_english=predicted_language == "en",
         predicted_language=predicted_language,
-        language_reliability=language_reliability,
+        language_reliability=float(language_reliability),
     )
 
 
@@ -321,7 +318,8 @@ def normalize_text(text: str | None) -> str:
 
     Author names use ``canonicalize_name_parts`` instead. This normalizer keeps
     the trained model's text features stable: it replaces apostrophes with
-    spaces rather than deleting them.
+    spaces rather than deleting them. The rule lives in the Rust extension, the
+    same code the featurizer applies to Arrow text.
 
     Args:
         text: Raw text, or ``None``.
@@ -329,14 +327,10 @@ def normalize_text(text: str | None) -> str:
     Returns:
         Lowercase ASCII letters separated by single spaces.
     """
-    if text is None or len(text) == 0:
-        return ""
-
-    norm_text = unidecode(text).lower()
-    norm_text = RE_NORMALIZE_WHOLE_NAME.sub(" ", norm_text)
-    norm_text = re.sub(r"\s+", " ", norm_text).strip()
-
-    return norm_text
+    try:
+        return _native().normalize_text(text)
+    except UnicodeEncodeError:
+        return _native().normalize_text(_LONE_SURROGATE.sub(" ", text or ""))
 
 
 def normalize_title(text: str | None) -> str:
@@ -353,12 +347,10 @@ def normalize_title(text: str | None) -> str:
         Lowercase transliterated title containing only ASCII letters, digits,
         and single spaces.
     """
-
-    if not text:
-        return ""
-    normalized = unidecode(text).lower()
-    normalized = RE_NORMALIZE_TITLE.sub(" ", normalized)
-    return re.sub(r"\s+", " ", normalized).strip()
+    try:
+        return _native().normalize_title(text)
+    except UnicodeEncodeError:
+        return _native().normalize_title(_LONE_SURROGATE.sub(" ", text or ""))
 
 
 def normalize_orcid(value: Any) -> str | None:

@@ -50,5 +50,5 @@ their runtime explicitly. See [the test suite guide](../tests/README.md).
 
 ## Notes
 
-- **Rust Arrow routes** parallelize through Rayon using `n_jobs`. Python worker pools (`UniversalPool`) belong to classic `ANDData` paper preprocessing and Python featurization.
+- **Rust Arrow routes** parallelize through Rayon using `n_jobs`. Python worker pools (`UniversalPool`) belong only to classic `ANDData` paper preprocessing.
 - **Thread env vars** (OMP, MKL, etc.) are typically read at library load time. Setting them after importing `lightgbm` or similar is unreliable.

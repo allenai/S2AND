@@ -73,7 +73,6 @@ Use [the data guide](../docs/data.md) to download them.
 | `release/verification/verify_production_model_distributions.py` | Verify wheel/sdist bytes, require canonical tuple/ORCID assets and an exact `s2and` package inventory, and reject packaged default/model paths |
 | `release/verification/smoke_installed_incremental_arrow.py` | Installed-wheel synthetic canonical Arrow/linker smoke; the release runbook additionally requires one smoke with the real v1.3 bundle |
 | `release/verification/evaluate_incremental_gold.py` | Freeze bounded gold identity cases before scores; test positive and author-absent profiles through the complete model's public Arrow API |
-| `release/verification/compare_full_predict_arrow_parity.py` | Build a manifest-bound Arrow artifact with current raw-planner indexes and a generated bounded (or supplied) canonical name-count index, then compare Python/`ANDData` full predict against direct Arrow/Rust full predict |
 | `release/verification/profile_promoted_incremental_arrow.py` | Produce the release performance report from a bounded promoted incremental Arrow workload |
 | `release/verification/smoke_installed_rust_api.py` | Check that the installed `s2and._s2and_rust` extension exposes the expected API |
 | `release/verification/verify_rust_distribution_licenses.py` | Release CI check that Rust wheels and source distributions keep their license notices |
@@ -160,7 +159,6 @@ Look up a former path to find its current location.
 | `scripts/run_ci_locally.py` | [dev/run_ci_locally.py](dev/run_ci_locally.py) |
 | `scripts/sync_feature_schema.py` | [dev/sync_feature_schema.py](dev/sync_feature_schema.py) |
 | `scripts/sync_version.py` | [dev/sync_version.py](dev/sync_version.py) |
-| `scripts/verification/compare_full_predict_arrow_parity.py` | [release/verification/compare_full_predict_arrow_parity.py](release/verification/compare_full_predict_arrow_parity.py) |
 | `scripts/verification/evaluate_incremental_gold.py` | [release/verification/evaluate_incremental_gold.py](release/verification/evaluate_incremental_gold.py) |
 | `scripts/verification/profile_promoted_incremental_arrow.py` | [release/verification/profile_promoted_incremental_arrow.py](release/verification/profile_promoted_incremental_arrow.py) |
 | `scripts/verification/smoke_installed_incremental_arrow.py` | [release/verification/smoke_installed_incremental_arrow.py](release/verification/smoke_installed_incremental_arrow.py) |

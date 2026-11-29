@@ -25,33 +25,29 @@ what the loader validates.
 
 ## Explicit execution routes
 
-The input type determines the backend, and there is no fallback between
-backends:
+Pair features and hard constraints are computed only in Rust, from Arrow
+inputs:
 
-| API | Input authority | Backend | Result |
-| --- | --- | --- | --- |
-| `ANDData(...)` | classic data inputs | Python | initialized `ANDData` |
-| `build_training_anddata_from_arrow(...)` | open `ArrowDataset` | Rust | train-mode `ANDData` retaining the handle |
-| `Clusterer.predict` | `ANDData` | Python | `(clusters, distance_matrices)`; matrices may be `None` |
-| `Clusterer.predict_from_arrow` | open `ArrowDataset` | Rust | `(clusters, distance_matrices)`; matrices may be `None` |
-| `Clusterer.predict_incremental_from_arrow` | open `ArrowDataset` | Rust | structured mapping |
+| API | Input authority | Result |
+| --- | --- | --- |
+| `ANDData(...)` | classic JSON data inputs | initialized `ANDData` for conversion, splits and pair selection |
+| `build_training_anddata_from_arrow(...)` | open `ArrowDataset` | train-mode `ANDData` retaining the handle |
+| `Clusterer.predict` | Arrow-backed `ANDData` | `(clusters, distance_matrices)`; matrices may be `None` |
+| `Clusterer.predict_from_arrow` | open `ArrowDataset` | `(clusters, distance_matrices)`; matrices may be `None` |
+| `Clusterer.predict_incremental_from_arrow` | open `ArrowDataset` | structured mapping |
 
-Passing a Rust runtime context to an `ANDData` API, or a Python context to an
-Arrow API, is an error. Rust entry points load the bundled `s2and._s2and_rust`
-extension and reject a missing binary or a version mismatch.
+Featurizing or predicting a JSON-built `ANDData` raises a `ValueError` that
+names the conversion; `Clusterer.predict` with precomputed `dists` still
+clusters any dataset. Convert JSON records with `scripts/intake/convert_to_arrow.py`.
+Every entry point loads the bundled `s2and._s2and_rust` extension and rejects
+a missing binary or a version mismatch.
 Use `predict_incremental_from_arrow` for incremental prediction and
 `predict_from_arrow` with `batching_threshold` for subblocking.
-
-Lower-level callers of `s2and.runtime.build_runtime_context(...)` get Python
-when they omit `backend`. No environment variable changes these routes.
-
-Classic `ANDData` prediction remains useful for Python training, fixtures, and
-reference checks over the canonical S2 partition. `author_info.block` is its
-sole grouping authority; keep any other partition, such as original benchmark
-blocks, outside `ANDData`.
+`author_info.block` is the sole grouping authority of `ANDData`; keep any other
+partition, such as original benchmark blocks, outside it.
 
 ```python
-# dataset is an ANDData.
+# dataset is an Arrow-backed ANDData from build_training_anddata_from_arrow.
 pred_clusters, pred_distance_matrices = clusterer.predict(
     dataset.get_blocks(),
     dataset,
@@ -153,11 +149,10 @@ component larger than the threshold raises before subblocking. Blocks containing
 only initials use bulk prediction. See the algorithm and standalone Python
 reference in the [subblocking guide](subblocking.md).
 
-Bulk prediction uses ordinary required seed groups on the Python route and on
-the Arrow route with or without subblocking. Altered-profile markers do not change bulk seed
-membership or attachment policy. The Arrow `altered_cluster_signatures` argument
-is accepted but ignored by bulk prediction; the Python route likewise
-ignores `ANDData.altered_cluster_signatures` in bulk mode. Required components
+Bulk prediction uses ordinary required seed groups with or without subblocking.
+Altered-profile markers do not change bulk seed membership or attachment policy.
+The Arrow `altered_cluster_signatures` argument is accepted but ignored by bulk
+prediction; `Clusterer.predict` likewise ignores `ANDData.altered_cluster_signatures`. Required components
 larger than the threshold within one original block raise even when marked altered.
 Between bulk prediction and initial-only attachment, the
 [reunite-only step](subblocking.md#reunite-only-step) reattaches no-middle

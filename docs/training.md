@@ -70,8 +70,9 @@ incremental linker.
 
 After a deliberate feature-contract change, regenerate native constants with
 `uv run --no-project python scripts/dev/sync_feature_schema.py`. Shared local and
-hosted CI run the script with `--check` to reject stale generated code. Feature
-calculations remain independent across languages and are checked by parity tests.
+hosted CI run the script with `--check` to reject stale generated code. Rust is
+the only feature implementation; `tests/test_python_reference_features.py` keeps
+it equal to the values the retired Python featurizer produced.
 
 ```python
 from s2and.featurizer import FeaturizationInfo, featurize

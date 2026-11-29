@@ -45,10 +45,8 @@ Rationale (high level): `preprocess_paper_1` is CPU-bound and benefits from `for
 `spawn` platforms (Windows/macOS) pay heavy import/pickle overhead. For signature preprocessing,
 the overhead of shipping large Python objects around dominates, so pooling is net negative.
 
-Python pair featurization (`many_pairs_featurize`) uses processes on Linux and
-threads on macOS with `n_jobs > 1` for large batches. Windows runs serially
-because the Python global interpreter lock (GIL) makes the thread pool slower
-for this work.
+Pair featurization (`many_pairs_featurize`, `featurize`) runs in the Rust featurizer on
+Rayon threads, using `n_jobs`.
 
 `build_training_anddata_from_arrow` skips Python paper preprocessing and uses
 Rust Rayon. See [Build a Rust-backed training dataset](training.md#build-a-rust-backed-training-dataset).

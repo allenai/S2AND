@@ -113,7 +113,7 @@ The [inference guide](docs/production_inference.md) describes raw inputs, embedd
 
 ## Runtime and scaling
 
-- `Clusterer.predict` on `ANDData` uses Python. `predict_from_arrow` (full-block and subblocked) and `predict_incremental_from_arrow` use Arrow/Rust.
+- Pair features and hard constraints are computed only in Rust, from Arrow inputs. `predict_from_arrow` (full-block and subblocked) and `predict_incremental_from_arrow` are the prediction APIs; `Clusterer.predict` works on an Arrow-backed `ANDData` from `build_training_anddata_from_arrow`.
 - `batching_threshold` enables subblocks for full prediction and caps incremental query batches.
 - `total_ram_bytes` controls the major memory allocation bounds.
 - `n_jobs` controls concurrency; model load defaults to one job unless you specify another value.

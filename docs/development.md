@@ -131,7 +131,7 @@ errors remain blocking. Warnings remain visible.
 
 ## Runtime routing verification
 
-Run the focused constructor and backend-routing tests from the development environment.
+Run the focused constructor and Arrow-boundary tests from the development environment.
 
 ```bash
 uv run pytest -q tests/test_runtime.py tests/test_data.py tests/test_arrow_training_ingestion.py
@@ -139,7 +139,7 @@ uv run pytest -q tests/test_runtime.py tests/test_data.py tests/test_arrow_train
 
 The [inference guide](production_inference.md#explicit-execution-routes) owns
 the runtime contract. The production command reference covers
-[feature parity and subblocking quality](../scripts/release/README.md#acceptance-checks),
+[subblocking quality](../scripts/release/README.md#acceptance-checks),
 [packaging](../scripts/release/README.md#distribution-and-arrow-checks), and
 [installed-runtime checks](../scripts/release/README.md#installed-release-smoke).
 
@@ -190,7 +190,7 @@ The completion component uses that result to group residuals, allocate numeric
 cluster IDs, and record request telemetry. It receives lazy first-name and
 ORCID views, explicit policy and supervision, and a typed residual-clustering
 operation. The orchestration boundary resolves aliases, logs rejected links,
-and binds backend execution, constraints, and memory limits. The lazy views
+and binds residual clustering, constraints, and memory limits. The lazy views
 read name metadata from the prepared dataset in place.
 
 ## Bounded model runs

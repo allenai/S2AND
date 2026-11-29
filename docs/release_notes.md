@@ -100,6 +100,31 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
 
 ### Breaking changes
 
+- The Python execution backend is removed. Pair features and hard constraints are computed only in
+  Rust, from Arrow inputs; production prediction and training already used that route, so their
+  outputs do not change. Featurizing or predicting a JSON-built `ANDData` now raises a `ValueError`
+  that names the conversion: convert with `scripts/intake/convert_to_arrow.py`, then use
+  `build_training_anddata_from_arrow` or the Arrow predict APIs. `ANDData` remains the container for
+  conversion, splits and pair selection, and `Clusterer.predict` with precomputed `dists` still
+  clusters any dataset. Removed public names:
+  - `ANDData.get_constraint`, `ANDData.materialize_signature_ngrams_python`, and the `Signature`
+    and `Paper` fields `author_info_coauthors`, `author_info_coauthor_blocks`,
+    `author_info_affiliations_n_grams`, `author_info_coauthor_n_grams`, `title_ngrams_words`,
+    `title_ngrams_chars`, `venue_ngrams` and `journal_ngrams`;
+  - `s2and.runtime.stage_uses_rust`, `s2and.runtime.dataset_stage_uses_rust`, the `backend`
+    argument of `build_runtime_context` and the `backend` field of `RuntimeContext` (also
+    re-exported from `s2and.model`);
+  - the `chunk_size` and `runtime_context` arguments of `featurize` and `many_pairs_featurize`;
+  - `s2and.text.similarity` and its `s2and.text` exports `TEXT_FUNCTIONS`, `cosine_sim`,
+    `counter_jaccard`, `diff`, `equal`, `equal_middle`, `jaccard`, `metric_lcs`, `name_counts`,
+    `name_text_features` and `prefix_dist`, with the `jellyfish` and `strsimpy` dependencies;
+  - the `Clusterer` methods `distance_matrix_helper`, `_iter_python_predicted_distance_matrix_batches`,
+    `_featurize_predict_write_batches`, `_flush_completed_block` and `_resolve_constraint_batch`;
+  - `scripts/release/verification/compare_full_predict_arrow_parity.py` and its release acceptance step.
+  `tests/test_python_reference_features.py` keeps the Rust features and constraints equal to the
+  values the Python featurizer produced on public benchmark records and name-rule edge cases.
+  The tutorial's `--json-dir` route now converts the records to Arrow first and also accepts
+  `--batching-threshold`.
 - `hyperopt` moved to the `train` extra, and `matplotlib`, `seaborn`, `shap` and `pillow`
   moved to the `plots` extra. Prediction needs neither. Install `s2and[train]` to train and
   `s2and[plots]` for the plots of `s2and.eval.pairwise_eval`. See [install](install.md#repo-checkout).

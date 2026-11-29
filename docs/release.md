@@ -204,7 +204,7 @@ Score frozen identity-gold cases through the complete model with [evaluate_incre
 Report those scores separately from the [manual safe-action label](data.md#incremental-tasks) scores.
 
 The public loader requires the two pairwise prediction fixtures and complete incremental artifact.
-Evaluate the outer test, the identity-gold cases, parity, subblocking quality, and representative performance.
+Evaluate the outer test, the identity-gold cases, subblocking quality, and representative performance.
 Model-dependent release metrics must use the serialized complete model without a second fit.
 The [acceptance checks](../scripts/release/README.md#acceptance-checks) list the commands.
 

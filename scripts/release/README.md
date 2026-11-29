@@ -255,43 +255,6 @@ Freeze their populations, thresholds, and workloads before you look at candidate
 Compare old and new models only on the same population and workload.
 The release owner applies the thresholds to the reports and decides whether to publish.
 
-### Full-prediction parity
-
-The parity fixture holds raw incumbent inputs and this `meta.json`:
-
-```json
-{
-  "dataset": "pubmed",
-  "block": "reviewed block value",
-  "paths": {
-    "signatures": "signatures.json",
-    "papers": "papers.json",
-    "specter": "specter2.pkl"
-  }
-}
-```
-
-Paths may be absolute or relative to the fixture directory. `block` must occur
-in `author_info.block`; the command deterministically takes up to
-`--block-size` sorted signature IDs. Add
-`paths.cluster_seeds_require` only when passing `--use-cluster-seeds`, or pass
-`--no-specter` when deliberately omitting the embedding pickle.
-
-```powershell
-uv run python scripts/release/verification/compare_full_predict_arrow_parity.py `
-  --fixture-dir path/to/reviewed_parity_fixture `
-  --output-dir path/to/fresh/parity_work `
-  --output-json "$RunRoot/reports/parity_evaluation_report.json" `
-  --name-counts-index "$Root/name_counts_index" `
-  --model-path "$RunRoot/complete/production_model_v1.3.1" `
-  --block-size REVIEWED_BLOCK_SIZE `
-  --n-jobs 12 `
-  --total-ram-bytes 137438953472
-```
-
-The command compares Python and Arrow distances, features, constraints, and clusters on one block.
-It fails on any mismatch and then writes no report.
-
 ### Subblocking quality
 
 Run native subblocking on one reviewed Arrow block with the ORCID repair

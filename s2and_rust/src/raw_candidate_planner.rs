@@ -261,7 +261,6 @@ struct ReusableRawArrowCandidatePlanState {
     seed_members: SeedComponentMembers,
     seed_signature_id_set: HashSet<String>,
     cluster_seed_disallows: HashSet<(String, String)>,
-    unidecode_char_map: HashMap<char, String>,
     name_prefixes: HashSet<String>,
     affiliation_stopwords: HashSet<String>,
     seed_paper_count: usize,
@@ -1199,7 +1198,6 @@ struct ReusableSeedState {
     component_keys_by_member: HashMap<String, Vec<String>>,
     summaries: Vec<RetrievalSummaryData>,
     component_index_by_key: HashMap<String, usize>,
-    unidecode_char_map: HashMap<char, String>,
 }
 
 /// Read timings of one build or reload, reported by `build_telemetry`.
@@ -1292,11 +1290,7 @@ impl RawBlockQueryCandidatePlanner {
                 })
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(RawFeaturizerRows::Planner {
-            signatures,
-            papers,
-            unidecode_char_map: &self.state.unidecode_char_map,
-        })
+        Some(RawFeaturizerRows::Planner { signatures, papers })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1492,28 +1486,18 @@ impl RawBlockQueryCandidatePlanner {
         let text_context_start = Instant::now();
         let name_prefixes = crate::name_normalization::name_prefixes().clone();
         let affiliation_stopwords = extract_affiliation_stopwords(py)?;
-        let (mut unidecode_char_map, mut features_by_signature_id, previous_summaries) =
-            match previous {
-                // Transliterations are fixed per character, so the previous map stays valid.
-                Some(previous) => (
-                    previous.unidecode_char_map,
-                    previous.features_by_signature_id,
-                    Some((
-                        previous.members_by_component,
-                        previous.component_keys_by_member,
-                        previous.summaries,
-                        previous.component_index_by_key,
-                    )),
-                ),
-                None => (HashMap::default(), HashMap::default(), None),
-            };
-        ensure_unidecode_for_raw_arrow_inputs(
-            &signatures,
-            &papers,
-            &paper_authors,
-            &mut unidecode_char_map,
-            num_threads,
-        )?;
+        let (mut features_by_signature_id, previous_summaries) = match previous {
+            Some(previous) => (
+                previous.features_by_signature_id,
+                Some((
+                    previous.members_by_component,
+                    previous.component_keys_by_member,
+                    previous.summaries,
+                    previous.component_index_by_key,
+                )),
+            ),
+            None => (HashMap::default(), None),
+        };
         let text_context_secs = text_context_start.elapsed().as_secs_f64();
 
         let feature_start = Instant::now();
@@ -1545,7 +1529,6 @@ impl RawBlockQueryCandidatePlanner {
                             .map(|signature| signature.paper_id.as_str())
                             .collect(),
                         &paper_authors,
-                        &unidecode_char_map,
                     )?;
                     pending_signature_ids
                         .par_iter()
@@ -1569,7 +1552,6 @@ impl RawBlockQueryCandidatePlanner {
                                     &raw_name_counts,
                                     &name_prefixes,
                                     &affiliation_stopwords,
-                                    &unidecode_char_map,
                                     orcid_enabled,
                                     legacy_paper_years,
                                 )),
@@ -1643,7 +1625,6 @@ impl RawBlockQueryCandidatePlanner {
                 seed_members: flat_seed_signature_ids,
                 seed_signature_id_set,
                 cluster_seed_disallows,
-                unidecode_char_map,
                 name_prefixes,
                 affiliation_stopwords,
                 seed_paper_count,
@@ -1941,7 +1922,6 @@ impl RawBlockQueryCandidatePlanner {
             component_index_by_key: std::mem::take(
                 &mut self.state.retriever.component_index_by_key,
             ),
-            unidecode_char_map: std::mem::take(&mut self.state.unidecode_char_map),
         };
         let query_signature_ids = self.planner_query_signature_ids.clone();
         let query_mode = self.query_mode;
@@ -2117,7 +2097,6 @@ impl RawBlockQueryCandidatePlanner {
             std::mem::take(&mut state.seed_members),
             std::mem::take(&mut state.seed_signature_id_set),
             std::mem::take(&mut state.cluster_seed_disallows),
-            std::mem::take(&mut state.unidecode_char_map),
             state.retained_seed_rows.take(),
             state.prefetched_rows.take(),
             state.last_query_inputs.take(),
@@ -2204,7 +2183,6 @@ impl RawBlockQueryCandidatePlanner {
             "specter_rows_scanned",
             telemetry.specter_index_stats.rows_scanned,
         )?;
-        payload.set_item("unidecode_char_count", self.state.unidecode_char_map.len())?;
         payload.set_item(
             "reused_seed_feature_count",
             telemetry.reused_seed_feature_count,
@@ -2351,13 +2329,6 @@ impl RawBlockQueryCandidatePlanner {
         };
 
         let text_context_start = Instant::now();
-        ensure_unidecode_for_raw_arrow_inputs(
-            &query_inputs.signatures,
-            &query_inputs.papers,
-            &query_inputs.paper_authors,
-            &mut self.state.unidecode_char_map,
-            self.num_threads,
-        )?;
         let text_context_secs = text_context_start.elapsed().as_secs_f64();
 
         let feature_start = Instant::now();
@@ -2367,7 +2338,6 @@ impl RawBlockQueryCandidatePlanner {
                     let coauthor_blocks = paper_coauthor_blocks(
                         query_inputs.signatures.values(),
                         &query_inputs.paper_authors,
-                        &self.state.unidecode_char_map,
                     )?;
                     query_signature_ids
                         .par_iter()
@@ -2390,7 +2360,6 @@ impl RawBlockQueryCandidatePlanner {
                                     &self.state.raw_name_counts,
                                     &self.state.name_prefixes,
                                     &self.state.affiliation_stopwords,
-                                    &self.state.unidecode_char_map,
                                     self.orcid_enabled,
                                     self.legacy_paper_years,
                                 ),
@@ -2766,11 +2735,9 @@ impl RawBlockQueryCandidatePlanner {
             .collect();
         py.allow_threads(|| {
             install_with_optional_rayon_pool(self.num_threads, || {
-                self.state.seed_author_index.extend(
-                    retrieved_member_paper_ids,
-                    &self.state.paper_authors,
-                    &self.state.unidecode_char_map,
-                )
+                self.state
+                    .seed_author_index
+                    .extend(retrieved_member_paper_ids, &self.state.paper_authors)
             })
         })
         .map_err(pyo3::exceptions::PyKeyError::new_err)?;
@@ -2778,11 +2745,9 @@ impl RawBlockQueryCandidatePlanner {
         let query_author_tables = py
             .allow_threads(|| {
                 install_with_optional_rayon_pool(self.num_threads, || {
-                    self.state.seed_author_index.query_tables(
-                        query_paper_ids_with_rows,
-                        &query_inputs.paper_authors,
-                        &self.state.unidecode_char_map,
-                    )
+                    self.state
+                        .seed_author_index
+                        .query_tables(query_paper_ids_with_rows, &query_inputs.paper_authors)
                 })
             })
             .map_err(pyo3::exceptions::PyKeyError::new_err)?;
@@ -3287,7 +3252,6 @@ impl RawBlockQueryCandidatePlanner {
             "specter_rows_scanned",
             query_inputs.specter_index_stats.rows_scanned,
         )?;
-        telemetry.set_item("unidecode_char_count", self.state.unidecode_char_map.len())?;
         telemetry.set_item("payload_seed_signature_count", 0usize)?;
         telemetry.set_item("planner_seed_state_reused", 1)?;
         telemetry.set_item("timings", &timings)?;
@@ -3475,7 +3439,6 @@ struct LabeledPlanInputs {
     specter_by_paper_id: Option<HashMap<String, Arc<arrow::buffer::ScalarBuffer<f32>>>>,
     name_prefixes: HashSet<String>,
     affiliation_stopwords: HashSet<String>,
-    unidecode_char_map: HashMap<char, String>,
     author_index: PaperAuthorIndex,
     features_by_signature_id: HashMap<String, Box<RawArrowFeature>>,
 }
@@ -3506,7 +3469,6 @@ impl LabeledPlanInputs {
             specter_by_paper_id: None,
             name_prefixes: crate::name_normalization::name_prefixes().clone(),
             affiliation_stopwords: extract_affiliation_stopwords(py)?,
-            unidecode_char_map: HashMap::default(),
             author_index: PaperAuthorIndex::default(),
             features_by_signature_id: HashMap::default(),
         })
@@ -3546,13 +3508,6 @@ impl LabeledPlanInputs {
         telemetry.metadata_reads_parallel_secs = read.metadata_reads_parallel_secs;
 
         let text_context_start = Instant::now();
-        ensure_unidecode_for_raw_arrow_inputs(
-            &read.signatures,
-            &read.papers,
-            &read.paper_authors,
-            &mut self.unidecode_char_map,
-            num_threads,
-        )?;
         telemetry.text_context_secs = text_context_start.elapsed().as_secs_f64();
 
         // Rows already loaded are the same rows; keep the first copy.
@@ -3581,7 +3536,6 @@ impl LabeledPlanInputs {
             specter_by_paper_id,
             name_prefixes,
             affiliation_stopwords,
-            unidecode_char_map,
             author_index,
             ..
         } = self;
@@ -3589,17 +3543,13 @@ impl LabeledPlanInputs {
         let raw_feature_results: Result<Vec<(String, RawArrowFeature)>, String> =
             py.allow_threads(|| {
                 let compute = || {
-                    let coauthor_blocks = paper_coauthor_blocks(
-                        new_signatures.values(),
-                        paper_authors,
-                        unidecode_char_map,
-                    )?;
+                    let coauthor_blocks =
+                        paper_coauthor_blocks(new_signatures.values(), paper_authors)?;
                     author_index.extend(
                         new_signatures
                             .values()
                             .map(|signature| signature.paper_id.as_str()),
                         paper_authors,
-                        unidecode_char_map,
                     )?;
                     missing
                         .par_iter()
@@ -3621,7 +3571,6 @@ impl LabeledPlanInputs {
                                     &raw_name_counts,
                                     name_prefixes,
                                     affiliation_stopwords,
-                                    unidecode_char_map,
                                     orcid_enabled,
                                     *legacy_paper_years,
                                 ),
@@ -4741,7 +4690,6 @@ fn labeled_plan_rows(
         "specter_rows_scanned",
         load.specter_index_stats.rows_scanned,
     )?;
-    telemetry.set_item("unidecode_char_count", inputs.unidecode_char_map.len())?;
     telemetry.set_item("timings", &timings)?;
 
     let payload = PyDict::new(py);

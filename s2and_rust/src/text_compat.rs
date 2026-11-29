@@ -1,23 +1,6 @@
-use crate::{HashMap, HashSet};
-use pyo3::prelude::PyResult;
+use crate::HashSet;
 use unicode_normalization::UnicodeNormalization;
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
-
-pub(crate) fn ensure_unidecode_for_text(
-    text: &str,
-    unidecode_char_map: &mut HashMap<char, String>,
-) -> PyResult<()> {
-    if text.is_ascii() {
-        return Ok(());
-    }
-    for ch in text.chars() {
-        if ch.is_ascii() || unidecode_char_map.contains_key(&ch) {
-            continue;
-        }
-        unidecode_char_map.insert(ch, text_unidecode_char(ch).to_string());
-    }
-    Ok(())
-}
 
 pub(crate) fn text_unidecode_char(ch: char) -> &'static str {
     match ch as u32 {
@@ -80,33 +63,8 @@ pub(crate) fn normalize_ascii_title_compat(text: &str) -> String {
     normalized
 }
 
-pub(crate) fn normalize_text_compat_native(text: &str) -> String {
-    normalize_text_compat_with_map(text, None)
-}
-
-pub(crate) fn normalize_text_compat_from_map(
-    text: &str,
-    unidecode_char_map: &HashMap<char, String>,
-) -> String {
-    normalize_text_compat_with_map(text, Some(unidecode_char_map))
-}
-
 /// Normalize a title with the packaged transliteration, keeping ASCII digits.
 pub(crate) fn normalize_title_compat_native(text: &str) -> String {
-    normalize_title_compat_with_map(text, None)
-}
-
-pub(crate) fn normalize_title_compat_from_map(
-    text: &str,
-    unidecode_char_map: &HashMap<char, String>,
-) -> String {
-    normalize_title_compat_with_map(text, Some(unidecode_char_map))
-}
-
-fn normalize_title_compat_with_map(
-    text: &str,
-    unidecode_char_map: Option<&HashMap<char, String>>,
-) -> String {
     if text.is_empty() {
         return String::new();
     }
@@ -120,9 +78,7 @@ fn normalize_title_compat_with_map(
             transliterated.push(ch.to_ascii_lowercase());
             continue;
         }
-        let mapped = unidecode_char_map
-            .and_then(|char_map| char_map.get(&ch).map(String::as_str))
-            .unwrap_or_else(|| text_unidecode_char(ch));
+        let mapped = text_unidecode_char(ch);
         for mapped_ch in mapped.chars() {
             transliterated.push(mapped_ch.to_ascii_lowercase());
         }
@@ -130,10 +86,7 @@ fn normalize_title_compat_with_map(
     normalize_ascii_title_compat(&transliterated)
 }
 
-fn normalize_text_compat_with_map(
-    text: &str,
-    unidecode_char_map: Option<&HashMap<char, String>>,
-) -> String {
+pub(crate) fn normalize_text_compat_native(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
@@ -147,9 +100,7 @@ fn normalize_text_compat_with_map(
             transliterated.push(ch.to_ascii_lowercase());
             continue;
         }
-        let mapped = unidecode_char_map
-            .and_then(|char_map| char_map.get(&ch).map(String::as_str))
-            .unwrap_or_else(|| text_unidecode_char(ch));
+        let mapped = text_unidecode_char(ch);
         for mapped_ch in mapped.chars() {
             transliterated.push(mapped_ch.to_ascii_lowercase());
         }
@@ -427,10 +378,7 @@ fn canonical_name_pretranslate(raw: &str) -> String {
 /// backticks post-transliteration (no token boundary), and split on everything
 /// that is not an ASCII letter. Dash binding is decided by the caller before
 /// this runs.
-fn canonical_name_tokens(
-    pretranslated: &str,
-    unidecode_char_map: Option<&HashMap<char, String>>,
-) -> Vec<String> {
+fn canonical_name_tokens(pretranslated: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut current = String::new();
     let consume = |mapped_ch: char, current: &mut String, tokens: &mut Vec<String>| {
@@ -448,9 +396,7 @@ fn canonical_name_tokens(
             consume(ch, &mut current, &mut tokens);
             continue;
         }
-        let mapped = unidecode_char_map
-            .and_then(|char_map| char_map.get(&ch).map(String::as_str))
-            .unwrap_or_else(|| text_unidecode_char(ch));
+        let mapped = text_unidecode_char(ch);
         for mapped_ch in mapped.chars() {
             consume(mapped_ch, &mut current, &mut tokens);
         }
@@ -464,11 +410,8 @@ fn canonical_name_tokens(
 /// Canonicalize a whole name string to spaced canonical_v2 tokens (mirrors
 /// Python `canonicalize_name_text`). This is the normalization for canonical
 /// middle and last fields and for whole-string artifact keys.
-pub(crate) fn canonicalize_name_text_compat(
-    raw: &str,
-    unidecode_char_map: Option<&HashMap<char, String>>,
-) -> String {
-    canonical_name_tokens(&canonical_name_pretranslate(raw), unidecode_char_map).join(" ")
+pub(crate) fn canonicalize_name_text_compat(raw: &str) -> String {
+    canonical_name_tokens(&canonical_name_pretranslate(raw)).join(" ")
 }
 
 // Han, kana and hangul code points (mirrors Python `_CJK_NAME_RANGES`).
@@ -544,11 +487,7 @@ fn is_cjk_name_character(ch: char) -> bool {
 /// Python `is_cjk_given_name`). The given name is the raw first and middle
 /// fields together. It needs one CJK character, and its other characters must
 /// transliterate to no letter.
-pub(crate) fn is_cjk_given_name(
-    first_raw: &str,
-    middle_raw: &str,
-    unidecode_char_map: Option<&HashMap<char, String>>,
-) -> bool {
+pub(crate) fn is_cjk_given_name(first_raw: &str, middle_raw: &str) -> bool {
     let given = [first_raw, middle_raw];
     if given.iter().all(|part| part.is_ascii())
         || !given
@@ -562,18 +501,14 @@ pub(crate) fn is_cjk_given_name(
         .flat_map(|part| part.chars().chain(std::iter::once(' ')))
         .map(|ch| if is_cjk_name_character(ch) { ' ' } else { ch })
         .collect();
-    canonical_name_tokens(&canonical_name_pretranslate(&other), unidecode_char_map).is_empty()
+    canonical_name_tokens(&canonical_name_pretranslate(&other)).is_empty()
 }
 
 /// Prepare the whole CJK given name for constraints: a script tag, then the joined
 /// letters. An empty string is incomplete evidence. None marks a name that is not CJK.
 /// Constraints compare two values whole only when both are complete and share a tag.
-pub(crate) fn cjk_given_name_for_constraint(
-    first_raw: &str,
-    middle_raw: &str,
-    unidecode_char_map: Option<&HashMap<char, String>>,
-) -> Option<String> {
-    if !is_cjk_given_name(first_raw, middle_raw, unidecode_char_map) {
+pub(crate) fn cjk_given_name_for_constraint(first_raw: &str, middle_raw: &str) -> Option<String> {
+    if !is_cjk_given_name(first_raw, middle_raw) {
         return None;
     }
 
@@ -596,9 +531,7 @@ pub(crate) fn cjk_given_name_for_constraint(
             };
             ch = ideograph;
         }
-        let mapped = unidecode_char_map
-            .and_then(|char_map| char_map.get(&ch).map(String::as_str))
-            .unwrap_or_else(|| text_unidecode_char(ch));
+        let mapped = text_unidecode_char(ch);
         let start = given.len();
         given.extend(
             mapped
@@ -665,7 +598,6 @@ pub(crate) fn joined_initials_for_constraint(first_raw: &str, middle_raw: &str) 
 pub(crate) fn spelled_middle_initials_for_constraint(
     first_raw: &str,
     middle_raw: &str,
-    unidecode_char_map: Option<&HashMap<char, String>>,
 ) -> Option<String> {
     let mut first = first_raw.to_string();
     let mut middle = middle_raw
@@ -683,7 +615,7 @@ pub(crate) fn spelled_middle_initials_for_constraint(
         first = words[..words.len() - 1].join(" ");
         middle = words[words.len() - 1].to_string();
     }
-    if !last_name_allows_joined_initials(&first, unidecode_char_map) {
+    if !last_name_allows_joined_initials(&first) {
         return None;
     }
     let last_word = middle
@@ -701,16 +633,10 @@ const MIDDLE_NON_INITIALS: [&str; 9] = ["jr", "sr", "ii", "iii", "iv", "vi", "vi
 /// The CJK given-name value, else a joined-initials value (mirrors Python
 /// `given_name_for_constraint`). CJK given names are not ASCII, joined-initials readings
 /// have no middle name, and spelled middle initials need one, so the values never overlap.
-pub(crate) fn given_name_for_constraint(
-    first_raw: &str,
-    middle_raw: &str,
-    unidecode_char_map: Option<&HashMap<char, String>>,
-) -> Option<String> {
-    cjk_given_name_for_constraint(first_raw, middle_raw, unidecode_char_map)
+pub(crate) fn given_name_for_constraint(first_raw: &str, middle_raw: &str) -> Option<String> {
+    cjk_given_name_for_constraint(first_raw, middle_raw)
         .or_else(|| joined_initials_for_constraint(first_raw, middle_raw))
-        .or_else(|| {
-            spelled_middle_initials_for_constraint(first_raw, middle_raw, unidecode_char_map)
-        })
+        .or_else(|| spelled_middle_initials_for_constraint(first_raw, middle_raw))
 }
 
 // D9 (mirrors Python `_JOINED_INITIALS_GIVEN_NAMES`): ED is a frequent given
@@ -749,10 +675,7 @@ const MIXED_CASE_NON_INITIALS: [&str; 35] = [
 /// transliteration before lowercasing: ASCII `a-z` is lowercase and `A-Z` is
 /// uppercase, so `á` counts as lowercase. The guard passes when there is at
 /// least one lowercase letter and no more uppercase than lowercase letters.
-pub(crate) fn last_name_allows_joined_initials(
-    last_raw: &str,
-    unidecode_char_map: Option<&HashMap<char, String>>,
-) -> bool {
+pub(crate) fn last_name_allows_joined_initials(last_raw: &str) -> bool {
     let mut lowercase_count = 0usize;
     let mut uppercase_count = 0usize;
     let mut ascii_buffer = [0u8; 4];
@@ -760,9 +683,7 @@ pub(crate) fn last_name_allows_joined_initials(
         let mapped: &str = if ch.is_ascii() {
             ch.encode_utf8(&mut ascii_buffer)
         } else {
-            unidecode_char_map
-                .and_then(|char_map| char_map.get(&ch).map(String::as_str))
-                .unwrap_or_else(|| text_unidecode_char(ch))
+            text_unidecode_char(ch)
         };
         for byte in mapped.bytes() {
             if byte.is_ascii_lowercase() {
@@ -851,16 +772,8 @@ pub(crate) fn canonicalize_name_parts_compat(
     middle_raw: &str,
     last_raw: &str,
     name_prefixes: &HashSet<String>,
-    unidecode_char_map: Option<&HashMap<char, String>>,
 ) -> (String, String, String) {
-    canonicalize_name_parts_with_guard(
-        first_raw,
-        middle_raw,
-        last_raw,
-        name_prefixes,
-        unidecode_char_map,
-        None,
-    )
+    canonicalize_name_parts_with_guard(first_raw, middle_raw, last_raw, name_prefixes, None)
 }
 
 /// `canonicalize_name_parts_compat` with the D9 last-name guard optionally given.
@@ -873,14 +786,13 @@ pub(crate) fn canonicalize_name_parts_with_guard(
     middle_raw: &str,
     last_raw: &str,
     name_prefixes: &HashSet<String>,
-    unidecode_char_map: Option<&HashMap<char, String>>,
     last_allows_initials: Option<bool>,
 ) -> (String, String, String) {
-    let middle_text = canonicalize_name_text_compat(middle_raw, unidecode_char_map);
-    let last = canonicalize_name_text_compat(last_raw, unidecode_char_map);
+    let middle_text = canonicalize_name_text_compat(middle_raw);
+    let last = canonicalize_name_text_compat(last_raw);
     if let Some(initials) = joined_initials(first_raw, name_prefixes) {
-        let allows = last_allows_initials
-            .unwrap_or_else(|| last_name_allows_joined_initials(last_raw, unidecode_char_map));
+        let allows =
+            last_allows_initials.unwrap_or_else(|| last_name_allows_joined_initials(last_raw));
         if allows {
             let mut middle_tokens: Vec<String> = initials[1..].chars().map(String::from).collect();
             if !middle_text.is_empty() {
@@ -902,7 +814,7 @@ pub(crate) fn canonicalize_name_parts_with_guard(
         .enumerate()
     {
         dash_bound.push(chunk.contains('-'));
-        for token in canonical_name_tokens(&chunk.replace('-', " "), unidecode_char_map) {
+        for token in canonical_name_tokens(&chunk.replace('-', " ")) {
             flattened.push((token, group_index));
         }
     }
@@ -994,7 +906,7 @@ mod tests {
 
     #[test]
     fn spelled_middle_initials_need_joined_capitals_and_a_cased_first_name() {
-        let value = |first: &str, middle: &str| given_name_for_constraint(first, middle, None);
+        let value = |first: &str, middle: &str| given_name_for_constraint(first, middle);
         assert_eq!(value("Johanna", "IP").as_deref(), Some("Sip"));
         assert_eq!(value("Johanna", "I.P.").as_deref(), Some("Sip"));
         assert_eq!(value("Johanna", "Ip"), None);
@@ -1015,7 +927,7 @@ mod tests {
 
     #[test]
     fn cjk_given_name_values_carry_a_script_tag_or_mark_incomplete_names() {
-        let value = |first: &str| cjk_given_name_for_constraint(first, "", None);
+        let value = |first: &str| cjk_given_name_for_constraint(first, "");
         assert_eq!(value("重喜").as_deref(), Some("Hzhongxi"));
         assert_eq!(value("奈々").as_deref(), value("奈奈").as_deref());
         assert_eq!(value("ひろし").as_deref(), Some("Khirosi"));
@@ -1042,10 +954,7 @@ mod tests {
             ("佐々木", ""),
             ("重喜.", " "),
         ] {
-            assert!(
-                is_cjk_given_name(first, middle, None),
-                "{first:?} {middle:?}"
-            );
+            assert!(is_cjk_given_name(first, middle), "{first:?} {middle:?}");
         }
         for (first, middle) in [
             ("", ""),
@@ -1054,13 +963,9 @@ mod tests {
             ("Shigeki 重喜", ""),
             ("Ж", ""),
         ] {
-            assert!(
-                !is_cjk_given_name(first, middle, None),
-                "{first:?} {middle:?}"
-            );
+            assert!(!is_cjk_given_name(first, middle), "{first:?} {middle:?}");
         }
     }
-    use crate::HashSet;
     use std::path::Path;
 
     #[test]
@@ -1097,15 +1002,12 @@ mod tests {
             let case_id = case["id"].as_str().expect("case id");
             let input = &case["input"];
             let canonical = &case["canonical"];
-            // Native transliteration table (no Python-supplied unidecode map):
-            // the crate's `text_unidecode_char` carries the python parity
-            // overrides, so the fixture must pass without a supplied map.
+            // `text_unidecode_char` carries the Python parity overrides.
             let (first, middle, last) = canonicalize_name_parts_compat(
                 &fixture_string(&input["first"]),
                 &fixture_string(&input["middle"]),
                 &fixture_string(&input["last"]),
                 &name_prefixes,
-                None,
             );
             assert_eq!(
                 first,
@@ -1147,7 +1049,7 @@ mod tests {
         for separator in ['\u{001c}', '\u{001d}', '\u{001e}', '\u{001f}'] {
             let raw = format!("Anne-Marie{separator}Louise");
             let (first, middle, last) =
-                canonicalize_name_parts_compat(&raw, "", "", &name_prefixes, None);
+                canonicalize_name_parts_compat(&raw, "", "", &name_prefixes);
             assert_eq!(first, "anne marie", "separator U+{:04X}", separator as u32);
             assert_eq!(middle, "louise", "separator U+{:04X}", separator as u32);
             assert_eq!(last, "");
@@ -1157,8 +1059,7 @@ mod tests {
             "Anne-Marie\u{001c}\u{001d}\u{001e}\u{001f}Louise",
             "Anne-Marie\u{00a0}Louise",
         ] {
-            let (first, middle, last) =
-                canonicalize_name_parts_compat(raw, "", "", &name_prefixes, None);
+            let (first, middle, last) = canonicalize_name_parts_compat(raw, "", "", &name_prefixes);
             assert_eq!(first, "anne marie", "raw input {raw:?}");
             assert_eq!(middle, "louise", "raw input {raw:?}");
             assert_eq!(last, "");

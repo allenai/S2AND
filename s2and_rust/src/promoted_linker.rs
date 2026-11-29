@@ -1,4 +1,4 @@
-use super::{ensure_unidecode_for_text, normalize_text_compat_from_map, py_len};
+use super::{normalize_text_compat_native, py_len};
 use crate::features::PLACEHOLDER_YEARS;
 use crate::HashMap;
 use numpy::{PyArray1, PyArrayMethods, ToPyArray};
@@ -188,24 +188,21 @@ fn linker_retrieval_ordered_groups(
     out
 }
 
-fn linker_normalize_alpha(value: &str, unidecode_char_map: &HashMap<char, String>) -> String {
-    normalize_text_compat_from_map(value, unidecode_char_map)
+fn linker_normalize_alpha(value: &str) -> String {
+    normalize_text_compat_native(value)
         .chars()
         .filter(|character| character.is_ascii_alphabetic())
         .collect()
 }
 
-fn linker_normalized_alpha_vec(
-    values: &[String],
-    unidecode_char_map: &HashMap<char, String>,
-) -> Vec<String> {
+fn linker_normalized_alpha_vec(values: &[String]) -> Vec<String> {
     let mut cache = HashMap::<&str, String>::default();
     let mut out = Vec::with_capacity(values.len());
     for value in values {
         if let Some(normalized) = cache.get(value.as_str()) {
             out.push(normalized.clone());
         } else {
-            let normalized = linker_normalize_alpha(value, unidecode_char_map);
+            let normalized = linker_normalize_alpha(value);
             cache.insert(value.as_str(), normalized.clone());
             out.push(normalized);
         }
@@ -473,14 +470,8 @@ fn promoted_linker_non_pairwise_features<'py>(
         .zip(component_keys.iter())
         .filter(|(family, component)| !family.is_empty() && *family != *component)
         .count();
-    let mut linker_unidecode_char_map = HashMap::<char, String>::default();
-    for value in query_first_token.iter().chain(dominant_first_name.iter()) {
-        ensure_unidecode_for_text(value, &mut linker_unidecode_char_map)?;
-    }
-    let query_first_alpha =
-        linker_normalized_alpha_vec(&query_first_token, &linker_unidecode_char_map);
-    let dominant_first_alpha =
-        linker_normalized_alpha_vec(&dominant_first_name, &linker_unidecode_char_map);
+    let query_first_alpha = linker_normalized_alpha_vec(&query_first_token);
+    let dominant_first_alpha = linker_normalized_alpha_vec(&dominant_first_name);
     let group_features = linker_derive_group_features(
         &ordered_groups,
         &retrieval_score,
@@ -713,10 +704,6 @@ mod tests {
     use super::*;
     #[test]
     fn linker_alpha_normalization_uses_text_normalization() {
-        let unidecode_char_map = HashMap::from_iter([('\u{00C9}', "E".to_string())]);
-        assert_eq!(
-            linker_normalize_alpha("\u{00C9}lodie-2", &unidecode_char_map),
-            "elodie"
-        );
+        assert_eq!(linker_normalize_alpha("\u{00C9}lodie-2"), "elodie");
     }
 }

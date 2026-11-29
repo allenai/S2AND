@@ -11,7 +11,7 @@ use crate::raw_arrow::readers::{
 };
 use crate::raw_arrow_authors::{sorted_intersection_count, PaperAuthorIndex, PaperCoauthorBlocks};
 use crate::text_compat::{
-    canonicalize_name_parts_compat, normalize_text_compat_from_map, normalize_title_compat_from_map,
+    canonicalize_name_parts_compat, normalize_text_compat_native, normalize_title_compat_native,
 };
 use crate::{
     build_name_counts_data_from_artifact, counter_data_from_hash_count_map, fnv64,
@@ -28,7 +28,6 @@ pub(crate) fn build_raw_arrow_feature(
     raw_name_counts: &RawNameCountMaps,
     name_prefixes: &HashSet<String>,
     affiliation_stopwords: &HashSet<String>,
-    unidecode_char_map: &HashMap<char, String>,
     orcid_enabled: bool,
     legacy_paper_years: bool,
 ) -> RawArrowFeature {
@@ -40,7 +39,6 @@ pub(crate) fn build_raw_arrow_feature(
         &signature.author_middle,
         &signature.author_last,
         name_prefixes,
-        Some(unidecode_char_map),
     );
     let name_counts =
         build_name_counts_data_from_artifact(raw_name_counts, &first, &last_normalized);
@@ -59,7 +57,7 @@ pub(crate) fn build_raw_arrow_feature(
 
     let mut normalized_affiliations = Vec::with_capacity(signature.affiliations.len());
     for affiliation in signature.affiliations.iter() {
-        let normalized = normalize_text_compat_from_map(affiliation, unidecode_char_map);
+        let normalized = normalize_text_compat_native(affiliation);
         if !normalized.is_empty() {
             normalized_affiliations.push(normalized);
         }
@@ -76,9 +74,8 @@ pub(crate) fn build_raw_arrow_feature(
             .copied()
             .collect::<Vec<_>>()
             .join(" ");
-        let normalized_venue = normalize_text_compat_from_map(&venue_text, unidecode_char_map);
-        let normalized_title =
-            normalize_title_compat_from_map(&paper_data.title, unidecode_char_map);
+        let normalized_venue = normalize_text_compat_native(&venue_text);
+        let normalized_title = normalize_title_compat_native(&paper_data.title);
         (
             term_set_from_normalized_text(&normalized_venue),
             term_set_from_normalized_text(&normalized_title),
@@ -134,8 +131,7 @@ pub(crate) fn build_raw_arrow_feature(
         .and_then(|values| values.get(&signature.paper_id))
         .map(Arc::clone);
     let specter_norm = specter.as_ref().map(|values| vector_norm_f32(values));
-    let canonical_suffix =
-        normalize_text_compat_from_map(&signature.author_suffix, unidecode_char_map);
+    let canonical_suffix = normalize_text_compat_native(&signature.author_suffix);
     let query_author = [
         first.as_str(),
         middle.as_str(),
@@ -717,7 +713,6 @@ mod tests {
             &RawNameCountMaps::default(),
             &HashSet::default(),
             &HashSet::default(),
-            &HashMap::default(),
             false,
             false,
         );
@@ -750,13 +745,9 @@ mod tests {
                 (3, "Bob Jones".to_string()),
             ],
         )]);
-        let coauthor_blocks =
-            paper_coauthor_blocks([&signature], &paper_authors, &HashMap::default())
-                .expect("blocks");
+        let coauthor_blocks = paper_coauthor_blocks([&signature], &paper_authors).expect("blocks");
         let mut author_index = PaperAuthorIndex::default();
-        author_index
-            .extend(["p1"], &paper_authors, &HashMap::default())
-            .expect("index");
+        author_index.extend(["p1"], &paper_authors).expect("index");
 
         let feature = build_raw_arrow_feature(
             &signature,
@@ -766,7 +757,6 @@ mod tests {
             &RawNameCountMaps::default(),
             &HashSet::default(),
             &HashSet::default(),
-            &HashMap::default(),
             false,
             false,
         );
@@ -815,7 +805,6 @@ mod tests {
                 &RawNameCountMaps::default(),
                 &HashSet::default(),
                 &HashSet::default(),
-                &HashMap::default(),
                 false,
                 false,
             );

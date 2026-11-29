@@ -92,8 +92,8 @@ pub(crate) use retrieval::*;
 pub(crate) use rust_featurizer::{RawFeaturizerRows, RustFeaturizer};
 use subblocking::*;
 use text_compat::{
-    canonical_name_count_keys_compat, canonicalize_name_parts_compat, ensure_unidecode_for_text,
-    given_name_for_constraint, normalize_text_compat_from_map, normalize_title_compat_from_map,
+    canonical_name_count_keys_compat, canonicalize_name_parts_compat, given_name_for_constraint,
+    normalize_text_compat_native, normalize_title_compat_native,
 };
 
 fn py_len(s: &str) -> usize {
@@ -728,11 +728,8 @@ mod tests {
         ];
         let prefixes = HashSet::default();
         // canonical_v2 pretranslation maps every dash-like code point (here
-        // U+2010) to '-' before transliteration, so no unidecode entry is
-        // needed for the dash.
-        let unidecode_char_map = HashMap::default();
-
-        normalize_subblocking_signature_rows(&mut rows, &prefixes, &unidecode_char_map);
+        // U+2010) to '-' before transliteration.
+        normalize_subblocking_signature_rows(&mut rows, &prefixes);
 
         assert_eq!(rows[0].first, "alice");
         assert_eq!(rows[1].first, "alice");
@@ -755,35 +752,21 @@ mod tests {
 
     #[test]
     fn normalize_text_compat_drops_digits_like_python_reference() {
-        let unidecode_char_map = HashMap::default();
-
-        assert_eq!(
-            normalize_text_compat_from_map("A1 B-2", &unidecode_char_map),
-            "a b"
-        );
-        assert_eq!(
-            normalize_text_compat_from_map("O'Neil2", &unidecode_char_map),
-            "o neil"
-        );
+        assert_eq!(normalize_text_compat_native("A1 B-2"), "a b");
+        assert_eq!(normalize_text_compat_native("O'Neil2"), "o neil");
     }
 
     #[test]
     fn normalize_title_compat_preserves_identifying_digits() {
-        let unidecode_char_map = HashMap::default();
-
         assert_eq!(
-            normalize_title_compat_from_map("Part 1: Co3O4 in 2025", &unidecode_char_map),
+            normalize_title_compat_native("Part 1: Co3O4 in 2025"),
             "part 1 co3o4 in 2025"
         );
     }
 
     #[test]
-    fn normalize_text_compat_missing_mapping_does_not_panic() {
-        let unidecode_char_map = HashMap::default();
-        assert_eq!(
-            normalize_text_compat_from_map("\u{00C9}lodie", &unidecode_char_map),
-            "elodie",
-        );
+    fn normalize_text_compat_transliterates_non_ascii() {
+        assert_eq!(normalize_text_compat_native("\u{00C9}lodie"), "elodie",);
     }
 
     #[test]
@@ -812,13 +795,8 @@ mod tests {
             language_reliability: 0.0,
         };
 
-        let papers = preprocess_stage_papers(
-            &[input],
-            false,
-            &HashMap::default(),
-            &HashSet::default(),
-            &HashSet::default(),
-        );
+        let papers =
+            preprocess_stage_papers(&[input], false, &HashSet::default(), &HashSet::default());
 
         let paper = &papers[0].1;
         assert_eq!(

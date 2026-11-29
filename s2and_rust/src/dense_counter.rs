@@ -378,7 +378,7 @@ mod tests {
     #[test]
     #[ignore = "benchmark"]
     fn bench_dense_jaccard_on_exported_papers() {
-        use crate::{preprocess_stage_papers, HashMap, HashSet, StagePaperInput};
+        use crate::{preprocess_stage_papers, HashSet, StagePaperInput};
         let papers_path = std::env::var("S2AND_BENCH_PAPERS").unwrap();
         let stopwords: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(std::env::var("S2AND_BENCH_STOPWORDS").unwrap()).unwrap(),
@@ -413,8 +413,7 @@ mod tests {
                 }
             })
             .collect();
-        let papers =
-            preprocess_stage_papers(&inputs, true, &HashMap::default(), &stop, &venue_stop);
+        let papers = preprocess_stage_papers(&inputs, true, &stop, &venue_stop);
         type Field = fn(&crate::StagePaperPreprocessed) -> &Option<CounterData>;
         let fields: [(&str, Field); 4] = [
             ("title_chars", |paper| &paper.title_chars),

@@ -125,7 +125,6 @@ _PROMOTED_INCREMENTAL_SUM_TELEMETRY_FIELDS = frozenset(
                 "summary_secs",
                 "text_context_secs",
                 "total_secs",
-                "unidecode_char_count",
                 "wall_secs",
             )
         ),

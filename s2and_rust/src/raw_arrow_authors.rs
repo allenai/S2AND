@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use std::sync::Arc;
 
 use crate::raw_arrow::readers::{RawArrowAuthorSignalData, RawArrowSignature};
-use crate::text_compat::{compute_block_compat, normalize_text_compat_from_map};
+use crate::text_compat::{compute_block_compat, normalize_text_compat_native};
 use crate::{fnv64, term_token_count, RetrievalQueryTerm};
 
 /// Position window, in author positions, of the local author-list evidence.
@@ -44,16 +44,12 @@ pub(crate) struct PaperCoauthorBlocks {
 }
 
 impl PaperCoauthorBlocks {
-    fn new(
-        paper_id: &str,
-        authors: &[(i64, String)],
-        unidecode_char_map: &HashMap<char, String>,
-    ) -> Result<Self, String> {
+    fn new(paper_id: &str, authors: &[(i64, String)]) -> Result<Self, String> {
         let mut block_indices: HashMap<String, u32> = HashMap::default();
         let mut block_counts: Vec<u32> = Vec::new();
         let mut blocked_authors = Vec::new();
         for (position, name) in authors {
-            let normalized = normalize_text_compat_from_map(name, unidecode_char_map);
+            let normalized = normalize_text_compat_native(name);
             if normalized.is_empty() {
                 continue;
             }
@@ -123,7 +119,6 @@ impl PaperCoauthorBlocks {
 pub(crate) fn paper_coauthor_blocks<'a>(
     signatures: impl IntoIterator<Item = &'a RawArrowSignature>,
     paper_authors: &HashMap<String, Vec<(i64, String)>>,
-    unidecode_char_map: &HashMap<char, String>,
 ) -> Result<HashMap<String, PaperCoauthorBlocks>, String> {
     let paper_ids: HashSet<&str> = signatures
         .into_iter()
@@ -133,7 +128,7 @@ pub(crate) fn paper_coauthor_blocks<'a>(
         .into_par_iter()
         .filter_map(|paper_id| {
             paper_authors.get(paper_id).map(|authors| {
-                PaperCoauthorBlocks::new(paper_id, authors, unidecode_char_map)
+                PaperCoauthorBlocks::new(paper_id, authors)
                     .map(|blocks| (paper_id.to_string(), blocks))
             })
         })
@@ -155,7 +150,6 @@ impl<'a> PaperCoauthorBlockIndex<'a> {
     pub(crate) fn build(
         mut paper_ids: Vec<&'a str>,
         paper_authors: &HashMap<String, Vec<(i64, String)>>,
-        unidecode_char_map: &HashMap<char, String>,
     ) -> Result<Self, String> {
         paper_ids.par_sort_unstable();
         paper_ids.dedup();
@@ -164,7 +158,7 @@ impl<'a> PaperCoauthorBlockIndex<'a> {
             .map(|paper_id| {
                 paper_authors
                     .get(*paper_id)
-                    .map(|authors| PaperCoauthorBlocks::new(paper_id, authors, unidecode_char_map))
+                    .map(|authors| PaperCoauthorBlocks::new(paper_id, authors))
                     .transpose()
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -267,11 +261,7 @@ struct NormalizedAuthors {
 }
 
 impl NormalizedAuthors {
-    fn new(
-        pending: &[&str],
-        paper_authors: &HashMap<String, Vec<(i64, String)>>,
-        unidecode_char_map: &HashMap<char, String>,
-    ) -> Self {
+    fn new(pending: &[&str], paper_authors: &HashMap<String, Vec<(i64, String)>>) -> Self {
         let normalized: Vec<Vec<(i64, String, u8)>> = pending
             .par_iter()
             .map(|paper_id| {
@@ -280,7 +270,7 @@ impl NormalizedAuthors {
                     .map_or(&[][..], Vec::as_slice)
                     .iter()
                     .filter_map(|(position, name)| {
-                        let normalized = normalize_text_compat_from_map(name, unidecode_char_map);
+                        let normalized = normalize_text_compat_native(name);
                         (!normalized.is_empty()).then(|| {
                             let shard = name_shard(&normalized) as u8;
                             (*position, normalized, shard)
@@ -353,7 +343,6 @@ impl PaperAuthorIndex {
         &mut self,
         paper_ids: impl IntoIterator<Item = &'a str>,
         paper_authors: &HashMap<String, Vec<(i64, String)>>,
-        unidecode_char_map: &HashMap<char, String>,
     ) -> Result<(), String> {
         let mut seen = HashSet::default();
         let pending: Vec<&str> = paper_ids
@@ -363,7 +352,7 @@ impl PaperAuthorIndex {
         if pending.is_empty() {
             return Ok(());
         }
-        let normalized = NormalizedAuthors::new(&pending, paper_authors, unidecode_char_map);
+        let normalized = NormalizedAuthors::new(&pending, paper_authors);
         let shard_ids = self
             .name_shards
             .par_iter_mut()
@@ -401,7 +390,6 @@ impl PaperAuthorIndex {
         &self,
         paper_ids: impl IntoIterator<Item = &'a str>,
         paper_authors: &HashMap<String, Vec<(i64, String)>>,
-        unidecode_char_map: &HashMap<char, String>,
     ) -> Result<QueryPaperAuthorTables<'_>, String> {
         let mut seen = HashSet::default();
         let pending: Vec<&str> = paper_ids
@@ -414,7 +402,7 @@ impl PaperAuthorIndex {
                 papers: HashMap::default(),
             });
         }
-        let normalized = NormalizedAuthors::new(&pending, paper_authors, unidecode_char_map);
+        let normalized = NormalizedAuthors::new(&pending, paper_authors);
         let shard_ids = self
             .name_shards
             .par_iter()
@@ -538,12 +526,11 @@ mod tests {
     fn reference_coauthor_terms(
         position: Option<i64>,
         authors: &[(i64, String)],
-        unidecode_char_map: &HashMap<char, String>,
     ) -> Vec<(u64, u8)> {
         let mut coauthor_blocks = HashSet::default();
         if let Some(signature_position) = position {
             for (position, author_name) in authors.iter() {
-                let normalized = normalize_text_compat_from_map(author_name, unidecode_char_map);
+                let normalized = normalize_text_compat_native(author_name);
                 if *position == signature_position {
                     continue;
                 }
@@ -566,12 +553,11 @@ mod tests {
     fn reference_author_signals(
         position: Option<i64>,
         authors: &[(i64, String)],
-        unidecode_char_map: &HashMap<char, String>,
     ) -> (HashSet<String>, HashSet<String>) {
         let mut paper_author_names = HashSet::default();
         let mut local10_author_names = HashSet::default();
         for (author_position, author_name) in authors.iter() {
-            let normalized = normalize_text_compat_from_map(author_name, unidecode_char_map);
+            let normalized = normalize_text_compat_native(author_name);
             if normalized.is_empty() {
                 continue;
             }
@@ -720,17 +706,6 @@ mod tests {
         papers
     }
 
-    fn unidecode_map(papers: &HashMap<String, Vec<(i64, String)>>) -> HashMap<char, String> {
-        let mut map = HashMap::default();
-        for authors in papers.values() {
-            for (_, name) in authors {
-                crate::text_compat::ensure_unidecode_for_text(name, &mut map)
-                    .expect("unidecode map");
-            }
-        }
-        map
-    }
-
     /// Signatures at every author position of each paper (every 37th on the
     /// giant paper), at a position no author holds, and without a position.
     fn synthetic_signatures(
@@ -753,9 +728,8 @@ mod tests {
     #[test]
     fn coauthor_terms_match_per_signature_blocks() {
         let papers = synthetic_papers();
-        let map = unidecode_map(&papers);
         let signatures = synthetic_signatures(&papers);
-        let blocks = paper_coauthor_blocks(&signatures, &papers, &map).expect("blocks");
+        let blocks = paper_coauthor_blocks(&signatures, &papers).expect("blocks");
         let mut nonempty = 0;
         for signature in &signatures {
             let paper = &blocks[&signature.paper_id];
@@ -765,7 +739,7 @@ mod tests {
                 .map(|term| (term.hash, term.token_count))
                 .collect();
             let expected =
-                reference_coauthor_terms(signature.position, &papers[&signature.paper_id], &map);
+                reference_coauthor_terms(signature.position, &papers[&signature.paper_id]);
             assert_eq!(
                 observed, expected,
                 "{:?} {:?}",
@@ -780,11 +754,10 @@ mod tests {
     #[test]
     fn author_signals_and_evidence_rows_match_string_sets() {
         let papers = synthetic_papers();
-        let map = unidecode_map(&papers);
         let signatures = synthetic_signatures(&papers);
         let mut index = PaperAuthorIndex::default();
         index
-            .extend(papers.keys().map(String::as_str), &papers, &map)
+            .extend(papers.keys().map(String::as_str), &papers)
             .expect("index");
         let mut names_by_id = HashMap::default();
         for (shard, names) in index.name_shards.iter().enumerate() {
@@ -805,7 +778,7 @@ mod tests {
         let references: Vec<ReferenceSignals> = signatures
             .iter()
             .map(|signature| {
-                reference_author_signals(signature.position, &papers[&signature.paper_id], &map)
+                reference_author_signals(signature.position, &papers[&signature.paper_id])
             })
             .collect();
         for ((observed, expected), signature) in signals.iter().zip(&references).zip(&signatures) {
@@ -911,10 +884,9 @@ mod tests {
     #[test]
     fn query_tables_match_reference_without_retaining_query_names() {
         let papers = synthetic_papers();
-        let map = unidecode_map(&papers);
         let signatures = synthetic_signatures(&papers);
         let mut seeds = PaperAuthorIndex::default();
-        seeds.extend(["small0", "small1"], &papers, &map).unwrap();
+        seeds.extend(["small0", "small1"], &papers).unwrap();
         let retained_names = seeds.name_shards.clone();
         let mut summary = RawArrowSummarySignalData {
             name_counts_values: Vec::new(),
@@ -940,7 +912,7 @@ mod tests {
             reference_members.push((
                 paper_id.to_string(),
                 papers[paper_id].len(),
-                reference_author_signals(member.position, &papers[paper_id], &map),
+                reference_author_signals(member.position, &papers[paper_id]),
             ));
         }
         let mut paper_ids: Vec<&str> = papers.keys().map(String::as_str).collect();
@@ -949,9 +921,7 @@ mod tests {
         // Each round revisits the same query papers with independently interned ids.
         for _ in 0..2 {
             for batch in paper_ids.chunks(9) {
-                let queries = seeds
-                    .query_tables(batch.iter().copied(), &papers, &map)
-                    .unwrap();
+                let queries = seeds.query_tables(batch.iter().copied(), &papers).unwrap();
                 for query in signatures
                     .iter()
                     .filter(|signature| batch.contains(&signature.paper_id.as_str()))
@@ -975,11 +945,7 @@ mod tests {
                         reference_evidence_row(
                             "query",
                             papers[&query.paper_id].len(),
-                            &reference_author_signals(
-                                query.position,
-                                &papers[&query.paper_id],
-                                &map
-                            ),
+                            &reference_author_signals(query.position, &papers[&query.paper_id]),
                             &reference_members,
                         ),
                         "paper {:?} position {:?}",
@@ -995,7 +961,7 @@ mod tests {
         }
         assert!(checked > 100);
         // A plan without candidate-bearing queries must not normalize any supplied paper.
-        let queries = seeds.query_tables([], &papers, &map).unwrap();
+        let queries = seeds.query_tables([], &papers).unwrap();
         assert!(queries.papers.is_empty());
         assert!(queries
             .author_signals(&signature("giant", Some(0)))
@@ -1024,13 +990,12 @@ mod tests {
                 vec![(0, names[1].clone()), (1, names[1].clone())],
             ),
         ]);
-        let map = HashMap::default();
         let mut seeds = PaperAuthorIndex::default();
-        seeds.extend(["seed"], &papers, &map).unwrap();
+        seeds.extend(["seed"], &papers).unwrap();
         let cached_seed = seeds.author_signals(&signature("seed", Some(0))).unwrap();
         let former_query_id = {
             let queries = seeds
-                .query_tables(["query-a", "duplicate-a", "seed"], &papers, &map)
+                .query_tables(["query-a", "duplicate-a", "seed"], &papers)
                 .unwrap();
             assert_eq!(queries.papers.len(), 2);
             let a = queries
@@ -1054,12 +1019,10 @@ mod tests {
             a.paper_author_names[0]
         };
         assert_eq!(seeds.name_id(&names[1]), None);
-        seeds.extend(["query-b"], &papers, &map).unwrap();
+        seeds.extend(["query-b"], &papers).unwrap();
         assert_eq!(seeds.name_id(&names[2]), Some(former_query_id));
         {
-            let queries = seeds
-                .query_tables(["query-a", "query-b"], &papers, &map)
-                .unwrap();
+            let queries = seeds.query_tables(["query-a", "query-b"], &papers).unwrap();
             assert_eq!(queries.papers.len(), 1);
             let a = queries
                 .author_signals(&signature("query-a", Some(0)))
@@ -1077,9 +1040,9 @@ mod tests {
                 0
             );
         }
-        seeds.extend(["query-a"], &papers, &map).unwrap();
+        seeds.extend(["query-a"], &papers).unwrap();
         let queries = seeds
-            .query_tables(["query-a", "query-b", "seed"], &papers, &map)
+            .query_tables(["query-a", "query-b", "seed"], &papers)
             .unwrap();
         assert!(queries.papers.is_empty());
         let a = queries
@@ -1114,10 +1077,7 @@ mod tests {
             vec![(0, "anna li".to_string()), (0, "bo li".to_string())],
         )]);
         let mut index = PaperAuthorIndex::default();
-        assert!(index.extend(["p"], &papers, &HashMap::default()).is_err());
-        assert!(
-            paper_coauthor_blocks([&signature("p", Some(0))], &papers, &HashMap::default())
-                .is_err()
-        );
+        assert!(index.extend(["p"], &papers).is_err());
+        assert!(paper_coauthor_blocks([&signature("p", Some(0))], &papers).is_err());
     }
 }

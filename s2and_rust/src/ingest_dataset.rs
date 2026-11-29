@@ -191,107 +191,30 @@ pub(crate) fn term_set_from_normalized_text(text: &str) -> HashSet<String> {
         .collect()
 }
 
-pub(crate) fn ensure_unidecode_for_raw_arrow_inputs(
-    signatures: &HashMap<String, RawArrowSignature>,
-    papers: &HashMap<String, RawArrowPaper>,
-    paper_authors: &HashMap<String, Vec<(i64, String)>>,
-    unidecode_char_map: &mut HashMap<char, String>,
-    num_threads: Option<usize>,
-) -> PyResult<()> {
-    let additions = install_with_optional_rayon_pool(num_threads, || {
-        unidecode_map_for_raw_arrow_inputs(signatures, papers, paper_authors)
-    });
-    for (ch, replacement) in additions {
-        unidecode_char_map.entry(ch).or_insert(replacement);
-    }
-    Ok(())
-}
-
-/// The unidecode map of every non-ASCII character in the raw inputs.
-///
-/// A character's replacement does not depend on its text, so the map needs
-/// only the distinct characters, which are collected in parallel.
-pub(crate) fn unidecode_map_for_raw_arrow_inputs(
-    signatures: &HashMap<String, RawArrowSignature>,
-    papers: &HashMap<String, RawArrowPaper>,
-    paper_authors: &HashMap<String, Vec<(i64, String)>>,
-) -> HashMap<char, String> {
-    fn add_chars(chars: &mut HashSet<char>, text: &str) {
-        if !text.is_ascii() {
-            chars.extend(text.chars().filter(|ch| !ch.is_ascii()));
-        }
-    }
-    fn union(mut left: HashSet<char>, right: HashSet<char>) -> HashSet<char> {
-        left.extend(right);
-        left
-    }
-    let signature_chars = signatures
-        .par_iter()
-        .fold(HashSet::default, |mut chars, (_, signature)| {
-            add_chars(&mut chars, &signature.author_first);
-            add_chars(&mut chars, &signature.author_middle);
-            add_chars(&mut chars, &signature.author_last);
-            add_chars(&mut chars, &signature.author_suffix);
-            for affiliation in signature.affiliations.iter() {
-                add_chars(&mut chars, affiliation);
-            }
-            chars
-        })
-        .reduce(HashSet::default, union);
-    let paper_chars = papers
-        .par_iter()
-        .fold(HashSet::default, |mut chars, (_, paper)| {
-            add_chars(&mut chars, &paper.title);
-            add_chars(&mut chars, &paper.venue);
-            add_chars(&mut chars, &paper.journal_name);
-            chars
-        })
-        .reduce(HashSet::default, union);
-    let author_chars = paper_authors
-        .par_iter()
-        .fold(HashSet::default, |mut chars, (_, authors)| {
-            for (_position, author_name) in authors.iter() {
-                add_chars(&mut chars, author_name);
-            }
-            chars
-        })
-        .reduce(HashSet::default, union);
-    union(union(signature_chars, paper_chars), author_chars)
-        .into_iter()
-        .map(|ch| (ch, crate::text_compat::text_unidecode_char(ch).to_string()))
-        .collect()
-}
-
 pub(crate) fn preprocess_stage_papers(
     paper_inputs: &[StagePaperInput],
     preprocess: bool,
-    unidecode_char_map: &HashMap<char, String>,
     stop_words: &HashSet<String>,
     venue_stop_words: &HashSet<String>,
 ) -> Vec<(PaperId, StagePaperPreprocessed)> {
     paper_inputs
         .par_iter()
         .map(|paper_input| {
-            let title = normalize_title_compat_from_map(&paper_input.raw_title, unidecode_char_map);
+            let title = normalize_title_compat_native(&paper_input.raw_title);
             let venue = if preprocess {
-                normalize_text_compat_from_map(&paper_input.raw_venue, unidecode_char_map)
+                normalize_text_compat_native(&paper_input.raw_venue)
             } else {
                 paper_input.raw_venue.clone()
             };
             let journal_name = if preprocess {
-                normalize_text_compat_from_map(&paper_input.raw_journal, unidecode_char_map)
+                normalize_text_compat_native(&paper_input.raw_journal)
             } else {
                 paper_input.raw_journal.clone()
             };
             let authors = paper_input
                 .raw_authors
                 .iter()
-                .map(|(position, raw_name)| {
-                    (
-                        *position,
-                        normalize_text_compat_from_map(raw_name, unidecode_char_map),
-                    )
-                })
+                .map(|(position, raw_name)| (*position, normalize_text_compat_native(raw_name)))
                 .collect::<Vec<_>>();
             let title_words = title_word_counter_data(&title, stop_words, false);
             let title_chars = if preprocess {
@@ -333,7 +256,6 @@ pub(crate) fn preprocess_stage_signatures(
     raw_name_counts: &RawNameCountMaps,
     name_prefixes: &HashSet<String>,
     affiliation_stopwords: &HashSet<String>,
-    unidecode_char_map: &HashMap<char, String>,
     preprocess: bool,
 ) -> Vec<(String, SignatureData)> {
     signature_inputs
@@ -348,7 +270,6 @@ pub(crate) fn preprocess_stage_signatures(
                     &entry.raw_middle,
                     &entry.raw_last,
                     name_prefixes,
-                    Some(unidecode_char_map),
                 );
             let coauthors = coauthor_tables.signature(&entry.paper_id, entry.position);
             let normalized_affiliations: Vec<String> = if preprocess {
@@ -356,8 +277,7 @@ pub(crate) fn preprocess_stage_signatures(
                     .affiliation_values
                     .iter()
                     .filter_map(|affiliation| {
-                        let normalized =
-                            normalize_text_compat_from_map(affiliation, unidecode_char_map);
+                        let normalized = normalize_text_compat_native(affiliation);
                         if normalized.is_empty() {
                             None
                         } else {
@@ -388,11 +308,7 @@ pub(crate) fn preprocess_stage_signatures(
                 &canonical_last,
             );
             let middle_initial_counts = middle_initial_counts(&canonical_middle);
-            let cjk_given_name = given_name_for_constraint(
-                &entry.raw_first,
-                &entry.raw_middle,
-                Some(unidecode_char_map),
-            );
+            let cjk_given_name = given_name_for_constraint(&entry.raw_first, &entry.raw_middle);
             (
                 entry.sig_id.clone(),
                 SignatureData {

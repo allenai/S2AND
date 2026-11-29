@@ -2316,7 +2316,6 @@ pub(crate) enum RawFeaturizerRows<'a> {
     Planner {
         signatures: Vec<&'a RawArrowSignature>,
         papers: Vec<BorrowedFeaturizerPaper<'a>>,
-        unidecode_char_map: &'a HashMap<char, String>,
     },
 }
 
@@ -2458,7 +2457,7 @@ impl RustFeaturizer {
         // Staging, language detection and assembly share the request's pool.
         let (signatures, papers, name_grams) = py.allow_threads(|| {
             install_with_optional_rayon_pool(num_threads, || -> PyResult<_> {
-                let (unidecode_char_map, signature_inputs, paper_inputs, specter) = match &mut rows {
+                let (signature_inputs, paper_inputs, specter) = match &mut rows {
                     RawFeaturizerRows::Arrow {
                         signatures,
                         papers,
@@ -2466,8 +2465,6 @@ impl RustFeaturizer {
                         specter_by_paper,
                         needed_paper_ids,
                     } => {
-                        let unidecode_char_map =
-                            unidecode_map_for_raw_arrow_inputs(signatures, papers, authors_by_paper);
                         let needed_paper_ids: Vec<&String> = needed_paper_ids.iter().collect();
                         let paper_authors: Vec<_> = needed_paper_ids
                             .iter()
@@ -2503,7 +2500,6 @@ impl RustFeaturizer {
                             },
                         );
                         (
-                            std::borrow::Cow::Owned(unidecode_char_map),
                             signature_inputs?,
                             paper_inputs?,
                             needed_paper_ids
@@ -2512,7 +2508,7 @@ impl RustFeaturizer {
                                 .collect::<Vec<_>>(),
                         )
                     }
-                    RawFeaturizerRows::Planner { signatures, papers, unidecode_char_map } => {
+                    RawFeaturizerRows::Planner { signatures, papers } => {
                         let (signature_inputs, paper_inputs) = rayon::join(
                             || {
                                 signature_ids
@@ -2528,9 +2524,7 @@ impl RustFeaturizer {
                                     .collect::<PyResult<Vec<_>>>()
                             },
                         );
-                        // Missing characters in prefetched rows use the same built-in table.
                         (
-                            std::borrow::Cow::Borrowed(*unidecode_char_map),
                             signature_inputs?,
                             paper_inputs?,
                             papers.iter().map(|row| row.specter).collect(),
@@ -2540,7 +2534,6 @@ impl RustFeaturizer {
                 let computed_papers = preprocess_stage_papers(
                     &paper_inputs,
                     preprocess,
-                    &unidecode_char_map,
                     &stop_words,
                     &venue_stop_words,
                 );
@@ -2561,7 +2554,6 @@ impl RustFeaturizer {
                     &raw_name_counts,
                     &name_prefixes,
                     &affiliation_stopwords,
-                    &unidecode_char_map,
                     preprocess,
                 );
                 drop_rows(signature_inputs, parallel_free);

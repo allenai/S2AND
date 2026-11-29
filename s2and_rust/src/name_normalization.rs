@@ -55,7 +55,7 @@ pub fn canonicalize_name_parts(
     last_raw: &str,
 ) -> CanonicalNameParts {
     let (first, middle, last) =
-        canonicalize_name_parts_compat(first_raw, middle_raw, last_raw, name_prefixes(), None);
+        canonicalize_name_parts_compat(first_raw, middle_raw, last_raw, name_prefixes());
     CanonicalNameParts {
         first,
         middle,
@@ -65,7 +65,7 @@ pub fn canonicalize_name_parts(
 
 /// Normalize whole name text without the first/middle split or title removal.
 pub fn canonicalize_name_text(raw: &str) -> String {
-    canonicalize_name_text_compat(raw, None)
+    canonicalize_name_text_compat(raw)
 }
 
 /// Build index keys from canonical fields. Normalize raw fields before this call.
@@ -96,7 +96,6 @@ fn py_canonicalize_name_parts(
         middle_raw.unwrap_or(""),
         last_raw.unwrap_or(""),
         name_prefixes(),
-        None,
         last_allows_initials,
     )
 }

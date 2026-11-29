@@ -55,7 +55,7 @@ fn py_given_name_for_constraint(
     first_raw: Option<&str>,
     middle_raw: Option<&str>,
 ) -> Option<String> {
-    given_name_for_constraint(first_raw.unwrap_or(""), middle_raw.unwrap_or(""), None)
+    given_name_for_constraint(first_raw.unwrap_or(""), middle_raw.unwrap_or(""))
 }
 
 #[pyfunction(name = "cjk_given_name_for_constraint", signature = (first_raw, middle_raw))]
@@ -63,12 +63,12 @@ fn py_cjk_given_name_for_constraint(
     first_raw: Option<&str>,
     middle_raw: Option<&str>,
 ) -> Option<String> {
-    cjk_given_name_for_constraint(first_raw.unwrap_or(""), middle_raw.unwrap_or(""), None)
+    cjk_given_name_for_constraint(first_raw.unwrap_or(""), middle_raw.unwrap_or(""))
 }
 
 #[pyfunction(name = "is_cjk_given_name", signature = (first_raw, middle_raw))]
 fn py_is_cjk_given_name(first_raw: Option<&str>, middle_raw: Option<&str>) -> bool {
-    is_cjk_given_name(first_raw.unwrap_or(""), middle_raw.unwrap_or(""), None)
+    is_cjk_given_name(first_raw.unwrap_or(""), middle_raw.unwrap_or(""))
 }
 
 #[pyfunction(name = "joined_initials_for_constraint", signature = (first_raw, middle_raw))]
@@ -84,12 +84,12 @@ fn py_spelled_middle_initials_for_constraint(
     first_raw: Option<&str>,
     middle_raw: Option<&str>,
 ) -> Option<String> {
-    spelled_middle_initials_for_constraint(first_raw.unwrap_or(""), middle_raw.unwrap_or(""), None)
+    spelled_middle_initials_for_constraint(first_raw.unwrap_or(""), middle_raw.unwrap_or(""))
 }
 
 #[pyfunction(name = "last_name_allows_joined_initials", signature = (last_raw))]
 fn py_last_name_allows_joined_initials(last_raw: Option<&str>) -> bool {
-    last_name_allows_joined_initials(last_raw.unwrap_or(""), None)
+    last_name_allows_joined_initials(last_raw.unwrap_or(""))
 }
 
 #[pyfunction(name = "canonical_lasts_equivalent")]

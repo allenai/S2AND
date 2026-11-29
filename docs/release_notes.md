@@ -203,6 +203,10 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
   removed Python code on 21,459 real and synthetic blocks at eight subblock sizes. On direct
   non-canonical input it follows the native rule: U+001C..U+001F inside a first name are not token
   separators, and a whitespace-only middle no longer raises `IndexError`.
+- The extension no longer builds a per-request transliteration map before normalizing names
+  and text; it calls its transliteration table directly, so features, constraints and conversions
+  are unchanged bit for bit. The incremental planner telemetry field `unidecode_char_count` is
+  removed; `text_context_secs` stays and now measures only the remaining text setup.
 - `hyperopt` moved to the `train` extra, and `matplotlib`, `seaborn`, `shap` and `pillow`
   moved to the `plots` extra. Prediction needs neither. Install `s2and[train]` to train and
   `s2and[plots]` for the plots of `s2and.eval.pairwise_eval`. See [install](install.md#repo-checkout).

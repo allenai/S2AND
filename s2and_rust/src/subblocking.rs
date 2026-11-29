@@ -12,8 +12,7 @@ use crate::features::word_ngrams_counter_python_compat;
 use crate::orcid::normalize_orcid_owned;
 use crate::rayon_pool::install_with_optional_rayon_pool;
 use crate::text_compat::{
-    canonicalize_name_parts_compat, compute_block_compat, ensure_unidecode_for_text,
-    normalize_text_compat_from_map,
+    canonicalize_name_parts_compat, compute_block_compat, normalize_text_compat_native,
 };
 use crate::{extract_affiliation_stopwords, fnv64_update, py_len, FNV_OFFSET};
 
@@ -33,16 +32,10 @@ pub(crate) struct SubblockingSignatureRow {
 pub(crate) fn normalize_subblocking_signature_rows(
     rows: &mut [SubblockingSignatureRow],
     name_prefixes: &HashSet<String>,
-    unidecode_char_map: &HashMap<char, String>,
 ) {
     for row in rows.iter_mut() {
-        let (first, middle, _last) = canonicalize_name_parts_compat(
-            &row.first,
-            &row.middle,
-            &row.last,
-            name_prefixes,
-            Some(unidecode_char_map),
-        );
+        let (first, middle, _last) =
+            canonicalize_name_parts_compat(&row.first, &row.middle, &row.last, name_prefixes);
         row.first = first;
         row.middle = middle;
     }
@@ -1610,20 +1603,6 @@ pub(crate) fn build_native_graph_evidence_store(
     telemetry.load_metrics.specter_rows_loaded = specter_by_paper_id.len();
 
     let affiliation_stopwords = extract_affiliation_stopwords(py)?;
-    let mut unidecode_char_map: HashMap<char, String> = HashMap::default();
-    for signature_id in fallback_signature_ids.iter() {
-        let row = row_by_signature_id
-            .get(signature_id)
-            .expect("fallback signature row exists after validation");
-        for affiliation in row.affiliations.iter() {
-            ensure_unidecode_for_text(affiliation, &mut unidecode_char_map)?;
-        }
-    }
-    for authors in paper_authors.values() {
-        for (_position, author_name) in authors {
-            ensure_unidecode_for_text(author_name, &mut unidecode_char_map)?;
-        }
-    }
 
     let dimension = specter_by_paper_id
         .values()
@@ -1650,7 +1629,7 @@ pub(crate) fn build_native_graph_evidence_store(
                 if trimmed.is_empty() {
                     continue;
                 }
-                let normalized = normalize_text_compat_from_map(trimmed, &unidecode_char_map);
+                let normalized = normalize_text_compat_native(trimmed);
                 let block = compute_block_compat(&normalized);
                 if !block.is_empty() {
                     coauthor_blocks.insert(block);
@@ -1661,7 +1640,7 @@ pub(crate) fn build_native_graph_evidence_store(
             .affiliations
             .iter()
             .filter_map(|affiliation| {
-                let normalized = normalize_text_compat_from_map(affiliation, &unidecode_char_map);
+                let normalized = normalize_text_compat_native(affiliation);
                 if normalized.is_empty() {
                     None
                 } else {
@@ -2919,13 +2898,7 @@ pub(crate) fn make_subblocks_with_telemetry_arrow_native_graph(
         .collect();
     drop(subblocking_rows);
     let name_prefixes = crate::name_normalization::name_prefixes();
-    let mut unidecode_char_map: HashMap<char, String> = HashMap::default();
-    for row in signature_rows.iter() {
-        ensure_unidecode_for_text(&row.first, &mut unidecode_char_map)?;
-        ensure_unidecode_for_text(&row.middle, &mut unidecode_char_map)?;
-        ensure_unidecode_for_text(&row.last, &mut unidecode_char_map)?;
-    }
-    normalize_subblocking_signature_rows(&mut signature_rows, name_prefixes, &unidecode_char_map);
+    normalize_subblocking_signature_rows(&mut signature_rows, name_prefixes);
 
     make_subblocks_with_telemetry_from_rows_native_graph(
         py,

@@ -149,6 +149,8 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
   carries only its pairs, and two threads can each build the rules once on first use. Resolving
   a caller's aliases never reads the packaged alias file. The comparison functions also accept
   any other set or frozenset at a per-call cost (about 1.7 ms for the packaged table's size).
+  Direct Arrow and retained-planner featurizers share the native alias map with the resolved
+  name rules. Each independent build from a mutable set takes a snapshot of its current pairs.
   `s2and.text.name_rules` is the module, as before. Behavior that differs from the removed Python
   code:
   - Code points that Unicode 15.1 leaves unassigned but Unicode 17 assigns (for example U+1C89)

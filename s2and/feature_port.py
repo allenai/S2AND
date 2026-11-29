@@ -16,7 +16,7 @@ from s2and.arrow_inputs import ArrowDataset
 from s2and.consts import CLUSTER_SEEDS_LOOKUP
 from s2and.data import ANDData
 from s2and.feature_schema import FEATURE_SCHEMA
-from s2and.name_tuple_artifact import load_packaged_name_tuple_artifact
+from s2and.name_tuple_artifact import is_packaged_name_tuple_pairs, load_packaged_name_tuple_artifact
 from s2and.runtime import load_s2and_rust_extension
 from s2and.rust_calls import (
     build_block_upper_triangle_feature_matrix_indexed_rust,
@@ -28,11 +28,13 @@ from s2and.rust_calls import (
     get_constraints_matrix_indexed_rust,
     score_linker_pair_features_and_aggregate_stats_rust,
 )
+from s2and.text.name_rules import ResolvedAliasSet, build_name_rules
 from s2and.thread_config import resolve_n_jobs
 
 if TYPE_CHECKING:
     from s2and.featurizer import FeaturizationInfo
     from s2and.prediction_state import PredictionState
+    from s2and.text.name_rules import NameRules
 
 # Treat extension as Any for typing; it is optional and loaded on first use.
 s2and_rust: Any | None = None
@@ -100,11 +102,20 @@ def _rust_featurizer_build_count(dataset: ANDData) -> int:
         return state.build_count
 
 
+def _featurizer_aliases(name_tuples: set[tuple[str, str]] | frozenset[tuple[str, str]] | NameRules | None) -> Any:
+    """Share reusable rules and let the native builder read other pairs after it finds the rows."""
+    if name_tuples is None:
+        name_tuples = load_packaged_name_tuple_artifact().pairs
+    if isinstance(name_tuples, ResolvedAliasSet) or is_packaged_name_tuple_pairs(name_tuples):
+        return build_name_rules(name_tuples)
+    return name_tuples
+
+
 def build_rust_featurizer_from_arrow_dataset(
     arrow_dataset: ArrowDataset,
     *,
     signature_ids: Sequence[Any] | None = None,
-    name_tuples: set[tuple[str, str]] | frozenset[tuple[str, str]] | None = None,
+    name_tuples: set[tuple[str, str]] | frozenset[tuple[str, str]] | NameRules | None = None,
     preprocess: bool = True,
     cluster_seed_require_value: float = 0.0,
     cluster_seed_disallow_value: float = 10000.0,
@@ -121,11 +132,10 @@ def build_rust_featurizer_from_arrow_dataset(
 
     if not isinstance(arrow_dataset, ArrowDataset):
         raise TypeError("build_rust_featurizer_from_arrow_dataset requires ArrowDataset")
-    resolved_name_tuples = load_packaged_name_tuple_artifact().pairs if name_tuples is None else name_tuples
     return _require_rust_runtime().RustFeaturizer.from_arrow_dataset(
         arrow_dataset.native,
         None if signature_ids is None else [str(value) for value in signature_ids],
-        resolved_name_tuples,
+        _featurizer_aliases(name_tuples),
         cluster_seeds_path=None if cluster_seeds_path is None else str(cluster_seeds_path),
         cluster_seed_disallows_path=(None if cluster_seed_disallows_path is None else str(cluster_seed_disallows_path)),
         preprocess=bool(preprocess),
@@ -140,7 +150,7 @@ def build_rust_featurizer_from_planner(
     planner: Any,
     *,
     signature_ids: Sequence[Any],
-    name_tuples: set[tuple[str, str]] | frozenset[tuple[str, str]] | None = None,
+    name_tuples: set[tuple[str, str]] | frozenset[tuple[str, str]] | NameRules | None = None,
     preprocess: bool = True,
     num_threads: int | None = None,
     cluster_seeds_path: Path | None = None,
@@ -155,10 +165,9 @@ def build_rust_featurizer_from_planner(
     then build from the Arrow dataset.
     """
 
-    resolved_name_tuples = load_packaged_name_tuple_artifact().pairs if name_tuples is None else name_tuples
     return planner.build_featurizer(
         [str(value) for value in signature_ids],
-        resolved_name_tuples,
+        _featurizer_aliases(name_tuples),
         cluster_seeds_path=None if cluster_seeds_path is None else str(cluster_seeds_path),
         cluster_seed_disallows_path=(None if cluster_seed_disallows_path is None else str(cluster_seed_disallows_path)),
         preprocess=bool(preprocess),

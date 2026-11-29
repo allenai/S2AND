@@ -11,8 +11,9 @@ What stays outside Arrow, by design:
   path/dict as ``clusters``.
 - **Iteration order**: Arrow tables are sorted by id, so split construction
   and pair sampling are deterministic but not pair-identical to a JSON-ingested
-  dataset whose insertion order differed. Feature values for any given pair are
-  parity-gated identical (tests/test_arrow_training_ingestion.py).
+  dataset whose insertion order differed. Rust computes every feature value;
+  tests/test_python_reference_features.py keeps them equal to the frozen values of
+  the retired Python featurizer.
 
 Arrow text and name columns carry source/raw preprocessing inputs, and Rust
 performs canonical preprocessing while building the scoring view. See

@@ -32,7 +32,7 @@ def dataset() -> ANDData:
             papers[sid].update(paper_id=sid, year=1980 + block)
             members.append(sid)
         clusters[f"c{block}"] = {"signature_ids": members}
-    return ANDData(
+    dataset = ANDData(
         signatures,
         papers,
         "split_authority",
@@ -41,6 +41,10 @@ def dataset() -> ANDData:
         name_tuples=set(),
         preprocess=False,
     )
+    # These tests stub prediction and distances; mark the dataset Arrow-backed so the
+    # evaluation and fit boundaries, which reject JSON-built datasets, accept it.
+    dataset.arrow_dataset = cast(Any, object())
+    return dataset
 
 
 class RecordingClusterer:

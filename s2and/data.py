@@ -9,7 +9,7 @@ import platform
 import time
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypedDict, cast
 
@@ -32,7 +32,6 @@ from s2and.text import (
     canonical_name_count_keys,
     canonical_name_tuple_pair,
     canonicalize_name_parts,
-    compute_block,
     detect_language,
     normalize_orcid_compact,
     normalize_text,
@@ -470,10 +469,9 @@ class ANDData:
             generation; an already-open ``NameCountsIndex`` handle can be
             shared explicitly.
         n_jobs: number of cpus to use
-        preprocess: whether to preprocess the data: name normalization, n-grams,
-            name counts, and coauthor sets and blocks. Without it the dataset still
-            supports blocks, splits, pair selection, and seeds, but not Python
-            featurization.
+        preprocess: whether to normalize names, titles, venues, affiliations and ORCIDs,
+            detect title languages, and look up name counts, as Arrow conversion needs.
+            Without it the dataset still supports blocks, splits, pair selection, and seeds.
         name_tuples: Canonical first-name aliases. ``None`` selects the
             packaged canonical artifact. Pass an explicit empty set or
             frozenset to disable aliases; pair order is ignored.
@@ -552,7 +550,6 @@ class ANDData:
         preprocess: bool = True,
         name_tuples: set[tuple[str, str]] | frozenset[tuple[str, str]] | None = None,
         use_orcid_id: bool = True,
-        compute_block_fn: Callable[[str], str] = compute_block,
         _arrow_dataset: ArrowDataset | None = None,
     ):
         init_start = time.perf_counter()
@@ -571,7 +568,6 @@ class ANDData:
         self.specter_embeddings_path = specter_embeddings if isinstance(specter_embeddings, str) else None
         self.arrow_dataset = _arrow_dataset
         self._arrow_paper_ids: set[str] | None = None
-        self.compute_block_fn = compute_block_fn
         self.use_orcid_id = bool(use_orcid_id)
         pair_sampling_mode = _validate_pair_sampling_mode(pair_sampling_mode)
 
@@ -917,6 +913,18 @@ class ANDData:
 
                 for signature_id in batch_signature_ids:
                     signature = self.signatures[signature_id]
+                    # Arrow conversion writes author positions; reject a missing one before
+                    # any file is written, as coauthor preprocessing used to.
+                    if (
+                        self.preprocess
+                        and not defer_signature_fields_to_rust
+                        and signature.author_info_position is None
+                        and len(self.papers) != 0
+                    ):
+                        raise ValueError(
+                            "Signature is missing author_info_position "
+                            f"(signature_id={signature.signature_id} paper_id={signature.paper_id})"
+                        )
 
                     first_raw = signature.author_info_first or ""
                     middle_raw = signature.author_info_middle or ""

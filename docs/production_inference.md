@@ -371,7 +371,7 @@ outside the retrieval window, or targeting multiple seed components.
 Caller distances override dataset constraints for the same pair, consistently
 during scoring and seed restoration, and remain active when `use_default_constraints_as_supervision=False`. That setting
 disables dataset-derived distance constraints, including dataset disallows,
-on both Python and Arrow. Existing profile assignments still identify seed
+in every prediction API. Existing profile assignments still identify seed
 targets for incremental prediction. Arrow resolves effective disallows before
 retrieval so an overridden dataset negative cannot remove a candidate before
 the caller's distance is applied. Other retrieval limits still apply.

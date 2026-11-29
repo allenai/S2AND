@@ -30,8 +30,6 @@ from tests.python_reference_helpers import (
     write_reference_name_counts,
 )
 
-pytestmark = pytest.mark.tooling
-
 
 @pytest.fixture(scope="module")
 def reference(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
@@ -113,6 +111,46 @@ def test_rust_reproduces_python_reference(
             key = json.dumps(flags, sort_keys=True)
             _assert_matches(f"{tag} constraints {key}", expected[f"{tag}__constraints__{key}"], observed, atol=0.0)
         featurizer.release()
+
+
+def test_many_pairs_featurize_keeps_rows_aligned_around_partial_supervision(reference: dict[str, Any]) -> None:
+    """The public wrapper skips negative-label rows without shifting the computed rows."""
+
+    from s2and.arrow_training import build_training_anddata_from_arrow
+    from s2and.consts import LARGE_INTEGER
+    from s2and.featurizer import many_pairs_featurize
+
+    rows: list[tuple[str, str, float]] = []
+    source_index: dict[int, int] = {}
+    for pair_index, (left, right) in enumerate(reference["pairs"][:300]):
+        if pair_index % 7 == 3:
+            rows.append((left, right, -1.0))
+        source_index[len(rows)] = pair_index
+        rows.append((left, right, float(pair_index % 2)))
+    main, nameless = _infos(False)
+    with ArrowDataset.open(reference["arrow_dir"], require_specter=True, require_name_counts_index=True) as arrow:
+        # Training datasets need clusters; one per signature is enough for featurization.
+        signature_ids = read_reference_source()["signatures"]
+        clusters = {
+            f"c-{sid}": {"cluster_id": f"c-{sid}", "signature_ids": [sid], "model_version": -1} for sid in signature_ids
+        }
+        dataset = build_training_anddata_from_arrow(arrow, "python_reference", clusters=clusters, n_jobs=1)
+        features, labels, nameless_features = many_pairs_featurize(
+            rows, dataset, main, n_jobs=2, nameless_featurizer_info=nameless, nan_value=np.nan
+        )
+    np.testing.assert_array_equal(labels, [row[2] for row in rows])
+    computed = sorted(source_index)
+    skipped = [position for position, row in enumerate(rows) if row[2] < 0]
+    expected_rows = [source_index[position] for position in computed]
+    _assert_matches("wrapper main", reference["expected"]["orcid__main"][expected_rows], features[computed], atol=1e-6)
+    assert nameless_features is not None
+    _assert_matches(
+        "wrapper nameless",
+        reference["expected"]["orcid__nameless"][expected_rows],
+        nameless_features[computed],
+        atol=1e-6,
+    )
+    assert skipped and np.all(features[skipped] == -float(LARGE_INTEGER))
 
 
 def test_reference_fixture_exercises_every_column_and_seed_rule(reference: dict[str, Any]) -> None:

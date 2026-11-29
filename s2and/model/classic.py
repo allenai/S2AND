@@ -115,6 +115,10 @@ def fit(
         datasets = [datasets]
     if len(datasets) == 0:
         raise ValueError("Clusterer.fit requires at least one dataset")
+    if val_dists_precomputed is None:
+        # Reject JSON-built datasets before name-count checks and split construction.
+        for dataset in datasets:
+            require_arrow_backed_dataset(dataset, "Clusterer.fit")
 
     if self.search_space is None:
         self.search_space = default_cluster_search_space()

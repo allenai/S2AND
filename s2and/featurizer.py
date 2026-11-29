@@ -136,20 +136,21 @@ def many_pairs_featurize(
     signature_pairs = [(str(pair[0]), str(pair[1]), pair[2]) for pair in signature_pairs]
     labels = np.asarray([pair[2] for pair in signature_pairs], dtype=np.float64)
     computed_rows = [row for row, pair in enumerate(signature_pairs) if not _is_partial_supervision_label(pair[2])]
-    features = np.full((len(signature_pairs), len(featurizer_info.selected_feature_indices())), -float(LARGE_INTEGER))
-    nameless_features = (
-        None
-        if nameless_featurizer_info is None
-        else np.full(
-            (len(signature_pairs), len(nameless_featurizer_info.selected_feature_indices())), -float(LARGE_INTEGER)
-        )
+    main_indices = featurizer_info.selected_feature_indices()
+    nameless_width = (
+        None if nameless_featurizer_info is None else len(nameless_featurizer_info.selected_feature_indices())
     )
     if not computed_rows:
         logger.info("Pair featurization skipped compute: every pair is pre-labeled")
+        features = np.full((len(signature_pairs), len(main_indices)), -float(LARGE_INTEGER))
+        nameless_features = (
+            None if nameless_width is None else np.full((len(signature_pairs), nameless_width), -float(LARGE_INTEGER))
+        )
         return features, labels, nameless_features
 
     rust_featurizer = feature_port._get_rust_feature_data(dataset)
-    computed_pairs = [signature_pairs[row] for row in computed_rows]
+    all_computed = len(computed_rows) == len(signature_pairs)
+    computed_pairs = signature_pairs if all_computed else [signature_pairs[row] for row in computed_rows]
     computed, _, computed_nameless = feature_port.featurize_pairs_with_rust(
         rust_featurizer,
         computed_pairs,
@@ -159,26 +160,40 @@ def many_pairs_featurize(
         nan_value=nan_value,
         total_ram_bytes=total_ram_bytes,
     )
-    features[computed_rows] = computed
-    if nameless_features is not None and computed_nameless is not None:
-        nameless_features[computed_rows] = computed_nameless
+    if all_computed:
+        # No partial-supervision rows: return the computed matrices without a second full copy.
+        features, nameless_features = computed, computed_nameless
+    else:
+        # Skipped rows keep the sentinel; computed rows land in input order.
+        features = np.full((len(signature_pairs), len(main_indices)), -float(LARGE_INTEGER))
+        features[computed_rows] = computed
+        nameless_features = None
+        if nameless_width is not None and computed_nameless is not None:
+            nameless_features = np.full((len(signature_pairs), nameless_width), -float(LARGE_INTEGER))
+            nameless_features[computed_rows] = computed_nameless
 
     if delete_training_data:
-        coauthor_info = FeaturizationInfo(features_to_use=["coauthor_similarity"])
         coauthor_index = featurizer_info.feature_group_to_index["coauthor_similarity"][1]
-        coauthor_values, _, _ = feature_port.featurize_pairs_with_rust(
-            rust_featurizer,
-            computed_pairs,
-            coauthor_info,
-            nameless_featurizer_info=None,
-            n_jobs=n_jobs,
-            nan_value=np.nan,
-            total_ram_bytes=total_ram_bytes,
-        )
         coauthor_similarity = np.full(len(signature_pairs), -float(LARGE_INTEGER))
-        coauthor_similarity[computed_rows] = coauthor_values[
-            :, coauthor_info.selected_feature_indices().index(coauthor_index)
-        ]
+        if coauthor_index in main_indices and (
+            np.isnan(nan_value) or nan_value <= _SUSPICIOUS_NEGATIVE_COAUTHOR_SIMILARITY
+        ):
+            # The main matrix already holds the column; a missing value fails the threshold either way.
+            coauthor_similarity[computed_rows] = computed[:, main_indices.index(coauthor_index)]
+        else:
+            coauthor_info = FeaturizationInfo(features_to_use=["coauthor_similarity"])
+            coauthor_values, _, _ = feature_port.featurize_pairs_with_rust(
+                rust_featurizer,
+                computed_pairs,
+                coauthor_info,
+                nameless_featurizer_info=None,
+                n_jobs=n_jobs,
+                nan_value=np.nan,
+                total_ram_bytes=total_ram_bytes,
+            )
+            coauthor_similarity[computed_rows] = coauthor_values[
+                :, coauthor_info.selected_feature_indices().index(coauthor_index)
+            ]
         keep = ~((labels == 0) & (coauthor_similarity > _SUSPICIOUS_NEGATIVE_COAUTHOR_SIMILARITY))
         logger.info("Removed %d suspicious training rows", int((~keep).sum()))
         features = features[keep]

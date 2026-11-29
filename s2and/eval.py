@@ -33,6 +33,7 @@ from s2and.metrics import (
     pairwise_precision_recall_fscore as pairwise_precision_recall_fscore,
 )
 from s2and.model_pairwise import _validated_classifier_features
+from s2and.runtime import require_arrow_backed_dataset
 
 logger = logging.getLogger("s2and")
 
@@ -60,6 +61,7 @@ def cluster_eval(
     Dict: Dictionary of clusterwise metrics.
     Dict: Same as above but broken down by signature.
     """
+    require_arrow_backed_dataset(dataset, "cluster_eval")
     train_block_dict, val_block_dict, test_block_dict = _resolve_signature_splits(dataset)
     if split == "test":
         block_dict = test_block_dict
@@ -130,6 +132,8 @@ def incremental_cluster_eval(
     Dict: Dictionary of clusterwise metrics.
     Dict: Same as above but broken down by signature.
     """
+    # Reject JSON-built datasets before building the quadratic supervision.
+    require_arrow_backed_dataset(dataset, "incremental_cluster_eval")
     block_dict = dataset.get_blocks()
     (
         train_block_dict,

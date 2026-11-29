@@ -198,6 +198,14 @@ def test_large_author_list_subset_features_match_a_full_build(tmp_path: Path) ->
 
     assert np.array_equal(rust[:, COAUTHOR_COLUMNS].view(np.uint64), python[:, COAUTHOR_COLUMNS].view(np.uint64))
     np.testing.assert_allclose(rust, python, rtol=0.0, atol=1e-12, equal_nan=True)
+    # Independent reference: the retired Python featurizer's coauthor values on these pairs (a11efe26).
+    frozen = np.load(Path(__file__).parent / "fixtures" / "python_reference" / "large_coauthor.npz")
+    assert frozen["pairs"].tolist() == [[left, right] for left, right, _ in pairs]
+    assert frozen["coauthor_columns"].tolist() == COAUTHOR_COLUMNS
+    assert np.array_equal(rust[:, COAUTHOR_COLUMNS].view(np.uint64), frozen["coauthor_values"].view(np.uint64))
+    coauthors = rust[:, COAUTHOR_COLUMNS]
+    assert np.isnan(coauthors).any(), "a single-author paper gives missing coauthor features"
+    assert ((coauthors > 0) & (coauthors < 1)).any(axis=0).all(), "every coauthor feature takes fractional values"
     coauthors = python[:, COAUTHOR_COLUMNS]
     assert np.isnan(coauthors).any(), "a single-author paper gives missing coauthor features"
     assert ((coauthors > 0) & (coauthors < 1)).any(axis=0).all(), "every coauthor feature takes fractional values"

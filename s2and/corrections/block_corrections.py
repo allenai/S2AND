@@ -44,6 +44,7 @@ from s2and.corrections.year_gap_split import SMALL_SURNAME_BLOCK, split_year_gap
 from s2and.feature_port import _get_rust_featurizer
 from s2and.model_pairwise import FastCluster
 from s2and.pair_codes import HARD_CODE, certain_close_code, quantize_distances
+from s2and.runtime import require_arrow_backed_dataset
 from s2and.rust_calls import get_constraints_matrix_indexed_rust
 
 # A name-rule conflict gets this value in the repair's own constraint calls. An explicit seed
@@ -501,6 +502,8 @@ def corrections_from_dataset(
         return None
     rust_featurizer = getattr(dataset, "rust_featurizer", None)
     if rust_featurizer is None:
+        # A JSON-built ANDData has no featurizer; say how to convert it.
+        require_arrow_backed_dataset(dataset, "Cluster corrections")
         # Prediction that built its own distances has already built and cached this featurizer.
         rust_featurizer = _get_rust_featurizer(dataset)
     _, split_close_code = wanted

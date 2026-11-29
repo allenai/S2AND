@@ -178,7 +178,11 @@ def predict_json(
     from scripts.intake.convert_to_arrow import benchmark_dataset_sources, convert_runtime_dataset_to_arrow
 
     name = "records"
-    with tempfile.TemporaryDirectory(prefix="s2and_tutorial_") as tmp:
+    # The Arrow manifest stores the name-count index relative to itself, so the temporary
+    # conversion must live on the index's drive (system temp may be on another Windows drive).
+    index_path = Path(name_counts_index).resolve()
+    temp_parent = None if Path(tempfile.gettempdir()).resolve().anchor == index_path.anchor else index_path.parent
+    with tempfile.TemporaryDirectory(prefix="s2and_tutorial_", dir=temp_parent) as tmp:
         source_root = Path(tmp) / "source"
         source_dir = source_root / name
         source_dir.mkdir(parents=True)

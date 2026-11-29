@@ -317,12 +317,18 @@ def _cluster_seeds_payload(payload: Mapping[str, Any]) -> Any:
 
 
 def _specter_mapping(payload: Any) -> dict[str, np.ndarray]:
+    # Reject keys such as 7 and "7" that collide as strings instead of keeping the last vector.
+    from s2and.data import _normalize_specter_keys
+
     if isinstance(payload, dict):
-        return {str(key): np.asarray(value, dtype=np.float32) for key, value in payload.items()}
+        items = ((key, np.asarray(value, dtype=np.float32)) for key, value in payload.items())
+        return _normalize_specter_keys(items)
     if isinstance(payload, tuple) and len(payload) == 2:
         matrix, keys = payload
         matrix_array = np.asarray(matrix, dtype=np.float32)
-        return {str(key): np.asarray(matrix_array[index], dtype=np.float32) for index, key in enumerate(keys)}
+        return _normalize_specter_keys(
+            (key, np.asarray(matrix_array[index], dtype=np.float32)) for index, key in enumerate(keys)
+        )
     raise TypeError(f"Unsupported SPECTER payload type: {type(payload).__name__}")
 
 

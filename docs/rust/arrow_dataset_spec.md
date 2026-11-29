@@ -4,8 +4,8 @@ This document defines the Arrow artifact contract for engineers assembling
 datasets for direct Rust S2AND routes. These artifacts are used by
 `ArrowDataset.open(root)`, `Clusterer.predict_from_arrow(...)`,
 `Clusterer.predict_incremental_from_arrow(...)`, and
-`build_training_anddata_from_arrow(...)`. Classic prediction methods operate on
-`ANDData` through Python.
+`build_training_anddata_from_arrow(...)`. Pair features and hard constraints are computed
+only in Rust from these artifacts; a JSON-built `ANDData` neither featurizes nor predicts.
 
 Production Arrow is a raw runtime input contract, not a serialized
 `ANDData(preprocess=True)` cache. The goal is feature parity with the current

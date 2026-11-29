@@ -577,6 +577,28 @@ def test_featurize_end_to_end_with_fixed_pairs(
         assert nameless is not None
         assert nameless.shape == (len(frame), len(nameless_info.get_feature_names()))
         assert not np.isnan(features).all()
+        # Rows follow the fixed-pair files: featurize each listed pair directly and compare.
+        direct, _, direct_nameless = feature_port.featurize_pairs_with_rust(
+            feature_port.build_rust_featurizer_from_arrow_dataset(training_bundle["arrow_source"], num_threads=1),
+            [(str(row.pair1), str(row.pair2), float(row.label == "YES")) for row in frame.itertuples()],
+            featurizer_info,
+            nameless_featurizer_info=nameless_info,
+            n_jobs=1,
+            nan_value=np.nan,
+            total_ram_bytes=None,
+        )
+        split_name = ("train", "val", "test")[split_index]
+        _assert_feature_matrices_close(
+            features, direct, feature_names=featurizer_info.get_feature_names(), split_name=split_name, pairs=frame
+        )
+        assert direct_nameless is not None
+        _assert_feature_matrices_close(
+            nameless,
+            direct_nameless,
+            feature_names=nameless_info.get_feature_names(),
+            split_name=split_name,
+            pairs=frame,
+        )
     assert "papers" not in arrow_dataset.__dict__
 
 

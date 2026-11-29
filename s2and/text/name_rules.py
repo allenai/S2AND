@@ -290,8 +290,8 @@ def canonical_names_conflict(
 ) -> bool:
     """Return whether two canonical names violate the hard name constraint.
 
-    This is the name part of ``ANDData._get_constraint`` and of its Rust
-    equivalent: last names, CJK given names, first initials, first-name
+    This is the Python copy of the name part of the Rust hard constraint
+    (``constraints.rs``): last names, CJK given names, first initials, first-name
     compatibility and effective middle names. Seed, explicit disallow and
     ORCID rules are not part of it.
 

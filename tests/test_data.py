@@ -719,3 +719,37 @@ def test_negative_seed_ids_do_not_require_unseeded_signatures(seed_id, tmp_path)
     constraints = RustConstraints(dataset, tmp_path)
     assert constraints.value("0", "1") == constraints.value("1", "0")
     assert constraints.value("0", "1") != 0
+
+
+def test_preprocessing_rejects_a_signature_without_an_author_position() -> None:
+    """Arrow conversion writes author positions, so preprocessing rejects a missing one up front."""
+    signatures = {
+        "s1": {
+            "signature_id": "s1",
+            "paper_id": "p1",
+            "author_info": {
+                "first": "Ada",
+                "middle": None,
+                "last": "Lovelace",
+                "suffix": None,
+                "affiliations": [],
+                "email": None,
+                "position": None,
+                "block": "a lovelace",
+            },
+        }
+    }
+    papers = {
+        "p1": {
+            "paper_id": "p1",
+            "title": "Notes",
+            "abstract": "",
+            "authors": [{"author_name": "Ada Lovelace", "position": 0}],
+            "venue": None,
+            "journal_name": None,
+            "year": 1843,
+        }
+    }
+
+    with pytest.raises(ValueError, match="missing author_info_position"):
+        ANDData(signatures, papers, name="no_position", mode="inference", name_counts_index=None, preprocess=True)

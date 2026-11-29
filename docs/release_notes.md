@@ -124,7 +124,13 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
   `tests/test_python_reference_features.py` keeps the Rust features and constraints equal to the
   values the Python featurizer produced on public benchmark records and name-rule edge cases.
   The tutorial's `--json-dir` route now converts the records to Arrow first and also accepts
-  `--batching-threshold`.
+  `--batching-threshold`. Building any `ANDData`, including from JSON, now loads the native
+  extension. Also removed: the `ANDData` argument and attribute `compute_block_fn`,
+  `s2and.text.compute_block`, `get_text_ngrams` and `get_text_ngrams_words`,
+  `s2and.consts.DEFAULT_CHUNK_SIZE` (also re-exported from `s2and.model`), and the memory telemetry
+  sink: `S2AND_MEMORY_TELEMETRY_JSONL`, `memory_budget.emit_memory_telemetry`,
+  `memory_telemetry_jsonl_path`, `summarize_prediction_accuracy`, `PredictionAccuracySummary` and
+  `MEMORY_TELEMETRY_JSONL_ENV`.
 - `hyperopt` moved to the `train` extra, and `matplotlib`, `seaborn`, `shap` and `pillow`
   moved to the `plots` extra. Prediction needs neither. Install `s2and[train]` to train and
   `s2and[plots]` for the plots of `s2and.eval.pairwise_eval`. See [install](install.md#repo-checkout).
@@ -563,8 +569,7 @@ See the [canonical name contract](canonical_names.md#canonical-name-contract).
   removed. The raw Arrow planner accepts caller-declared query IDs through
   `from_query_signatures` and can derive queries with `from_auto_queries`.
 - Legacy migration tools and release dispatchers are retired. Use
-  [the performance profiler](../scripts/release/verification/profile_promoted_incremental_arrow.py),
-  [the full-block parity check](../scripts/release/verification/compare_full_predict_arrow_parity.py),
+  [the performance profiler](../scripts/release/verification/profile_promoted_incremental_arrow.py)
   and [the native subblocking quality check](../scripts/release/README.md#subblocking-quality).
 - `RustFeaturizer.update_cluster_seeds`, `signature_rule_metadata`, and
   `update_signature_name_counts` are removed. Apply seed overlays with

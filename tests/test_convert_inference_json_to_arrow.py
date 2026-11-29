@@ -407,3 +407,15 @@ def test_convert_service_json_to_arrow_rejects_invalid_root_before_writing_datas
         _convert_service_payload(tmp_path, _minimal_service_payload(), dataset_name="new_dataset")
 
     assert not (output_root / "new_dataset").exists()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {7: [1.0, 0.0], "7": [0.0, 1.0]},
+        ([[1.0, 0.0], [0.0, 1.0]], [7, "7"]),
+    ],
+)
+def test_specter_keys_that_collide_as_strings_are_rejected(payload: Any) -> None:
+    with pytest.raises(ValueError, match="collide after string normalization"):
+        convert_module._specter_mapping(payload)

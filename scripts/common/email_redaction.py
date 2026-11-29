@@ -152,7 +152,11 @@ def _is_real_plaintext_email(token: str) -> bool:
         return False
     if _CHEMICAL_FORMULA_PREFIX_RE.match(token):
         return False
-    return True
+    # A top-level label has letters; "rate @ 1.5%" or "x@1.2" is not an address.
+    last_label = re.split(r"[.\s\])}>]", token.rstrip(".,;:!?%"))[-1]
+    letters = [character for character in last_label if character.isalpha()]
+    # Internationalized top-level labels can be one character ("中").
+    return len(letters) >= 2 or any(not character.isascii() for character in letters)
 
 
 def _split_trailing_id(token: str) -> tuple[str, str]:

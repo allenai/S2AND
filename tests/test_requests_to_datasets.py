@@ -68,6 +68,10 @@ def test_intake_publishes_and_resumes_snapshot(tmp_path: Path) -> None:
     papers = pa.ipc.open_file(str(dataset / "papers.arrow")).read_all()
     assert papers["paper_id"].to_pylist() == ["p0"]
     assert papers["abstract"].to_pylist() == ["Has Abstract"]
+    from s2and.text import detect_language
+
+    title = papers["title"][0].as_py()
+    assert papers["predicted_language"][0].as_py() == detect_language(title).predicted_language
     assert convert_requests([bundle], root, Path(index), **permissions)["a_lovelace"]["reused"]
     with pytest.raises(ValueError, match="superset"):
         convert_requests([bundle], root, Path(index), **{**permissions, "allowed_papers": frozenset()})
@@ -97,3 +101,28 @@ def test_failed_intake_append_preserves_prior_permissions(tmp_path: Path) -> Non
     assert (root / SNAPSHOT_BINDING).read_bytes() == before
     assert not (root / "datasets" / "b_ross").exists()
     assert convert_requests([prior], root, Path(index), **permissions)["a_lovelace"]["reused"]
+
+
+def test_request_intake_fills_only_missing_languages() -> None:
+    from s2and.text import detect_language
+    from scripts.common.arrow_conversion_helpers import fill_missing_paper_languages
+
+    title = "A study of protein folding in yeast cells"
+    bare = pa.RecordBatch.from_pydict({"paper_id": ["p0"], "title": [title]})
+    filled = fill_missing_paper_languages(bare).to_pylist()[0]
+    detected = detect_language(title)
+    assert (filled["predicted_language"], filled["is_reliable"], filled["language_reliability"]) == (
+        detected.predicted_language,
+        detected.is_reliable,
+        detected.language_reliability,
+    )
+    supplied = pa.RecordBatch.from_pydict(
+        {
+            "paper_id": ["p0"],
+            "title": [title],
+            "predicted_language": ["de"],
+            "is_reliable": [True],
+            "language_reliability": [0.5],
+        }
+    )
+    assert fill_missing_paper_languages(supplied).to_pylist() == supplied.to_pylist()

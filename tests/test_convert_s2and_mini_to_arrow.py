@@ -17,6 +17,7 @@ from s2and.incremental_linking.feature_block import (
     write_raw_arrow_batch_lookup_indexes,
 )
 from s2and.incremental_linking.feature_block_arrow import write_name_counts_index
+from s2and.text import detect_language
 from scripts.intake.convert_to_arrow import RuntimeDatasetSources
 from tests.helpers import tiny_name_counts_tuple, write_test_arrow_artifact_manifest
 
@@ -810,7 +811,9 @@ def test_runtime_conversion_publishes_raw_text_with_emails_obfuscated(tmp_path: 
     assert signatures["author_email"] == hash_feature_email("Ada@Engine.ac.uk")
     assert papers["title"] == "Notes on the Analytical Engine: Part I!"
     assert papers["journal_name"] == "" and papers["venue"] == "R. Soc."
-    assert papers["predicted_language"] is None and papers["language_reliability"] is None
+    detected = detect_language("Notes on the Analytical Engine: Part I!")
+    assert papers["predicted_language"] == detected.predicted_language == "en"
+    assert papers["language_reliability"] == detected.language_reliability
     assert authors["author_name"] == f"Ada  Lovelace ({EMAIL_REDACTED_TOKEN})"
     assert report["email_redaction"]["signature_arrow_values"] == 2
     assert not list((tmp_path / "out").glob(".*staging*"))

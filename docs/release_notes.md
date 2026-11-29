@@ -3,8 +3,9 @@
 ## Unreleased (data release 1.5)
 
 - Intake stores raw source text. `convert_to_arrow.py` and `requests_to_datasets.py` keep raw
-  titles, venues, journal names, author names, and affiliations and store no title-language column;
-  the extension normalizes the text and detects the language when it builds a featurizer.
+  titles, venues, journal names, author names, and affiliations; the extension normalizes the text
+  when it builds a featurizer. Both store the title language detected on the raw title; request
+  intake fills only languages a request lacks.
 - Emails are the only change to source text. Free-text addresses become `[***]`. Dedicated email
   fields hold HMAC-SHA256 hashes of the normalized local part and domain, keyed with one secret per
   release. Set `S2AND_EMAIL_HMAC_KEY` or pass `--email-hmac-key-file`; publishing commands fail without

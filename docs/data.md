@@ -207,9 +207,12 @@ Build Arrow tables and their batch indexes together.
 
 From the `1.5` data release, intake stores source text as is.
 JSON intake (`scripts/intake/convert_to_arrow.py`) and request intake (`requests_to_datasets.py`)
-keep raw paper titles, venues, journal names, paper-author names, and affiliations, and store no
-title-language column. The extension normalizes these fields and detects the title language when
-it builds a featurizer, as it does for production requests.
+keep raw paper titles, venues, journal names, paper-author names, and affiliations.
+The extension normalizes these fields when it builds a featurizer, as it does for production requests.
+Both converters also store the title language (`predicted_language`, `is_reliable`,
+`language_reliability`), detected on the raw title with the extension's detector.
+Request intake keeps languages a request already carries and fills only missing ones.
+Stored languages keep featurizer builds in training and EPS sweeps from detecting them again.
 The only change to source text is email obfuscation:
 free-text addresses become `[***]`, and dedicated email fields become keyed hashes of the local part and domain.
 The detector catches plain addresses, spaces around the at-sign, dots lost before a known
@@ -218,7 +221,7 @@ It leaves plain words "at" and "dot" alone.
 Intake writes into a staging folder, redacts, and scans with two independent detectors.
 Only then does it build indexes and manifests and rename the folder into place.
 A remaining address fails the conversion and leaves nothing at the output path.
-Datasets built before `1.5` store normalized text and a stored title language.
+Datasets built before `1.5` store normalized text; their stored title languages were also detected on the raw title.
 
 ## Update rules
 

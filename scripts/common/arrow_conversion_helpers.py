@@ -20,7 +20,7 @@ from s2and.arrow_tables import (
 from s2and.incremental_linking.feature_block_contract import (
     filter_cluster_seed_disallows_for_signature_subset,
 )
-from s2and.text import normalize_orcid_compact
+from s2and.text import detect_language, normalize_orcid_compact
 
 
 def bounded_name_count_mappings_from_signature_payloads(
@@ -122,8 +122,8 @@ def raw_planner_arrow_tables_from_anddata(
     source text as is: titles, venues, journal names and paper-author names from the source
     paper records, signature names and affiliations from the source signatures. Empty strings
     stay empty strings; null affiliation entries are dropped (Arrow list items cannot be null).
-    ORCIDs are compacted and a missing author position is rejected, as preprocessing does. No
-    language columns are written; the extension detects languages from the raw titles.
+    ORCIDs are compacted and a missing author position is rejected, as preprocessing does. The
+    language columns hold the native detector's result on the source title.
     """
     raw_mode = raw_papers is not None
 
@@ -345,6 +345,34 @@ def raw_planner_arrow_tables_from_anddata(
     return tables
 
 
+def fill_missing_paper_languages(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """Detect title languages for paper rows that carry none, keeping supplied values.
+
+    A row is filled when ``predicted_language`` and ``is_reliable`` are both null or absent.
+    Detection runs on the title as the batch holds it, like benchmark intake.
+    """
+    names = batch.schema.names
+    columns = {
+        name: batch.column(name).to_pylist() if name in names else [None] * batch.num_rows
+        for name in ("predicted_language", "is_reliable", "language_reliability")
+    }
+    titles = batch.column("title").to_pylist()
+    for row, title in enumerate(titles):
+        if columns["predicted_language"][row] is None and columns["is_reliable"][row] is None:
+            detected = _paper_language_metadata(detect_language(title))
+            for name, value in zip(columns, detected, strict=True):
+                columns[name][row] = value
+    types = {"predicted_language": pa.string(), "is_reliable": pa.bool_(), "language_reliability": pa.float64()}
+    for name, values in columns.items():
+        array = pa.array(values, type=batch.schema.field(name).type if name in names else types[name])
+        if name in names:
+            batch = batch.set_column(names.index(name), batch.schema.field(name), array)
+        else:
+            batch = batch.append_column(pa.field(name, types[name]), array)
+            names = batch.schema.names
+    return batch
+
+
 def _raw_text(value: Any) -> str | None:
     """Return source text unchanged: None stays None and an empty string stays empty."""
     return None if value is None else str(value)
@@ -367,8 +395,13 @@ def _append_raw_paper(
     paper_columns["venue"].append(_raw_text(record.get("venue")))
     paper_columns["journal_name"].append(_raw_text(record.get("journal_name")))
     paper_columns["year"].append(_optional_int(record.get("year"), field_name="papers.year"))
-    for column in ("predicted_language", "is_reliable", "language_reliability"):
-        paper_columns[column].append(None)
+    # Detect on the source title, as preprocessing did, so featurizer builds need not re-detect.
+    predicted_language, is_reliable, language_reliability = _paper_language_metadata(
+        detect_language(record.get("title"))
+    )
+    paper_columns["predicted_language"].append(predicted_language)
+    paper_columns["is_reliable"].append(is_reliable)
+    paper_columns["language_reliability"].append(language_reliability)
     for index, author in enumerate(record.get("authors") or ()):
         position = _optional_int(author.get("position", index), field_name="papers.authors.position")
         resolved_position = index if position is None else position

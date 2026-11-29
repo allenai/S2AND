@@ -27,6 +27,7 @@ from s2and.arrow_inputs import (
 )
 from s2and.arrow_schema import validate_arrow_file_schema
 from s2and.arrow_tables import write_raw_arrow_batch_lookup_indexes
+from scripts.common.arrow_conversion_helpers import fill_missing_paper_languages
 from scripts.common.arrow_roots import (
     _replace_json,
     generic_dataset_manifests,
@@ -124,7 +125,11 @@ def _gate_tables(
         gated = path.with_suffix(".gated")
         with pa.memory_map(filename, "r") as source:
             reader = pa.ipc.open_file(source)
-            with pa.OSFile(str(gated), "wb") as output, pa.ipc.new_file(output, reader.schema) as writer:
+            schema = reader.schema
+            if name == "papers":
+                # Filling adds any absent language column, so the output schema follows the filled batch.
+                schema = fill_missing_paper_languages(pa.RecordBatch.from_pylist([], schema=schema)).schema
+            with pa.OSFile(str(gated), "wb") as output, pa.ipc.new_file(output, schema) as writer:
                 for index in range(reader.num_record_batches):
                     batch = reader.get_batch(index)
                     keep = pc.is_in(batch.column("paper_id"), value_set=paper_ids)
@@ -134,6 +139,9 @@ def _gate_tables(
                     batch = batch.filter(keep)
                     if name == "signatures":
                         signatures += batch.num_rows
+                    if name == "papers":
+                        # Store title languages so featurizer builds need not re-detect them.
+                        batch = fill_missing_paper_languages(batch)
                     if name == "papers" and "abstract" in batch.schema.names:
                         field = batch.schema.get_field_index("abstract")
                         values = batch.column(field)

@@ -64,7 +64,7 @@ def test_intake_publishes_and_resumes_snapshot(tmp_path: Path) -> None:
     assert not any(root.rglob("unrelated"))
     signatures = pa.ipc.open_file(str(dataset / "signatures.arrow")).read_all()
     assert signatures["author_email"][0].as_py() != "ada@example.org"
-    assert signatures["author_affiliations"][0].as_py() == ["Write to [EMAIL_REDACTED] or [EMAIL_REDACTED]"]
+    assert signatures["author_affiliations"][0].as_py() == ["Write to [***] or [***]"]
     papers = pa.ipc.open_file(str(dataset / "papers.arrow")).read_all()
     assert papers["paper_id"].to_pylist() == ["p0"]
     assert papers["abstract"].to_pylist() == ["Has Abstract"]

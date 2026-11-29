@@ -36,7 +36,7 @@ from s2and.arrow_inputs import (  # noqa: E402
     require_name_counts_index_artifact,
     write_arrow_artifact_manifest,
 )
-from s2and.arrow_provenance import write_conversion_provenance  # noqa: E402
+from s2and.arrow_provenance import PROVENANCE_FILENAME, write_conversion_provenance  # noqa: E402
 from s2and.arrow_schema import validate_arrow_schema  # noqa: E402
 from scripts.common.arrow_roots import write_root_manifest  # noqa: E402
 
@@ -637,7 +637,8 @@ def convert_service_json_to_arrow(
         test_pairs_size=1000,
         n_jobs=n_jobs,
         name_counts_index=None,
-        preprocess=True,
+        # Raw text, like production requests; private inference input is not email-redacted.
+        preprocess=False,
         random_seed=42,
         name_tuples=None,
         use_orcid_id=True,
@@ -652,6 +653,7 @@ def convert_service_json_to_arrow(
         include_specter=specter_embeddings is not None,
         include_empty_cluster_seeds=True,
         overwrite=overwrite,
+        raw_papers=papers,
     )
     write_arrow_seconds = time.perf_counter() - start
 
@@ -723,6 +725,24 @@ def convert_service_json_to_arrow(
     }
 
 
+def _carry_unrelated_files(old_dir: Path, staging: Path, dataset_name: str) -> None:
+    """Keep files a regenerated dataset does not produce, such as operator notes, across an overwrite."""
+    produced = {
+        "manifest.json",
+        PROVENANCE_FILENAME,
+        f"{dataset_name}_clusters.json",
+        "train_pairs.csv",
+        "val_pairs.csv",
+        "test_pairs.csv",
+    }
+    for entry in old_dir.iterdir():
+        if entry.name in produced or entry.suffix in {".arrow", ".bin"} or entry.name.startswith("."):
+            continue
+        target = staging / entry.name
+        if not target.exists():
+            shutil.move(str(entry), str(target))
+
+
 def convert_runtime_dataset_to_arrow(
     *,
     sources: RuntimeDatasetSources,
@@ -735,8 +755,23 @@ def convert_runtime_dataset_to_arrow(
     include_empty_cluster_seeds: bool = False,
     selected_embedding: str = "specter2",
     validate: bool = True,
+    redact_emails: bool = True,
 ) -> dict[str, Any]:
-    """Write one benchmark or linker-replay dataset with one selected embedding table."""
+    """Write one benchmark or linker-replay dataset with one selected embedding table.
+
+    Text is written exactly as the sources hold it. With ``redact_emails`` (publication), the
+    only change is email obfuscation: free-text addresses become a letterless marker and email
+    fields are HMAC-keyed (see ``scripts/common/email_redaction.py``); the release key must be
+    configured.
+    """
+    from scripts.common.email_redaction import (
+        redact_source_tree,
+        require_email_hmac_key,
+        scan_tree_for_plaintext_emails,
+    )
+
+    if redact_emails:
+        require_email_hmac_key()
 
     from s2and.data import ANDData
     from s2and.incremental_linking.feature_block import (
@@ -776,11 +811,14 @@ def convert_runtime_dataset_to_arrow(
     source_hashes = {role: _file_sha256(path) for role, path in provenance_sources.items()}
     signatures = _load_json(sources.signatures_path)
     pair_rows = _validated_fixed_pair_labels(sources, set(signatures))
+    raw_papers = {str(paper_id): record for paper_id, record in _load_json(sources.papers_path).items()}
 
     start = time.perf_counter()
+    # preprocess=False: the dataset object only resolves signatures, clusters and seeds; every
+    # text field is written from the source records as is.
     dataset = ANDData(
         signatures=signatures,
-        papers=str(sources.papers_path),
+        papers=raw_papers,
         name=dataset_name,
         mode="train" if sources.clusters_path is not None else "inference",
         specter_embeddings=None,
@@ -793,89 +831,102 @@ def convert_runtime_dataset_to_arrow(
         test_pairs_size=10000,
         n_jobs=n_jobs,
         name_counts_index=None,
-        preprocess=True,
+        preprocess=False,
         random_seed=42,
         name_tuples=None,
         use_orcid_id=True,
     )
     anddata_seconds = time.perf_counter() - start
 
-    start = time.perf_counter()
-    paths = write_raw_planner_arrow_from_anddata(
-        dataset,
-        output_dir,
-        signature_ids=list(dataset.signatures),
-        include_specter=False,
-        include_empty_cluster_seeds=include_empty_cluster_seeds,
-        overwrite=overwrite,
-    )
-    write_common_seconds = time.perf_counter() - start
-
-    if sources.clusters_path is not None:
-        output_clusters_path = output_dir / f"{dataset_name}_clusters.json"
-        if overwrite or not output_clusters_path.exists():
-            output_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(sources.clusters_path, output_clusters_path)
-        paths["clusters"] = str(output_clusters_path)
-
-    for pair_key, rows in pair_rows.items():
-        output_pair_path = output_dir / f"{pair_key}.csv"
-        with output_pair_path.open("w", encoding="utf-8", newline="") as output:
-            writer = csv.writer(output, lineterminator="\n")
-            writer.writerow(["signature_id_1", "signature_id_2", "label"])
-            writer.writerows(rows)
-        paths[pair_key] = str(output_pair_path)
-    if overwrite:
-        for pair_key in {"train_pairs", "val_pairs", "test_pairs"} - pair_rows.keys():
-            (output_dir / f"{pair_key}.csv").unlink(missing_ok=True)
-
-    needed_paper_ids = {str(signature.paper_id) for signature in dataset.signatures.values()}
-    embedding_path = output_dir / f"{selected_embedding}.arrow"
-    _write_specter_arrow(
-        source_path=embedding_source,
-        output_path=embedding_path,
-        needed_paper_ids=needed_paper_ids,
-        overwrite=overwrite,
-    )
-    paths["specter"] = str(embedding_path)
-
-    start = time.perf_counter()
-    paths, _raw_planner_index_metrics = write_raw_arrow_batch_lookup_indexes(
-        paths,
-        output_dir,
-        overwrite=overwrite,
-    )
-    write_raw_planner_indexes_seconds = time.perf_counter() - start
-    if name_counts_index_path is not None:
-        paths["name_counts_index"] = name_counts_index_path
-
-    manifest = build_arrow_artifact_manifest(paths, output_dir)
-    validation_metrics: dict[str, Any] = {}
-    if validate:
-        validation_metrics = validate_arrow_dataset_manifest(
-            manifest,
-            require_embeddings=True,
-            require_name_counts_index=not skip_name_counts_index,
-            base_dir=output_dir,
+    # Stage, redact, scan, index, then publish with one rename, so a failed redaction or scan
+    # never leaves unredacted files at the final path (the order requests_to_datasets uses).
+    staging = output_dir.parent / f".{output_dir.name}.staging"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    try:
+        start = time.perf_counter()
+        paths = write_raw_planner_arrow_from_anddata(
+            dataset,
+            staging,
+            signature_ids=list(dataset.signatures),
+            include_specter=False,
+            include_empty_cluster_seeds=include_empty_cluster_seeds,
+            overwrite=True,
+            raw_papers=raw_papers,
         )
-    changed_sources = [role for role, path in provenance_sources.items() if _file_sha256(path) != source_hashes[role]]
-    if changed_sources:
-        raise ValueError(f"Source files changed during conversion: {changed_sources}; rerun from stable inputs")
-    write_arrow_artifact_manifest(manifest, output_dir)
-    provenance_path = write_conversion_provenance(
-        output_dir,
-        sources=provenance_sources,
-        converter=converter,
-    )
-    recorded_sources = _load_json(provenance_path)["sources"]
-    if any(recorded_sources[role]["sha256"] != digest for role, digest in source_hashes.items()):
-        provenance_path.unlink()
-        raise ValueError("Source files changed while writing conversion provenance; rerun from stable inputs")
+        write_common_seconds = time.perf_counter() - start
+
+        if sources.clusters_path is not None:
+            output_clusters_path = staging / f"{dataset_name}_clusters.json"
+            shutil.copy2(sources.clusters_path, output_clusters_path)
+            paths["clusters"] = str(output_clusters_path)
+
+        for pair_key, rows in pair_rows.items():
+            output_pair_path = staging / f"{pair_key}.csv"
+            with output_pair_path.open("w", encoding="utf-8", newline="") as output:
+                writer = csv.writer(output, lineterminator="\n")
+                writer.writerow(["signature_id_1", "signature_id_2", "label"])
+                writer.writerows(rows)
+            paths[pair_key] = str(output_pair_path)
+
+        needed_paper_ids = {str(signature.paper_id) for signature in dataset.signatures.values()}
+        embedding_path = staging / f"{selected_embedding}.arrow"
+        _write_specter_arrow(
+            source_path=embedding_source,
+            output_path=embedding_path,
+            needed_paper_ids=needed_paper_ids,
+            overwrite=True,
+        )
+        paths["specter"] = str(embedding_path)
+
+        email_counts: dict[str, int] = {}
+        if redact_emails:
+            email_counts = redact_source_tree(staging, scrub_free_text=True)
+            findings = scan_tree_for_plaintext_emails(staging, max_findings=5)
+            if findings:
+                sample = ", ".join(f"{item['path']} ({item['location']})" for item in findings)
+                raise ValueError(f"Plaintext email remains after redaction in {dataset_name!r}: {sample}")
+
+        start = time.perf_counter()
+        paths, _raw_planner_index_metrics = write_raw_arrow_batch_lookup_indexes(paths, staging, overwrite=True)
+        write_raw_planner_indexes_seconds = time.perf_counter() - start
+        if name_counts_index_path is not None:
+            # Staging and the final directory share a parent, so the relative index path is the same.
+            paths["name_counts_index"] = name_counts_index_path
+
+        manifest = build_arrow_artifact_manifest(paths, staging)
+        validation_metrics: dict[str, Any] = {}
+        if validate:
+            validation_metrics = validate_arrow_dataset_manifest(
+                manifest,
+                require_embeddings=True,
+                require_name_counts_index=not skip_name_counts_index,
+                base_dir=staging,
+            )
+        changed_sources = [
+            role for role, path in provenance_sources.items() if _file_sha256(path) != source_hashes[role]
+        ]
+        if changed_sources:
+            raise ValueError(f"Source files changed during conversion: {changed_sources}; rerun from stable inputs")
+        write_arrow_artifact_manifest(manifest, staging)
+        provenance_path = write_conversion_provenance(staging, sources=provenance_sources, converter=converter)
+        recorded_sources = _load_json(provenance_path)["sources"]
+        if any(recorded_sources[role]["sha256"] != digest for role, digest in source_hashes.items()):
+            raise ValueError("Source files changed while writing conversion provenance; rerun from stable inputs")
+        if output_dir.exists():
+            _carry_unrelated_files(output_dir, staging, dataset_name)
+            shutil.rmtree(output_dir)
+        staging.replace(output_dir)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
     _upsert_root_manifest(root_manifest_dir, dataset_name=dataset_name, dataset_dir=output_dir)
     return {
         **manifest,
         "signature_count": len(dataset.signatures),
-        "paper_count": len(dataset.papers),
+        "paper_count": len(raw_papers),
+        "email_redaction": email_counts,
         "timings_seconds": {
             "anddata_seconds": anddata_seconds,
             "write_common_seconds": write_common_seconds,
@@ -1190,6 +1241,9 @@ def _selected_runtime_dataset_names(
 
 
 def _run_benchmark(args: argparse.Namespace) -> None:
+    from scripts.common.email_redaction import configure_email_hmac_key
+
+    configure_email_hmac_key(getattr(args, "email_hmac_key_file", None))
     output_root = args.output_root
     output_root.mkdir(parents=True, exist_ok=True)
     dataset_names = _selected_runtime_dataset_names(
@@ -1219,6 +1273,9 @@ def _run_benchmark(args: argparse.Namespace) -> None:
 
 
 def _run_linker_replay(args: argparse.Namespace) -> None:
+    from scripts.common.email_redaction import configure_email_hmac_key
+
+    configure_email_hmac_key(getattr(args, "email_hmac_key_file", None))
     output_root = args.output_root
     datasets_root = output_root / "datasets"
     datasets_root.mkdir(parents=True, exist_ok=True)
@@ -1270,6 +1327,13 @@ def _add_common_runtime_args(parser: argparse.ArgumentParser, *, default_n_jobs:
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--skip-name-counts-index", action="store_true")
     parser.add_argument("--skip-validation", action="store_true")
+    parser.add_argument(
+        "--email-hmac-key-file",
+        type=Path,
+        default=None,
+        help="File holding the release email HMAC key (default: the S2AND_EMAIL_HMAC_KEY environment variable). "
+        "Publication conversions (benchmark, linker-replay) refuse to run without a key.",
+    )
 
 
 def _add_runtime_dataset_selection_args(parser: argparse.ArgumentParser) -> None:

@@ -162,7 +162,8 @@ def test_convert_service_json_to_arrow_preserves_seed_and_altered_tables(
     assert _read_table(str(_manifest_path(manifest, dataset_dir, "papers"))).num_rows == 3
     paper_authors = _read_table(str(_manifest_path(manifest, dataset_dir, "paper_authors")))
     assert paper_authors.num_rows == 3
-    assert {"paper_id": "1", "position": 0, "author_name": ""} in paper_authors.to_pylist()
+    # Raw intake: the author name is written as the source holds it.
+    assert {"paper_id": "1", "position": 0, "author_name": "24"} in paper_authors.to_pylist()
     assert _read_table(str(_manifest_path(manifest, dataset_dir, "specter"))).num_rows == 2
     assert manifest["validation"]["missing_specter_paper_count"] == 1
     assert manifest["validation"]["missing_specter_paper_examples"] == ["3"]

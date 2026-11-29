@@ -117,6 +117,11 @@ def _email_hmac_key() -> bytes:
     return value.encode("utf-8")
 
 
+def require_email_hmac_key() -> None:
+    """Fail before any publication work starts when the release HMAC key is missing."""
+    _email_hmac_key()
+
+
 def _hmac_hex(key: bytes, text: str) -> str:
     return hmac.new(key, text.encode("utf-8"), hashlib.sha256).hexdigest()
 

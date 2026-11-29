@@ -769,3 +769,68 @@ def test_runtime_conversion_rejects_sources_changed_while_writing_provenance(
         )
     assert not (output_root / "manifest.json").exists()
     assert not (output_root / "dummy" / "conversion_provenance.json").exists()
+
+
+def _raw_text_sources(tmp_path: Path) -> RuntimeDatasetSources:
+    """One-signature sources with raw punctuation, an empty journal, and emails in text and field."""
+    sources = _write_one_signature_sources(tmp_path)
+    signatures = json.loads(sources.signatures_path.read_text(encoding="utf-8"))
+    info = signatures["s1"]["author_info"]
+    info["affiliations"] = ["Analytical Engine Lab, ada@ engine.ac.uk", None, ""]
+    info["email"] = "Ada@Engine.ac.uk"
+    sources.signatures_path.write_text(json.dumps(signatures), encoding="utf-8")
+    papers = json.loads(sources.papers_path.read_text(encoding="utf-8"))
+    papers["p1"].update({"title": "Notes on the Analytical Engine: Part I!", "journal_name": "", "venue": "R. Soc."})
+    papers["p1"]["authors"] = [{"position": 0, "author_name": "Ada  Lovelace (ada [at] engine [dot] uk)"}]
+    sources.papers_path.write_text(json.dumps(papers), encoding="utf-8")
+    return sources
+
+
+def _convert_raw(tmp_path: Path, sources: RuntimeDatasetSources) -> dict[str, Any]:
+    return convert_to_arrow.convert_runtime_dataset_to_arrow(
+        sources=sources,
+        output_dir=tmp_path / "out" / "dummy",
+        root_manifest_dir=tmp_path / "out",
+        name_counts_index_root=None,
+        n_jobs=1,
+        overwrite=False,
+        skip_name_counts_index=True,
+    )
+
+
+def test_runtime_conversion_publishes_raw_text_with_emails_obfuscated(tmp_path: Path) -> None:
+    from scripts.common.email_redaction import EMAIL_REDACTED_TOKEN, hash_feature_email
+
+    report = _convert_raw(tmp_path, _raw_text_sources(tmp_path))
+    out = tmp_path / "out" / "dummy"
+    signatures = pa.ipc.open_file(str(out / "signatures.arrow")).read_all().to_pylist()[0]
+    papers = pa.ipc.open_file(str(out / "papers.arrow")).read_all().to_pylist()[0]
+    authors = pa.ipc.open_file(str(out / "paper_authors.arrow")).read_all().to_pylist()[0]
+    assert signatures["author_affiliations"] == [f"Analytical Engine Lab, {EMAIL_REDACTED_TOKEN}", ""]
+    assert signatures["author_email"] == hash_feature_email("Ada@Engine.ac.uk")
+    assert papers["title"] == "Notes on the Analytical Engine: Part I!"
+    assert papers["journal_name"] == "" and papers["venue"] == "R. Soc."
+    assert papers["predicted_language"] is None and papers["language_reliability"] is None
+    assert authors["author_name"] == f"Ada  Lovelace ({EMAIL_REDACTED_TOKEN})"
+    assert report["email_redaction"]["signature_arrow_values"] == 2
+    assert not list((tmp_path / "out").glob(".*staging*"))
+
+
+def test_runtime_conversion_leaves_nothing_when_the_scan_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import scripts.common.email_redaction as redaction
+
+    finding = [{"path": "papers.arrow", "location": "column:title", "match_sha256": "0"}]
+    monkeypatch.setattr(redaction, "scan_tree_for_plaintext_emails", lambda *_a, **_k: finding)
+    with pytest.raises(ValueError, match="Plaintext email remains"):
+        _convert_raw(tmp_path, _raw_text_sources(tmp_path))
+    assert not (tmp_path / "out" / "dummy").exists()
+    assert not list((tmp_path / "out").glob(".*staging*"))
+
+
+def test_runtime_conversion_requires_the_email_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.common.email_redaction import EMAIL_HMAC_KEY_ENV, EmailHmacKeyError
+
+    monkeypatch.delenv(EMAIL_HMAC_KEY_ENV)
+    with pytest.raises(EmailHmacKeyError):
+        _convert_raw(tmp_path, _raw_text_sources(tmp_path))
+    assert not (tmp_path / "out" / "dummy").exists()

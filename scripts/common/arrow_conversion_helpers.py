@@ -20,6 +20,7 @@ from s2and.arrow_tables import (
 from s2and.incremental_linking.feature_block_contract import (
     filter_cluster_seed_disallows_for_signature_subset,
 )
+from s2and.text import normalize_orcid_compact
 
 
 def bounded_name_count_mappings_from_signature_payloads(
@@ -83,14 +84,20 @@ def write_raw_planner_arrow_from_anddata(
     include_empty_cluster_seeds: bool = False,
     max_record_batch_rows: Mapping[str, int] | int | None = RAW_PLANNER_ARROW_MAX_RECORD_BATCH_ROWS,
     overwrite: bool = True,
+    raw_papers: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
-    """Build typed Arrow tables from `ANDData` and write complete IPC files."""
+    """Build typed Arrow tables from `ANDData` and write complete IPC files.
+
+    With ``raw_papers`` (the source paper records), text is written exactly as the sources
+    hold it; see ``raw_planner_arrow_tables_from_anddata``.
+    """
 
     tables = raw_planner_arrow_tables_from_anddata(
         dataset,
         signature_ids=signature_ids,
         cluster_seeds_require=cluster_seeds_require,
         include_specter=include_specter,
+        raw_papers=raw_papers,
     )
     return write_raw_planner_arrow_tables(
         tables,
@@ -107,8 +114,18 @@ def raw_planner_arrow_tables_from_anddata(
     signature_ids: Sequence[Any] | None = None,
     cluster_seeds_require: Mapping[Any, Any] | None = None,
     include_specter: bool = True,
+    raw_papers: Mapping[str, Any] | None = None,
 ) -> dict[str, pa.Table]:
-    """Build the typed raw-planner Arrow tables from an `ANDData`-like object."""
+    """Build the typed raw-planner Arrow tables from an `ANDData`-like object.
+
+    Raw mode (``raw_papers`` given, with ``dataset`` built with ``preprocess=False``) writes
+    source text as is: titles, venues, journal names and paper-author names from the source
+    paper records, signature names and affiliations from the source signatures. Empty strings
+    stay empty strings; null affiliation entries are dropped (Arrow list items cannot be null).
+    ORCIDs are compacted and a missing author position is rejected, as preprocessing does. No
+    language columns are written; the extension detects languages from the raw titles.
+    """
+    raw_mode = raw_papers is not None
 
     resolved_signature_ids = tuple(
         str(value) for value in (dataset.signatures.keys() if signature_ids is None else signature_ids)
@@ -151,10 +168,18 @@ def raw_planner_arrow_tables_from_anddata(
                 _strict_string_tuple(
                     getattr(signature, "author_info_affiliations", None),
                     field_name="signatures.author_info_affiliations",
+                    skip_none=raw_mode,
                 )
             )
         )
-        signature_columns["author_orcid"].append(_optional_str(getattr(signature, "author_info_orcid", None)))
+        orcid = getattr(signature, "author_info_orcid", None)
+        if raw_mode:
+            if getattr(signature, "author_info_position", None) is None:
+                raise ValueError(
+                    f"Signature is missing author_info_position (signature_id={signature_id} paper_id={paper_id})"
+                )
+            orcid = normalize_orcid_compact(orcid)
+        signature_columns["author_orcid"].append(_optional_str(orcid))
         signature_columns["author_position"].append(
             _optional_int(
                 getattr(signature, "author_info_position", None),
@@ -195,6 +220,9 @@ def raw_planner_arrow_tables_from_anddata(
     }
     seen_paper_author_positions: set[tuple[str, int]] = set()
     for paper_id in paper_ids:
+        if raw_mode:
+            _append_raw_paper(paper_id, raw_papers, paper_columns, paper_author_columns, seen_paper_author_positions)
+            continue
         paper = papers_by_id.get(paper_id)
         if paper is None:
             raise ValueError(f"ANDData papers are missing signature paper_id: {paper_id!r}")
@@ -315,6 +343,42 @@ def raw_planner_arrow_tables_from_anddata(
             }
         )
     return tables
+
+
+def _raw_text(value: Any) -> str | None:
+    """Return source text unchanged: None stays None and an empty string stays empty."""
+    return None if value is None else str(value)
+
+
+def _append_raw_paper(
+    paper_id: str,
+    raw_papers: Mapping[str, Any],
+    paper_columns: dict[str, list[Any]],
+    paper_author_columns: dict[str, list[Any]],
+    seen_positions: set[tuple[str, int]],
+) -> None:
+    record = raw_papers.get(paper_id)
+    if record is None:
+        raise ValueError(f"Source papers are missing signature paper_id: {paper_id!r}")
+    paper_columns["paper_id"].append(paper_id)
+    paper_columns["title"].append(_raw_text(record.get("title")))
+    # The same presence rule as ANDData: any abstract other than "" or null counts.
+    paper_columns["abstract"].append("Has Abstract" if record.get("abstract") not in {"", None} else "")
+    paper_columns["venue"].append(_raw_text(record.get("venue")))
+    paper_columns["journal_name"].append(_raw_text(record.get("journal_name")))
+    paper_columns["year"].append(_optional_int(record.get("year"), field_name="papers.year"))
+    for column in ("predicted_language", "is_reliable", "language_reliability"):
+        paper_columns[column].append(None)
+    for index, author in enumerate(record.get("authors") or ()):
+        position = _optional_int(author.get("position", index), field_name="papers.authors.position")
+        resolved_position = index if position is None else position
+        key = (paper_id, resolved_position)
+        if key in seen_positions:
+            raise ValueError(f"paper_authors contains duplicate (paper_id, position): {key!r}")
+        seen_positions.add(key)
+        paper_author_columns["paper_id"].append(paper_id)
+        paper_author_columns["position"].append(resolved_position)
+        paper_author_columns["author_name"].append(str(author.get("author_name") or ""))
 
 
 def _specter_from_anddata(

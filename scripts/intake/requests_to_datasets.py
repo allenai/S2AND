@@ -35,7 +35,12 @@ from scripts.common.arrow_roots import (
     write_root_manifest,
 )
 from scripts.common.block_roles import normalize_block_key
-from scripts.common.email_redaction import redact_source_tree, scan_tree_for_plaintext_emails
+from scripts.common.email_redaction import (
+    configure_email_hmac_key,
+    redact_source_tree,
+    require_email_hmac_key,
+    scan_tree_for_plaintext_emails,
+)
 from scripts.common.identity_ledger import SNAPSHOT_BINDING as SNAPSHOT_BINDING
 from scripts.intake.gate_public_snapshot import REDACTED_ABSTRACT_MARKER, load_paper_id_set
 
@@ -289,7 +294,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--name-counts-index", required=True, type=Path)
     parser.add_argument("--allowed-papers", required=True, type=Path)
     parser.add_argument("--abstract-allowed-papers", required=True, type=Path)
+    parser.add_argument(
+        "--email-hmac-key-file",
+        type=Path,
+        default=None,
+        help="File holding the release email HMAC key (default: the S2AND_EMAIL_HMAC_KEY environment variable).",
+    )
     args = parser.parse_args(argv)
+    configure_email_hmac_key(args.email_hmac_key_file)
+    require_email_hmac_key()
     bundles = args.requests
     if len(bundles) == 1 and bundles[0].is_dir():
         bundles = sorted(bundles[0].glob(f"*{REQUEST_SUFFIX}"))

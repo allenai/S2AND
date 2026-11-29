@@ -597,6 +597,164 @@ fn pruned_trees_match_baseline_on_shared_patterns() {
     }
 }
 
+/// A QuickScorer model on 5 to 8 features, with stumps, single leaves and
+/// trees up to the 32-leaf limit.
+fn random_quickscorer_model(rng: &mut Rng) -> (LgbModel, FastPlan) {
+    let pool = |rng: &mut Rng| -> Vec<f64> {
+        let mut values = vec![f64::NEG_INFINITY, -K, -0.0, 0.0, K, 0.5, 1.0, f64::INFINITY];
+        values.extend((0..10).map(|_| (rng.unit() - 0.5) * 6.0));
+        values
+    };
+    let num_features = 5 + rng.below(4);
+    let pools: Vec<Vec<f64>> = (0..num_features).map(|_| pool(rng)).collect();
+    let trees: Vec<Node> = (0..40)
+        .map(|index| {
+            let leaves = match index {
+                0 => 32,
+                1 => 1,
+                2 => 2,
+                _ => 1 + rng.below(32),
+            };
+            random_tree(rng, leaves, &pools, &NAN_AND_NONE_DECISION_TYPES)
+        })
+        .collect();
+    let model = parse(num_features, &trees);
+    let plan = FastPlan::build(&model).expect("fast plan");
+    assert_eq!(plan.kernel_name(), "quickscorer");
+    (model, plan)
+}
+
+/// Specialized QuickScorer margins and probabilities, f64 and f32, through
+/// the dispatched and the portable kernels, against the baseline.
+fn assert_specialized_matches_baseline(
+    model: &LgbModel,
+    plan: &FastPlan,
+    rows: &[f64],
+    spec: &RowSpecialization,
+    label: &str,
+) {
+    let num_features = model.num_features;
+    let FastPlan::QuickScorer(kernel) = plan else {
+        panic!("{label}: not quickscorer");
+    };
+    let rows_f32: Vec<f32> = rows.iter().map(|value| *value as f32).collect();
+    for apply_sigmoid in [false, true] {
+        let expected = predict_rows(model, rows, num_features, 1, apply_sigmoid);
+        let actual = plan.predict_rows_specialized(model, rows, apply_sigmoid, spec);
+        assert_same_bits(
+            &actual,
+            &expected,
+            rows,
+            &format!("{label} sigmoid={apply_sigmoid}"),
+        );
+        let expected_f32 = predict_rows_f32(model, &rows_f32, num_features, 1, apply_sigmoid);
+        let actual_f32 = plan.predict_rows_specialized(model, &rows_f32, apply_sigmoid, spec);
+        assert_same_bits(
+            &actual_f32,
+            &expected_f32,
+            rows,
+            &format!("{label} f32 sigmoid={apply_sigmoid}"),
+        );
+    }
+    let expected = predict_rows(model, rows, num_features, 1, false);
+    let mut portable = vec![0.0; expected.len()];
+    kernel.score_rows_specialized_generic(rows, &mut portable, spec);
+    assert_same_bits(&portable, &expected, rows, &format!("{label} portable"));
+}
+
+#[test]
+fn quickscorer_fixed_masks_match_baseline_on_shared_patterns() {
+    for seed in 1..=6u64 {
+        let mut rng = Rng(0x0F1C_ED00_0000_0000 ^ seed);
+        let (model, plan) = random_quickscorer_model(&mut rng);
+        let num_features = model.num_features;
+        let all: Vec<usize> = (0..num_features).collect();
+        // Few templates give large groups; many give groups below the minimum.
+        for template_count in [1, 6, 300] {
+            let templates = adversarial_rows(&model, template_count, seed ^ 0xABCD);
+            for (value_features, nan_features) in [
+                (vec![0, 1], vec![2, 3]),
+                (vec![], all.clone()),
+                (vec![4], vec![]),
+                (vec![1, 3], vec![1, 2]),
+                (all.clone(), vec![]),
+                (all.clone(), all.clone()),
+            ] {
+                let mut rows = adversarial_rows(&model, 1001, seed);
+                for row in rows.chunks_exact_mut(num_features) {
+                    let template =
+                        &templates[rng.below(template_count) * num_features..][..num_features];
+                    for &feature in &value_features {
+                        row[feature] = template[feature];
+                    }
+                    for &feature in &nan_features {
+                        if rng.below(10) < 4 {
+                            row[feature] = f64::NAN;
+                        }
+                    }
+                }
+                let spec = RowSpecialization::new(
+                    0,
+                    num_features,
+                    value_features.clone(),
+                    nan_features.clone(),
+                )
+                .expect("specialization fits");
+                for row_count in ROW_COUNTS {
+                    assert_specialized_matches_baseline(
+                        &model,
+                        &plan,
+                        &rows[..row_count * num_features],
+                        &spec,
+                        &format!(
+                            "seed={seed} templates={template_count} values={value_features:?} \
+                             nans={nan_features:?} rows={row_count}"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Rows whose patterns differ but hash alike are split by the exact check:
+/// the first pattern's rows use its fixed masks, the others the full path.
+#[test]
+fn quickscorer_pattern_hash_collisions_stay_exact() {
+    let mut rng = Rng(0xC011_1DE5);
+    let (model, plan) = random_quickscorer_model(&mut rng);
+    let num_features = model.num_features;
+    let spec = RowSpecialization::new(0, num_features, vec![0, 1], Vec::new()).unwrap();
+    let base = adversarial_rows(&model, 2, 7);
+    let mut first = base[..num_features].to_vec();
+    let mut second = base[num_features..].to_vec();
+    first[0] = 0.25;
+    second[0] = -0.75;
+    first[1] = 0.5;
+    // The hash mixes features in order, so feature 1's bits can cancel the
+    // difference left by feature 0.
+    let partial = |value: f64| (value.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15)).rotate_left(5);
+    second[1] = f64::from_bits(first[1].to_bits() ^ partial(first[0]) ^ partial(second[0]));
+    assert_eq!(spec.pattern_hash(&first), spec.pattern_hash(&second));
+    assert_ne!(first[1].to_bits(), second[1].to_bits());
+    let mut rows = Vec::new();
+    for _ in 0..40 {
+        rows.extend_from_slice(if rng.below(2) == 0 { &first } else { &second });
+    }
+    assert_specialized_matches_baseline(&model, &plan, &rows, &spec, "collision");
+}
+
+/// A specialization that fixes nothing, or one that names no features,
+/// scores every row on the full path.
+#[test]
+fn quickscorer_empty_specialization_matches_baseline() {
+    let mut rng = Rng(0xE111_7E57);
+    let (model, plan) = random_quickscorer_model(&mut rng);
+    let rows = adversarial_rows(&model, 1001, 3);
+    let spec = RowSpecialization::new(0, model.num_features, Vec::new(), Vec::new()).unwrap();
+    assert_specialized_matches_baseline(&model, &plan, &rows, &spec, "empty");
+}
+
 #[test]
 fn leaf_limits_select_kernels() {
     // At most 128 distinct thresholds, so only the leaf count can fall back.

@@ -643,25 +643,24 @@ impl RustLightGBMBooster {
     /// Fused block scoring featurizes and scores one tile per pool task, so
     /// the batch scorer's parallelism and input copy are not needed. Each
     /// row's probability equals the batch scorer's.
-    /// The specialization of this model's lockstep plan for these feature
-    /// roles, or `None` when it has no lockstep plan or the roles do not fit.
+    /// The specialization of this model's fast plan for these feature roles,
+    /// or `None` when it has no fast plan or the roles do not fit.
     pub(crate) fn row_specialization(
         &self,
         value_features: Vec<usize>,
         nan_features: Vec<usize>,
     ) -> Option<RowSpecialization> {
-        match self.fast_plan.as_ref() {
-            Some(FastPlan::Lockstep(_)) => RowSpecialization::new(
-                self as *const Self as usize,
-                self.model.num_features,
-                value_features,
-                nan_features,
-            ),
-            _ => None,
-        }
+        self.fast_plan.as_ref()?;
+        RowSpecialization::new(
+            self as *const Self as usize,
+            self.model.num_features,
+            value_features,
+            nan_features,
+        )
     }
 
-    /// `probabilities_serial`, scoring row groups on pruned trees under `spec`.
+    /// `probabilities_serial`, scoring row groups that share a pattern under
+    /// `spec` with those features' splits fixed.
     pub(crate) fn probabilities_specialized(
         &self,
         rows: &[f64],

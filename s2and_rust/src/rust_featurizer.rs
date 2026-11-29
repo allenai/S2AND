@@ -727,7 +727,8 @@ const ONE_PASS_SCORING_BATCH: usize = 1024;
 
 /// Full feature columns that depend only on the two signatures' names. Pairs
 /// between the same two names share them, so the main model scores such
-/// pairs on trees pruned of these splits.
+/// pairs once their splits are fixed: QuickScorer starts them from these
+/// splits' masks and skips their keys; lockstep prunes the splits.
 const NAME_FEATURE_COLUMNS: [usize; 16] = [
     columns::FIRST_NAMES_EQUAL,
     columns::MIDDLE_INITIALS_OVERLAP,
@@ -761,7 +762,7 @@ const OFTEN_MISSING_FEATURE_COLUMNS: [usize; 9] = [
     columns::COAUTHOR_MATCH,
 ];
 
-/// Pruned-tree roles for pair scoring: the main model fixes its name
+/// Specialization roles for pair scoring: the main model fixes its name
 /// features, and the nameless model the NaN-ness of often-missing features.
 fn pair_scoring_specializations(
     main_indices: &[usize],
@@ -3768,7 +3769,7 @@ impl RustFeaturizer {
     /// `column_block` columns, so one tile's records stay cached across its
     /// rows; each pair is computed exactly as before and written to its own
     /// offset. A tile's unlabeled pairs are scored together, so pairs that
-    /// share name values or missing features can share pruned trees. Returns
+    /// share name values or missing features share fixed splits. Returns
     /// the labeled and scored pair counts.
     #[pyo3(signature = (
         block_signature_indices,

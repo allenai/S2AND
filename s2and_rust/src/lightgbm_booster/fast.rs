@@ -184,8 +184,9 @@ impl FastPlan {
     }
 
     /// Single-threaded probabilities (or raw margins) of `rows`, with rows
-    /// that share a pattern under `spec` scored on pruned trees. Equal to
-    /// `predict_rows_tiled` bit for bit; QuickScorer plans ignore `spec`.
+    /// that share a pattern under `spec` scored on pruned trees (lockstep) or
+    /// from their fixed features' masks (QuickScorer). Equal to
+    /// `predict_rows_tiled` bit for bit.
     pub(super) fn predict_rows_specialized<F: FeatureValue>(
         &self,
         model: &LgbModel,
@@ -193,21 +194,17 @@ impl FastPlan {
         apply_sigmoid: bool,
         spec: &RowSpecialization,
     ) -> Vec<f64> {
+        let mut margins = vec![0.0; rows.len() / model.num_features];
         match self {
-            Self::QuickScorer(_) => {
-                self.predict_rows_tiled(model, rows, 1, apply_sigmoid, TILE_ROWS)
-            }
-            Self::Lockstep(kernel) => {
-                let mut margins = vec![0.0; rows.len() / model.num_features];
-                kernel.score_rows_specialized(rows, &mut margins, spec);
-                if apply_sigmoid {
-                    for raw in &mut margins {
-                        *raw = model.raw_to_probability(*raw);
-                    }
-                }
-                margins
+            Self::QuickScorer(kernel) => kernel.score_rows_specialized(rows, &mut margins, spec),
+            Self::Lockstep(kernel) => kernel.score_rows_specialized(rows, &mut margins, spec),
+        }
+        if apply_sigmoid {
+            for raw in &mut margins {
+                *raw = model.raw_to_probability(*raw);
             }
         }
+        margins
     }
 
     pub(super) fn predict_rows_tiled<F: FeatureValue>(
@@ -488,22 +485,63 @@ impl QuickScorer {
         } else {
             margins.len()
         };
+        let raw = self.score_lanes::<F, FULL>(
+            rows.chunks_exact(self.keys.num_features),
+            lanes,
+            QuickScorerFixed::NONE,
+            state,
+            lane_keys,
+        );
+        margins.copy_from_slice(&raw[..lanes]);
+    }
+
+    /// Raw margins of up to 16 rows, one per lane.
+    ///
+    /// `fixed` names the features every lane shares: their masks are already
+    /// in `fixed.init`, so their keys and slots are skipped. Every row still
+    /// ANDs the masks of all nodes that send it right, so it exits at the same
+    /// leaf of each tree, and adds the leaf values in tree order from `0.0`.
+    #[inline(always)]
+    fn score_lanes<'r, F: FeatureValue + 'r, const FULL: bool>(
+        &self,
+        lane_rows: impl Iterator<Item = &'r [F]>,
+        lanes: usize,
+        fixed: QuickScorerFixed<'_>,
+        state: &mut [[u32; QUICKSCORER_ROWS]],
+        lane_keys: &mut [[u8; 2 * MAX_FAST_FEATURES]; QUICKSCORER_ROWS],
+    ) -> [f64; QUICKSCORER_ROWS] {
+        let lanes = if FULL { QUICKSCORER_ROWS } else { lanes };
         let num_features = self.keys.num_features;
-        for (row, keys) in rows.chunks_exact(num_features).zip(&mut lane_keys[..lanes]) {
-            for &feature in &self.keys.used_features {
+        let (features, slots) = match fixed.init {
+            Some(_) => (fixed.features, fixed.slots),
+            None => (&self.keys.used_features[..], &self.active_slots[..]),
+        };
+        for (row, keys) in lane_rows.zip(&mut lane_keys[..lanes]) {
+            for &feature in features {
                 let (nan_left, nan_right) = self.keys.keys(feature, row[feature].widen());
                 keys[feature] = nan_left;
                 keys[num_features + feature] = nan_right;
             }
         }
-        if FULL {
-            state.fill([u32::MAX; QUICKSCORER_ROWS]);
-        } else {
-            for words in state.iter_mut() {
-                words[..lanes].fill(u32::MAX);
+        match (fixed.init, FULL) {
+            (None, true) => state.fill([u32::MAX; QUICKSCORER_ROWS]),
+            (None, false) => {
+                for words in state.iter_mut() {
+                    words[..lanes].fill(u32::MAX);
+                }
+            }
+            (Some(init), true) => {
+                for (words, &word) in state.iter_mut().zip(init) {
+                    *words = [word; QUICKSCORER_ROWS];
+                }
+            }
+            (Some(init), false) => {
+                for (words, &word) in state.iter_mut().zip(init) {
+                    words[..lanes].fill(word);
+                }
             }
         }
-        for &slot in &self.active_slots {
+        for &slot in slots {
             let entries = &self.entries[self.slot_offsets[slot]..self.slot_offsets[slot + 1]];
             let prefix = &self.right_prefix[slot * KEY_VALUES..][..KEY_VALUES];
             // u32 lane bounds keep the per-lane select below vectorizable.
@@ -532,8 +570,245 @@ impl QuickScorer {
                 *sum += tree_leaves[word.trailing_zeros() as usize];
             }
         }
-        margins.copy_from_slice(&raw[..lanes]);
+        raw
     }
+
+    /// Margins of `rows`. Rows that share every `spec` feature bit for bit
+    /// (value features) or in NaN-ness (NaN features), in groups of at least
+    /// [`MIN_QUICKSCORER_GROUP`], start from those features' masks and skip
+    /// their keys and slots. Other rows take the full path. Equal to
+    /// `score_tile` bit for bit.
+    pub(super) fn score_rows_specialized<F: FeatureValue>(
+        &self,
+        rows: &[F],
+        margins: &mut [f64],
+        spec: &RowSpecialization,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU supports AVX2.
+            unsafe { self.score_rows_specialized_avx2(rows, margins, spec) };
+            return;
+        }
+        self.score_rows_specialized_generic(rows, margins, spec);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn score_rows_specialized_avx2<F: FeatureValue>(
+        &self,
+        rows: &[F],
+        margins: &mut [f64],
+        spec: &RowSpecialization,
+    ) {
+        self.score_rows_specialized_generic(rows, margins, spec);
+    }
+
+    #[inline(always)]
+    pub(super) fn score_rows_specialized_generic<F: FeatureValue>(
+        &self,
+        rows: &[F],
+        margins: &mut [f64],
+        spec: &RowSpecialization,
+    ) {
+        let num_features = self.keys.num_features;
+        debug_assert_eq!(rows.len(), margins.len() * num_features);
+        let row_at = |index: u32| &rows[index as usize * num_features..][..num_features];
+        // Group rows by a hash of their pattern; each group's rows are checked
+        // against its first row, so a collision only costs speed.
+        let (order, bounds) = group_by_hash(
+            rows.chunks_exact(num_features)
+                .map(|row| spec.pattern_hash(row)),
+            margins.len(),
+        );
+        let mut state = vec![[u32::MAX; QUICKSCORER_ROWS]; self.leaves.len()];
+        let mut lane_keys = [[0u8; 2 * MAX_FAST_FEATURES]; QUICKSCORER_ROWS];
+        let mut init = Vec::with_capacity(self.leaves.len());
+        let mut features = Vec::with_capacity(self.keys.used_features.len());
+        let mut slots = Vec::with_capacity(self.active_slots.len());
+        let mut group: Vec<u32> = Vec::new();
+        let mut rest: Vec<u32> = Vec::new();
+        for window in bounds.windows(2) {
+            let members = &order[window[0] as usize..window[1] as usize];
+            let first = row_at(members[0]);
+            group.clear();
+            if members.len() >= MIN_QUICKSCORER_GROUP {
+                for &index in members {
+                    if spec.same_pattern(row_at(index), first) {
+                        group.push(index);
+                    } else {
+                        rest.push(index);
+                    }
+                }
+            } else {
+                rest.extend_from_slice(members);
+            }
+            if group.len() >= MIN_QUICKSCORER_GROUP {
+                self.fix_features(first, spec, &mut init, &mut features, &mut slots);
+                let fixed = QuickScorerFixed {
+                    init: Some(&init),
+                    features: &features,
+                    slots: &slots,
+                };
+                self.score_indexed(rows, &group, margins, fixed, &mut state, &mut lane_keys);
+            } else {
+                rest.extend_from_slice(&group);
+            }
+        }
+        if !rest.is_empty() {
+            let fixed = QuickScorerFixed::NONE;
+            self.score_indexed(rows, &rest, margins, fixed, &mut state, &mut lane_keys);
+        }
+    }
+
+    /// Scores the rows at `indices`, 16 lanes at a time, into `margins`.
+    #[inline(always)]
+    fn score_indexed<F: FeatureValue>(
+        &self,
+        rows: &[F],
+        indices: &[u32],
+        margins: &mut [f64],
+        fixed: QuickScorerFixed<'_>,
+        state: &mut [[u32; QUICKSCORER_ROWS]],
+        lane_keys: &mut [[u8; 2 * MAX_FAST_FEATURES]; QUICKSCORER_ROWS],
+    ) {
+        let num_features = self.keys.num_features;
+        let row_at = |index: &u32| &rows[*index as usize * num_features..][..num_features];
+        let mut passes = indices.chunks_exact(QUICKSCORER_ROWS);
+        for pass in &mut passes {
+            let raw = self.score_lanes::<F, true>(
+                pass.iter().map(row_at),
+                QUICKSCORER_ROWS,
+                fixed,
+                state,
+                lane_keys,
+            );
+            for (&index, value) in pass.iter().zip(raw) {
+                margins[index as usize] = value;
+            }
+        }
+        let tail = passes.remainder();
+        if !tail.is_empty() {
+            let raw = self.score_lanes::<F, false>(
+                tail.iter().map(row_at),
+                tail.len(),
+                fixed,
+                state,
+                lane_keys,
+            );
+            for (&index, value) in tail.iter().zip(raw) {
+                margins[index as usize] = value;
+            }
+        }
+    }
+
+    /// Fixes the `spec` features of `row` (value features, and NaN features
+    /// that are NaN in it): `init` gets, per tree, the AND of the masks of
+    /// every node on a fixed feature that sends `row` right; `features` and
+    /// `slots` keep the used features and active slots left to score.
+    fn fix_features<F: FeatureValue>(
+        &self,
+        row: &[F],
+        spec: &RowSpecialization,
+        init: &mut Vec<u32>,
+        features: &mut Vec<usize>,
+        slots: &mut Vec<usize>,
+    ) {
+        let num_features = self.keys.num_features;
+        init.clear();
+        init.resize(self.leaves.len(), u32::MAX);
+        features.clear();
+        features.extend(
+            self.keys
+                .used_features
+                .iter()
+                .copied()
+                .filter(|&feature| !spec.fixes(row, feature)),
+        );
+        slots.clear();
+        for &slot in &self.active_slots {
+            let (feature, nan_right_slot) = if slot < num_features {
+                (slot, false)
+            } else {
+                (slot - num_features, true)
+            };
+            if !spec.fixes(row, feature) {
+                slots.push(slot);
+                continue;
+            }
+            let (nan_left, nan_right) = self.keys.keys(feature, row[feature].widen());
+            let key = if nan_right_slot { nan_right } else { nan_left };
+            let sent_right = self.right_prefix[slot * KEY_VALUES + usize::from(key)] as usize;
+            for &(tree, mask) in &self.entries[self.slot_offsets[slot]..][..sent_right] {
+                init[tree as usize] &= mask;
+            }
+        }
+    }
+}
+
+/// Smallest row group that QuickScorer scores from fixed masks: one full
+/// pass of lanes. Main-model fill rows measured 8 slower and 16 and 32 alike.
+const MIN_QUICKSCORER_GROUP: usize = 16;
+
+/// Row indices grouped by equal `hashes`, groups in order of first
+/// appearance: group `g` is `order[bounds[g]..bounds[g + 1]]`. An
+/// open-addressing table keeps this linear in the row count.
+fn group_by_hash(hashes: impl Iterator<Item = u64>, row_count: usize) -> (Vec<u32>, Vec<u32>) {
+    const EMPTY: u32 = u32::MAX;
+    let bits = (2 * row_count).next_power_of_two().max(16).trailing_zeros();
+    let mask = (1usize << bits) - 1;
+    let mut table: Vec<(u64, u32)> = vec![(0, EMPTY); mask + 1];
+    let mut group_of: Vec<u32> = Vec::with_capacity(row_count);
+    let mut counts: Vec<u32> = Vec::new();
+    for hash in hashes {
+        // The hash ends with a multiply, so its high bits are the best mixed.
+        let mut slot = (hash >> (64 - bits)) as usize;
+        let group = loop {
+            let (stored, group) = table[slot];
+            if group == EMPTY {
+                let group = counts.len() as u32;
+                table[slot] = (hash, group);
+                counts.push(0);
+                break group;
+            }
+            if stored == hash {
+                break group;
+            }
+            slot = (slot + 1) & mask;
+        };
+        counts[group as usize] += 1;
+        group_of.push(group);
+    }
+    let mut bounds = Vec::with_capacity(counts.len() + 1);
+    bounds.push(0u32);
+    for count in &counts {
+        bounds.push(bounds[bounds.len() - 1] + count);
+    }
+    let mut next: Vec<u32> = bounds[..counts.len()].to_vec();
+    let mut order = vec![0u32; group_of.len()];
+    for (index, &group) in group_of.iter().enumerate() {
+        order[next[group as usize] as usize] = index as u32;
+        next[group as usize] += 1;
+    }
+    (order, bounds)
+}
+
+/// Features a QuickScorer pass shares across its lanes. With `init` set,
+/// `features` and `slots` are the ones left to score; without it, every
+/// used feature and active slot is scored.
+#[derive(Clone, Copy)]
+struct QuickScorerFixed<'a> {
+    init: Option<&'a [u32]>,
+    features: &'a [usize],
+    slots: &'a [usize],
+}
+
+impl QuickScorerFixed<'_> {
+    const NONE: QuickScorerFixed<'static> = QuickScorerFixed {
+        init: None,
+        features: &[],
+        slots: &[],
+    };
 }
 
 /// Assigns in-order positions to the leaves under the LightGBM child
@@ -653,6 +928,46 @@ impl RowSpecialization {
             owner,
             pruned: std::sync::RwLock::new(PrunedCache::default()),
         })
+    }
+
+    /// True when rows sharing `row`'s pattern fix `feature`: it is a value
+    /// feature, or a NaN feature that is NaN in `row`.
+    #[inline]
+    fn fixes<F: FeatureValue>(&self, row: &[F], feature: usize) -> bool {
+        self.value_position[feature].is_some()
+            || (self.nan_bit[feature].is_some()
+                && normalize_dense_zero(row[feature].widen()).is_nan())
+    }
+
+    /// Hash of a row's value-feature bits and NaN-feature NaN-ness; equal
+    /// patterns hash equal.
+    #[inline]
+    pub(super) fn pattern_hash<F: FeatureValue>(&self, row: &[F]) -> u64 {
+        const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut hash = 0u64;
+        for &feature in &self.value_features {
+            hash = (hash.rotate_left(5) ^ row[feature].widen().to_bits()).wrapping_mul(MULTIPLIER);
+        }
+        let mut nan = 0u64;
+        for (bit, &feature) in self.nan_features.iter().enumerate() {
+            if normalize_dense_zero(row[feature].widen()).is_nan() {
+                nan |= 1u64 << bit;
+            }
+        }
+        (hash.rotate_left(5) ^ nan).wrapping_mul(MULTIPLIER)
+    }
+
+    /// True when `row` and `other` agree on every value feature's bits and
+    /// every NaN feature's NaN-ness, so every fixed key matches.
+    #[inline]
+    fn same_pattern<F: FeatureValue>(&self, row: &[F], other: &[F]) -> bool {
+        self.value_features
+            .iter()
+            .all(|&feature| row[feature].widen().to_bits() == other[feature].widen().to_bits())
+            && self.nan_features.iter().all(|&feature| {
+                normalize_dense_zero(row[feature].widen()).is_nan()
+                    == normalize_dense_zero(other[feature].widen()).is_nan()
+            })
     }
 }
 

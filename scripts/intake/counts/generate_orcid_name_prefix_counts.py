@@ -6,7 +6,6 @@ import argparse
 import csv
 import json
 import os
-import re
 import shutil
 import tempfile
 from collections import Counter
@@ -54,18 +53,14 @@ GUARDRAIL_FIELDS = frozenset(
         "min_orcid_pair_keys",
     }
 )
-_CANONICAL_SOURCE_ORCID_PATTERN = re.compile(r"[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9Xx]")
 
 
 def _canonical_source_orcid(value: Any) -> str | None:
-    """Normalize source ORCIDs with a cheap path for the warehouse shape."""
+    """Normalize one source ORCID with the extension's rule (the only ORCID normalization)."""
 
     if value is None:
         return None
-    text = str(value).strip()
-    if _CANONICAL_SOURCE_ORCID_PATTERN.fullmatch(text) is not None:
-        return text if text[18] != "x" else f"{text[:18]}X"
-    return normalize_orcid(text)
+    return normalize_orcid(str(value))
 
 
 def canonical_prefix_pair(first: str, second: str) -> tuple[str, str]:

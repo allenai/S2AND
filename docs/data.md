@@ -201,6 +201,15 @@ Do not edit an open Arrow root.
 Publish changed records at a new path.
 Build Arrow tables and their batch indexes together.
 
+JSON intake (`scripts/intake/convert_to_arrow.py`) writes normalized paper titles, venues, journal
+names, paper-author names, and affiliations, plus the detected title language.
+Production requests arrive with raw text, and the extension normalizes every one of these fields
+again when it builds a featurizer. The result is the same either way, because normalization is idempotent.
+Writing raw text at intake instead is deferred (owner decision, 2026-11-29):
+published bundles would then carry raw titles and affiliations, which can contain email addresses,
+and manual-label attachment, judging packets, and the release email scan would read different text.
+Revisit it only together with those consumers and the published-bundle contents.
+
 ## Update rules
 
 | Change | Required update |

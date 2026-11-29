@@ -15,28 +15,38 @@
   the value the plaintext address gets, so old and new data still match. Values keyed with the
   current key pass through unchanged; values keyed with another key fail publication.
 - `convert_runtime_dataset_to_arrow` takes a required `redact_emails` keyword. Publication intake
-  passes `True`; the tutorial `--json-dir` route and service JSON conversion pass `False` and need
-  no key. `requests_to_datasets.py` records the key id and refuses to extend a snapshot keyed with
-  another key.
+  passes `True`; the tutorial `--json-dir` route passes `False` and needs no key. Service JSON
+  conversion uses a separate function that never redacts. `requests_to_datasets.py` records the key
+  id and refuses to extend a snapshot keyed with another key or made before keyed redaction, so
+  rebuild existing 1.5 request snapshots.
 - The email detector also catches spaces around the at-sign, dots lost before a known top-level
   domain, closing brackets and parenthesized local parts before the at-sign, the fullwidth at-sign,
   and bracketed spellings (`[at]`, `(dot)`). It still skips plain "at" and "dot" and chemical formulas.
   A glued numeric affiliation ID after an address is kept.
 - Intake publishes atomically: it stages in a private folder, copies retained files in, redacts,
-  scans, then writes indexes, manifest, and provenance and swaps the folder into place. A remaining
-  address leaves the previous output untouched, or nothing at a new output path.
+  writes indexes, manifest, and provenance, then strictly scans the finished folder. Under the root
+  manifest lock it rechecks the output path, swaps the folder into place, and updates the root
+  manifest; if that update fails, the previous output comes back. A failed scan leaves the previous
+  output untouched, or nothing at a new output path. An overwrite keeps operator files (dot-files
+  and sidecars such as `papers.audit.arrow`, scanned like the rest) and drops only files with the
+  exact names a conversion writes, and never copies `.<name>.staging-*` or `.<name>.previous-*`
+  leftovers.
 - The scrubber removes everything either detector flags, so scrubbed text passes the scan.
 - `write_release_bundles.py` now scrubs free text by default: `--scrub-free-text-emails` became
   `--no-scrub-free-text-emails`. Verification was already on by default
   (`--no-verify-no-plaintext-emails` is unchanged).
 - `write_release_bundles.py` assembles the release in a sibling staging folder and renames it only
   after every check passes; any failure, including a corrupt gzip, leaves nothing at the output path.
-  It redacts replay and source trees, and only verifies benchmark and pairwise trees: those were
-  redacted at intake and are pinned by manifests, so an unredacted or legacy value there fails with
-  a request to re-run intake. It rejects a key file inside the snapshot or model, and fails if any
-  output file contains the key. Its strict scan reads gzip members, Arrow and Parquet text and binary
-  columns, schema and nested field names and metadata, pickles, and file names, rejects other file
-  types, and never prints a matched address.
+  It redacts the source tree, and only verifies the replay, benchmark and pairwise trees: those
+  were redacted at intake and are pinned by manifests, so an unredacted, legacy or other-key value
+  there fails with a request to re-run intake. It refuses leftover conversion folders, rejects a key
+  file inside the snapshot or model, and fails if any output file contains the key, in raw bytes or
+  in decoded content such as a gzip member. Its strict scan reads gzip members, UTF-8, UTF-16 and
+  UTF-32 text, Arrow and Parquet text and binary columns, schema and nested field names and metadata,
+  pickles, and file names. It fails on undecodable text, other file types, Arrow column types it
+  cannot read, and unkeyed or other-key email hashes anywhere, and never prints a matched address.
+  Before the rename it opens the dataset bundle, merged with the count index as users sync it, with
+  the normal release-root reader, and checks every conversion provenance record.
 
 ## 1.0.0b14 and model 1.4 (2026-11-23)
 

@@ -1806,3 +1806,36 @@ def test_legacy_featurizer_seed_views_preserve_years(
         np.nan,
     )
     assert np.asarray(matrix)[0, 0] == 50.0
+
+
+@pytest.mark.parametrize(("legacy_years", "expected"), [(True, 50.0), (False, None)])
+def test_explicit_pair_featurization_follows_model_year_contract(
+    contract_one_inference: tuple[Clusterer, ArrowDataset], legacy_years: bool, expected: float | None
+) -> None:
+    """Held-out pair evaluation builds a fresh featurizer; the model's year contract must still apply."""
+    from s2and.feature_port import build_rust_featurizer_from_arrow_dataset, featurize_pairs_with_rust
+    from s2and.featurizer import FeaturizationInfo
+
+    _, arrow = contract_one_inference
+    native = build_rust_featurizer_from_arrow_dataset(
+        arrow,
+        signature_ids=["q1", "s1"],
+        name_tuples=frozenset(),
+        preprocess=True,
+        num_threads=1,
+    )
+    info = FeaturizationInfo(["year_diff"])
+    info.legacy_paper_years = legacy_years
+    features, _, _ = featurize_pairs_with_rust(
+        native,
+        [("q1", "s1", 1)],
+        info,
+        nameless_featurizer_info=None,
+        n_jobs=1,
+        nan_value=np.nan,
+        total_ram_bytes=None,
+    )
+    if expected is None:
+        assert np.isnan(features[0, 0])
+    else:
+        assert features[0, 0] == expected

@@ -303,6 +303,9 @@ def featurize_pairs_with_rust(
         Tuple of (features, labels, nameless features or None).
     """
 
+    # A contract-1 model (such as 1.4) was trained on placeholder years; score it the same way.
+    if featurizer_info.legacy_paper_years:
+        rust_featurizer = rust_featurizer.with_legacy_paper_years()
     # Fixed-pair selections arrive as numpy records; normalize like many_pairs_featurize.
     signature_pairs = [(str(pair[0]), str(pair[1]), pair[2]) for pair in signature_pairs]
     labels = np.asarray([float(pair[2]) for pair in signature_pairs], dtype=np.float64)

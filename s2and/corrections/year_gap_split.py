@@ -37,7 +37,8 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
-from s2and.consts import PLACEHOLDER_YEARS, YEAR_DIFF_CAP, normalize_paper_year
+from s2and import consts
+from s2and.consts import YEAR_DIFF_CAP, normalize_paper_year
 from s2and.pair_codes import code_tiles
 
 logger = logging.getLogger("s2and")
@@ -244,7 +245,7 @@ def split_year_gaps(
     next_label = max(clusters, default=-1) + 1
     # Read only this block's years: a multi-block request holds every block's years.
     years = {s: years[s] for s in block_signatures if s in years}
-    stamps = {signature_id: year for signature_id, year in years.items() if year in PLACEHOLDER_YEARS}
+    stamps = {signature_id: year for signature_id, year in years.items() if year in consts.PLACEHOLDER_YEARS}
     years = split_years(years)
     for members in clusters.values():
         if sum(block_signatures[m] in years for m in members) < 2:

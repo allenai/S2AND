@@ -64,6 +64,13 @@ fn py_email_parts(email: &str) -> Option<(String, String)> {
     email_parts(email)
 }
 
+/// Python entry point for `features::normalize_paper_year`: a known publication year, or None for
+/// missing dates, years at or below zero and the corpus placeholder stamps.
+#[pyfunction(name = "normalize_paper_year", signature = (year))]
+fn py_normalize_paper_year(year: Option<i64>) -> Option<i64> {
+    crate::features::normalize_paper_year(year)
+}
+
 pub(crate) fn add_to_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_email_parts, module)?)?;
     module.add_function(wrap_pyfunction!(py_normalize_text, module)?)?;
@@ -71,5 +78,10 @@ pub(crate) fn add_to_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_detect_language, module)?)?;
     module.add_function(wrap_pyfunction!(py_normalize_orcid, module)?)?;
     module.add_function(wrap_pyfunction!(py_normalize_orcid_compact, module)?)?;
+    module.add_function(wrap_pyfunction!(py_normalize_paper_year, module)?)?;
+    module.add(
+        "PLACEHOLDER_YEARS",
+        crate::features::PLACEHOLDER_YEARS.to_vec(),
+    )?;
     Ok(())
 }

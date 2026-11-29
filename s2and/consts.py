@@ -1,5 +1,6 @@
 import json
 import logging
+import operator
 import os
 import threading
 from collections.abc import Iterator, MutableMapping
@@ -129,8 +130,6 @@ NUMPY_NAN = np.nan
 LARGE_DISTANCE = 1e4
 # The pair model sees at most this many years between two papers (Rust features.rs year_diff too).
 YEAR_DIFF_CAP = 50
-# The corpus uses these years when the publication date is unknown.
-PLACEHOLDER_YEARS = frozenset({1601, 1800})
 LARGE_INTEGER = 10 * LARGE_DISTANCE
 CLUSTER_SEEDS_LOOKUP = {"require": 0, "disallow": LARGE_DISTANCE}
 # Average linkage dilutes a hard pair below EPS once two clusters exceed about
@@ -148,6 +147,39 @@ MAX_FAST_PLAN_LEAVES = 256
 MAX_QUICKSCORER_LEAVES = 32
 
 
+_I64_MAX = 2**63 - 1
+
+
 def normalize_paper_year(year: int | None) -> int | None:
-    """Return a known publication year or None for missing dates and corpus stamps."""
-    return year if year is not None and year > 0 and year not in PLACEHOLDER_YEARS else None
+    """Return ``year`` when it is a known publication year, else None.
+
+    Missing dates, years at or below zero and the corpus placeholder stamps (``PLACEHOLDER_YEARS``)
+    are unknown. The rule is the extension's (``features::normalize_paper_year``), the one pair
+    features use. The input object is returned unchanged, so a float or NumPy year stays one.
+    """
+    if year is None:
+        return None
+    try:
+        integral = operator.index(year)
+    except TypeError:
+        if not (isinstance(year, float) and year.is_integer()):
+            # A non-integral real can never be a placeholder stamp; strings raise as before.
+            return year if year > 0 else None
+        integral = int(year)
+    # The extension takes 64-bit years; larger magnitudes decide like the nearest one.
+    decided = _native_years().normalize_paper_year(min(max(integral, -_I64_MAX), _I64_MAX))
+    return year if decided is not None else None
+
+
+def _native_years():  # noqa: ANN202 - the extension module has no stubs
+    from s2and.runtime import load_s2and_rust_extension
+
+    return load_s2and_rust_extension()
+
+
+def __getattr__(name: str):  # noqa: ANN202
+    # The corpus placeholder years live in the extension; reading them loads it, so importing
+    # this module alone does not.
+    if name == "PLACEHOLDER_YEARS":
+        return frozenset(_native_years().PLACEHOLDER_YEARS)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

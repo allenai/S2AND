@@ -188,25 +188,37 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
 - Email parsing has one implementation, in the Rust extension. `s2and.text.email_prefix_suffix`
   (release email hashing) forwards to `email_parts`, the rule pair email features use, and keeps
   its signature, results, lone-surrogate handling and errors (it matches the removed Python code
-  on 9,309 real and synthetic emails). One difference: the 55 code points that Unicode 16 and 17
-  newly assign as uppercase letters (for example U+1C89, U+A7CB, U+10D50, U+16EA0) are lowercased,
-  as pair features already did; Python 3.13's Unicode 15.1 tables left them unchanged. An email
-  holding one hashes differently in a newly written release.
+  on 9,309 real and synthetic emails; string-like objects such as `UserString` are read as their
+  text). Lowercasing follows the Rust toolchain's Unicode tables (Unicode 17), as pair features
+  already did, where Python 3.13 uses Unicode 15.1: the 55 code points that Unicode 16 and 17 newly
+  assign as uppercase letters (for example U+1C89, U+A7CB, U+10D50, U+16EA0) are lowercased, and a
+  final sigma can lowercase differently after a letter whose case properties changed (for example
+  `"ʕΣ@x"` gives `σ`, not `ς`). An email holding such text hashes differently in a newly
+  written release, and released email hashes follow the toolchain's Unicode version from now on.
 - `s2and.text.NAME_PREFIXES` and `s2and.text.DROPPED_AFFIXES` read the extension's constants, the
   ones canonicalization and middle-name comparison use. They are now frozensets (they were mutable
   sets, and changing them never reached the extension). Reading one loads the extension;
-  `import s2and.text` alone still does not. `STOPWORDS`, `VENUE_STOP_WORDS` and
+  `import s2and.text` alone still does not; `s2and.text.normalize` publishes them the same way.
+  `STOPWORDS`, `VENUE_STOP_WORDS` and
   `AFFILIATIONS_STOP_WORDS` stay defined in Python; the featurizer reads them at build.
 - The compound first-name subblock key rule has one implementation, in the extension.
   `s2and.subblocking.subblocking_name_parts` (also exported from `s2and.model`) forwards to the
   native `subblocking_key_names`, which shares its core with native subblocking. It matches the
   removed Python code on 21,459 real and synthetic blocks at eight subblock sizes. On direct
   non-canonical input it follows the native rule: U+001C..U+001F inside a first name are not token
-  separators, and a whitespace-only middle no longer raises `IndexError`.
+  separators, and a whitespace-only middle no longer raises `IndexError`. `maximum_size` still
+  accepts any real number, `None` middles and lone surrogates are returned as before, and the
+  Python constant `s2and.subblocking.COMPOUND_JOIN_RATIO` is removed (the rule's ratio, 8, lives in
+  the extension).
+- The paper-year rule has one implementation, in the extension. `s2and.consts.normalize_paper_year`
+  forwards to it and still returns its input object (a float or NumPy year stays one);
+  `s2and.consts.PLACEHOLDER_YEARS` reads the extension's stamps (1601, 1800) as a frozenset, and
+  reading it loads the extension.
 - The extension no longer builds a per-request transliteration map before normalizing names
   and text; it calls its transliteration table directly, so features, constraints and conversions
   are unchanged bit for bit. The incremental planner telemetry field `unidecode_char_count` is
-  removed; `text_context_secs` stays and now measures only the remaining text setup.
+  removed; `text_context_secs` stays: it measures the remaining text setup of a planner build and
+  is 0 for queries and labeled loads, which no longer have any.
 - `hyperopt` moved to the `train` extra, and `matplotlib`, `seaborn`, `shap` and `pillow`
   moved to the `plots` extra. Prediction needs neither. Install `s2and[train]` to train and
   `s2and[plots]` for the plots of `s2and.eval.pairwise_eval`. See [install](install.md#repo-checkout).

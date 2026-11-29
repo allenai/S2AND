@@ -8,11 +8,17 @@ import pytest
 
 from s2and import arrow_tables
 from s2and.incremental_linking.feature_block import (
-    read_arrow_batch_lookup_index_batch_indices,
     validate_arrow_batch_lookup_index,
     write_arrow_batch_lookup_index,
     write_arrow_ipc_table,
 )
+
+
+def _indexed_batches(index_path: Path, values: list[str]) -> set[int]:
+    """Return the batches the index lists for ``values``, read from its raw records."""
+    body = Path(index_path).read_bytes()[32:]
+    wanted = {arrow_tables._fnv64_bytes(value.encode("utf-8")) for value in values}  # noqa: SLF001
+    return {batch for key_hash, batch, _ in struct.iter_unpack("<QII", body) if key_hash in wanted}
 
 
 def _write_tiny_index(tmp_path: Path) -> tuple[str, Path]:
@@ -48,10 +54,7 @@ def test_lookup_returns_every_batch_for_repeated_keys_and_omits_absent_keys(tmp_
         (["missing"], set()),
         ([], set()),
     ):
-        assert (
-            read_arrow_batch_lookup_index_batch_indices(path, index_path, key_column="paper_id", values=iter(requested))
-            == expected
-        )
+        assert _indexed_batches(index_path, requested) == expected
 
 
 @pytest.mark.parametrize("arrow_type", ["string", "large_string"])
@@ -203,30 +206,6 @@ def test_raw_planner_index_rejects_source_changed_while_building(
         )
 
 
-def test_raw_planner_index_rejects_source_changed_while_lookup(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    path, index_path = _write_tiny_index(tmp_path)
-    real_lower_bound = arrow_tables._arrow_batch_lookup_lower_bound  # noqa: SLF001
-
-    def mutating_lower_bound(*args):
-        result = real_lower_bound(*args)
-        stat = Path(path).stat()
-        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
-        return result
-
-    monkeypatch.setattr(arrow_tables, "_arrow_batch_lookup_lower_bound", mutating_lower_bound)
-
-    with pytest.raises(ValueError, match="changed while reading batch lookup index"):
-        read_arrow_batch_lookup_index_batch_indices(
-            path,
-            index_path,
-            key_column="signature_id",
-            values=["s1"],
-        )
-
-
 def test_index_header_and_body_corruption_are_rejected(tmp_path: Path) -> None:
     path, index_path = _write_tiny_index(tmp_path)
     current = index_path.read_bytes()
@@ -238,8 +217,6 @@ def test_index_header_and_body_corruption_are_rejected(tmp_path: Path) -> None:
     data = bytearray(current)
     struct.pack_into("<Q", data, 16, Path(path).stat().st_size + 1)
     index_path.write_bytes(data)
-    with pytest.raises(ValueError, match="stale.*indexed size"):
-        read_arrow_batch_lookup_index_batch_indices(path, index_path, key_column="signature_id", values=["s1"])
     with pytest.raises(ValueError, match="stale.*indexed size"):
         validate_arrow_batch_lookup_index(path, index_path, key_column="signature_id")
 
@@ -271,12 +248,8 @@ def test_structural_reuse_preserves_bytes_and_does_not_claim_content_validation(
     assert reused["magic"] == "S2ABI003"
     assert index_path.read_bytes() == original_index
     # The stale key remains reachable: the caller owns table/index pairing.
-    assert read_arrow_batch_lookup_index_batch_indices(path, index_path, key_column="signature_id", values=["s2"]) == {
-        1
-    }
-    assert (
-        read_arrow_batch_lookup_index_batch_indices(path, index_path, key_column="signature_id", values=["t2"]) == set()
-    )
+    assert _indexed_batches(index_path, ["s2"]) == {1}
+    assert _indexed_batches(index_path, ["t2"]) == set()
 
 
 def test_source_changed_while_publishing_preserves_previous_index_and_cleans_temporary_files(

@@ -5,7 +5,6 @@ from __future__ import annotations
 import heapq
 import json
 import math
-import mmap
 import os
 import shutil
 import struct
@@ -547,115 +546,12 @@ def _decode_arrow_batch_lookup_index_header(index_path: Path, header: bytes) -> 
     }
 
 
-def _arrow_batch_lookup_record_hash(index_mmap: mmap.mmap, record_index: int) -> int:
-    offset = _ARROW_BATCH_LOOKUP_INDEX_HEADER_STRUCT.size + record_index * _ARROW_BATCH_LOOKUP_INDEX_RECORD_STRUCT.size
-    return int(_ARROW_BATCH_LOOKUP_INDEX_RECORD_STRUCT.unpack_from(index_mmap, offset)[0])
-
-
-def _arrow_batch_lookup_record_batch_index(index_mmap: mmap.mmap, record_index: int) -> int:
-    offset = _ARROW_BATCH_LOOKUP_INDEX_HEADER_STRUCT.size + record_index * _ARROW_BATCH_LOOKUP_INDEX_RECORD_STRUCT.size
-    return int(_ARROW_BATCH_LOOKUP_INDEX_RECORD_STRUCT.unpack_from(index_mmap, offset)[1])
-
-
-def _arrow_batch_lookup_lower_bound(index_mmap: mmap.mmap, record_count: int, key_hash: int) -> int:
-    lower = 0
-    upper = int(record_count)
-    while lower < upper:
-        midpoint = lower + (upper - lower) // 2
-        if _arrow_batch_lookup_record_hash(index_mmap, midpoint) < key_hash:
-            lower = midpoint + 1
-        else:
-            upper = midpoint
-    return lower
-
-
 def _source_stats_match(before: os.stat_result, after: os.stat_result) -> bool:
     return before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns
 
 
 def _raise_arrow_source_changed(path: Path, *, context: str) -> NoReturn:
     raise ValueError(f"Arrow IPC file changed while {context}: {path!s}")
-
-
-def _read_arrow_batch_lookup_index_batch_indices(
-    arrow_path: str | Path,
-    index_path: str | Path,
-    *,
-    key_column: str,
-    values: Iterable[Any],
-    context: str,
-) -> set[int]:
-    keep_hashes = {_fnv64_bytes(str(value).encode("utf-8")) for value in values}
-    if not keep_hashes:
-        return set()
-    arrow_path_obj = Path(arrow_path)
-    index_path_obj = Path(index_path)
-    source_stat_before = arrow_path_obj.stat()
-    source_size = int(source_stat_before.st_size)
-    expected_key_column_hash = _fnv64_bytes(str(key_column).encode("utf-8"))
-    with index_path_obj.open("rb") as infile:
-        with mmap.mmap(infile.fileno(), 0, access=mmap.ACCESS_READ) as index_mmap:
-            header = _decode_arrow_batch_lookup_index_header(
-                index_path_obj,
-                index_mmap[: _ARROW_BATCH_LOOKUP_INDEX_HEADER_STRUCT.size],
-            )
-            if int(header["key_column_hash"]) != expected_key_column_hash:
-                raise ValueError(
-                    f"Arrow batch lookup index '{index_path_obj!s}' was built for a different key column: "
-                    f"indexed hash={int(header['key_column_hash'])} expected hash={expected_key_column_hash} "
-                    f"key_column={key_column!r}"
-                )
-            if int(header["source_size"]) != source_size:
-                raise ValueError(
-                    f"Arrow batch lookup index '{index_path_obj!s}' is stale for '{arrow_path_obj!s}': "
-                    f"indexed size={int(header['source_size'])} current size={source_size}"
-                )
-            record_count = int(header["record_count"])
-            expected_len = (
-                _ARROW_BATCH_LOOKUP_INDEX_HEADER_STRUCT.size
-                + record_count * _ARROW_BATCH_LOOKUP_INDEX_RECORD_STRUCT.size
-            )
-            if len(index_mmap) != expected_len:
-                raise ValueError(
-                    f"Arrow batch lookup index '{index_path_obj!s}' length {len(index_mmap)} does not match "
-                    f"expected length {expected_len} (record_count={record_count})"
-                )
-            batch_indices: set[int] = set()
-            for key_hash in keep_hashes:
-                record_index = _arrow_batch_lookup_lower_bound(index_mmap, record_count, key_hash)
-                while (
-                    record_index < record_count
-                    and _arrow_batch_lookup_record_hash(index_mmap, record_index) == key_hash
-                ):
-                    batch_indices.add(_arrow_batch_lookup_record_batch_index(index_mmap, record_index))
-                    record_index += 1
-    source_stat_after = arrow_path_obj.stat()
-    if not _source_stats_match(source_stat_before, source_stat_after):
-        _raise_arrow_source_changed(arrow_path_obj, context=context)
-    return batch_indices
-
-
-def read_arrow_batch_lookup_index_batch_indices(
-    arrow_path: str | Path,
-    index_path: str | Path,
-    *,
-    key_column: str,
-    values: Iterable[Any],
-) -> set[int]:
-    """Return matching batches after checking index magic, key, length, and source size.
-
-    The caller must provide an immutable, matching table/index pair. These checks
-    cannot detect a same-size table rewrite. Use ``validate_arrow_batch_lookup_index``
-    to additionally check every index record's ordering and batch bounds.
-    """
-
-    return _read_arrow_batch_lookup_index_batch_indices(
-        arrow_path,
-        index_path,
-        key_column=key_column,
-        values=values,
-        context="reading batch lookup index",
-    )
 
 
 def validate_arrow_batch_lookup_index(
@@ -775,7 +671,16 @@ def _validate_arrow_batch_lookup_index(
 def _sorted_arrow_batch_lookup_records(records: np.ndarray) -> np.ndarray:
     """Order records by key hash, then batch index, as the index format requires."""
 
-    return records[np.lexsort((records["batch_index"], records["key_hash"]))]
+    from s2and.runtime import load_s2and_rust_extension
+
+    key_hashes = np.array(records["key_hash"], dtype=np.uint64)
+    batch_indices = np.array(records["batch_index"], dtype=np.uint32)
+    load_s2and_rust_extension().sort_key_hash_batch_records(key_hashes, batch_indices)
+    # Annotated because ty reads a structured-dtype np.zeros as a float array.
+    ordered: np.ndarray = np.zeros(len(records), dtype=_ARROW_BATCH_LOOKUP_RECORD_DTYPE)
+    ordered["key_hash"] = key_hashes
+    ordered["batch_index"] = batch_indices
+    return ordered
 
 
 def _write_arrow_batch_lookup_sort_run(path: Path, records: np.ndarray) -> None:
@@ -1198,25 +1103,14 @@ def _fnv64_arrow_utf8(keys: Any) -> np.ndarray:
     else:
         # Non-string keys hash their text form, as the per-key path always did.
         return np.asarray(_fnv64_utf8_batch([str(key) for key in keys.to_pylist()]), dtype=np.uint64)
+    from s2and.runtime import load_s2and_rust_extension
+
     _validity, offsets_buffer, data_buffer = keys.buffers()
     offsets = np.frombuffer(
         offsets_buffer, dtype=offset_dtype, count=len(keys) + 1, offset=keys.offset * offset_dtype.itemsize
     ).astype(np.int64)
     data = np.frombuffer(data_buffer, dtype=np.uint8) if data_buffer is not None else np.zeros(0, dtype=np.uint8)
-    starts = offsets[:-1]
-    lengths = offsets[1:] - starts
-    hashes = np.full(len(keys), _FNV64_OFFSET, dtype=np.uint64)
-    # Hash byte position by position across all keys. Shrinking the live set keeps
-    # the total work equal to the number of key bytes, even with a few long keys.
-    live = np.arange(len(keys))
-    position = 0
-    while True:
-        live = live[lengths[live] > position]
-        if not len(live):
-            return hashes
-        byte_values = data[starts[live] + position].astype(np.uint64)
-        hashes[live] = (hashes[live] ^ byte_values) * np.uint64(_FNV64_PRIME)
-        position += 1
+    return np.asarray(load_s2and_rust_extension().fnv64_utf8_offsets(offsets, data), dtype=np.uint64)
 
 
 def _fnv64_utf8_batch(values: Sequence[str]) -> list[int]:

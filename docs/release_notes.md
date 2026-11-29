@@ -81,6 +81,11 @@
 - `Clusterer` clusters only with `FastCluster`. Passing any other `cluster_model` raises
   `TypeError`, and distance matrices are always condensed `float64`; the square `float16`
   matrices that other cluster models read are gone. `clone_cluster_model` takes a `FastCluster`.
+- `read_arrow_batch_lookup_index_batch_indices` is removed from
+  `s2and.incremental_linking.feature_block`; the extension reads lookup indexes itself. Writing
+  and validating indexes is unchanged, and index files are byte-identical. The writer now hashes
+  and sorts keys in the extension, so a request with 4.2 million `paper_authors` rows indexes
+  faster.
 - The extension's `linker_pair_index_arrays_and_aggregate_stats` no longer returns a
   pair-feature matrix. It takes `(left, right, rows, row_count, aggregate_indices,
   num_threads, aggregate_nan_value)` and returns the five aggregate arrays.

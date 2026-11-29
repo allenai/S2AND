@@ -38,7 +38,7 @@ from scripts.common.block_roles import (  # noqa: E402
     load_block_roles,
     normalize_block_key,
 )
-from scripts.common.email_redaction import find_plaintext_emails, scrub_text_emails  # noqa: E402
+from scripts.common.email_redaction import scrub_text_emails, text_email_findings  # noqa: E402
 from scripts.common.identity_ledger import (  # noqa: E402
     EVIDENCE_SHA256_FIELD,
     BlockEligibility,
@@ -201,7 +201,8 @@ def _scan_blind_value(value: Any, *, path: str, violations: list[str], allow_nes
     elif isinstance(value, str):
         if _contains_valid_orcid(value):
             violations.append(f"{path}: ORCID pattern found in blind packet text")
-        if ("@" in value or "\uff20" in value) and find_plaintext_emails(value):
+        # Both detectors, with no at-sign prefilter: bracketed forms such as "[at]" carry none.
+        if text_email_findings(value):
             violations.append(f"{path}: plaintext email found in blind packet text")
 
 

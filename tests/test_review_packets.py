@@ -246,6 +246,10 @@ def test_build_blind_linker_packets_and_validator_catches_nested_leaks(tmp_path:
     assert any("plaintext email" in v for v in violations)
     assert any("forbidden key" in v for v in violations)
 
+    # A bracketed spelling has no at-sign, and the validator still flags it.
+    bracketed = [{"item_id": "pair_2", "block_key": "a_smith", "paper_a": {"title": "Mail foo [at] bar [dot] edu"}}]
+    assert any("plaintext email" in v for v in validate_blind_packet_records(bracketed, packet_type="pair"))
+
 
 def test_review_controls_require_home_role_and_keep_other_mentions_blind(tmp_path: Path, frozen_snapshot: Path) -> None:
     shared = "0000-0002-1694-233X"

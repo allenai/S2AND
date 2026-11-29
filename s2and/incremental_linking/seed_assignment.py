@@ -159,8 +159,16 @@ def apply_seed_links(
         New cluster lists, queries needing residual clustering, and queries whose
         links were rejected by name compatibility. Input collections are unchanged.
     """
-    # One native rule object for all compatibility checks of this assignment.
-    name_tuples = build_name_rules(name_tuples)
+    # One native rule object for all compatibility checks of this assignment, built at the
+    # first check so an assignment without checks builds nothing.
+    alias_pairs = name_tuples
+    rules: list[NameRules] = []
+
+    def name_rules() -> NameRules:
+        if not rules:
+            rules.append(build_name_rules(alias_pairs))
+        return rules[0]
+
     compatibility_members = (
         split_cluster_seeds_require_inverse
         if split_cluster_seeds_require_inverse is not None
@@ -198,7 +206,7 @@ def apply_seed_links(
             if seed_names:
                 query_first, query_cjk = first_names[signature_id], cjk_names.get(signature_id)
                 compatible = any(
-                    _seed_name_compatible(first, cjk, query_first, query_cjk, name_tuples) for first, cjk in seed_names
+                    _seed_name_compatible(first, cjk, query_first, query_cjk, name_rules()) for first, cjk in seed_names
                 )
                 if not compatible and name_parts is not None:
                     compatible = _joined_initials_compatible(signature_id, named, cjk_names, name_parts)

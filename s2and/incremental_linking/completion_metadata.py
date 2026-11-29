@@ -11,6 +11,7 @@ from s2and.text import (
     given_name_for_constraint,
     normalize_orcid_compact,
 )
+from s2and.text.name_rules import ResolvedAliasSet
 
 logger = logging.getLogger("s2and")
 
@@ -97,15 +98,20 @@ def name_tuples_for_incremental_rules(
 ) -> set[tuple[str, str]] | frozenset[tuple[str, str]]:
     """Resolve aliases once at the completion boundary, retaining canonical sets.
 
-    A caller's set becomes a frozenset, so every later pass passes the same object and its
-    native name rules are built once per request.
+    The packaged table stays the packaged frozenset, whose native rules the process owns. A
+    caller's set becomes a ``ResolvedAliasSet``, so every later pass passes the same object and
+    its native rules are built at most once and released with the request.
     """
-    if isinstance(name_tuples, frozenset):
+    if isinstance(name_tuples, ResolvedAliasSet):
         return name_tuples
-    if isinstance(name_tuples, set):
-        return frozenset(canonical_name_tuple_pair(first_a, first_b) for first_a, first_b in name_tuples)
     if name_tuples is None:
         return load_packaged_name_tuple_artifact().pairs
+    if isinstance(name_tuples, frozenset):
+        if name_tuples is load_packaged_name_tuple_artifact().pairs:
+            return name_tuples
+        return ResolvedAliasSet(name_tuples)
+    if isinstance(name_tuples, set):
+        return ResolvedAliasSet(canonical_name_tuple_pair(first_a, first_b) for first_a, first_b in name_tuples)
     raise TypeError("name_tuples must be None or a set/frozenset of (first_a, first_b) tuples")
 
 

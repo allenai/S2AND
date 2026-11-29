@@ -8,6 +8,18 @@ use pyo3::prelude::*;
 use crate::language_detection::detect_language_compat;
 use crate::text_compat::{normalize_text_compat_native, normalize_title_compat_native};
 
+/// Detection on titles at least this long releases the GIL. Normalization does not: it takes
+/// about half a microsecond, less than a release and reacquire is worth.
+const RELEASE_GIL_MIN_BYTES: usize = 64;
+
+fn run_released<T: Send>(py: Python<'_>, text: &str, work: impl FnOnce(&str) -> T + Send) -> T {
+    if text.len() >= RELEASE_GIL_MIN_BYTES {
+        py.allow_threads(|| work(text))
+    } else {
+        work(text)
+    }
+}
+
 /// Lowercase ASCII letters separated by single spaces (venues, affiliations, author names).
 #[pyfunction(name = "normalize_text", signature = (text))]
 fn py_normalize_text(text: Option<&str>) -> String {
@@ -22,8 +34,8 @@ fn py_normalize_title(text: Option<&str>) -> String {
 
 /// `(is_reliable, predicted_language, language_reliability)` for one raw title.
 #[pyfunction(name = "detect_language", signature = (text))]
-fn py_detect_language(text: Option<&str>) -> (bool, String, f64) {
-    let audit = detect_language_compat(text.unwrap_or(""));
+fn py_detect_language(py: Python<'_>, text: Option<&str>) -> (bool, String, f64) {
+    let audit = run_released(py, text.unwrap_or(""), detect_language_compat);
     (
         audit.is_reliable,
         audit.predicted_language,

@@ -1,20 +1,10 @@
 """Normalize text, language, and identifiers."""
 
-import logging
 import re
 from functools import cache
 from typing import Any, NamedTuple
 
 from s2and import runtime
-
-logger = logging.getLogger("s2and")
-
-
-RE_NORMALIZE_WHOLE_NAME = re.compile(r"[^a-zA-Z\s]+")
-
-
-RE_NORMALIZE_TITLE = re.compile(r"[^a-zA-Z0-9\s]+")
-
 
 DASH_CHARS = "-\u2010\u2011\u2012\u2013\u2014\u2212\ufe58\ufe63\uff0d"
 

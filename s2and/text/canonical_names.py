@@ -24,16 +24,18 @@ def _native():  # noqa: ANN202 - the extension module has no stubs
 
 _T = TypeVar("_T")
 _LONE_SURROGATE = re.compile("[\\ud800-\\udfff]")
-_SURROGATE_STAND_IN = chr(0x25A1)
+_SURROGATE_STAND_IN = chr(0xE000)
 
 
 def _tolerant(function: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
     """Call a raw-text binding; retry with lone surrogates replaced if they cannot cross into Rust.
 
     The removed Python rules read a lone surrogate (from an escaped JSON string) as a non-letter
-    separator. U+25A1 (a symbol) behaves the same in the Rust rules: equal outputs on 3,000 random
-    surrogate strings at a11efe26. U+FFFD does not: Rust deletes it, joining the tokens around it.
-    Valid text pays nothing.
+    separator that Armenian romanization skips (category Cs). U+E000 (private use, category Co)
+    behaves the same in the Rust rules: equal outputs at a11efe26 on 32,000 fuzzed surrogate
+    strings, Armenian contexts included (scratch/py_rust_checks_20261128/surrogate_fuzz.py).
+    A symbol such as U+25A1 breaks the Armenian word context; U+FFFD is deleted, joining the
+    tokens around it. Valid text pays nothing.
     """
     try:
         return function(*args, **kwargs)

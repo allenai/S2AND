@@ -16,6 +16,8 @@ pub(crate) fn python_alpha_count(text: &str) -> usize {
     text.chars().filter(|ch| is_python_alpha(*ch)).count()
 }
 
+/// Characters pycld2 rejected before scoring: these C0/C1 controls and every Unicode
+/// noncharacter (U+FDD0..U+FDEF and the last two code points of each plane).
 fn is_pycld2_rejected_control(ch: char) -> bool {
     matches!(
         ch,
@@ -23,7 +25,8 @@ fn is_pycld2_rejected_control(ch: char) -> bool {
             | '\u{000B}'
             | '\u{000E}'..='\u{001F}'
             | '\u{007F}'..='\u{009F}'
-    )
+            | '\u{FDD0}'..='\u{FDEF}'
+    ) || (ch as u32) & 0xFFFE == 0xFFFE
 }
 
 pub(crate) struct LanguageDetectionAudit {
@@ -34,7 +37,7 @@ pub(crate) struct LanguageDetectionAudit {
 }
 
 pub(crate) fn detect_language_compat(text: &str) -> LanguageDetectionAudit {
-    // pycld2 rejects these C0/C1 controls while Rust cld2 accepts them.
+    // pycld2 rejects these controls and noncharacters while Rust cld2 accepts them.
     // Python catches that binding error and returns "un"/0.0, so reject the
     // same inputs before applying Rust's word and alphabetic gates.
     if text.chars().any(is_pycld2_rejected_control) {

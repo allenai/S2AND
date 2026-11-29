@@ -10,6 +10,7 @@ one-off callers).
 from __future__ import annotations
 
 from collections.abc import Set
+from functools import cache
 from typing import TYPE_CHECKING, Any
 
 from .canonical_names import CanonicalNameParts, _native, _tolerant
@@ -27,34 +28,57 @@ def __getattr__(name: str) -> Any:
 
 AliasSet = Set[tuple[str, str]]
 
-# Rules built from a frozenset, keyed by the set's identity. Each entry holds the set itself so
-# its id cannot be reused. The packaged alias set and each request's resolved set are frozensets
-# that live for the process or the request, so their rules are built once, not per pass.
-_RULES_BY_ALIAS_SET: dict[int, tuple[frozenset[tuple[str, str]], Any]] = {}
-_RULES_CACHE_SIZE = 8
+
+class ResolvedAliasSet(frozenset):
+    """A request's resolved alias pairs, carrying the native rules built from them.
+
+    The rules live exactly as long as this set: a request resolves its aliases once, every
+    pass reuses the same object, and both are released with the request.
+    """
+
+    __slots__ = ("_rules",)
+
+
+def _new_rules(name_tuples: AliasSet) -> NameRules:
+    """Build native rules from alias pairs (about 1.7 ms for the packaged table)."""
+    return _native().NameRules(name_tuples)
+
+
+@cache
+def _packaged_rules() -> NameRules:
+    """The packaged alias table's rules, built once and kept for the process."""
+    from s2and.name_tuple_artifact import load_packaged_name_tuple_artifact
+
+    return _new_rules(load_packaged_name_tuple_artifact().pairs)
+
+
+def _is_packaged(name_tuples: AliasSet) -> bool:
+    from s2and.name_tuple_artifact import load_packaged_name_tuple_artifact
+
+    return name_tuples is load_packaged_name_tuple_artifact().pairs
 
 
 def build_name_rules(name_tuples: NameRules | AliasSet) -> NameRules:
     """Return ``name_tuples`` as a ``NameRules``.
 
-    A ``NameRules`` is returned unchanged. A frozenset reuses the rules last built from that
-    same object; any other alias set builds new rules (slow on large sets, about 1.7 ms for the
-    packaged table), so hot callers should pass a frozenset or a ``NameRules``.
+    A ``NameRules`` is returned unchanged. The packaged alias table maps to rules owned by the
+    process. A ``ResolvedAliasSet`` builds its rules once and keeps them on itself. Any other
+    alias set builds new rules on each call, so hot callers resolve their aliases first
+    (``name_tuples_for_incremental_rules``) or pass a ``NameRules``.
     """
 
-    rules_type = _native().NameRules
-    if isinstance(name_tuples, rules_type):
+    if isinstance(name_tuples, _native().NameRules):
         return name_tuples
-    if not isinstance(name_tuples, frozenset):
-        return rules_type(name_tuples)
-    cached = _RULES_BY_ALIAS_SET.get(id(name_tuples))
-    if cached is not None and cached[0] is name_tuples:
-        return cached[1]
-    rules = rules_type(name_tuples)
-    if len(_RULES_BY_ALIAS_SET) >= _RULES_CACHE_SIZE:
-        _RULES_BY_ALIAS_SET.pop(next(iter(_RULES_BY_ALIAS_SET)))
-    _RULES_BY_ALIAS_SET[id(name_tuples)] = (name_tuples, rules)
-    return rules
+    if isinstance(name_tuples, frozenset) and _is_packaged(name_tuples):
+        return _packaged_rules()
+    if isinstance(name_tuples, ResolvedAliasSet):
+        try:
+            return name_tuples._rules
+        except AttributeError:
+            rules = _new_rules(name_tuples)
+            object.__setattr__(name_tuples, "_rules", rules)
+            return rules
+    return _new_rules(name_tuples)
 
 
 def is_joined_reading(value: str | None) -> bool:

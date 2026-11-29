@@ -138,12 +138,15 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
   `canonical_surname_family`, `surname_variant_map` and the others in `s2and.text.__all__`) keep
   their signatures and results and forward to the same code that hard constraints, features and
   subblocking use. Their outputs match the removed Python code exactly on 187,862 production,
-  benchmark and giant-block names and 1,465,223 name pairs. New `s2and.text.NameRules` holds one
-  alias set, and `s2and.text.build_name_rules(aliases)` returns one. A frozenset reuses the rules
-  last built from that same object, so the packaged aliases and each request's resolved aliases
-  build once; the comparison functions also accept a plain set at a per-call cost (about 1.7 ms
-  for the packaged table). `name_tuples_for_incremental_rules` now returns a frozenset for a
-  caller's set. Behavior that differs from the removed Python code:
+  benchmark and giant-block names and 1,465,223 name pairs, for canonical fields as the
+  canonicalizer emits them (directly built fields holding U+001C..U+001F can split differently
+  between `first_names_name_compatible` and `canonical_names_conflict`). New
+  `s2and.text.NameRules` holds one alias set, and `s2and.text.build_name_rules(aliases)` returns
+  one. The packaged aliases map to rules built once per process. `name_tuples_for_incremental_rules`
+  resolves a caller's set or frozenset to a `ResolvedAliasSet` (a frozenset) that builds its rules
+  at most once and releases them with the request; the comparison functions also accept a plain
+  set at a per-call cost (about 1.7 ms for the packaged table). `s2and.text.name_rules` is the
+  module, as before. Behavior that differs from the removed Python code:
   - Code points that Unicode 15.1 leaves unassigned but Unicode 17 assigns (for example U+1C89)
     follow the extension's Unicode 17 tables. The hard constraints already used those tables, so
     this removes a Python/Rust disagreement on such names; a regenerated count index can key them
@@ -166,7 +169,10 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
   match the removed Python code on 423,000 production and benchmark titles, venues, journals,
   author names and affiliations, and the benchmark and service-JSON converters write identical
   Arrow files. The `pycld2` and `text-unidecode` dependencies and the `s2and.text.cld2` and
-  `s2and.text.unidecode` re-exports are removed.
+  `s2and.text.unidecode` re-exports are removed, as are the unused `RE_NORMALIZE_WHOLE_NAME`,
+  `RE_NORMALIZE_TITLE` and `logger` re-exports. Title language detection treats every Unicode
+  noncharacter (U+FDD0..U+FDEF and the last two code points of each plane) as unknown, as pycld2
+  did; this also applies to the featurizer's detection of titles without stored languages.
 - `hyperopt` moved to the `train` extra, and `matplotlib`, `seaborn`, `shap` and `pillow`
   moved to the `plots` extra. Prediction needs neither. Install `s2and[train]` to train and
   `s2and[plots]` for the plots of `s2and.eval.pairwise_eval`. See [install](install.md#repo-checkout).

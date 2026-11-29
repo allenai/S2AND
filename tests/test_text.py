@@ -148,6 +148,34 @@ class TestClusterer(unittest.TestCase):
         assert detection.predicted_language == "un"
         assert detection.language_reliability == 0.0
 
+    def test_detect_language_keeps_cld2_unreliable_known_result(self):
+        # Real CLD2 output (pycld2 at a11efe26 gave the same): known language, not reliable, so
+        # the percentage CLD2 reports must not leak into language_reliability.
+        assert tuple(detect_language("Biotechnology에서 배우는 교훈")) == (
+            False,
+            False,
+            "ko",
+            0.0,
+        )
+
+    def test_detect_language_reads_titles_as_plain_text(self):
+        # HTML mode would drop the bracketed words and read English, or decode the entities and
+        # read French; plain-text mode (pycld2 isPlainText=True at a11efe26) gives these.
+        assert tuple(detect_language("<la des les une pour avec dans> deep learning")) == (True, False, "fr", 0.97)
+        assert tuple(detect_language("&eacute;tude de la r&eacute;sistance des mat&eacute;riaux composites")) == (
+            False,
+            False,
+            "un",
+            0.0,
+        )
+
+    def test_detect_language_rejects_noncharacters_like_pycld2(self):
+        title = "Deep learning methods for medical image segmentation"
+        assert detect_language(title).predicted_language == "en"
+        for character in ("﷐", "﷯", "￾", "￿", "\U0001fffe", "\U0010ffff"):
+            assert tuple(detect_language(f"{title} {character}")) == (False, False, "un", 0.0)
+            assert tuple(detect_language(character)) == (False, False, "un", 0.0)
+
 
 def test_native_unexpected_error_propagates(monkeypatch):
     import s2and.text.normalize as normalize_module

@@ -983,8 +983,8 @@ def _predict_from_arrow(
             prediction_state.telemetry["rust_arrow_subblocking"] = deepcopy(subblocks.telemetry)
         arrow_subblocking_seconds = time.perf_counter() - subblocking_start
         # The sequential initial-only passes re-enter the public incremental
-        # API. Freeze canonical aliases once so each pass can reuse them.
-        prediction_name_tuples = frozenset(_name_tuples_for_incremental_rules(name_tuples))
+        # API. Resolve aliases once so each pass reuses them and their native rules.
+        prediction_name_tuples = _name_tuples_for_incremental_rules(name_tuples)
     else:
         prediction_state.telemetry["rust_arrow_subblocking"] = {
             "enabled": 0,

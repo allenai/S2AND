@@ -42,6 +42,8 @@ def test_lone_surrogates_read_as_separators_as_before() -> None:
     assert tuple(canonicalize_name_parts(f"JW{surrogate}", None, "x")) == ("jw", "", "x")
     assert given_name_for_constraint(f"王{surrogate}", None) == ""
     assert given_name_for_constraint(surrogate, None) is None
+    # Armenian romanization skips a surrogate when it looks for the preceding letter.
+    assert canonicalize_name_text(f"a{surrogate}ե") == "a e"
 
 
 def test_incomplete_and_missing_readings_use_the_ordinary_rule() -> None:
@@ -112,15 +114,38 @@ def test_surname_variant_map_is_the_checked_packaged_table() -> None:
     assert not set(variants) & set(variants.values())
 
 
-def test_rules_are_built_once_per_alias_frozenset() -> None:
+def test_packaged_rules_are_process_owned_and_request_rules_live_on_the_request() -> None:
     from s2and.incremental_linking.completion_metadata import name_tuples_for_incremental_rules
+    from s2and.name_tuple_artifact import load_packaged_name_tuple_artifact
 
-    aliases = frozenset({("bill", "william")})
-    assert build_name_rules(aliases) is build_name_rules(aliases)
-    # A caller's mutable set resolves to one frozenset per request, so later passes reuse its rules.
+    packaged = build_name_rules(load_packaged_name_tuple_artifact().pairs)
+    assert build_name_rules(name_tuples_for_incremental_rules(None)) is packaged
+    # Interleaved requests with their own aliases never evict the packaged rules.
+    first = name_tuples_for_incremental_rules({("william", "bill")})
+    second = name_tuples_for_incremental_rules(frozenset({("bob", "robert")}))
+    first_rules, second_rules = build_name_rules(first), build_name_rules(second)
+    assert build_name_rules(load_packaged_name_tuple_artifact().pairs) is packaged
+    # A resolved set builds its rules once and keeps them; later passes reuse the same object.
+    assert first == {("bill", "william")} and name_tuples_for_incremental_rules(first) is first
+    assert build_name_rules(first) is first_rules and build_name_rules(second) is second_rules
+    assert first_rules is not second_rules is not packaged
+
+
+def test_seed_assignment_without_name_checks_builds_no_rules() -> None:
+    from s2and.incremental_linking.completion_metadata import name_tuples_for_incremental_rules
+    from s2and.incremental_linking.seed_assignment import apply_seed_links
+
     resolved = name_tuples_for_incremental_rules({("william", "bill")})
-    assert isinstance(resolved, frozenset) and resolved == {("bill", "william")}
-    assert name_tuples_for_incremental_rules(resolved) is resolved
+    apply_seed_links(
+        unassigned_signature_ids=["q"],
+        linked_signature_to_cluster={"q": 1},
+        recluster_map={},
+        cluster_seeds_require_inverse={1: ["s"]},
+        prevent_new_incompatibilities=False,
+        first_names={},
+        name_tuples=resolved,
+    )
+    assert not hasattr(resolved, "_rules")
 
 
 def test_name_rules_submodule_is_not_shadowed() -> None:

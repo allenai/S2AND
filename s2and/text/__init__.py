@@ -47,15 +47,12 @@ from .normalize import NAME_DASH_CHARS as NAME_DASH_CHARS
 from .normalize import NAME_PREFIXES as NAME_PREFIXES
 from .normalize import ORCID_DASH_CLASS as ORCID_DASH_CLASS
 from .normalize import ORCID_PATTERN as ORCID_PATTERN
-from .normalize import RE_NORMALIZE_TITLE as RE_NORMALIZE_TITLE
-from .normalize import RE_NORMALIZE_WHOLE_NAME as RE_NORMALIZE_WHOLE_NAME
 from .normalize import STOPWORDS as STOPWORDS
 from .normalize import VENUE_STOP_WORDS as VENUE_STOP_WORDS
 from .normalize import LanguageDetection as LanguageDetection
 from .normalize import _unknown_language_detection as _unknown_language_detection
 from .normalize import detect_language as detect_language
 from .normalize import email_prefix_suffix as email_prefix_suffix
-from .normalize import logger as logger
 from .normalize import normalize_orcid as normalize_orcid
 from .normalize import normalize_orcid_compact as normalize_orcid_compact
 from .normalize import normalize_text as normalize_text
@@ -77,8 +74,6 @@ __all__ = [
     "ORCID_DASH_CLASS",
     "ORCID_PATTERN",
     "Path",
-    "RE_NORMALIZE_TITLE",
-    "RE_NORMALIZE_WHOLE_NAME",
     "STOPWORDS",
     "SURNAME_VARIANTS_FILENAME",
     "Set",
@@ -103,7 +98,6 @@ __all__ = [
     "joined_initials_for_constraint",
     "joined_initials_match",
     "last_name_allows_joined_initials",
-    "logger",
     "logging",
     "lru_cache",
     "middle_names_conflict",

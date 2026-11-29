@@ -127,7 +127,14 @@ def join_orcids_across_subblocks(
     across clusters, such as different full middle names or different compound first names, is
     not joined. Check the whole group at once to avoid pair scans and transitive joins.
     """
-    rules = build_name_rules(name_tuples)
+    # Built at the first name check, so a request without candidates builds nothing.
+    rules: list[NameRules] = []
+
+    def name_rules() -> NameRules:
+        if not rules:
+            rules.append(build_name_rules(name_tuples))
+        return rules[0]
+
     candidates: dict[tuple[str, str], list[str]] = defaultdict(list)
     anchor_subblocks: dict[str, set[str]] = {}
     anchor_counts: dict[str, int] = {}
@@ -164,7 +171,7 @@ def join_orcids_across_subblocks(
             if (
                 len(set(sources)) == len(sources)
                 and _can_join(groups, clusters, forbidden, seed_groups)
-                and not _names_conflict_across(groups, clusters, names, rules)
+                and not _names_conflict_across(groups, clusters, names, name_rules())
             ):
                 parent.update((label, groups[0]) for label in groups[1:])
                 logger.info(

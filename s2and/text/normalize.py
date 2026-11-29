@@ -325,25 +325,36 @@ def email_prefix_suffix(email: str) -> tuple[str | None, str | None]:
     email features use.
     """
     if not isinstance(email, str):
-        # Keep the error a non-string raised before (AttributeError for None).
+        # As before: objects without a str-compatible partition (None, bytes) raise here, and
+        # string-like objects such as UserString are read as their text.
         email.partition("@")
-        raise TypeError(f"email must be a string, got {type(email).__name__}")
-    surrogates = sorted(set(_LONE_SURROGATE.findall(email)))
+        email = str(email)
+    surrogates = _LONE_SURROGATE.findall(email)
     if not surrogates:
         parts = _native().email_parts(email)
         return (None, None) if parts is None else parts
-    # Lone surrogates cannot cross into Rust. Each takes a distinct supplementary private-use
-    # character absent from the email (no case mapping, not whitespace, not "@" or "."), and the
-    # returned parts carry the original surrogates again.
-    stand_ins: dict[str, str] = {}
-    code_point = 0xF0000
-    for surrogate in surrogates:
-        while chr(code_point) in email:
-            code_point += 1
-        stand_ins[surrogate] = chr(code_point)
-        code_point += 1
-    originals = {stand_in: surrogate for surrogate, stand_in in stand_ins.items()}
-    parts = _native().email_parts(_LONE_SURROGATE.sub(lambda match: stand_ins[match.group(0)], email))
+    # Lone surrogates cannot cross into Rust. They all take one private-use character absent from
+    # the email (no case mapping, not whitespace, not "@" or "."), and the returned parts get the
+    # original surrogates back in encounter order. Only an email holding every candidate private-use
+    # character (over 137,000 distinct characters) cannot be handled.
+    marker = next(
+        (chr(code) for code in (*range(0xF0000, 0x10FFFE), *range(0xE000, 0xF900)) if chr(code) not in email),
+        None,
+    )
+    if marker is None:
+        raise ValueError("email holds every private-use stand-in for its lone surrogates")
+    parts = _native().email_parts(_LONE_SURROGATE.sub(marker, email))
     if parts is None:
         return None, None
-    return tuple("".join(originals.get(character, character) for character in part) for part in parts)  # type: ignore[return-value]
+    pending = iter(surrogates)
+    return tuple("".join(next(pending) if character == marker else character for character in part) for part in parts)  # type: ignore[return-value]
+
+
+def __getattr__(name: str) -> Any:
+    # The name word tables live in the extension (`s2and.text` publishes them too); reading one
+    # loads the extension, so importing this module alone does not.
+    if name in ("DROPPED_AFFIXES", "NAME_PREFIXES"):
+        from . import __getattr__ as package_getattr
+
+        return package_getattr(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

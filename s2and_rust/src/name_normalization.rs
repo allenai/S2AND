@@ -179,7 +179,6 @@ mod tests {
     fn public_prefixes_keep_md_out() {
         // The exact members are pinned in tests/test_word_tables.py. "md" is a common South
         // Asian given-name abbreviation, not a title.
-        assert_eq!(name_prefixes().len(), NAME_PREFIXES.len());
         assert!(!name_prefixes().contains("md"));
     }
 

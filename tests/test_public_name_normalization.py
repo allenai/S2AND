@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from s2and.runtime import load_s2and_rust_extension
-from s2and.text import NAME_PREFIXES, canonical_name_count_keys, canonicalize_name_parts, canonicalize_name_text
+from s2and.text import canonical_name_count_keys, canonicalize_name_parts, canonicalize_name_text
 
 
 def test_public_native_helpers_match_reviewed_names() -> None:
@@ -21,7 +21,6 @@ def test_public_native_helpers_match_reviewed_names() -> None:
 
 def test_public_native_helpers_preserve_missing_names_and_title_policy() -> None:
     native = load_s2and_rust_extension()
-    assert set(native.NAME_PREFIXES) == NAME_PREFIXES
     parts = native.canonicalize_name_parts(None, None, None)
     assert parts == ("", "", "")
     assert native.canonical_name_count_keys(parts) == canonical_name_count_keys(

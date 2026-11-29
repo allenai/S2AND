@@ -2328,8 +2328,8 @@ impl RawBlockQueryCandidatePlanner {
             )?,
         };
 
-        let text_context_start = Instant::now();
-        let text_context_secs = text_context_start.elapsed().as_secs_f64();
+        // Queries run no text setup since the transliteration maps went away.
+        let text_context_secs = 0.0;
 
         let feature_start = Instant::now();
         let raw_feature_results: Result<Vec<(String, RawArrowFeature)>, String> =
@@ -3507,8 +3507,8 @@ impl LabeledPlanInputs {
         telemetry.read_specter_secs = read.read_specter_secs;
         telemetry.metadata_reads_parallel_secs = read.metadata_reads_parallel_secs;
 
-        let text_context_start = Instant::now();
-        telemetry.text_context_secs = text_context_start.elapsed().as_secs_f64();
+        // Labeled loads run no text setup since the transliteration maps went away.
+        telemetry.text_context_secs = 0.0;
 
         // Rows already loaded are the same rows; keep the first copy.
         for (paper_id, paper) in read.papers {

@@ -239,3 +239,20 @@ def test_email_prefix_suffix_keeps_lone_surrogates_and_errors():
     assert email_prefix_suffix("\U000f0000\ud800@x.org") == ("\U000f0000\ud800", "x.org")
     with pytest.raises(AttributeError):
         email_prefix_suffix(None)  # type: ignore[arg-type]
+
+
+def test_email_parts_keep_string_like_inputs_and_surrogate_order() -> None:
+    from collections import UserString
+
+    import pytest
+
+    from s2and.text import email_prefix_suffix
+
+    assert email_prefix_suffix(UserString("Jo.Hn@Ex.ORG.")) == ("jo.hn", "ex.org")
+    with pytest.raises(AttributeError):
+        email_prefix_suffix(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        email_prefix_suffix(b"a@b")  # type: ignore[arg-type]
+    # Surrogates come back in order, even when the email already holds the first stand-in.
+    assert email_prefix_suffix("a\ud800b\udfff@x\ud801y") == ("a\ud800b\udfff", "x\ud801y")
+    assert email_prefix_suffix(chr(0xF0000) + "\ud800@X") == (chr(0xF0000) + "\ud800", "x")

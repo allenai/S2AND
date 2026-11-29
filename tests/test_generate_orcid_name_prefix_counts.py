@@ -372,3 +372,21 @@ def test_guardrails_require_exact_positive_integer_fields(tmp_path: Path) -> Non
     path.write_text(json.dumps(values | {"min_source_rows": True}), encoding="utf-8")
     with pytest.raises(ValueError, match="positive integer"):
         load_guardrails(path, fields=generator.GUARDRAIL_FIELDS)
+
+
+def test_padded_and_lowercase_x_orcids_count_like_canonical_ones(tmp_path: Path) -> None:
+    def rows(orcid_of) -> list[dict[str, object]]:
+        return [
+            {"orcid": orcid_of(index), "first_name": first, "middle": None, "last_name": "Smith"}
+            for index in range(100, 110)
+            for first in ("Alice", "Amy")
+        ]
+
+    canonical = rows(lambda index: f"0000-0000-0000-{index:03d}X")
+    spelled = rows(lambda index: f"  0000-0000-0000-{index:03d}x ")
+    assert generator.main(_csv_args(tmp_path, canonical, output_name="canonical")) == 0
+    assert generator.main(_csv_args(tmp_path, spelled, output_name="spelled")) == 0
+    canonical_bytes = (tmp_path / "canonical" / ORCID_PREFIX_DATA_FILENAME).read_bytes()
+    assert (tmp_path / "spelled" / ORCID_PREFIX_DATA_FILENAME).read_bytes() == canonical_bytes
+    counts = load_canonical_orcid_prefix_counts(tmp_path / "spelled").counts
+    assert counts["al"]["am"] == 10  # ORCID-derived keys from the padded, lowercase-x ids

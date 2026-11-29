@@ -21,7 +21,8 @@ from s2and.text import detect_language
 from scripts.intake.convert_to_arrow import RuntimeDatasetSources
 from tests.helpers import tiny_name_counts_tuple, write_test_arrow_artifact_manifest
 
-pytestmark = pytest.mark.tooling
+# These publish datasets, which needs the release email key.
+pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
 
 
 def _fake_sources(tmp_path: Path, dataset: str) -> RuntimeDatasetSources:
@@ -266,6 +267,7 @@ def test_runtime_conversion_requires_selected_specter2_before_writing(tmp_path: 
 
     with pytest.raises(FileNotFoundError, match="requires SPECTER2"):
         convert_to_arrow.convert_runtime_dataset_to_arrow(
+            redact_emails=True,
             sources=_fake_sources(tmp_path, "dummy"),
             output_dir=output_dir,
             root_manifest_dir=tmp_path / "out",
@@ -547,6 +549,7 @@ def test_runtime_conversion_binds_explicit_name_counts_index_directory(tmp_path:
 
     with pytest.raises(MissingArrowArtifactError, match="name_counts_index"):
         convert_to_arrow.convert_runtime_dataset_to_arrow(
+            redact_emails=True,
             sources=sources,
             output_dir=output_dir,
             root_manifest_dir=tmp_path / "out",
@@ -558,6 +561,7 @@ def test_runtime_conversion_binds_explicit_name_counts_index_directory(tmp_path:
     assert not output_dir.exists()
 
     manifest = convert_to_arrow.convert_runtime_dataset_to_arrow(
+        redact_emails=True,
         sources=sources,
         output_dir=output_dir,
         root_manifest_dir=output_root,
@@ -595,6 +599,7 @@ def _convert_pair_only_benchmark(
 ) -> dict[str, Any]:
     output_root = tmp_path / "out"
     return convert_to_arrow.convert_runtime_dataset_to_arrow(
+        redact_emails=True,
         sources=convert_to_arrow.benchmark_dataset_sources(tmp_path / "source", "pairsonly"),
         output_dir=output_root / "pairsonly",
         root_manifest_dir=output_root,
@@ -705,6 +710,48 @@ def test_benchmark_overwrite_removes_only_stale_pair_artifacts(tmp_path: Path) -
     assert "val_pairs" not in report["paths"]
     assert not (output_dir / "val_pairs.csv").exists()
     assert unrelated.read_text() == "keep"
+    assert not list((tmp_path / "out").glob(".pairsonly.*"))
+
+
+def test_overwrite_scans_retained_files_and_keeps_the_old_output_on_failure(tmp_path: Path) -> None:
+    _write_pair_only_benchmark(
+        tmp_path / "source", {"train_pairs": [("0", "1", "YES")], "test_pairs": [("5", "6", "NO")]}
+    )
+    _convert_pair_only_benchmark(tmp_path)
+    output_dir = tmp_path / "out" / "pairsonly"
+    before = {path.name: path.read_bytes() for path in output_dir.iterdir() if path.is_file()}
+    # Redaction rewrites only known tables, so a retained note with an address must fail the scan.
+    (output_dir / "operator-notes.json").write_text('{"contact": "someone@example.org"}', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Plaintext email remains") as caught:
+        _convert_pair_only_benchmark(tmp_path, overwrite=True)
+
+    assert "someone" not in str(caught.value)
+    assert {name: (output_dir / name).read_bytes() for name in before} == before
+    assert not list((tmp_path / "out").glob(".pairsonly.*"))
+
+
+def test_swap_restores_the_old_output_when_the_rename_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    output_dir = tmp_path / "final"
+    output_dir.mkdir()
+    (output_dir / "old.txt").write_text("old")
+    staging = tmp_path / ".final.staging-x"
+    staging.mkdir()
+    (staging / "new.txt").write_text("new")
+    original_replace = Path.replace
+
+    def fail_for_staging(self: Path, target: Any) -> Path:
+        if self == staging:
+            raise OSError("simulated rename failure")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_for_staging)
+    with pytest.raises(OSError, match="simulated"):
+        convert_to_arrow._swap_into_place(staging, output_dir)
+
+    assert (output_dir / "old.txt").read_text() == "old"
+    assert (staging / "new.txt").read_text() == "new"
+    assert not list(tmp_path.glob(".final.previous-*"))
 
 
 def test_runtime_conversion_rejects_sources_changed_during_conversion(
@@ -733,6 +780,7 @@ def test_runtime_conversion_rejects_sources_changed_during_conversion(
     output_root = tmp_path / "out"
     with pytest.raises(ValueError, match="Source files changed during conversion.*clusters"):
         convert_to_arrow.convert_runtime_dataset_to_arrow(
+            redact_emails=True,
             sources=sources,
             output_dir=output_root / "dummy",
             root_manifest_dir=output_root,
@@ -760,6 +808,7 @@ def test_runtime_conversion_rejects_sources_changed_while_writing_provenance(
     output_root = tmp_path / "out"
     with pytest.raises(ValueError, match="Source files changed while writing conversion provenance"):
         convert_to_arrow.convert_runtime_dataset_to_arrow(
+            redact_emails=True,
             sources=sources,
             output_dir=output_root / "dummy",
             root_manifest_dir=output_root,
@@ -789,6 +838,7 @@ def _raw_text_sources(tmp_path: Path) -> RuntimeDatasetSources:
 
 def _convert_raw(tmp_path: Path, sources: RuntimeDatasetSources) -> dict[str, Any]:
     return convert_to_arrow.convert_runtime_dataset_to_arrow(
+        redact_emails=True,
         sources=sources,
         output_dir=tmp_path / "out" / "dummy",
         root_manifest_dir=tmp_path / "out",

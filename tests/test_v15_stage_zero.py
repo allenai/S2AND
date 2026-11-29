@@ -38,7 +38,8 @@ from tests.helpers import request_bundle
 from tests.test_giant_eps_release import _complete_model
 from tests.test_identity_ledger import DEPOSITED, GOLD, HOLDOUT
 
-pytestmark = pytest.mark.tooling
+# These publish datasets, which needs the release email key.
+pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
 
 
 def _run(module: ModuleType, *args: str | Path) -> None:

@@ -18,7 +18,8 @@ from scripts.intake.gate_public_snapshot import (
     load_paper_id_set,
 )
 
-pytestmark = pytest.mark.tooling
+# These publish datasets, which needs the release email key.
+pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
 
 
 def test_load_paper_id_set_rejects_false_and_non_bool_permission_maps(tmp_path: Path) -> None:

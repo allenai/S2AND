@@ -14,7 +14,8 @@ from scripts.pairwise.mine_pairwise_pairs import SamplingPolicy, mine_pairs
 from scripts.pairwise.training_pairs import FitPair, TrainValPairs, training_pairs
 from tests.stage0_world import Stage0World, build_stage0_world
 
-pytestmark = pytest.mark.tooling
+# These publish datasets, which needs the release email key.
+pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
 
 
 def _load(

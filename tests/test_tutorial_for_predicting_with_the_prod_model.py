@@ -145,6 +145,41 @@ def test_json_route_converts_to_arrow_and_predicts_its_blocks(tmp_path: Path, mo
     assert predictions == [(conversions[0]["output_dir"], 17)]
 
 
+def test_json_route_converts_private_data_without_the_email_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pyarrow as pa
+
+    from scripts.common.email_redaction import EMAIL_HMAC_KEY_ENV
+    from tests.pairwise_release_helpers import write_pairwise_artifacts, write_pairwise_dataset
+
+    # Private conversions keep the caller's data as it is, so they must not need the release key.
+    monkeypatch.delenv(EMAIL_HMAC_KEY_ENV, raising=False)
+    _, counts, _ = write_pairwise_artifacts(tmp_path)
+    files = write_pairwise_dataset(tmp_path / "sources")
+    records = tmp_path / "records"
+    records.mkdir()
+    for role in ("signatures", "papers"):
+        (records / f"{role}.json").write_bytes(files[role].read_bytes())
+    seen: list[list[str | None]] = []
+
+    def predict_arrow(clusterer, dataset_dir, *, batching_threshold, total_ram_bytes):
+        del clusterer, batching_threshold, total_ram_bytes
+        with pa.memory_map(str(dataset_dir / "signatures.arrow"), "r") as stream:
+            seen.append(pa.ipc.open_file(stream).read_all()["author_email"].to_pylist())
+        return {"c1": ["s1"]}
+
+    monkeypatch.setattr(tutorial, "predict_arrow", predict_arrow)
+    clusters = tutorial.predict_json(
+        SimpleNamespace(), records, specter_pickle=files["specter_embeddings"], name_counts_index=counts, n_jobs=1
+    )
+
+    assert clusters == {"c1": ["s1"]}
+    source = json.loads(files["signatures"].read_text(encoding="utf-8"))
+    expected = sorted(signature["author_info"]["email"] for signature in source.values())
+    assert sorted(seen[0]) == expected
+
+
 @pytest.mark.parametrize("missing", ["--specter-pickle", "--name-counts-index"])
 def test_json_route_requires_embeddings_and_index(missing: str) -> None:
     options = {"--specter-pickle": "specter2.pkl", "--name-counts-index": "index"}

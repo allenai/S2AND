@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ from s2and.incremental_linking.policy import NAME_COUNTS_MANIFEST_SHA256_FIELD  
 from s2and.name_counts_index import NameCountsIndex  # noqa: E402
 from s2and.production_training_contract import load_model_plan  # noqa: E402
 from scripts.common.email_redaction import (  # noqa: E402
+    EMAIL_HMAC_KEY_ENV,
     configure_email_hmac_key,
     hash_release_emails,
     redact_source_tree,
@@ -215,6 +217,7 @@ def write_release_bundles(
     skip_source_bundle: bool = False,
     scrub_free_text_emails: bool = True,
     verify_no_plaintext_emails: bool = True,
+    email_hmac_key_file: Path | None = None,
 ) -> dict[str, Any]:
     """Write ``inference``, ``dataset``, and optionally ``source`` under ``output_root``.
 
@@ -227,6 +230,8 @@ def write_release_bundles(
             to hashing structured email columns (default on).
         verify_no_plaintext_emails: Scan every staged file with both email detectors, reject
             file types the scan cannot read, and fail if any plaintext email remains (default on).
+        email_hmac_key_file: The key file the caller loaded, if any; it must lie outside every
+            copied input tree. Any staged file containing the key fails the release.
 
     Returns:
         File counts, byte counts, the dataset model-plan digest, and email redaction counts per tree.
@@ -239,10 +244,69 @@ def write_release_bundles(
     """
 
     snapshot = snapshot.resolve()
-    output_root = output_root.resolve()
-    if output_root.exists():
-        raise FileExistsError(output_root)
+    final_root = output_root.resolve()
+    if final_root.exists():
+        raise FileExistsError(final_root)
     require_email_hmac_key()
+    copied_inputs = [snapshot, *([] if model is None else [model.resolve()])]
+    if email_hmac_key_file is not None:
+        key_path = Path(email_hmac_key_file).resolve()
+        for tree in copied_inputs:
+            if key_path == tree or tree in key_path.parents:
+                raise ValueError(
+                    "The email key file sits inside an input tree the release copies; move it outside "
+                    f"{tree.name}/ so it cannot be published"
+                )
+    # Assemble and verify in a private sibling directory; only a finished, verified release is
+    # renamed to output_root, and any failure removes the staging tree.
+    final_root.parent.mkdir(parents=True, exist_ok=True)
+    output_root = Path(tempfile.mkdtemp(dir=final_root.parent, prefix=f".{final_root.name}.staging-"))
+    try:
+        result = _assemble_release(
+            snapshot,
+            output_root,
+            model=model,
+            skip_source_bundle=skip_source_bundle,
+            scrub_free_text_emails=scrub_free_text_emails,
+            verify_no_plaintext_emails=verify_no_plaintext_emails,
+        )
+        _reject_published_key(output_root)
+        if final_root.exists():
+            raise FileExistsError(final_root)
+        output_root.replace(final_root)
+    except BaseException:
+        shutil.rmtree(output_root, ignore_errors=True)
+        raise
+    return {**result, "output_root": str(final_root)}
+
+
+def _reject_published_key(root: Path) -> None:
+    """Fail when any staged file contains the release email key (the key itself is never printed)."""
+    key = os.environ.get(EMAIL_HMAC_KEY_ENV, "").strip().encode("utf-8")
+    if not key:
+        return
+    overlap = len(key) - 1
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        tail = b""
+        with path.open("rb") as handle:
+            while chunk := handle.read(8 * 1024 * 1024):
+                window = tail + chunk
+                if key in window:
+                    raise ValueError(f"A staged release file contains the email key: {path.relative_to(root)}")
+                tail = window[-overlap:] if overlap else b""
+
+
+def _assemble_release(
+    snapshot: Path,
+    output_root: Path,
+    *,
+    model: Path | None,
+    skip_source_bundle: bool,
+    scrub_free_text_emails: bool,
+    verify_no_plaintext_emails: bool,
+) -> dict[str, Any]:
     old_plan = _read_json(snapshot / "pairwise" / "model_plan.json")
     inputs, files = _resolve_inputs(snapshot)
     inference, dataset, source = (output_root / name for name in ("inference", "dataset", "source"))
@@ -305,15 +369,26 @@ def write_release_bundles(
                 dataset=dataset,
                 source=None if skip_source_bundle else source,
             )
-    # Redact every published tree before any hash below is computed: replay datasets, then benchmarks,
-    # pairwise data and source JSON. Each rewrite refreshes the manifests and indexes that pin the file.
-    # Rewrites replace files, so the snapshot files placed by link stay unchanged.
+    # Redact the replay datasets and source JSON before any hash below is computed; each rewrite
+    # refreshes the manifests and indexes that pin the file, and rewrites replace files, so the
+    # snapshot files placed by link stay unchanged. Benchmarks and pairwise data were redacted at
+    # intake and are pinned by root manifests and conversion provenance, so here they are only
+    # verified: a value redaction would still change means intake must be re-run.
     email_redaction: dict[str, Any] = {
         "replay": hash_release_emails(output_root, scrub_free_text=scrub_free_text_emails)
     }
-    for tree in (dataset / "benchmarks", pairwise, source):
-        if tree.is_dir():
-            email_redaction[tree.name] = redact_source_tree(tree, scrub_free_text=scrub_free_text_emails)
+    for tree in (dataset / "benchmarks", pairwise):
+        if not tree.is_dir():
+            continue
+        pending = redact_source_tree(tree, scrub_free_text=scrub_free_text_emails, check_only=True)
+        if any(pending.values()):
+            raise ValueError(
+                f"{tree.name}/ holds emails intake did not redact with this key ({pending}); re-run intake "
+                "(scripts/intake/convert_to_arrow.py) with the release key, then repackage the snapshot"
+            )
+        email_redaction[tree.name] = pending
+    if source.is_dir():
+        email_redaction[source.name] = redact_source_tree(source, scrub_free_text=scrub_free_text_emails)
     plan = {
         "release_version": old_plan["release_version"],
         "datasets": {
@@ -331,8 +406,8 @@ def write_release_bundles(
     if verify_no_plaintext_emails:
         findings = scan_tree_for_plaintext_emails(output_root, strict=True)
         if findings:
+            # Paths and locations are masked by the scanner; the matched text is never printed.
             sample = ", ".join(f"{item['path']} ({item['location']})" for item in findings[:5])
-            shutil.rmtree(output_root)
             raise ValueError(f"Plaintext email scan found {len(findings)} match(es) in staged bundles: {sample}")
     bundles = (inference, dataset) if skip_source_bundle else (inference, dataset, source)
     bundle_files = {bundle.name: [path for path in bundle.rglob("*") if path.is_file()] for bundle in bundles}
@@ -382,6 +457,7 @@ def main(argv: list[str] | None = None) -> None:
                 skip_source_bundle=args.skip_source_bundle,
                 scrub_free_text_emails=args.scrub_free_text_emails,
                 verify_no_plaintext_emails=args.verify_no_plaintext_emails,
+                email_hmac_key_file=args.email_hmac_key_file,
             ),
             indent=2,
         )

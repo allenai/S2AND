@@ -15,7 +15,8 @@ from scripts.judging import judged_bank
 from tests.test_review_packets import frozen_snapshot as frozen_snapshot
 from tests.test_v15_stage_zero import gate_packet_inputs as gate_packet_inputs
 
-pytestmark = pytest.mark.tooling
+# These publish datasets, which needs the release email key.
+pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
 
 
 @pytest.mark.parametrize(

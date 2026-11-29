@@ -74,6 +74,8 @@ def test_marker_adds_no_text_features() -> None:
 
 
 def test_hashing_requires_the_release_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # setenv first, so teardown also removes the key configure_email_hmac_key writes below.
+    monkeypatch.setenv(EMAIL_HMAC_KEY_ENV, "placeholder")
     monkeypatch.delenv(EMAIL_HMAC_KEY_ENV)
     with pytest.raises(EmailHmacKeyError):
         hash_feature_email("a@b.org")
@@ -99,8 +101,10 @@ def test_strict_scan_reads_every_container_and_rejects_unknown_files(tmp_path: P
     findings = scan_tree_for_plaintext_emails(tmp_path, strict=True)
     locations = sorted({(item["path"], item["location"]) for item in findings})
     assert ("notes.json.gz", "chunk:0") in locations
-    assert ("t.arrow", "field_metadata:x") in locations
-    assert ("me@example.org.txt", "file name") in locations
+    assert ("t.arrow", "field metadata") in locations
+    # The reported path is masked, so the address in the file name is never printed.
+    assert any(path.startswith("[***]") and loc == "file name" for path, loc in locations)
+    assert not any("example" in path for path, _ in locations)
     assert ("blob.xyz", "unclassified file type") in locations
     assert not any(item["path"] == "blob.xyz" for item in scan_tree_for_plaintext_emails(tmp_path))
 
@@ -150,3 +154,72 @@ def test_control_characters_end_address_tokens() -> None:
     text = "ab\x00\x00cd\x17@ef\x00gh.ijk"
     assert find_plaintext_emails(text) == []
     assert independent_email_findings(text) == []
+
+
+# Forms where only one detector may fire; the scrubber removes the union, so the scan passes after it.
+UNION_FORMS = [
+    "user@uni..edu",
+    "user@uni. edu",
+    "user@uni .edu",
+    "user@uni,edu",
+    "a@b.c!d.org",
+    "Dept (user)@uni.org",
+    "contact: user＠uni.jp",
+]
+
+
+@pytest.mark.parametrize("text", UNION_FORMS)
+def test_scrubbed_text_passes_both_detectors(text: str) -> None:
+    from scripts.common.email_redaction import text_email_findings
+
+    scrubbed = scrub_text_emails(text)
+    assert scrubbed is not None and EMAIL_REDACTED_TOKEN in scrubbed
+    assert text_email_findings(scrubbed) == []
+
+
+def test_scrubber_keeps_a_state_code_after_an_address() -> None:
+    assert scrub_text_emails("Lab, user@uni.edu MA 02139") == f"Lab, {EMAIL_REDACTED_TOKEN} MA 02139"
+
+
+def test_independent_detector_is_linear_on_adversarial_text() -> None:
+    import time
+
+    # A quadratic scan would take minutes on this input.
+    text = ("a@" * 50_000) + ("b." * 50_000)
+    start = time.perf_counter()
+    independent_email_findings(text)
+    assert time.perf_counter() - start < 10
+
+
+def _nested_schema_table() -> pa.Table:
+    child = pa.field("x@example.org", pa.int64(), metadata={"owner": "y@example.org"})
+    schema = pa.schema(
+        [
+            pa.field("raw", pa.binary()),
+            pa.field("nested", pa.struct([child, pa.field("ok", pa.int64())])),
+        ]
+    )
+    return pa.table(
+        {"raw": [b"mail z@example.org"], "nested": [{"x@example.org": 1, "ok": 2}]},
+        schema=schema,
+    )
+
+
+@pytest.mark.parametrize("suffix", [".arrow", ".parquet"])
+def test_scan_reads_binary_columns_and_nested_schema_without_printing_addresses(tmp_path: Path, suffix: str) -> None:
+    import pyarrow.parquet as pq
+
+    table = _nested_schema_table()
+    path = tmp_path / f"t{suffix}"
+    if suffix == ".arrow":
+        with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+            writer.write_table(table)
+    else:
+        pq.write_table(table, path)
+
+    findings = scan_tree_for_plaintext_emails(tmp_path, strict=True)
+    locations = {item["location"] for item in findings}
+    assert "field name" in locations
+    assert "field metadata" in locations
+    assert any("raw" in location for location in locations)
+    assert "example.org" not in repr(findings)

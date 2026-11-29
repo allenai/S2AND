@@ -130,6 +130,7 @@ def convert_reference_arrow(fixture_dir: Path, work_dir: Path, name_counts_path:
         pickle.dump(source["embeddings"], output, protocol=pickle.HIGHEST_PROTOCOL)
     arrow_root = work_dir / "arrow"
     convert_runtime_dataset_to_arrow(
+        redact_emails=False,
         sources=benchmark_dataset_sources(work_dir / "source", DATASET_NAME),
         output_dir=arrow_root / DATASET_NAME,
         root_manifest_dir=arrow_root,

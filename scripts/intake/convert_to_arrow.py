@@ -14,6 +14,7 @@ import os
 import pickle
 import shutil
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -725,22 +726,53 @@ def convert_service_json_to_arrow(
     }
 
 
-def _carry_unrelated_files(old_dir: Path, staging: Path, dataset_name: str) -> None:
-    """Keep files a regenerated dataset does not produce, such as operator notes, across an overwrite."""
-    produced = {
-        "manifest.json",
-        PROVENANCE_FILENAME,
-        f"{dataset_name}_clusters.json",
-        "train_pairs.csv",
-        "val_pairs.csv",
-        "test_pairs.csv",
-    }
+_GENERATED_TABLE_STEMS = frozenset(
+    {"signatures", "papers", "paper_authors", "cluster_seeds", "cluster_seed_disallows", "specter", "specter2"}
+)
+
+
+def _is_generated_dataset_file(name: str, dataset_name: str) -> bool:
+    """Whether a conversion writes ``name`` itself (so an old copy must not survive an overwrite)."""
+    if name in {"manifest.json", PROVENANCE_FILENAME, f"{dataset_name}_clusters.json"}:
+        return True
+    if name in {"train_pairs.csv", "val_pairs.csv", "test_pairs.csv"}:
+        return True
+    stem = name.split(".", 1)[0]
+    return stem in _GENERATED_TABLE_STEMS and (name.endswith(".arrow") or name.endswith(".bin"))
+
+
+def _copy_retained_files(old_dir: Path, staging: Path, dataset_name: str) -> None:
+    """Copy files a regeneration does not produce (operator notes, extra tables) into staging.
+
+    They are copied before redaction and scanning, so they pass the same checks, and copied
+    rather than moved, so the old output stays whole until the final swap.
+    """
     for entry in old_dir.iterdir():
-        if entry.name in produced or entry.suffix in {".arrow", ".bin"} or entry.name.startswith("."):
+        if entry.name.startswith(".") or _is_generated_dataset_file(entry.name, dataset_name):
             continue
         target = staging / entry.name
-        if not target.exists():
-            shutil.move(str(entry), str(target))
+        if target.exists():
+            continue
+        if entry.is_dir():
+            shutil.copytree(entry, target)
+        else:
+            shutil.copy2(entry, target)
+
+
+def _swap_into_place(staging: Path, output_dir: Path) -> None:
+    """Replace ``output_dir`` with ``staging`` so that a failure never loses both."""
+    if not output_dir.exists():
+        staging.replace(output_dir)
+        return
+    backup = Path(tempfile.mkdtemp(dir=output_dir.parent, prefix=f".{output_dir.name}.previous-"))
+    backup.rmdir()
+    output_dir.replace(backup)
+    try:
+        staging.replace(output_dir)
+    except BaseException:
+        backup.replace(output_dir)
+        raise
+    shutil.rmtree(backup, ignore_errors=True)
 
 
 def convert_runtime_dataset_to_arrow(
@@ -755,14 +787,15 @@ def convert_runtime_dataset_to_arrow(
     include_empty_cluster_seeds: bool = False,
     selected_embedding: str = "specter2",
     validate: bool = True,
-    redact_emails: bool = True,
+    redact_emails: bool,
 ) -> dict[str, Any]:
     """Write one benchmark or linker-replay dataset with one selected embedding table.
 
-    Text is written exactly as the sources hold it. With ``redact_emails`` (publication), the
-    only change is email obfuscation: free-text addresses become a letterless marker and email
-    fields are HMAC-keyed (see ``scripts/common/email_redaction.py``); the release key must be
-    configured.
+    Text is written exactly as the sources hold it. ``redact_emails`` must be chosen explicitly:
+    publication intake passes True, so the only change is email obfuscation (free-text addresses
+    become a letterless marker, email fields are HMAC-keyed; see
+    ``scripts/common/email_redaction.py``) and the release key must be configured. Private
+    conversions for local prediction pass False and need no key.
     """
     from scripts.common.email_redaction import (
         redact_source_tree,
@@ -840,10 +873,9 @@ def convert_runtime_dataset_to_arrow(
 
     # Stage, redact, scan, index, then publish with one rename, so a failed redaction or scan
     # never leaves unredacted files at the final path (the order requests_to_datasets uses).
-    staging = output_dir.parent / f".{output_dir.name}.staging"
-    if staging.exists():
-        shutil.rmtree(staging)
-    staging.mkdir(parents=True)
+    # A private staging directory per run, so concurrent conversions never share or delete it.
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(dir=output_dir.parent, prefix=f".{output_dir.name}.staging-"))
     try:
         start = time.perf_counter()
         paths = write_raw_planner_arrow_from_anddata(
@@ -880,6 +912,10 @@ def convert_runtime_dataset_to_arrow(
         )
         paths["specter"] = str(embedding_path)
 
+        if output_dir.exists():
+            # Retained files join staging before redaction and scanning.
+            _copy_retained_files(output_dir, staging, dataset_name)
+
         email_counts: dict[str, int] = {}
         if redact_emails:
             email_counts = redact_source_tree(staging, scrub_free_text=True)
@@ -914,10 +950,7 @@ def convert_runtime_dataset_to_arrow(
         recorded_sources = _load_json(provenance_path)["sources"]
         if any(recorded_sources[role]["sha256"] != digest for role, digest in source_hashes.items()):
             raise ValueError("Source files changed while writing conversion provenance; rerun from stable inputs")
-        if output_dir.exists():
-            _carry_unrelated_files(output_dir, staging, dataset_name)
-            shutil.rmtree(output_dir)
-        staging.replace(output_dir)
+        _swap_into_place(staging, output_dir)
     finally:
         if staging.exists():
             shutil.rmtree(staging)
@@ -1257,6 +1290,7 @@ def _run_benchmark(args: argparse.Namespace) -> None:
     for dataset_name in dataset_names:
         start = time.perf_counter()
         report = convert_runtime_dataset_to_arrow(
+            redact_emails=True,
             sources=benchmark_dataset_sources(args.source_root, dataset_name),
             output_dir=output_root / dataset_name,
             root_manifest_dir=output_root,
@@ -1290,6 +1324,7 @@ def _run_linker_replay(args: argparse.Namespace) -> None:
     for dataset_name in dataset_names:
         start = time.perf_counter()
         report = convert_runtime_dataset_to_arrow(
+            redact_emails=True,
             sources=linker_replay_dataset_sources(args.raw_root, args.embeddings_root, dataset_name),
             output_dir=datasets_root / dataset_name,
             root_manifest_dir=output_root,

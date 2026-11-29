@@ -192,6 +192,7 @@ def predict_json(
         shutil.copyfile(specter_pickle, source_dir / f"{name}_specter2.pkl")
         arrow_root = Path(tmp) / "arrow"
         convert_runtime_dataset_to_arrow(
+            redact_emails=False,
             sources=benchmark_dataset_sources(source_root, name),
             output_dir=arrow_root / name,
             root_manifest_dir=arrow_root,

@@ -21,6 +21,9 @@ from s2and.incremental_linking.feature_block_arrow import write_arrow_batch_look
 from s2and.text import email_prefix_suffix
 from scripts.common.email_redaction import (
     EMAIL_REDACTED_TOKEN,
+    EmailHmacKeyError,
+    classify_email_field_value,
+    email_key_id,
     find_plaintext_emails,
     hash_feature_email,
     hash_release_emails,
@@ -30,7 +33,8 @@ from scripts.common.email_redaction import (
 )
 from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
 
-pytestmark = pytest.mark.tooling
+# These publish datasets, which needs the release email key.
+pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
 
 
 @pytest.mark.parametrize(
@@ -46,14 +50,36 @@ def test_hashing_preserves_normalized_email_components(value: str | None) -> Non
     else:
         assert before[1] is not None
         key = os.environ["S2AND_EMAIL_HMAC_KEY"].encode()
+
+        def keyed(part: str) -> str:
+            return hmac.new(key, hashlib.sha256(part.encode()).hexdigest().encode(), hashlib.sha256).hexdigest()
+
         # The local part and the domain are keyed separately, so prefix and suffix equality survive.
-        assert after == tuple(hmac.new(key, part.encode(), hashlib.sha256).hexdigest() for part in before)
+        assert after == (f"s2e1:{email_key_id()}:{keyed(before[0])}", keyed(before[1]))
     assert hash_feature_email(result) == result
 
 
-def test_existing_component_and_malformed_hashes_remain_unchanged() -> None:
-    for value in ("a" * 64 + "@" + "b" * 64, "hmac-sha256:" + "c" * 64, "sha256:" + "d" * 64):
-        assert hash_feature_email(value) == value
+def test_legacy_unkeyed_hashes_are_rekeyed_to_the_plaintext_value() -> None:
+    local, domain = "j.smith", "mit.edu"
+    legacy_pair = "@".join(hashlib.sha256(part.encode()).hexdigest() for part in (local, domain))
+    assert classify_email_field_value(legacy_pair) == "legacy"
+    rekeyed = hash_feature_email(legacy_pair)
+    # Re-keying keeps equality with the same address arriving as plaintext.
+    assert rekeyed == hash_feature_email("J.Smith@MIT.edu")
+    assert classify_email_field_value(rekeyed) == "current"
+    malformed = "a@b@c"
+    legacy_whole = "sha256:" + hashlib.sha256(malformed.encode()).hexdigest()
+    assert hash_feature_email(legacy_whole) == hash_feature_email(malformed)
+    assert "@" not in hash_feature_email(malformed)
+
+
+def test_values_keyed_with_another_key_are_rejected() -> None:
+    other = "s2e1:" + "0" * 8 + ":" + "c" * 64 + "@" + "d" * 64
+    if email_key_id() == "0" * 8:
+        pytest.skip("test key id collides with the planted id")
+    assert classify_email_field_value(other) == "other_key"
+    with pytest.raises(EmailHmacKeyError, match="another release key"):
+        hash_feature_email(other)
 
 
 def test_release_hashing_refreshes_indexes_and_manifests_without_mutating_inputs(tmp_path: Path) -> None:

@@ -13,7 +13,8 @@ from scripts.linker import build_linker_inputs
 from scripts.pairwise.mine_pairwise_pairs import mine_pairs, read_fit_pool_inputs
 from tests.stage0_world import build_stage0_world
 
-pytestmark = pytest.mark.tooling
+# These publish datasets, which needs the release email key.
+pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
 
 
 def test_fit_pool_predicts_only_non_queries_and_rejects_stale_assignments(

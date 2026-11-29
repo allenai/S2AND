@@ -142,10 +142,16 @@ def write_pairwise_artifacts(tmp_path: Path) -> tuple[Path, Path, Path]:
     return tuple_path, Path(name_counts_path), orcid_counts_path
 
 
-def convert_release_arrow(source_root: Path, name: str, arrow_root: Path, name_counts_path: Path) -> Path:
-    """Convert one JSON dataset with the production converter, bound to ``name_counts_path``."""
+def convert_release_arrow(
+    source_root: Path, name: str, arrow_root: Path, name_counts_path: Path, *, redact_emails: bool = False
+) -> Path:
+    """Convert one JSON dataset with the production converter, bound to ``name_counts_path``.
+
+    Pass ``redact_emails`` to key emails as release intake does; that needs the release key.
+    """
 
     convert_runtime_dataset_to_arrow(
+        redact_emails=redact_emails,
         sources=benchmark_dataset_sources(source_root, name),
         output_dir=arrow_root / name,
         root_manifest_dir=arrow_root,

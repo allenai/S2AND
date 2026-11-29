@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import shutil
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -14,17 +16,19 @@ import pytest
 
 from s2and._sha256 import sha256_file
 from s2and.production_training_contract import load_model_plan, load_packaged_artifact_authority
-from scripts.common.email_redaction import hash_feature_email
+from scripts.common.email_redaction import EMAIL_HMAC_KEY_ENV, hash_feature_email, redact_source_tree
 from scripts.common.plan_datasets import (
     load_development_dataset,
     open_plan_arrow,
     plan_unknown_signatures,
 )
 from scripts.release.write_release_bundles import write_release_bundles
+from tests.conftest import TEST_EMAIL_HMAC_KEY
 from tests.fixture_templates import copy_template
 from tests.pairwise_release_helpers import convert_release_arrow, write_pairwise_artifacts, write_pairwise_dataset
 
-pytestmark = pytest.mark.tooling
+# These publish datasets, which needs the release email key.
+pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
 
 
 def _write(path: Path, payload: Any) -> Path:
@@ -56,7 +60,9 @@ def _write_snapshot(tmp_path: Path) -> Path:
     clusters = json.loads(files["clusters"].read_text(encoding="utf-8"))
     keep = list(signatures)[:4]
     development = [key for key in signatures if key not in keep]
-    benchmark = convert_release_arrow(sources, "qian", snapshot / "benchmarks", snapshot / "name_counts_index")
+    benchmark = convert_release_arrow(
+        sources, "qian", snapshot / "benchmarks", snapshot / "name_counts_index", redact_emails=True
+    )
     _write(benchmark / "restored_unknown_signature_ids_test.json", [keep[3], development[0]])
 
     pairwise = snapshot / "pairwise"
@@ -87,7 +93,9 @@ def _write_snapshot(tmp_path: Path) -> Path:
     _write(augmented_source / "augmented_signatures.json", copies)
     for role in ("papers", "specter_embeddings"):
         (augmented_source / f"augmented_{files[role].name.partition('_')[2]}").write_bytes(files[role].read_bytes())
-    convert_release_arrow(sources, "augmented", pairwise / "arrow" / "release", snapshot / "name_counts_index")
+    convert_release_arrow(
+        sources, "augmented", pairwise / "arrow" / "release", snapshot / "name_counts_index", redact_emails=True
+    )
     augmented = pairwise / "sources" / "model" / "augmented"
     augmented.mkdir(parents=True)
     for path in augmented_source.iterdir():
@@ -113,6 +121,8 @@ def _write_snapshot(tmp_path: Path) -> Path:
         )
     }
     inputs["sources"]["evaluation"]["augmented"] = {"pairs": test_pairs}
+    # Intake redacts the pairwise sources before inputs.json pins their hashes.
+    redact_source_tree(pairwise / "sources")
     for mode in inputs["sources"].values():
         for roles in mode.values():
             for role, path in roles.items():
@@ -137,7 +147,10 @@ def _write_snapshot(tmp_path: Path) -> Path:
 @pytest.fixture(scope="module")
 def _snapshot_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     root = tmp_path_factory.mktemp("release_bundles")
-    _write_snapshot(root)
+    # The module-scoped template is built before the function-scoped key fixture runs.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(EMAIL_HMAC_KEY_ENV, TEST_EMAIL_HMAC_KEY)
+        _write_snapshot(root)
     return root
 
 
@@ -261,6 +274,67 @@ def test_bundles_reject_a_snapshot_that_arrow_cannot_rebuild(
 
     with pytest.raises((ValueError, FileNotFoundError), match=message):
         write_release_bundles(snapshot, tmp_path / "bundles")
+
+
+def _assert_nothing_published(output: Path) -> None:
+    assert not output.exists()
+    assert not list(output.parent.glob(f".{output.name}.staging-*"))
+
+
+@pytest.mark.parametrize("form", ["plaintext", "legacy"])
+def test_bundles_only_verify_benchmark_redaction(snapshot: Path, tmp_path: Path, form: str) -> None:
+    # Reconvert the benchmark without intake redaction, so its real root manifest and provenance
+    # pin emails that the release may not rewrite.
+    sources = snapshot.parent / "sources"
+    if form == "legacy":
+        path = sources / "qian" / "qian_signatures.json"
+        signatures = json.loads(path.read_text(encoding="utf-8"))
+        for signature in signatures.values():
+            local, _, domain = signature["author_info"]["email"].partition("@")
+            legacy = "@".join(hashlib.sha256(part.encode()).hexdigest() for part in (local, domain))
+            signature["author_info"]["email"] = legacy
+        _write(path, signatures)
+    convert_release_arrow(sources, "qian", snapshot / "benchmarks", snapshot / "name_counts_index")
+    output = tmp_path / "bundles"
+
+    with pytest.raises(ValueError, match="re-run intake") as caught:
+        write_release_bundles(snapshot, output)
+
+    assert "example.org" not in str(caught.value)
+    _assert_nothing_published(output)
+
+
+def test_bundles_reject_a_key_file_inside_the_model(snapshot: Path, tmp_path: Path) -> None:
+    model = tmp_path / "production_model"
+    key_file = model / "email.key"
+    _write(key_file, TEST_EMAIL_HMAC_KEY)
+    output = tmp_path / "bundles"
+
+    with pytest.raises(ValueError, match="inside an input tree"):
+        write_release_bundles(snapshot, output, model=model, email_hmac_key_file=key_file)
+    _assert_nothing_published(output)
+
+
+def test_bundles_fail_when_a_copied_file_holds_the_key(snapshot: Path, tmp_path: Path) -> None:
+    key_file = tmp_path / "outside" / "email.key"
+    _write(key_file, TEST_EMAIL_HMAC_KEY)
+    _write(snapshot / "datasets" / "placeholder.json", {"note": TEST_EMAIL_HMAC_KEY})
+    output = tmp_path / "bundles"
+
+    with pytest.raises(ValueError, match="contains the email key") as caught:
+        write_release_bundles(snapshot, output, skip_source_bundle=True, email_hmac_key_file=key_file)
+
+    assert TEST_EMAIL_HMAC_KEY not in str(caught.value)
+    _assert_nothing_published(output)
+
+
+def test_bundles_leave_nothing_after_a_corrupt_gzip(snapshot: Path, tmp_path: Path) -> None:
+    (snapshot / "datasets" / "broken.json.gz").write_bytes(b"\x1f\x8b\x08\x00not a gzip stream")
+    output = tmp_path / "bundles"
+
+    with pytest.raises((OSError, EOFError, zlib.error)):
+        write_release_bundles(snapshot, output, skip_source_bundle=True)
+    _assert_nothing_published(output)
 
 
 def test_bundles_reject_a_model_bound_to_another_index(snapshot: Path, tmp_path: Path) -> None:

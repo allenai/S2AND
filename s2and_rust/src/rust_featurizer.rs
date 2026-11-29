@@ -2449,7 +2449,7 @@ impl RustFeaturizer {
         let stop_words = extract_required_string_set(&text_module.getattr("STOPWORDS")?)?;
         let venue_stop_words =
             extract_required_string_set(&text_module.getattr("VENUE_STOP_WORDS")?)?;
-        let name_prefixes = extract_required_string_set(&text_module.getattr("NAME_PREFIXES")?)?;
+        let name_prefixes = crate::name_normalization::name_prefixes().clone();
         let affiliation_stopwords = extract_affiliation_stopwords(py)?;
         let parallel_free = match &rows {
             RawFeaturizerRows::Arrow { papers, .. } => papers.len(),

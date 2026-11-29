@@ -189,8 +189,17 @@ def _make_subblocks_with_telemetry_arrow_rust(
     graph_subblocking_config: GraphSubblockingConfig | None = None,
     graph_subblocking_random_seed: int = 0,
     use_orcid_subblocking: bool = True,
+    *,
+    num_threads: int = 1,
+    firsts_for_seed_ids: set[str] | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, Any], dict[str, list[str]]]:
     """Run native Rust graph subblocking with signature rows loaded from Arrow.
+
+    Args:
+        num_threads: Threads for the native row read.
+        firsts_for_seed_ids: Seed signature IDs; when given, the telemetry also holds
+            ``subblock_firsts``, the first name of each subblock's head and of every
+            member of a subblock that holds a seed.
 
     Returns:
         The subblocks, the planner telemetry, and the no-middle bucket of each first-name dead
@@ -210,6 +219,8 @@ def _make_subblocks_with_telemetry_arrow_rust(
         graph_subblocking_config,
         int(graph_subblocking_random_seed),
         bool(use_orcid_subblocking),
+        num_threads=int(num_threads),
+        firsts_for_seed_ids=firsts_for_seed_ids,
     )
     return (
         {str(key): list(values) for key, values in dict(subblocks).items()},

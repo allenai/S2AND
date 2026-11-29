@@ -60,11 +60,11 @@ from s2and.orcid_prefix_counts import (
     load_packaged_orcid_prefix_counts,
 )
 from s2and.prediction_state import PredictionState
-from s2and.runtime import RuntimeContext, build_runtime_context, load_s2and_rust_extension, stage_uses_rust
+from s2and.runtime import RuntimeContext, build_runtime_context, stage_uses_rust
 from s2and.subblocking import (
     GraphSubblockingConfig,
+    _make_subblocks_with_telemetry_arrow_rust,
     _resolve_graph_subblocking_config,
-    _resolved_orcid_prefix_counts,
     subblocking_name_parts,
 )
 from s2and.supervision import effective_dataset_disallows
@@ -507,35 +507,6 @@ def _predict_from_prepared_rust_featurizer(
         telemetry["pair_count"],
     )
     return dict(pred_clusters), out_dists
-
-
-def _make_subblocks_with_telemetry_arrow_rust(
-    arrow_dataset: Any,
-    signature_ids: list[str],
-    *,
-    maximum_size: int,
-    first_k_letter_counts_sorted: Mapping[str, Mapping[str, int]],
-    graph_subblocking_config: GraphSubblockingConfig,
-    graph_subblocking_random_seed: int,
-    use_orcid_subblocking: bool,
-    num_threads: int,
-    firsts_for_seed_ids: set[str],
-) -> tuple[dict[str, list[str]], dict[str, Any], dict[str, list[str]]]:
-    """Run subblocking on the request's pool and return first names with the plan."""
-    counts = _resolved_orcid_prefix_counts(first_k_letter_counts_sorted)
-    native = load_s2and_rust_extension()
-    subblocks, telemetry, dead_ends = native.make_subblocks_with_telemetry_arrow_native_graph(
-        arrow_dataset.native,
-        signature_ids,
-        maximum_size,
-        {prefix: dict(nested) for prefix, nested in counts.items()},
-        graph_subblocking_config,
-        graph_subblocking_random_seed,
-        use_orcid_subblocking,
-        num_threads=num_threads,
-        firsts_for_seed_ids=firsts_for_seed_ids,
-    )
-    return subblocks, telemetry, dict(dead_ends)
 
 
 def _build_arrow_subblocked_block_dict(
@@ -1095,7 +1066,6 @@ def _predict_from_arrow(
                 dataset=cast(ANDData, proxy_dataset),
                 cluster_model_params=cluster_model_params,
                 partial_supervision=effective_partial_supervision,
-                use_s2_clusters=False,
                 incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
                 runtime_context=runtime_context,
                 total_ram_bytes=total_ram_bytes,

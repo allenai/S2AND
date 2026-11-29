@@ -1104,20 +1104,15 @@ version = "1.0.0b14"
 source = { editable = "." }
 dependencies = [
     { name = "fastcluster" },
-    { name = "hyperopt" },
     { name = "jellyfish" },
     { name = "lightgbm" },
-    { name = "matplotlib" },
     { name = "numpy" },
     { name = "pandas" },
-    { name = "pillow" },
     { name = "psutil" },
     { name = "pyarrow" },
     { name = "pycld2" },
     { name = "scikit-learn" },
-    { name = "seaborn" },
     { name = "setuptools" },
-    { name = "shap" },
     { name = "strsimpy" },
     { name = "text-unidecode" },
     { name = "tqdm" },
@@ -1131,18 +1126,32 @@ author-counts = [
 dev = [
     { name = "boto3" },
     { name = "duckdb" },
+    { name = "hyperopt" },
     { name = "ijson" },
+    { name = "matplotlib" },
     { name = "maturin" },
     { name = "orjson" },
+    { name = "pillow" },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "pytest-xdist" },
     { name = "pyyaml" },
     { name = "ruff" },
+    { name = "seaborn" },
+    { name = "shap" },
     { name = "ty" },
 ]
 orcid-counts = [
     { name = "orjson" },
+]
+plots = [
+    { name = "matplotlib" },
+    { name = "pillow" },
+    { name = "seaborn" },
+    { name = "shap" },
+]
+train = [
+    { name = "hyperopt" },
 ]
 
 [package.metadata]
@@ -1152,17 +1161,17 @@ requires-dist = [
     { name = "duckdb", marker = "extra == 'author-counts'", specifier = ">=1.5,<2" },
     { name = "duckdb", marker = "extra == 'dev'", specifier = ">=1.5,<2" },
     { name = "fastcluster", specifier = ">=1.3,<2" },
-    { name = "hyperopt", specifier = "==0.3.0" },
+    { name = "hyperopt", marker = "extra == 'train'", specifier = "==0.3.0" },
     { name = "ijson", marker = "extra == 'dev'", specifier = ">=3.3,<4" },
     { name = "jellyfish", specifier = ">=1.2.1,<2" },
     { name = "lightgbm", specifier = "==4.7.0" },
-    { name = "matplotlib", specifier = ">=3.11.1,<4" },
+    { name = "matplotlib", marker = "extra == 'plots'", specifier = ">=3.11.1,<4" },
     { name = "maturin", marker = "extra == 'dev'", specifier = ">=1.14.1" },
     { name = "numpy", specifier = ">=2,<2.3" },
     { name = "orjson", marker = "extra == 'dev'", specifier = ">=3.11.9,<4" },
     { name = "orjson", marker = "extra == 'orcid-counts'", specifier = ">=3.11.9,<4" },
     { name = "pandas", specifier = ">=2.2.2,<3" },
-    { name = "pillow", specifier = ">=12.3,<13" },
+    { name = "pillow", marker = "extra == 'plots'", specifier = ">=12.3,<13" },
     { name = "psutil", specifier = ">=7,<8" },
     { name = "pyarrow", specifier = ">=20,<21" },
     { name = "pycld2", specifier = ">=0.41" },
@@ -1171,16 +1180,17 @@ requires-dist = [
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.8,<4" },
     { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6.0.3,<7" },
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.15.22" },
+    { name = "s2and", extras = ["train", "plots"], marker = "extra == 'dev'" },
     { name = "scikit-learn", specifier = "==1.9.0" },
-    { name = "seaborn", specifier = ">=0.12,<0.14" },
+    { name = "seaborn", marker = "extra == 'plots'", specifier = ">=0.12,<0.14" },
     { name = "setuptools", specifier = ">=78.1.1,<82" },
-    { name = "shap", specifier = ">=0.51,<1" },
+    { name = "shap", marker = "extra == 'plots'", specifier = ">=0.51,<1" },
     { name = "strsimpy", specifier = ">=0.2,<0.3" },
     { name = "text-unidecode", specifier = "==1.3" },
     { name = "tqdm", specifier = ">=4.69,<5" },
     { name = "ty", marker = "extra == 'dev'", specifier = "==0.0.61" },
 ]
-provides-extras = ["author-counts", "orcid-counts", "dev"]
+provides-extras = ["train", "plots", "author-counts", "orcid-counts", "dev"]
 
 [[package]]
 name = "s3transfer"

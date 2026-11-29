@@ -16,38 +16,37 @@ logger = logging.getLogger("s2and")
 GENERIC_FAMILY_MIN_COUNT = 3
 GENERIC_FAMILY_MIN_RATIO = 0.6
 
-_REQUIRED_BASE_SIGNALS: frozenset[str] = frozenset(
-    {
-        "retrieval_score",
-        "retrieval_rank",
-        "candidate_component_key",
-        "cluster_size",
-        "named_signature_count",
-        "dominant_first_name",
-        "candidate_year_min",
-        "candidate_year_max",
-        "candidate_year_range_missing",
-        "query_first_token",
-        "query_year",
-        "query_year_missing",
-        "query_has_affiliations",
-        "affiliation_overlap",
-        "coauthor_overlap",
-        "year_compatibility",
-        "specter_exemplar_similarity",
-        "min_distance",
-        "top5_mean_distance",
-        "last_name_count_min_rarity",
-        "last_first_name_count_min_rarity",
-        "candidate_cluster_max_paper_author_count",
-        "paper_author_list_max_jaccard",
-        "paper_author_list_max_containment",
-        "paper_author_list_max_overlap_count",
-        "local_author_window10_jaccard_max",
-        "local_author_window10_overlap_count_max",
-        "best_author_count_log_absdiff",
-    }
+# The Rust row-feature builder reads these signals as strings.
+_STRING_SIGNALS: tuple[str, ...] = ("candidate_component_key", "dominant_first_name", "query_first_token")
+# The Rust row-feature builder reads these signals as float32 columns.
+_FLOAT_SIGNALS: tuple[str, ...] = (
+    "retrieval_score",
+    "retrieval_rank",
+    "cluster_size",
+    "named_signature_count",
+    "candidate_year_min",
+    "candidate_year_max",
+    "candidate_year_range_missing",
+    "query_year",
+    "query_year_missing",
+    "query_has_affiliations",
+    "affiliation_overlap",
+    "coauthor_overlap",
+    "year_compatibility",
+    "specter_exemplar_similarity",
+    "min_distance",
+    "top5_mean_distance",
+    "last_name_count_min_rarity",
+    "last_first_name_count_min_rarity",
+    "candidate_cluster_max_paper_author_count",
+    "paper_author_list_max_jaccard",
+    "paper_author_list_max_containment",
+    "paper_author_list_max_overlap_count",
+    "local_author_window10_jaccard_max",
+    "local_author_window10_overlap_count_max",
+    "best_author_count_log_absdiff",
 )
+_REQUIRED_BASE_SIGNALS: frozenset[str] = frozenset((*_STRING_SIGNALS, *_FLOAT_SIGNALS))
 
 
 def _float_signal(row_signals: Mapping[str, Any], name: str, row_count: int) -> np.ndarray:
@@ -91,39 +90,11 @@ def _rust_payload(candidate_batch: LinkerCandidateBatch, row_signals: Mapping[st
             candidate_batch.row_query_signature_indices,
             dtype=np.uint32,
         ),
-        "candidate_component_key": _rust_string_signal(row_signals, "candidate_component_key", row_count),
-        "dominant_first_name": _rust_string_signal(row_signals, "dominant_first_name", row_count),
-        "query_first_token": _rust_string_signal(row_signals, "query_first_token", row_count),
+        **{signal: _rust_string_signal(row_signals, signal, row_count) for signal in _STRING_SIGNALS},
     }
     if row_signals.get("family_id") is not None:
         payload["family_id"] = _rust_string_signal(row_signals, "family_id", row_count)
-    for signal in (
-        "retrieval_score",
-        "retrieval_rank",
-        "cluster_size",
-        "named_signature_count",
-        "candidate_year_min",
-        "candidate_year_max",
-        "candidate_year_range_missing",
-        "query_year",
-        "query_year_missing",
-        "query_has_affiliations",
-        "affiliation_overlap",
-        "coauthor_overlap",
-        "year_compatibility",
-        "specter_exemplar_similarity",
-        "min_distance",
-        "top5_mean_distance",
-        "last_name_count_min_rarity",
-        "last_first_name_count_min_rarity",
-        "candidate_cluster_max_paper_author_count",
-        "paper_author_list_max_jaccard",
-        "paper_author_list_max_containment",
-        "paper_author_list_max_overlap_count",
-        "local_author_window10_jaccard_max",
-        "local_author_window10_overlap_count_max",
-        "best_author_count_log_absdiff",
-    ):
+    for signal in _FLOAT_SIGNALS:
         payload[signal] = _rust_float_signal(row_signals, signal, row_count)
     for signal in ("mean_distance", "top3_mean_distance"):
         if signal in row_signals:

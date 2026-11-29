@@ -968,13 +968,9 @@ impl RustHybridCentroidRetriever {
         query_data: &RetrievalQueryData,
         excluded_candidate_indices: Option<&HashSet<usize>>,
     ) -> RetrievalCandidateSelection {
+        // The hard filter checks for an ORCID match first, so no separate scan is needed.
         let candidate_indices =
             candidate_indices_excluding(self.summaries.len(), excluded_candidate_indices);
-        if let Some(selection) =
-            self.orcid_candidate_selection_for_query(query_data, candidate_indices.iter().copied())
-        {
-            return selection;
-        }
         self.hard_filtered_candidate_indices_for_query(query_data, candidate_indices)
     }
 

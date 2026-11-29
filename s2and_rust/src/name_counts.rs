@@ -155,21 +155,13 @@ impl RawNameCountIndex {
 
     /// Check every file's manifest digest and every record of an open index.
     pub(crate) fn verify(&self) -> PyResult<()> {
-        let ((first, last), (first_last, last_first_initial)) = rayon::join(
+        let (first, last, first_last, last_first_initial) = join_columns(
+            || self.first.verify(RawNameCountKind::First),
+            || self.last.verify(RawNameCountKind::Last),
+            || self.first_last.verify(RawNameCountKind::FirstLast),
             || {
-                rayon::join(
-                    || self.first.verify(RawNameCountKind::First),
-                    || self.last.verify(RawNameCountKind::Last),
-                )
-            },
-            || {
-                rayon::join(
-                    || self.first_last.verify(RawNameCountKind::FirstLast),
-                    || {
-                        self.last_first_initial
-                            .verify(RawNameCountKind::LastFirstInitial)
-                    },
-                )
+                self.last_first_initial
+                    .verify(RawNameCountKind::LastFirstInitial)
             },
         );
         first?;
@@ -181,41 +173,33 @@ impl RawNameCountIndex {
     /// Open and exhaustively validate every record at public artifact boundaries.
     pub(crate) fn open_fully_validated(path: &str) -> PyResult<Self> {
         let paths = resolve_name_counts_index_paths(path)?;
-        let ((first, last), (first_last, last_first_initial)) = rayon::join(
+        let (first, last, first_last, last_first_initial) = join_columns(
             || {
-                rayon::join(
-                    || {
-                        RawNameCountIndexFile::open_manifest_validated(
-                            &paths.first.path,
-                            RawNameCountKind::First,
-                            &paths.first.expected_sha256,
-                        )
-                    },
-                    || {
-                        RawNameCountIndexFile::open_manifest_validated(
-                            &paths.last.path,
-                            RawNameCountKind::Last,
-                            &paths.last.expected_sha256,
-                        )
-                    },
+                RawNameCountIndexFile::open_manifest_validated(
+                    &paths.first.path,
+                    RawNameCountKind::First,
+                    &paths.first.expected_sha256,
                 )
             },
             || {
-                rayon::join(
-                    || {
-                        RawNameCountIndexFile::open_manifest_validated(
-                            &paths.first_last.path,
-                            RawNameCountKind::FirstLast,
-                            &paths.first_last.expected_sha256,
-                        )
-                    },
-                    || {
-                        RawNameCountIndexFile::open_manifest_validated(
-                            &paths.last_first_initial.path,
-                            RawNameCountKind::LastFirstInitial,
-                            &paths.last_first_initial.expected_sha256,
-                        )
-                    },
+                RawNameCountIndexFile::open_manifest_validated(
+                    &paths.last.path,
+                    RawNameCountKind::Last,
+                    &paths.last.expected_sha256,
+                )
+            },
+            || {
+                RawNameCountIndexFile::open_manifest_validated(
+                    &paths.first_last.path,
+                    RawNameCountKind::FirstLast,
+                    &paths.first_last.expected_sha256,
+                )
+            },
+            || {
+                RawNameCountIndexFile::open_manifest_validated(
+                    &paths.last_first_initial.path,
+                    RawNameCountKind::LastFirstInitial,
+                    &paths.last_first_initial.expected_sha256,
                 )
             },
         );
@@ -272,27 +256,38 @@ fn lookup_name_count_columns<S: AsRef<str> + Sync>(
     // Four column tasks are enough to saturate this random mmap lookup. Avoid
     // per-column parallel iterators: they add scheduling overhead and contend
     // for the same index pages without exposing more independent work.
-    let ((first, last), (first_last, last_first_initial)) = rayon::join(
+    join_columns(
+        || lookup_name_count_column(index, RawNameCountKind::First, first_keys),
+        || lookup_name_count_column(index, RawNameCountKind::Last, last_keys),
+        || lookup_name_count_column(index, RawNameCountKind::FirstLast, first_last_keys),
         || {
-            rayon::join(
-                || lookup_name_count_column(index, RawNameCountKind::First, first_keys),
-                || lookup_name_count_column(index, RawNameCountKind::Last, last_keys),
+            lookup_name_count_column(
+                index,
+                RawNameCountKind::LastFirstInitial,
+                last_first_initial_keys,
             )
         },
-        || {
-            rayon::join(
-                || lookup_name_count_column(index, RawNameCountKind::FirstLast, first_last_keys),
-                || {
-                    lookup_name_count_column(
-                        index,
-                        RawNameCountKind::LastFirstInitial,
-                        last_first_initial_keys,
-                    )
-                },
-            )
-        },
+    )
+}
+
+/// Run one task per name-count column on the Rayon pool and return the results in column order.
+fn join_columns<A, B, C, D>(
+    first: impl FnOnce() -> A + Send,
+    last: impl FnOnce() -> B + Send,
+    first_last: impl FnOnce() -> C + Send,
+    last_first_initial: impl FnOnce() -> D + Send,
+) -> (A, B, C, D)
+where
+    A: Send,
+    B: Send,
+    C: Send,
+    D: Send,
+{
+    let ((a, b), (c, d)) = rayon::join(
+        || rayon::join(first, last),
+        || rayon::join(first_last, last_first_initial),
     );
-    (first, last, first_last, last_first_initial)
+    (a, b, c, d)
 }
 
 impl NameCountsIndex {

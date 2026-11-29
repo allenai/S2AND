@@ -17,7 +17,7 @@ from s2and import memory_budget
 from s2and.consts import DEFAULT_CHUNK_SIZE, LARGE_DISTANCE, LARGE_INTEGER
 from s2and.corrections.block_corrections import BlockCorrections, corrections_copy_codes
 from s2and.data import ANDData
-from s2and.feature_port import _get_rust_feature_data
+from s2and.feature_port import _get_rust_featurizer
 from s2and.featurizer import FeaturizationInfo, many_pairs_featurize
 from s2and.incremental_linking.attach_reuse import ResidualModelDistances, attachment_dataset_key
 from s2and.incremental_linking.policy import (
@@ -29,7 +29,7 @@ from s2and.incremental_linking.policy import (
 )
 from s2and.model_pairwise import FastCluster, native_pairwise_scorers, predict_pairwise_class0
 from s2and.prediction_state import PredictionState
-from s2and.runtime import RuntimeContext, build_runtime_context, dataset_stage_uses_rust, stage_uses_rust
+from s2and.runtime import RuntimeContext, build_runtime_context, dataset_stage_uses_rust
 from s2and.rust_calls import (
     _get_constraint_labels_block_upper_triangle_indexed_rust,
     build_block_upper_triangle_feature_matrix_indexed_rust,
@@ -45,7 +45,6 @@ from .constraints import (
     _build_incremental_constraint_backend,
     _build_signature_index_by_id,
     _ConstraintTelemetryAccumulator,
-    _IncrementalConstraintBackend,
     _orcid_name_waiver_setting,
     _profile_exclusion_kwargs,
 )
@@ -215,6 +214,38 @@ def _compute_predict_batch_chunk_plan(
         detect_total_fn=memory_budget.detect_total_ram_bytes_best_effort,
         current_rss_fn=memory_budget.current_rss_bytes_best_effort,
     )
+
+
+def _predict_pair_chunk_plan(
+    self: Clusterer,
+    *,
+    total_pairs: int,
+    total_ram_bytes: int | None,
+) -> tuple[int, memory_budget.RustBatchChunkPlan | None]:
+    """Return the pair chunk size for exact prediction and the RAM plan that bounds it.
+
+    The chunk size is ``self.batch_size``, lowered to the plan's ``chunk_pairs`` when a RAM
+    budget is given, and at least one.
+    """
+    selected_count = _count_selected_features(self.featurizer_info)
+    nameless_count = (
+        _count_selected_features(self.nameless_featurizer_info) if self.nameless_featurizer_info is not None else 0
+    )
+    batch_chunk_plan = _compute_predict_batch_chunk_plan(
+        self.featurizer_info.number_of_features,
+        selected_feature_count=selected_count,
+        nameless_feature_count=nameless_count,
+        total_pairs=total_pairs,
+        total_ram_bytes=total_ram_bytes,
+    )
+    pair_chunk_size = max(
+        1,
+        min(
+            int(self.batch_size),
+            int(batch_chunk_plan.chunk_pairs) if batch_chunk_plan is not None else int(self.batch_size),
+        ),
+    )
+    return pair_chunk_size, batch_chunk_plan
 
 
 def _predict_distance_matrix_bytes(
@@ -519,33 +550,6 @@ _one_pass_tile_overrides: dict[str, int] = {}
 
 
 @dataclass(frozen=True)
-class _DistanceMatrixChunk:
-    block_key: str
-    block_size: int
-    start_offset: int
-    index_i: np.ndarray
-    index_j: np.ndarray
-    pair_ids: list[tuple[str, str]] | None
-    labels: np.ndarray
-    block_signature_indices: list[int] | None = None
-
-    def signature_pairs(self) -> list[tuple[str, str, float]]:
-        if self.pair_ids is None:
-            raise RuntimeError("signature_pairs requested for fused Rust chunk without explicit pair ids")
-        return [
-            (sig_id_1, sig_id_2, float(label))
-            for (sig_id_1, sig_id_2), label in zip(self.pair_ids, self.labels, strict=True)
-        ]
-
-
-@dataclass(frozen=True)
-class _PredictedDistanceMatrixChunk:
-    chunk: _DistanceMatrixChunk
-    predictions: np.ndarray
-    batch_seconds: float
-
-
-@dataclass(frozen=True)
 class _PredictedDistanceMatrixBatch:
     batch_num: int
     blocks: list[str]
@@ -710,317 +714,6 @@ def distance_matrix_helper(
     )
 
 
-def _yield_non_fused_chunks(
-    self: Clusterer,
-    *,
-    block_key: str,
-    signatures: list[str],
-    dataset: ANDData,
-    partial_supervision: dict[tuple[str, str], int | float],
-    runtime_context: RuntimeContext,
-    incremental_dont_use_cluster_seeds: bool,
-    constraint_backend: _IncrementalConstraintBackend,
-    telemetry: _ConstraintTelemetryAccumulator,
-    pair_chunk_size: int | None = None,
-    start_offset: int = 0,
-):
-    block_size = len(signatures)
-    if block_size <= 1:
-        return
-    block_pair_count = int(block_size * (block_size - 1) / 2)
-    pair_chunk_size = max(1, int(pair_chunk_size if pair_chunk_size is not None else self.batch_size))
-    tri_i, tri_j = np.triu_indices(block_size, k=1)
-    offset = int(start_offset)
-    if offset < 0 or offset > block_pair_count:
-        raise ValueError(f"start_offset must be between 0 and {block_pair_count}, got {start_offset}")
-    while offset < block_pair_count:
-        end = min(offset + pair_chunk_size, block_pair_count)
-        i_chunk = tri_i[offset:end]
-        j_chunk = tri_j[offset:end]
-        pair_batch_ids = [
-            (signatures[int(left)], signatures[int(right)]) for left, right in zip(i_chunk, j_chunk, strict=True)
-        ]
-        labels, batch_telemetry = self._resolve_constraint_batch(
-            dataset,
-            pair_batch_ids,
-            partial_supervision=partial_supervision,
-            runtime_context=runtime_context,
-            incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-            constraint_backend=constraint_backend,
-        )
-        _accumulate_constraint_telemetry(telemetry, batch_telemetry)
-        yield _DistanceMatrixChunk(
-            block_key=block_key,
-            block_size=block_size,
-            start_offset=offset,
-            index_i=i_chunk,
-            index_j=j_chunk,
-            pair_ids=pair_batch_ids,
-            labels=np.asarray(labels, dtype=np.float64),
-        )
-        offset = end
-
-
-def _distance_matrix_chunk_helper_rust(
-    self: Clusterer,
-    block_dict: dict[str, list[str]],
-    dataset: ANDData,
-    partial_supervision: dict[tuple[str, str], int | float],
-    incremental_dont_use_cluster_seeds: bool = False,
-    runtime_context: RuntimeContext | None = None,
-    pair_chunk_size: int | None = None,
-    prediction_state: PredictionState | None = None,
-):
-    if runtime_context is None:
-        runtime_context = build_runtime_context("constraints", backend="rust")
-    if not stage_uses_rust(runtime_context):
-        raise ValueError("Rust chunk helper is only valid when runtime_context resolves to rust backend")
-
-    constraint_backend = _build_incremental_constraint_backend(
-        dataset,
-        use_default_constraints_as_supervision=self.use_default_constraints_as_supervision,
-        runtime_context=runtime_context,
-        suppress_orcid=getattr(self, "suppress_orcid", False),
-        prediction_state=prediction_state,
-    )
-    rust_featurizer = constraint_backend.rust_featurizer
-    constraint_api_mode = constraint_backend.constraint_api_mode
-    signature_index_by_id = constraint_backend.signature_index_by_id
-
-    telemetry = _ConstraintTelemetryAccumulator()
-    pair_chunk_size = max(1, int(pair_chunk_size if pair_chunk_size is not None else self.batch_size))
-    used_fused_path = False
-    use_fused_block_api = bool(
-        self.use_default_constraints_as_supervision
-        and constraint_api_mode == "indexed"
-        and rust_featurizer is not None
-        and signature_index_by_id is not None
-    )
-
-    for block_key, signatures in block_dict.items():
-        block_size = len(signatures)
-        if block_size <= 1:
-            continue
-        block_pair_count = int(block_size * (block_size - 1) / 2)
-        if use_fused_block_api and signature_index_by_id is not None and rust_featurizer is not None:
-            block_signature_indices = [int(signature_index_by_id[signature]) for signature in signatures]
-            direct_overrides, reverse_overrides = _build_partial_supervision_offset_maps_for_block(
-                signatures,
-                partial_supervision,
-            )
-            offset = 0
-            while offset < block_pair_count:
-                chunk_pair_count = int(min(pair_chunk_size, block_pair_count - offset))
-                constraint_start = time.perf_counter()
-                try:
-                    local_i, local_j, values = get_constraints_block_upper_triangle_indexed_rust(
-                        block_signature_indices,
-                        start_offset=offset,
-                        max_pairs=chunk_pair_count,
-                        dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
-                        incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-                        num_threads=self.n_jobs,
-                        featurizer=rust_featurizer,
-                        suppress_orcid=constraint_backend.suppress_orcid,
-                        orcid_name_waiver=_orcid_name_waiver_setting(self),
-                    )
-                except (RuntimeError, ValueError) as exc:
-                    raise RuntimeError(
-                        "Rust fused block constraint evaluation failed in strict rust backend "
-                        f"(block={block_key} start_offset={offset} pairs={chunk_pair_count} "
-                        f"run_id={runtime_context.run_id} error={exc})"
-                    ) from exc
-                constraint_elapsed = float(time.perf_counter() - constraint_start)
-                if len(local_i) != chunk_pair_count or len(local_j) != chunk_pair_count:
-                    raise RuntimeError(
-                        "Rust fused block constraint API returned mismatched index lengths: "
-                        f"expected={chunk_pair_count} left={len(local_i)} right={len(local_j)}"
-                    )
-                if len(values) != chunk_pair_count:
-                    raise RuntimeError(
-                        "Rust fused block constraint API returned mismatched constraint length: "
-                        f"expected={chunk_pair_count} got={len(values)}"
-                    )
-
-                labels = np.full(chunk_pair_count, np.nan, dtype=np.float64)
-                partial_hits_chunk = 0
-                unresolved_chunk = 0
-                for row_offset in range(chunk_pair_count):
-                    pair_offset = offset + row_offset
-                    override = direct_overrides.get(pair_offset)
-                    if override is None:
-                        override = reverse_overrides.get(pair_offset)
-                    if override is not None:
-                        labels[row_offset] = float(override)
-                        partial_hits_chunk += 1
-                        continue
-                    unresolved_chunk += 1
-                    value = values[row_offset]
-                    if value is not None:
-                        labels[row_offset] = float(value - LARGE_INTEGER)
-
-                telemetry.total_pairs += int(chunk_pair_count)
-                telemetry.partial_supervision_hits += int(partial_hits_chunk)
-                telemetry.unresolved_pairs += int(unresolved_chunk)
-                telemetry.elapsed_seconds += float(constraint_elapsed)
-                telemetry.api_modes.add("indexed_fused")
-                if unresolved_chunk > 0:
-                    telemetry.rust_batch_call_count += 1
-                used_fused_path = True
-
-                yield _DistanceMatrixChunk(
-                    block_key=block_key,
-                    block_size=block_size,
-                    start_offset=offset,
-                    index_i=np.asarray(local_i, dtype=np.intp),
-                    index_j=np.asarray(local_j, dtype=np.intp),
-                    pair_ids=None,
-                    labels=labels,
-                    block_signature_indices=block_signature_indices,
-                )
-                offset += chunk_pair_count
-        else:
-            yield from self._yield_non_fused_chunks(
-                block_key=block_key,
-                signatures=signatures,
-                dataset=dataset,
-                partial_supervision=partial_supervision,
-                runtime_context=runtime_context,
-                incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-                constraint_backend=constraint_backend,
-                telemetry=telemetry,
-                pair_chunk_size=pair_chunk_size,
-            )
-
-    logger.info(
-        "Telemetry: constraint_batch stage=distance_matrix total_pairs=%d partial_supervision_hits=%d "
-        "unresolved_pairs=%d rust_batch_calls=%d api_mode=%s seconds=%.3f path=%s run_id=%s",
-        telemetry.total_pairs,
-        telemetry.partial_supervision_hits,
-        telemetry.unresolved_pairs,
-        telemetry.rust_batch_call_count,
-        telemetry.api_mode_summary,
-        telemetry.elapsed_seconds,
-        "chunked_rust_fused" if used_fused_path else "chunked_rust",
-        runtime_context.run_id,
-    )
-
-
-def _predict_distance_matrix_chunk(
-    self: Clusterer,
-    chunk: _DistanceMatrixChunk,
-    dataset: ANDData,
-    runtime_context: RuntimeContext,
-    batch_label: int | str,
-    total_ram_bytes: int | None = None,
-) -> tuple[np.ndarray, float]:
-    if chunk.block_signature_indices is not None and chunk.pair_ids is None:
-        try:
-            rust_featurizer = _get_rust_feature_data(dataset)
-            if self.featurizer_info.legacy_paper_years:
-                rust_featurizer = rust_featurizer.with_legacy_paper_years()
-            selected_indices = _selected_feature_indices(self.featurizer_info)
-            nameless_selected_indices = (
-                _selected_feature_indices(self.nameless_featurizer_info)
-                if self.nameless_classifier is not None and self.nameless_featurizer_info is not None
-                else None
-            )
-            batch_features, batch_nameless_features = _build_block_feature_matrices_indexed_rust(
-                chunk.block_signature_indices,
-                featurizer=rust_featurizer,
-                start_offset=int(chunk.start_offset),
-                max_pairs=int(len(chunk.labels)),
-                main_indices=selected_indices,
-                nameless_indices=nameless_selected_indices,
-                num_threads=self.n_jobs,
-            )
-            batch_labels = np.asarray(chunk.labels, dtype=np.float64)
-        except Exception as exc:
-            if stage_uses_rust(runtime_context):
-                raise RuntimeError(
-                    "Rust fused block featurization failed in strict rust backend "
-                    f"(block={chunk.block_key} start_offset={chunk.start_offset} pairs={len(chunk.labels)} "
-                    f"run_id={runtime_context.run_id} error={exc})"
-                ) from exc
-            raise
-        expected_rows = int(len(chunk.labels))
-    else:
-        signature_pairs = chunk.signature_pairs()
-        batch_features, batch_labels, batch_nameless_features = many_pairs_featurize(
-            signature_pairs,
-            dataset,
-            self.featurizer_info,
-            n_jobs=self.n_jobs,
-            chunk_size=DEFAULT_CHUNK_SIZE,
-            nameless_featurizer_info=self.nameless_featurizer_info,
-            runtime_context=runtime_context,
-            total_ram_bytes=total_ram_bytes,
-        )
-        expected_rows = int(len(signature_pairs))
-    batch_predictions, batch_seconds = _predict_and_combine(
-        self.classifier,
-        self.nameless_classifier,
-        batch_features,
-        batch_labels,
-        batch_nameless_features,
-        batch_label,
-        total_ram_bytes=total_ram_bytes,
-    )
-    if int(batch_predictions.shape[0]) != expected_rows:
-        raise RuntimeError(
-            f"Distance-matrix chunk prediction size mismatch: expected={expected_rows} got={batch_predictions.shape[0]}"
-        )
-    return np.asarray(batch_predictions, dtype=np.float64), float(batch_seconds)
-
-
-def _iter_rust_predicted_distance_matrix_chunks(
-    self: Clusterer,
-    block_dict: dict[str, list[str]],
-    dataset: ANDData,
-    partial_supervision: dict[tuple[str, str], int | float],
-    *,
-    incremental_dont_use_cluster_seeds: bool,
-    runtime_context: RuntimeContext,
-    pair_chunk_size: int | None = None,
-    total_ram_bytes: int | None = None,
-    prediction_state: PredictionState | None = None,
-):
-    chunk_count = 0
-    helper_output = self._distance_matrix_chunk_helper_rust(
-        block_dict,
-        dataset,
-        partial_supervision,
-        incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-        runtime_context=runtime_context,
-        pair_chunk_size=pair_chunk_size,
-        prediction_state=prediction_state,
-    )
-    for chunk in helper_output:
-        batch_predictions, batch_seconds = self._predict_distance_matrix_chunk(
-            chunk,
-            dataset,
-            runtime_context,
-            batch_label=f"chunk_{chunk_count}",
-            total_ram_bytes=total_ram_bytes,
-        )
-        expected = int(len(chunk.labels))
-        if int(batch_predictions.shape[0]) != expected:
-            raise RuntimeError(
-                f"Distance-matrix batch prediction count mismatch: expected={expected} got={batch_predictions.shape[0]}"
-            )
-        yield _PredictedDistanceMatrixChunk(
-            chunk=chunk,
-            predictions=np.asarray(batch_predictions, dtype=np.float64),
-            batch_seconds=float(batch_seconds),
-        )
-        chunk_count += 1
-    logger.info(
-        "Telemetry: distance_matrix_chunking backend=rust chunks=%d run_id=%s",
-        chunk_count,
-        runtime_context.run_id,
-    )
-
-
 def _iter_python_predicted_distance_matrix_batches(
     self: Clusterer,
     block_dict: dict[str, list[str]],
@@ -1148,6 +841,21 @@ def _featurize_predict_write_batches(
     return float(model_predict_seconds)
 
 
+def _request_rust_featurizer(
+    self: Clusterer,
+    dataset: ANDData,
+    prediction_state: PredictionState | None = None,
+) -> Any:
+    """Return the dataset's Rust featurizer with request seeds and the model's paper-year rule.
+
+    Seeds come from ``prediction_state`` when given, else from ``dataset``.
+    """
+    rust_featurizer = _get_rust_featurizer(dataset, prediction_state=prediction_state)
+    if self.featurizer_info.legacy_paper_years:
+        rust_featurizer = rust_featurizer.with_legacy_paper_years()
+    return rust_featurizer
+
+
 def make_distance_matrices(
     self: Clusterer,
     block_dict: dict[str, list[str]],
@@ -1189,15 +897,23 @@ def make_distance_matrices(
         context="Clusterer.make_distance_matrices",
     )
     runtime_context = dataset.runtime_context
-    use_rust_blockwise = dataset_stage_uses_rust(runtime_context, dataset)
-    if use_rust_blockwise:
-        arrow_dataset = getattr(dataset, "arrow_dataset", None)
+    if dataset_stage_uses_rust(runtime_context, dataset):
+        arrow_dataset = dataset.arrow_dataset
         if arrow_dataset is not None:
             _require_arrow_name_counts_index_for_clusterer(
                 self,
                 arrow_dataset,
                 context="Clusterer.make_distance_matrices Arrow featurizer",
             )
+        # One path builds Rust matrices for every caller, so training and inference agree.
+        return self._make_distance_matrices_from_verified_rust_featurizer(
+            block_dict,
+            _request_rust_featurizer(self, dataset),
+            partial_supervision=partial_supervision,
+            incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
+            runtime_context=runtime_context,
+            total_ram_bytes=total_ram_bytes,
+        )
     _ensure_lightgbm_fitted(self.classifier)
     _ensure_lightgbm_fitted(self.nameless_classifier)
     logger.info(f"Making {len(block_dict)} distance matrices")
@@ -1228,93 +944,51 @@ def make_distance_matrices(
     logger.info(f"Pairwise probas initialized with {num_pairs} elements, starting making all pairs")
 
     model_predict_seconds = 0.0
-    selected_count = _count_selected_features(self.featurizer_info)
-    nameless_count = (
-        _count_selected_features(self.nameless_featurizer_info) if self.nameless_featurizer_info is not None else 0
-    )
-    batch_chunk_plan = _compute_predict_batch_chunk_plan(
-        self.featurizer_info.number_of_features,
-        selected_feature_count=selected_count,
-        nameless_feature_count=nameless_count,
-        total_pairs=num_pairs,
+    pair_chunk_size, _ = _predict_pair_chunk_plan(self, total_pairs=num_pairs, total_ram_bytes=total_ram_bytes)
+    fastcluster_write_indices: dict[str, int] = defaultdict(int)
+
+    def _write_prediction(
+        block_key: str,
+        index_pair: tuple[int, int],
+        prediction: float,
+    ) -> None:
+        pairwise_proba = pairwise_probas[block_key]
+        if isinstance(self.cluster_model, FastCluster):
+            write_index = fastcluster_write_indices[block_key]
+            if write_index >= len(pairwise_proba):
+                raise RuntimeError(
+                    "FastCluster pairwise probability write overflow: "
+                    f"block={block_key} index={write_index} capacity={len(pairwise_proba)}"
+                )
+            pairwise_proba[write_index] = prediction
+            fastcluster_write_indices[block_key] = write_index + 1
+        else:
+            i, j = index_pair
+            pairwise_proba[i, j] = prediction
+
+    model_predict_seconds += self._featurize_predict_write_batches(
+        block_dict,
+        dataset,
+        partial_supervision,
+        incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
+        runtime_context=runtime_context,
+        num_pairs=num_pairs,
+        write_prediction=_write_prediction,
+        disable_tqdm=disable_tqdm,
+        tqdm_desc="Writing matrices",
+        pair_chunk_size=pair_chunk_size,
         total_ram_bytes=total_ram_bytes,
     )
-    pair_chunk_size = max(
-        1,
-        min(
-            int(self.batch_size),
-            int(batch_chunk_plan.chunk_pairs) if batch_chunk_plan is not None else int(self.batch_size),
-        ),
-    )
-    if use_rust_blockwise:
-        for prediction_chunk in self._iter_rust_predicted_distance_matrix_chunks(
-            block_dict,
-            dataset,
-            partial_supervision,
-            incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-            runtime_context=runtime_context,
-            pair_chunk_size=pair_chunk_size,
-            total_ram_bytes=total_ram_bytes,
-        ):
-            chunk = prediction_chunk.chunk
-            batch_predictions = prediction_chunk.predictions
-            model_predict_seconds += prediction_chunk.batch_seconds
-            expected = int(len(chunk.labels))
-            pairwise_proba = pairwise_probas[chunk.block_key]
-            if isinstance(self.cluster_model, FastCluster):
-                start = int(chunk.start_offset)
-                end = start + expected
-                pairwise_proba[start:end] = np.asarray(batch_predictions, dtype=np.float64)
-            else:
-                pairwise_proba[chunk.index_i, chunk.index_j] = np.asarray(
-                    batch_predictions,
-                    dtype=pairwise_proba.dtype,
+
+    if isinstance(self.cluster_model, FastCluster):
+        for block_key, pairwise_proba in pairwise_probas.items():
+            expected_pairs = int(len(pairwise_proba))
+            observed_pairs = int(fastcluster_write_indices.get(block_key, 0))
+            if observed_pairs != expected_pairs:
+                raise RuntimeError(
+                    "FastCluster pairwise probability fill mismatch: "
+                    f"block={block_key} expected_pairs={expected_pairs} observed_pairs={observed_pairs}"
                 )
-    else:
-        fastcluster_write_indices: dict[str, int] = defaultdict(int)
-
-        def _write_prediction(
-            block_key: str,
-            index_pair: tuple[int, int],
-            prediction: float,
-        ) -> None:
-            pairwise_proba = pairwise_probas[block_key]
-            if isinstance(self.cluster_model, FastCluster):
-                write_index = fastcluster_write_indices[block_key]
-                if write_index >= len(pairwise_proba):
-                    raise RuntimeError(
-                        "FastCluster pairwise probability write overflow: "
-                        f"block={block_key} index={write_index} capacity={len(pairwise_proba)}"
-                    )
-                pairwise_proba[write_index] = prediction
-                fastcluster_write_indices[block_key] = write_index + 1
-            else:
-                i, j = index_pair
-                pairwise_proba[i, j] = prediction
-
-        model_predict_seconds += self._featurize_predict_write_batches(
-            block_dict,
-            dataset,
-            partial_supervision,
-            incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-            runtime_context=runtime_context,
-            num_pairs=num_pairs,
-            write_prediction=_write_prediction,
-            disable_tqdm=disable_tqdm,
-            tqdm_desc="Writing matrices",
-            pair_chunk_size=pair_chunk_size,
-            total_ram_bytes=total_ram_bytes,
-        )
-
-        if isinstance(self.cluster_model, FastCluster):
-            for block_key, pairwise_proba in pairwise_probas.items():
-                expected_pairs = int(len(pairwise_proba))
-                observed_pairs = int(fastcluster_write_indices.get(block_key, 0))
-                if observed_pairs != expected_pairs:
-                    raise RuntimeError(
-                        "FastCluster pairwise probability fill mismatch: "
-                        f"block={block_key} expected_pairs={expected_pairs} observed_pairs={observed_pairs}"
-                    )
 
     if not isinstance(self.cluster_model, FastCluster):
         for pairwise_proba in pairwise_probas.values():
@@ -1481,23 +1155,8 @@ def _make_distance_matrices_from_verified_rust_featurizer(
         else None
     )
     total_pairs = sum(len(signatures) * (len(signatures) - 1) // 2 for signatures in block_dict.values())
-    selected_count = _count_selected_features(self.featurizer_info)
-    nameless_count = (
-        _count_selected_features(self.nameless_featurizer_info) if self.nameless_featurizer_info is not None else 0
-    )
-    batch_chunk_plan = _compute_predict_batch_chunk_plan(
-        self.featurizer_info.number_of_features,
-        selected_feature_count=selected_count,
-        nameless_feature_count=nameless_count,
-        total_pairs=total_pairs,
-        total_ram_bytes=total_ram_bytes,
-    )
-    resolved_pair_chunk_size = max(
-        1,
-        min(
-            int(self.batch_size),
-            int(batch_chunk_plan.chunk_pairs) if batch_chunk_plan is not None else int(self.batch_size),
-        ),
+    resolved_pair_chunk_size, _ = _predict_pair_chunk_plan(
+        self, total_pairs=total_pairs, total_ram_bytes=total_ram_bytes
     )
     if pair_chunk_size is not None:
         resolved_pair_chunk_size = min(resolved_pair_chunk_size, max(1, int(pair_chunk_size)))

@@ -25,7 +25,7 @@ def _get_shap_module() -> Any:
         _SHAP_MODULE = importlib.import_module("shap")
     except Exception as exc:
         raise RuntimeError(
-            "Failed to import shap. Install the supported SHAP dependency (for example, `uv sync`)."
+            "Failed to import shap. Install the `plots` extra (for example, `uv sync --extra plots`)."
         ) from exc
     return _SHAP_MODULE
 

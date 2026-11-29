@@ -32,6 +32,7 @@ from s2and.incremental_linking.linker_pairwise import (
 from s2and.incremental_linking.logistic_gate import (
     NumpyLogisticGate,
     build_runtime_logistic_gate_matrix,
+    row_rank_key,
 )
 from s2and.incremental_linking.policy import (
     PROMOTED_LINKER_MODEL_SUPPRESS_ORCID,
@@ -121,13 +122,6 @@ class LinkOrAbstainProductionResult(LinkOrAbstainRetrievedCandidatesResult):
     decision_row_signals: dict[str, Any] = field(default_factory=dict)
 
 
-def _ordered_group_indices(query_indices: np.ndarray) -> tuple[np.ndarray, ...]:
-    groups_by_query: dict[Any, list[int]] = {}
-    for row_index, query_index in enumerate(query_indices.tolist()):
-        groups_by_query.setdefault(query_index, []).append(row_index)
-    return tuple(np.asarray(indices, dtype=np.int64) for indices in groups_by_query.values())
-
-
 def _best_row_for_group(
     group: np.ndarray,
     *,
@@ -135,11 +129,7 @@ def _best_row_for_group(
     retrieval_ranks: np.ndarray | None,
     component_keys: tuple[object, ...] | None,
 ) -> int:
-    def sort_key(row_index: int) -> tuple[float, int, str]:
-        rank = 0 if retrieval_ranks is None else int(retrieval_ranks[row_index])
-        component_key = "" if component_keys is None else str(component_keys[row_index])
-        return (-float(probabilities[row_index]), rank, component_key)
-
+    sort_key = row_rank_key(probabilities=probabilities, retrieval_ranks=retrieval_ranks, component_keys=component_keys)
     return min((int(row_index) for row_index in group), key=sort_key)
 
 

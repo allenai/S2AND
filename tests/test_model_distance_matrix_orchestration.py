@@ -123,34 +123,28 @@ def test_rust_distance_matrix_propagates_ram_bounded_chunk_plan(
     def allocation_guard(**kwargs: Any) -> None:
         captured["guard_total_ram_bytes"] = kwargs["total_ram_bytes"]
 
-    def chunk_helper(*_args: Any, **kwargs: Any):
-        captured["helper_pair_chunk_size"] = kwargs["pair_chunk_size"]
-        yield model_module._DistanceMatrixChunk(
-            block_key="block",
-            block_size=2,
-            start_offset=0,
-            index_i=np.asarray([0], dtype=np.intp),
-            index_j=np.asarray([1], dtype=np.intp),
-            pair_ids=[("0", "1")],
-            labels=np.asarray([np.nan], dtype=np.float64),
-        )
+    def build_features(*_args: Any, max_pairs: int, **_kwargs: Any) -> tuple[np.ndarray, None]:
+        captured["feature_max_pairs"] = max_pairs
+        return np.zeros((max_pairs, 2), dtype=np.float64), None
 
-    def predict_chunk(
-        _self: Clusterer,
-        chunk: Any,
-        _dataset: ANDData,
-        _runtime_context: RuntimeContext,
-        batch_label: int | str,
+    def predict_and_combine(
+        _classifier: Any,
+        _nameless_classifier: Any,
+        _features: np.ndarray,
+        labels: np.ndarray,
+        *_args: Any,
         total_ram_bytes: int | None = None,
+        **_kwargs: Any,
     ) -> tuple[np.ndarray, float]:
-        del batch_label
         captured["scorer_total_ram_bytes"] = total_ram_bytes
-        return np.full(len(chunk.labels), 0.25, dtype=np.float64), 0.0
+        return np.full(len(labels), 0.25, dtype=np.float64), 0.0
 
     monkeypatch.setattr(distances, "_compute_predict_batch_chunk_plan", chunk_plan)
     monkeypatch.setattr(distances, "_guard_predict_block_matrix_allocation", allocation_guard)
-    monkeypatch.setattr(Clusterer, "_distance_matrix_chunk_helper_rust", chunk_helper)
-    monkeypatch.setattr(Clusterer, "_predict_distance_matrix_chunk", predict_chunk)
+    monkeypatch.setattr(distances, "_get_rust_featurizer", lambda *_args, **_kwargs: featurizer)
+    monkeypatch.setattr(distances, "_build_block_feature_matrices_indexed_rust", build_features)
+    monkeypatch.setattr(distances, "_predict_and_combine", predict_and_combine)
+    featurizer = SimpleNamespace(signature_ids=lambda: ["0", "1"])
 
     output = _clusterer(cluster_model=object()).make_distance_matrices(
         {"block": ["0", "1"]},
@@ -163,7 +157,7 @@ def test_rust_distance_matrix_propagates_ram_bounded_chunk_plan(
         "guard_total_ram_bytes": 123,
         "plan_total_pairs": 1,
         "plan_total_ram_bytes": 123,
-        "helper_pair_chunk_size": 1,
+        "feature_max_pairs": 1,
         "scorer_total_ram_bytes": 123,
     }
     np.testing.assert_allclose(

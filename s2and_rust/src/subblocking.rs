@@ -15,9 +15,7 @@ use crate::text_compat::{
     canonicalize_name_parts_compat, compute_block_compat, ensure_unidecode_for_text,
     normalize_text_compat_from_map,
 };
-use crate::{
-    extract_affiliation_stopwords, extract_required_string_set, fnv64_update, py_len, FNV_OFFSET,
-};
+use crate::{extract_affiliation_stopwords, fnv64_update, py_len, FNV_OFFSET};
 
 #[derive(Clone)]
 pub(crate) struct SubblockingSignatureRow {
@@ -2887,15 +2885,14 @@ pub(crate) fn make_subblocks_with_telemetry_arrow_native_graph(
         })
         .collect();
     drop(subblocking_rows);
-    let text_module = py.import("s2and.text")?;
-    let name_prefixes = extract_required_string_set(&text_module.getattr("NAME_PREFIXES")?)?;
+    let name_prefixes = crate::name_normalization::name_prefixes();
     let mut unidecode_char_map: HashMap<char, String> = HashMap::default();
     for row in signature_rows.iter() {
         ensure_unidecode_for_text(&row.first, &mut unidecode_char_map)?;
         ensure_unidecode_for_text(&row.middle, &mut unidecode_char_map)?;
         ensure_unidecode_for_text(&row.last, &mut unidecode_char_map)?;
     }
-    normalize_subblocking_signature_rows(&mut signature_rows, &name_prefixes, &unidecode_char_map);
+    normalize_subblocking_signature_rows(&mut signature_rows, name_prefixes, &unidecode_char_map);
 
     make_subblocks_with_telemetry_from_rows_native_graph(
         py,

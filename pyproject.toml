@@ -16,22 +16,16 @@ authors = [{ name = "Sergey Feldman, Daniel King, Shivashankar Subramanian" }]
 # --- Runtime dependencies ---
 dependencies = [
   "setuptools>=78.1.1,<82",
-  # Matplotlib accepts older Pillow releases, so keep an explicit security floor.
-  "pillow>=12.3,<13",
   "pycld2>=0.41",
   "scikit-learn==1.9.0",
   "text-unidecode==1.3",
-  "hyperopt==0.3.0",
   "pandas>=2.2.2,<3",
   "lightgbm==4.7.0",
   "fastcluster>=1.3,<2",
-  "matplotlib>=3.11.1,<4",
-  "seaborn>=0.12,<0.14",
   "tqdm>=4.69,<5",
   "strsimpy>=0.2,<0.3",
   "jellyfish>=1.2.1,<2",
   "numpy>=2,<2.3",
-  "shap>=0.51,<1",
   # PyArrow 21+ no longer publishes manylinux2014 wheels; our release target is glibc 2.17.
   "pyarrow>=20,<21",
   # Memory budgets read total RAM and process RSS from psutil.
@@ -39,6 +33,18 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Hyperparameter search for pairwise and clustering training.
+train = [
+  "hyperopt==0.3.0",
+]
+# ROC, precision-recall, and SHAP plots from pairwise evaluation and the plotting scripts.
+plots = [
+  "matplotlib>=3.11.1,<4",
+  # Matplotlib accepts older Pillow releases, so keep an explicit security floor.
+  "pillow>=12.3,<13",
+  "seaborn>=0.12,<0.14",
+  "shap>=0.51,<1",
+]
 author-counts = [
   "boto3>=1.40,<2",
   "duckdb>=1.5,<2",
@@ -47,6 +53,8 @@ orcid-counts = [
   "orjson>=3.11.9,<4",
 ]
 dev = [
+  # The tests cover training and plotting.
+  "s2and[train,plots]",
   # Test stack
   "pytest==9.1.1",
   "pytest-cov>=7.1,<8",

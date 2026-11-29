@@ -234,7 +234,7 @@ def pairwise_eval(
 ) -> dict[str, float]:
     """
     Performs pairwise model evaluation, without using blocks.
-    Also writes plots to the provided file path
+    Also writes plots to the provided file path. The plots need the ``plots`` extra.
 
     Parameters
     ----------

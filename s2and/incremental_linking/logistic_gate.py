@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import math
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
@@ -362,6 +362,25 @@ def _ordered_group_indices(query_indices: np.ndarray) -> tuple[np.ndarray, ...]:
     return tuple(np.asarray(indices, dtype=np.int64) for indices in groups_by_query.values())
 
 
+def row_rank_key(
+    *,
+    probabilities: np.ndarray,
+    retrieval_ranks: np.ndarray | None,
+    component_keys: Sequence[object] | None,
+) -> Callable[[int], tuple[float, int, str]]:
+    """The sort key that ranks a query's rows: probability (descending), retrieval rank, component key.
+
+    The gate and the runtime's forced-link choice share this key so their tie-breaks stay equal.
+    """
+
+    def sort_key(row_index: int) -> tuple[float, int, str]:
+        rank = 0 if retrieval_ranks is None else int(retrieval_ranks[row_index])
+        component_key = "" if component_keys is None else str(component_keys[row_index])
+        return (-float(probabilities[row_index]), rank, component_key)
+
+    return sort_key
+
+
 def _sort_group(
     group: np.ndarray,
     *,
@@ -369,11 +388,7 @@ def _sort_group(
     retrieval_ranks: np.ndarray | None,
     component_keys: Sequence[object] | None,
 ) -> np.ndarray:
-    def sort_key(row_index: int) -> tuple[float, int, str]:
-        rank = 0 if retrieval_ranks is None else int(retrieval_ranks[row_index])
-        component_key = "" if component_keys is None else str(component_keys[row_index])
-        return (-float(probabilities[row_index]), rank, component_key)
-
+    sort_key = row_rank_key(probabilities=probabilities, retrieval_ranks=retrieval_ranks, component_keys=component_keys)
     return np.asarray(sorted((int(row_index) for row_index in group), key=sort_key), dtype=np.int64)
 
 

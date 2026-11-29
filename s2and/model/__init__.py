@@ -197,7 +197,6 @@ from .distances import (
 from .distances import _compute_predict_batch_chunk_plan as _compute_predict_batch_chunk_plan
 from .distances import _condensed_pair_index as _condensed_pair_index
 from .distances import _count_selected_features as _count_selected_features
-from .distances import _DistanceMatrixChunk as _DistanceMatrixChunk
 from .distances import _ensure_lightgbm_fitted as _ensure_lightgbm_fitted
 from .distances import _guard_predict_block_matrix_allocation as _guard_predict_block_matrix_allocation
 from .distances import _native_block_scorers as _native_block_scorers
@@ -207,7 +206,6 @@ from .distances import _predict_and_combine as _predict_and_combine
 from .distances import _predict_class0_with_runtime as _predict_class0_with_runtime
 from .distances import _predict_distance_matrix_bytes as _predict_distance_matrix_bytes
 from .distances import _PredictedDistanceMatrixBatch as _PredictedDistanceMatrixBatch
-from .distances import _PredictedDistanceMatrixChunk as _PredictedDistanceMatrixChunk
 from .distances import _selected_feature_indices as _selected_feature_indices
 from .distances import _upper_triangle_indices_for_range as _upper_triangle_indices_for_range
 from .incremental import _ALTERED_PRESPLIT_CACHE_INIT_LOCK as _ALTERED_PRESPLIT_CACHE_INIT_LOCK

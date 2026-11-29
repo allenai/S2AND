@@ -1,6 +1,7 @@
 # Training and Evaluation
 
 This guide describes research training and evaluation through the API.
+Training needs the `train` extra, and evaluation plots need the `plots` extra (`uv sync --extra train --extra plots`).
 It uses the published benchmark data and the name-count index from the inference bundle. See [where to download both bundles](data.md#download).
 The examples expose test metrics for direct research inspection.
 Production release selection uses development data and keeps candidate test scores separate until the declared release evaluation.

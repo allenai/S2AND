@@ -139,71 +139,6 @@ def test_python_predicted_batches_use_effective_pair_chunk_size(monkeypatch):
     assert [len(batch.predictions) for batch in batches] == [2, 2, 1]
 
 
-def test_fused_constraint_failure_propagates_with_offset(monkeypatch):
-    dataset = _as_anddata(SimpleNamespace(cluster_seeds_require={}, cluster_seeds_disallow=set()))
-    clusterer = Clusterer(
-        featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
-        classifier=None,
-        n_jobs=1,
-        batch_size=2,
-        use_default_constraints_as_supervision=True,
-    )
-    signatures = ["s0", "s1", "s2", "s3"]
-    signature_index_by_id = {signature_id: idx for idx, signature_id in enumerate(signatures)}
-
-    class FakeRustFeaturizer:
-        def get_constraints_block_upper_triangle_indexed(self):
-            raise AssertionError("only checked with hasattr")
-
-        def featurize_block_upper_triangle_matrix_indexed(self):
-            raise AssertionError("only checked with hasattr")
-
-    backend = model_module._IncrementalConstraintBackend(
-        rust_featurizer=FakeRustFeaturizer(),
-        use_rust_constraints=True,
-        constraint_api_mode="indexed",
-        signature_index_by_id=signature_index_by_id,
-        suppress_orcid=False,
-    )
-
-    def fake_build_backend(*_args, **_kwargs):
-        return backend
-
-    observed_offsets: list[int] = []
-
-    def fake_constraints(
-        _block_signature_indices,
-        *,
-        start_offset,
-        max_pairs,
-        **_kwargs,
-    ):
-        observed_offsets.append(start_offset)
-        if start_offset == 0:
-            local_i, local_j = model_module._upper_triangle_indices_for_range(4, start_offset, max_pairs)
-            return local_i.tolist(), local_j.tolist(), [None] * len(local_i)
-        raise RuntimeError("fused failure")
-
-    monkeypatch.setattr(distances, "_build_incremental_constraint_backend", fake_build_backend)
-    monkeypatch.setattr(distances, "get_constraints_block_upper_triangle_indexed_rust", fake_constraints)
-
-    with pytest.raises(RuntimeError, match=r"block=block start_offset=2 pairs=2.*fused failure"):
-        list(
-            clusterer._distance_matrix_chunk_helper_rust(
-                {"block": signatures},
-                dataset,
-                {},
-                runtime_context=RuntimeContext(
-                    operation="constraints",
-                    backend="rust",
-                    run_id="test-fused-failure",
-                ),
-            )
-        )
-
-    assert observed_offsets == [0, 2]
-
-
 @pytest.mark.parametrize("enabled", [False, True])
 def test_predict_from_arrow_rejects_disallows_with_precomputed_dists_before_build(monkeypatch, tmp_path, enabled):
     def fake_build_from_arrow_dataset(*_args, **_kwargs):
@@ -371,8 +306,6 @@ def test_make_distance_matrices_fastcluster_cross_batch_preserves_per_block_orde
         n_jobs=1,
         batch_size=2,
     )
-
-    monkeypatch.setattr(distances, "stage_uses_rust", lambda _runtime_context: False)
 
     batches = [
         model_module._PredictedDistanceMatrixBatch(

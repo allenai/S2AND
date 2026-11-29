@@ -55,7 +55,8 @@ the Rust extension:
 
 ```bash
 uv sync               # runtime
-uv sync --extra dev   # runtime plus the test, lint, and build tools
+uv sync --extra train # runtime plus training (hyperparameter search)
+uv sync --extra dev   # runtime plus training, plots, and the test, lint, and build tools
 ```
 
 To choose the interpreter or work in an activated environment instead, create
@@ -76,8 +77,10 @@ source .venv/bin/activate
 uv sync --active --extra dev
 ```
 
-The `dev` extra includes everything the tests need. For count generation, you can install either extra on its own.
+The `dev` extra includes everything the tests need. You can install each of the other extras on its own.
 
+- `train` installs `hyperopt` for [pairwise and clustering training](training.md).
+- `plots` installs `matplotlib`, `seaborn`, `shap`, and `pillow` for the plots of `s2and.eval.pairwise_eval` and the plotting scripts.
 - `orcid-counts` installs `orjson` for [ORCID prefix counts](../scripts/intake/counts/generate_orcid_name_prefix_counts.py).
 - `author-counts` installs `boto3` and `duckdb` for [Athena author counts](../scripts/intake/counts/generate_author_counts_from_athena.py).
 

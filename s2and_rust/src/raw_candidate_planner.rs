@@ -116,6 +116,113 @@ impl RawArrowEvidenceSignals {
     }
 }
 
+/// Row columns both planner routes emit, in order, after `pair_row_indices`.
+#[derive(Default)]
+struct RawArrowRowContext {
+    row_retrieval_scores: Vec<f32>,
+    row_retrieval_ranks: Vec<u16>,
+    row_component_sizes: Vec<u32>,
+    row_named_signature_counts: Vec<u32>,
+    row_dominant_first_names: Vec<String>,
+    row_candidate_year_min: Vec<i32>,
+    row_candidate_year_max: Vec<i32>,
+    row_candidate_year_range_missing: Vec<u8>,
+    row_query_first_tokens: Vec<String>,
+    row_query_years: Vec<i32>,
+    row_query_year_missing: Vec<u8>,
+    row_query_has_affiliations: Vec<u8>,
+    row_query_has_coauthors: Vec<u8>,
+}
+
+impl RawArrowRowContext {
+    /// Move the owned columns into the payload in their fixed key order.
+    fn append_to(self, py: Python<'_>, payload: &Bound<'_, PyDict>) -> PyResult<()> {
+        payload.set_item(
+            "retrieval_scores",
+            self.row_retrieval_scores.into_pyarray(py),
+        )?;
+        payload.set_item("retrieval_ranks", self.row_retrieval_ranks.into_pyarray(py))?;
+        payload.set_item(
+            "row_component_sizes",
+            self.row_component_sizes.into_pyarray(py),
+        )?;
+        payload.set_item(
+            "row_named_signature_counts",
+            self.row_named_signature_counts.into_pyarray(py),
+        )?;
+        payload.set_item("row_dominant_first_names", self.row_dominant_first_names)?;
+        payload.set_item(
+            "row_candidate_year_min",
+            self.row_candidate_year_min.into_pyarray(py),
+        )?;
+        payload.set_item(
+            "row_candidate_year_max",
+            self.row_candidate_year_max.into_pyarray(py),
+        )?;
+        payload.set_item(
+            "row_candidate_year_range_missing",
+            self.row_candidate_year_range_missing.into_pyarray(py),
+        )?;
+        payload.set_item("row_query_first_tokens", self.row_query_first_tokens)?;
+        payload.set_item("row_query_years", self.row_query_years.into_pyarray(py))?;
+        payload.set_item(
+            "row_query_year_missing",
+            self.row_query_year_missing.into_pyarray(py),
+        )?;
+        payload.set_item(
+            "row_query_has_affiliations",
+            self.row_query_has_affiliations.into_pyarray(py),
+        )?;
+        payload.set_item(
+            "row_query_has_coauthors",
+            self.row_query_has_coauthors.into_pyarray(py),
+        )?;
+        Ok(())
+    }
+}
+
+/// Evidence presence flags the labeled route emits after the row context.
+#[derive(Default)]
+struct RawArrowRowPresence {
+    row_query_has_specter: Vec<u8>,
+    row_query_has_name_counts: Vec<u8>,
+    row_candidate_has_affiliations: Vec<u8>,
+    row_candidate_has_coauthors: Vec<u8>,
+    row_candidate_has_specter_exemplars: Vec<u8>,
+    row_candidate_has_name_counts: Vec<u8>,
+}
+
+impl RawArrowRowPresence {
+    /// Move the owned columns into the payload in their fixed key order.
+    fn append_to(self, py: Python<'_>, payload: &Bound<'_, PyDict>) -> PyResult<()> {
+        payload.set_item(
+            "row_query_has_specter",
+            self.row_query_has_specter.into_pyarray(py),
+        )?;
+        payload.set_item(
+            "row_query_has_name_counts",
+            self.row_query_has_name_counts.into_pyarray(py),
+        )?;
+        payload.set_item(
+            "row_candidate_has_affiliations",
+            self.row_candidate_has_affiliations.into_pyarray(py),
+        )?;
+        payload.set_item(
+            "row_candidate_has_coauthors",
+            self.row_candidate_has_coauthors.into_pyarray(py),
+        )?;
+        payload.set_item(
+            "row_candidate_has_specter_exemplars",
+            self.row_candidate_has_specter_exemplars.into_pyarray(py),
+        )?;
+        payload.set_item(
+            "row_candidate_has_name_counts",
+            self.row_candidate_has_name_counts.into_pyarray(py),
+        )?;
+        Ok(())
+    }
+}
+
 struct RawArrowPlannerBuildTelemetry {
     read_cluster_seeds_secs: f64,
     read_signatures_secs: f64,
@@ -1383,8 +1490,7 @@ impl RawBlockQueryCandidatePlanner {
         } = layout;
 
         let text_context_start = Instant::now();
-        let text_module = py.import("s2and.text")?;
-        let name_prefixes = extract_required_string_set(&text_module.getattr("NAME_PREFIXES")?)?;
+        let name_prefixes = crate::name_normalization::name_prefixes().clone();
         let affiliation_stopwords = extract_affiliation_stopwords(py)?;
         let (mut unidecode_char_map, mut features_by_signature_id, previous_summaries) =
             match previous {
@@ -3217,40 +3323,22 @@ impl RawBlockQueryCandidatePlanner {
             row_query_signature_indices.into_pyarray(py),
         )?;
         payload.set_item("row_component_keys", row_component_keys)?;
-        payload.set_item("retrieval_scores", row_retrieval_scores.into_pyarray(py))?;
-        payload.set_item("retrieval_ranks", row_retrieval_ranks.into_pyarray(py))?;
-        payload.set_item("row_component_sizes", row_component_sizes.into_pyarray(py))?;
-        payload.set_item(
-            "row_named_signature_counts",
-            row_named_signature_counts.into_pyarray(py),
-        )?;
-        payload.set_item("row_dominant_first_names", row_dominant_first_names)?;
-        payload.set_item(
-            "row_candidate_year_min",
-            row_candidate_year_min.into_pyarray(py),
-        )?;
-        payload.set_item(
-            "row_candidate_year_max",
-            row_candidate_year_max.into_pyarray(py),
-        )?;
-        payload.set_item(
-            "row_candidate_year_range_missing",
-            row_candidate_year_range_missing.into_pyarray(py),
-        )?;
-        payload.set_item("row_query_first_tokens", row_query_first_tokens)?;
-        payload.set_item("row_query_years", row_query_years.into_pyarray(py))?;
-        payload.set_item(
-            "row_query_year_missing",
-            row_query_year_missing.into_pyarray(py),
-        )?;
-        payload.set_item(
-            "row_query_has_affiliations",
-            row_query_has_affiliations.into_pyarray(py),
-        )?;
-        payload.set_item(
-            "row_query_has_coauthors",
-            row_query_has_coauthors.into_pyarray(py),
-        )?;
+        RawArrowRowContext {
+            row_retrieval_scores,
+            row_retrieval_ranks,
+            row_component_sizes,
+            row_named_signature_counts,
+            row_dominant_first_names,
+            row_candidate_year_min,
+            row_candidate_year_max,
+            row_candidate_year_range_missing,
+            row_query_first_tokens,
+            row_query_years,
+            row_query_year_missing,
+            row_query_has_affiliations,
+            row_query_has_coauthors,
+        }
+        .append_to(py, &payload)?;
         RawArrowEvidenceSignals {
             row_orcid_match,
             row_middle_initial_compatibility,
@@ -3315,49 +3403,8 @@ fn raw_arrow_labeled_empty_plan(py: Python<'_>) -> PyResult<Py<PyDict>> {
     payload.set_item("left_signature_ids", Vec::<String>::new())?;
     payload.set_item("right_signature_ids", Vec::<String>::new())?;
     payload.set_item("pair_row_indices", Vec::<u32>::new().into_pyarray(py))?;
-    payload.set_item("retrieval_scores", Vec::<f32>::new().into_pyarray(py))?;
-    payload.set_item("retrieval_ranks", Vec::<u16>::new().into_pyarray(py))?;
-    payload.set_item("row_component_sizes", Vec::<u32>::new().into_pyarray(py))?;
-    payload.set_item(
-        "row_named_signature_counts",
-        Vec::<u32>::new().into_pyarray(py),
-    )?;
-    payload.set_item("row_dominant_first_names", Vec::<String>::new())?;
-    payload.set_item("row_candidate_year_min", Vec::<i32>::new().into_pyarray(py))?;
-    payload.set_item("row_candidate_year_max", Vec::<i32>::new().into_pyarray(py))?;
-    payload.set_item(
-        "row_candidate_year_range_missing",
-        Vec::<u8>::new().into_pyarray(py),
-    )?;
-    payload.set_item("row_query_first_tokens", Vec::<String>::new())?;
-    payload.set_item("row_query_years", Vec::<i32>::new().into_pyarray(py))?;
-    payload.set_item("row_query_year_missing", Vec::<u8>::new().into_pyarray(py))?;
-    payload.set_item(
-        "row_query_has_affiliations",
-        Vec::<u8>::new().into_pyarray(py),
-    )?;
-    payload.set_item("row_query_has_coauthors", Vec::<u8>::new().into_pyarray(py))?;
-    payload.set_item("row_query_has_specter", Vec::<u8>::new().into_pyarray(py))?;
-    payload.set_item(
-        "row_query_has_name_counts",
-        Vec::<u8>::new().into_pyarray(py),
-    )?;
-    payload.set_item(
-        "row_candidate_has_affiliations",
-        Vec::<u8>::new().into_pyarray(py),
-    )?;
-    payload.set_item(
-        "row_candidate_has_coauthors",
-        Vec::<u8>::new().into_pyarray(py),
-    )?;
-    payload.set_item(
-        "row_candidate_has_specter_exemplars",
-        Vec::<u8>::new().into_pyarray(py),
-    )?;
-    payload.set_item(
-        "row_candidate_has_name_counts",
-        Vec::<u8>::new().into_pyarray(py),
-    )?;
+    RawArrowRowContext::default().append_to(py, &payload)?;
+    RawArrowRowPresence::default().append_to(py, &payload)?;
     RawArrowEvidenceSignals::default().append_to(py, &payload)?;
     payload.set_item("telemetry", telemetry)?;
     Ok(payload.unbind())
@@ -3451,14 +3498,13 @@ struct LabeledLoadTelemetry {
 
 impl LabeledPlanInputs {
     fn new(py: Python<'_>, legacy_paper_years: bool) -> PyResult<Self> {
-        let text_module = py.import("s2and.text")?;
         Ok(Self {
             legacy_paper_years,
             signatures: HashMap::default(),
             papers: HashMap::default(),
             paper_authors: HashMap::default(),
             specter_by_paper_id: None,
-            name_prefixes: extract_required_string_set(&text_module.getattr("NAME_PREFIXES")?)?,
+            name_prefixes: crate::name_normalization::name_prefixes().clone(),
             affiliation_stopwords: extract_affiliation_stopwords(py)?,
             unidecode_char_map: HashMap::default(),
             author_index: PaperAuthorIndex::default(),
@@ -4713,64 +4759,31 @@ fn labeled_plan_rows(
     payload.set_item("left_signature_ids", left_signature_ids)?;
     payload.set_item("right_signature_ids", right_signature_ids)?;
     payload.set_item("pair_row_indices", pair_row_indices.into_pyarray(py))?;
-    payload.set_item("retrieval_scores", row_retrieval_scores.into_pyarray(py))?;
-    payload.set_item("retrieval_ranks", row_retrieval_ranks.into_pyarray(py))?;
-    payload.set_item("row_component_sizes", row_component_sizes.into_pyarray(py))?;
-    payload.set_item(
-        "row_named_signature_counts",
-        row_named_signature_counts.into_pyarray(py),
-    )?;
-    payload.set_item("row_dominant_first_names", row_dominant_first_names)?;
-    payload.set_item(
-        "row_candidate_year_min",
-        row_candidate_year_min.into_pyarray(py),
-    )?;
-    payload.set_item(
-        "row_candidate_year_max",
-        row_candidate_year_max.into_pyarray(py),
-    )?;
-    payload.set_item(
-        "row_candidate_year_range_missing",
-        row_candidate_year_range_missing.into_pyarray(py),
-    )?;
-    payload.set_item("row_query_first_tokens", row_query_first_tokens)?;
-    payload.set_item("row_query_years", row_query_years.into_pyarray(py))?;
-    payload.set_item(
-        "row_query_year_missing",
-        row_query_year_missing.into_pyarray(py),
-    )?;
-    payload.set_item(
-        "row_query_has_affiliations",
-        row_query_has_affiliations.into_pyarray(py),
-    )?;
-    payload.set_item(
-        "row_query_has_coauthors",
-        row_query_has_coauthors.into_pyarray(py),
-    )?;
-    payload.set_item(
-        "row_query_has_specter",
-        row_query_has_specter.into_pyarray(py),
-    )?;
-    payload.set_item(
-        "row_query_has_name_counts",
-        row_query_has_name_counts.into_pyarray(py),
-    )?;
-    payload.set_item(
-        "row_candidate_has_affiliations",
-        row_candidate_has_affiliations.into_pyarray(py),
-    )?;
-    payload.set_item(
-        "row_candidate_has_coauthors",
-        row_candidate_has_coauthors.into_pyarray(py),
-    )?;
-    payload.set_item(
-        "row_candidate_has_specter_exemplars",
-        row_candidate_has_specter_exemplars.into_pyarray(py),
-    )?;
-    payload.set_item(
-        "row_candidate_has_name_counts",
-        row_candidate_has_name_counts.into_pyarray(py),
-    )?;
+    RawArrowRowContext {
+        row_retrieval_scores,
+        row_retrieval_ranks,
+        row_component_sizes,
+        row_named_signature_counts,
+        row_dominant_first_names,
+        row_candidate_year_min,
+        row_candidate_year_max,
+        row_candidate_year_range_missing,
+        row_query_first_tokens,
+        row_query_years,
+        row_query_year_missing,
+        row_query_has_affiliations,
+        row_query_has_coauthors,
+    }
+    .append_to(py, &payload)?;
+    RawArrowRowPresence {
+        row_query_has_specter,
+        row_query_has_name_counts,
+        row_candidate_has_affiliations,
+        row_candidate_has_coauthors,
+        row_candidate_has_specter_exemplars,
+        row_candidate_has_name_counts,
+    }
+    .append_to(py, &payload)?;
     RawArrowEvidenceSignals {
         row_orcid_match,
         row_middle_initial_compatibility,

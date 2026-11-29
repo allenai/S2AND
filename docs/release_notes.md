@@ -100,6 +100,9 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
 
 ### Breaking changes
 
+- `hyperopt` moved to the `train` extra, and `matplotlib`, `seaborn`, `shap` and `pillow`
+  moved to the `plots` extra. Prediction needs neither. Install `s2and[train]` to train and
+  `s2and[plots]` for the plots of `s2and.eval.pairwise_eval`. See [install](install.md#repo-checkout).
 - `s2and.model`, `s2and.text` and the linker training module are now packages,
   and the correction modules live in `s2and.corrections`. Old import paths still
   work. Module constants such as `s2and.model._FUSED_BLOCK_SCORING` are read

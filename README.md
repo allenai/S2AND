@@ -40,7 +40,8 @@ uv sync
 ```
 
 `uv sync` builds the native extension from `s2and_rust/`.
-`uv sync --extra dev` also installs the test and lint tools.
+`uv sync --extra train` adds the training dependencies.
+`uv sync --extra dev` also installs the training, plotting, test, and lint tools.
 See [installation prerequisites](docs/install.md) for operating-system dependencies and build recovery.
 
 ## Download data

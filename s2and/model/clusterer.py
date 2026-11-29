@@ -258,14 +258,6 @@ class Clusterer:
 
     distance_matrix_helper = distances.distance_matrix_helper
 
-    _yield_non_fused_chunks = distances._yield_non_fused_chunks
-
-    _distance_matrix_chunk_helper_rust = distances._distance_matrix_chunk_helper_rust
-
-    _predict_distance_matrix_chunk = distances._predict_distance_matrix_chunk
-
-    _iter_rust_predicted_distance_matrix_chunks = distances._iter_rust_predicted_distance_matrix_chunks
-
     _iter_python_predicted_distance_matrix_batches = distances._iter_python_predicted_distance_matrix_batches
 
     _featurize_predict_write_batches = distances._featurize_predict_write_batches

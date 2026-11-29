@@ -33,15 +33,16 @@ from s2and.thread_config import resolve_n_jobs
 
 from ._shared import _clusterer_with_prediction_params, _prediction_cluster_model_params, logger
 from .constraints import (
+    _build_signature_index_by_id,
     _cluster_seeds_require_from_rust_featurizer,
     _profile_exclusion_kwargs,
     _RustFeaturizerPredictDataset,
 )
 from .distances import (
-    _compute_predict_batch_chunk_plan,
-    _count_selected_features,
     _ensure_lightgbm_fitted,
     _guard_predict_block_matrix_allocation,
+    _predict_pair_chunk_plan,
+    _request_rust_featurizer,
 )
 from .incremental import _dataset_altered_cluster_signatures
 
@@ -225,18 +226,16 @@ def _predict_subblocked_multiple_letter_groups(
     dataset: ANDData,
     cluster_model_params: dict[str, Any] | None,
     partial_supervision: dict[tuple[str, str], int | float],
-    use_s2_clusters: bool,
     incremental_dont_use_cluster_seeds: bool,
     runtime_context: RuntimeContext,
     total_ram_bytes: int | None,
-    rust_featurizer: object | None = None,
+    rust_featurizer: object,
     cluster_seeds_disallow: set[tuple[str, str]] | None = None,
     explicit_cluster_seeds_require: dict[str, int | str] | None = None,
     prediction_state: PredictionState | None = None,
 ) -> dict[str, list[str]]:
-    pred_clusters: dict[str, list[str]] = {}
     if len(block_dict_multiple_letter) == 0:
-        return pred_clusters
+        return {}
 
     if alert_flag:
         logger.info("Note! There are no subblocks with multiple letter first names")
@@ -244,54 +243,28 @@ def _predict_subblocked_multiple_letter_groups(
     else:
         logger.info("Running predict on subblocks with multiple letter first names")
 
-    if rust_featurizer is not None:
-        ordered_blocks = {
-            block_key: block_dict_multiple_letter[block_key] for block_key in sorted(block_dict_multiple_letter)
-        }
-        start = time.time()
-        if not isinstance(dataset, _RustFeaturizerPredictDataset):
-            raise TypeError("Rust subblock prediction requires prepared Rust featurizer metadata")
-        pred_clusters_intermediate, _ = self._predict_from_prepared_rust_featurizer(
-            ordered_blocks,
-            rust_featurizer,
-            proxy_dataset=dataset,
-            dists=None,
-            cluster_model_params=cluster_model_params,
-            partial_supervision=partial_supervision,
-            incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-            runtime_context=runtime_context,
-            total_ram_bytes=total_ram_bytes,
-            explicit_cluster_seeds_require=explicit_cluster_seeds_require,
-            resolved_cluster_seeds_disallow=set(cluster_seeds_disallow or ()),
-            prediction_state=prediction_state,
-        )
-        logger.info("Finished Rust subblocks in %.3fs", time.time() - start)
-        return pred_clusters_intermediate
-
-    predict_times: dict[str, float] = {}
-    predict_helper = self.predict_helper
-    if getattr(predict_helper, "__func__", None) is Clusterer._default_predict_helper:
-        predict_helper = self._predict_with_normalized_supervision
-    for block_key in sorted(block_dict_multiple_letter):
-        block_signatures = block_dict_multiple_letter[block_key]
-        logger.info(f"Working on subblock {block_key}")
-        start = time.time()
-        pred_clusters_intermediate, _ = predict_helper(
-            {block_key: block_signatures},
-            dataset,
-            dists=None,
-            cluster_model_params=cluster_model_params,
-            partial_supervision=partial_supervision,
-            use_s2_clusters=use_s2_clusters,
-            incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-            runtime_context=runtime_context,
-            total_ram_bytes=total_ram_bytes,
-            prediction_state=prediction_state,
-        )
-        end = time.time()
-        predict_times[block_key] = end - start
-        pred_clusters.update(pred_clusters_intermediate)
-    logger.info(f"Finished, here's how long each took: {predict_times}")
+    # The Arrow bulk path is the only caller, and it always builds a Rust featurizer.
+    ordered_blocks = {
+        block_key: block_dict_multiple_letter[block_key] for block_key in sorted(block_dict_multiple_letter)
+    }
+    start = time.time()
+    if not isinstance(dataset, _RustFeaturizerPredictDataset):
+        raise TypeError("Rust subblock prediction requires prepared Rust featurizer metadata")
+    pred_clusters, _ = self._predict_from_prepared_rust_featurizer(
+        ordered_blocks,
+        rust_featurizer,
+        proxy_dataset=dataset,
+        dists=None,
+        cluster_model_params=cluster_model_params,
+        partial_supervision=partial_supervision,
+        incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
+        runtime_context=runtime_context,
+        total_ram_bytes=total_ram_bytes,
+        explicit_cluster_seeds_require=explicit_cluster_seeds_require,
+        resolved_cluster_seeds_disallow=set(cluster_seeds_disallow or ()),
+        prediction_state=prediction_state,
+    )
+    logger.info("Finished Rust subblocks in %.3fs", time.time() - start)
     return pred_clusters
 
 
@@ -713,29 +686,13 @@ def _predict_with_normalized_supervision(
     _ensure_lightgbm_fitted(self.classifier)
     _ensure_lightgbm_fitted(self.nameless_classifier)
 
-    prev_block_key = ""
     pairwise_proba: np.ndarray | None = None
     seen_block_keys: set[str] = set()
     num_pairs = sum(len(sigs) * (len(sigs) - 1) // 2 for sigs in block_dict.values())
     logger.info("Predict helper: total_pairs=%d", num_pairs)
     model_predict_seconds = 0.0
-    selected_count = _count_selected_features(self.featurizer_info)
-    nameless_count = (
-        _count_selected_features(self.nameless_featurizer_info) if self.nameless_featurizer_info is not None else 0
-    )
-    batch_chunk_plan = _compute_predict_batch_chunk_plan(
-        self.featurizer_info.number_of_features,
-        selected_feature_count=selected_count,
-        nameless_feature_count=nameless_count,
-        total_pairs=num_pairs,
-        total_ram_bytes=total_ram_bytes,
-    )
-    pair_chunk_size = max(
-        1,
-        min(
-            int(self.batch_size),
-            int(batch_chunk_plan.chunk_pairs) if batch_chunk_plan is not None else int(self.batch_size),
-        ),
+    pair_chunk_size, batch_chunk_plan = _predict_pair_chunk_plan(
+        self, total_pairs=num_pairs, total_ram_bytes=total_ram_bytes
     )
     if batch_chunk_plan is not None:
         logger.info(
@@ -751,78 +708,42 @@ def _predict_with_normalized_supervision(
             float(batch_chunk_plan.effective_available_fraction),
             int(batch_chunk_plan.stage_budget_bytes),
         )
-    use_rust_blockwise = dataset_stage_uses_rust(runtime_context, dataset)
-    if use_rust_blockwise:
-        for prediction_chunk in self._iter_rust_predicted_distance_matrix_chunks(
-            block_dict,
-            dataset,
-            partial_supervision,
-            incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-            runtime_context=runtime_context,
-            pair_chunk_size=pair_chunk_size,
-            total_ram_bytes=total_ram_bytes,
-            prediction_state=prediction_state,
-        ):
-            chunk = prediction_chunk.chunk
-            block_key = chunk.block_key
-            if block_key != prev_block_key:
-                self._flush_completed_block(
-                    block_key=prev_block_key,
-                    pairwise_proba=pairwise_proba,
-                    block_dict=block_dict,
-                    effective_cluster_model_params=effective_cluster_model_params,
-                    dataset=dataset,
-                    disallow_adjacency=disallow_adjacency,
-                    pred_clusters=pred_clusters,
-                    incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-                    prediction_state=prediction_state,
-                    corrections=corrections,
-                )
-                pairwise_proba = None
-
-                seen_block_keys.add(block_key)
-                _guard_predict_block_matrix_allocation(
-                    block_key=block_key,
-                    block_size=int(chunk.block_size),
-                    uses_fastcluster=isinstance(self.cluster_model, FastCluster),
-                    fastcluster_fused_dtype=fastcluster_fused_dtype,
-                    total_ram_bytes=total_ram_bytes,
-                    copies_codes=corrections_copy_codes(self),
-                )
-                if isinstance(self.cluster_model, FastCluster):
-                    pairwise_proba = np.zeros(
-                        chunk.block_size * (chunk.block_size - 1) // 2,
-                        dtype=fastcluster_fused_dtype,
-                    )
-                else:
-                    pairwise_proba = np.zeros((chunk.block_size, chunk.block_size), dtype=np.float16)
-
-            batch_predictions = prediction_chunk.predictions
-            model_predict_seconds += prediction_chunk.batch_seconds
-            assert pairwise_proba is not None
-            if isinstance(self.cluster_model, FastCluster):
-                start = int(chunk.start_offset)
-                end = start + int(len(chunk.labels))
-                pairwise_proba[start:end] = np.asarray(batch_predictions, dtype=pairwise_proba.dtype)
-            else:
-                pairwise_proba[chunk.index_i, chunk.index_j] = np.asarray(
-                    batch_predictions,
-                    dtype=pairwise_proba.dtype,
-                )
-            prev_block_key = block_key
-
-        self._flush_completed_block(
-            block_key=prev_block_key,
-            pairwise_proba=pairwise_proba,
-            block_dict=block_dict,
-            effective_cluster_model_params=effective_cluster_model_params,
-            dataset=dataset,
-            disallow_adjacency=disallow_adjacency,
-            pred_clusters=pred_clusters,
-            incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-            prediction_state=prediction_state,
-            corrections=corrections,
-        )
+    if dataset_stage_uses_rust(runtime_context, dataset):
+        # Rust blocks use the path that builds inference matrices; it returns each block's
+        # finished matrix, already symmetric when square, so blocks cluster without a flush.
+        rust_featurizer = _request_rust_featurizer(self, dataset, prediction_state)
+        signature_index_by_id = _build_signature_index_by_id(rust_featurizer)
+        for block_key, block_signatures in block_dict.items():
+            if len(block_signatures) <= 1:
+                continue
+            seen_block_keys.add(block_key)
+            matrix_start = time.perf_counter()
+            block_matrix = self._make_distance_matrices_from_verified_rust_featurizer(
+                {block_key: block_signatures},
+                rust_featurizer,
+                partial_supervision=partial_supervision,
+                incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
+                runtime_context=runtime_context,
+                pair_chunk_size=pair_chunk_size,
+                total_ram_bytes=total_ram_bytes,
+                signature_index_by_id=signature_index_by_id,
+            )[block_key]
+            model_predict_seconds += time.perf_counter() - matrix_start
+            labels = self._cluster_one_block_with_logging(
+                block_signatures,
+                block_matrix,
+                effective_cluster_model_params,
+                dataset,
+                disallow_adjacency,
+                block_key=block_key,
+                incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
+                prediction_state=prediction_state,
+                corrections=corrections,
+                **_profile_exclusion_kwargs(prediction_state),
+            )
+            del block_matrix
+            for signature, label in zip(block_signatures, labels, strict=True):
+                pred_clusters[block_key + "_" + str(label)].append(signature)
     else:
         block_pair_index = 0
 

@@ -1662,11 +1662,9 @@ def test_contract_one_disallow_rescore_cache_miss_replays_stamped_year(
         planner.release()
 
 
-def test_contract_one_fused_distance_chunk_replays_stamped_year(
+def test_contract_one_dataset_distances_replay_stamped_year(
     contract_one_inference: tuple[Clusterer, ArrowDataset], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import s2and.model as model_module
-    from s2and.feature_port import _get_rust_feature_data
     from s2and.model import distances
     from tests.helpers import build_arrow_training_dataset
     from tests.test_feature_port_parity import _load_dataset_from_dir
@@ -1677,27 +1675,20 @@ def test_contract_one_fused_distance_chunk_replays_stamped_year(
         paper_id = str(raw.signatures[sid].paper_id)
         raw.papers[paper_id] = raw.papers[paper_id]._replace(year=year)
     dataset = build_arrow_training_dataset(raw, tmp_path / "training")
-    native = _get_rust_feature_data(dataset)
-    ids = native.signature_ids()
-    chunk = model_module._DistanceMatrixChunk(
-        block_key="a wang",
-        block_size=2,
-        start_offset=0,
-        index_i=np.array([0]),
-        index_j=np.array([1]),
-        pair_ids=None,
-        labels=np.array([np.nan]),
-        block_signature_indices=[ids.index("0"), ids.index("2")],
-    )
     observed: list[float] = []
-    original = distances._predict_and_combine
+    predict = distances._predict_class0_with_runtime
 
-    def record(classifier, nameless, features, labels, nameless_features, *args, **kwargs):
-        observed.extend(nameless_features[:, 0].tolist())
-        return original(classifier, nameless, features, labels, nameless_features, *args, **kwargs)
+    def record(classifier, features, **kwargs):
+        if classifier is clusterer.nameless_classifier:
+            observed.extend(features[:, 0].tolist())
+        return predict(classifier, features, **kwargs)
 
-    monkeypatch.setattr(distances, "_predict_and_combine", record)
-    clusterer._predict_distance_matrix_chunk(chunk, dataset, dataset.runtime_context, "stamped")
+    monkeypatch.setattr(distances, "_native_block_scorers", lambda *_: None)
+    monkeypatch.setattr(distances, "_predict_class0_with_runtime", record)
+    # make_distance_matrices hands the dataset's featurizer to this path after its binding checks.
+    clusterer._make_distance_matrices_from_verified_rust_featurizer(
+        {"a wang": ["0", "2"]}, distances._request_rust_featurizer(clusterer, dataset)
+    )
     assert observed == [50.0]
 
 

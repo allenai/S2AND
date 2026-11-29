@@ -12,7 +12,6 @@ pub(crate) fn count_initials(s: &str) -> HashMap<char, usize> {
     counts
 }
 
-#[cfg(test)]
 // Compare-time equivalence for canonical last names: joined and spaced
 // spellings of one surname are equivalent ("ou yang" == "ouyang"), and so are
 // listed spelling variants and Slavic -sky endings. Deliberate canonical_v2
@@ -31,19 +30,57 @@ pub(crate) fn lasts_equivalent_for_constraint(l1: &str, l2: &str) -> bool {
 pub(crate) const SURNAME_VARIANTS: &str =
     include_str!("../../s2and/data/s2and_surname_variants_canonical.txt");
 
+/// Parse and check the surname variant table: sorted lines of `variant,canonical`, both
+/// lowercase ASCII letters, no repeated or self-mapped variant, and no canonical spelling
+/// that is itself a variant (no chains).
+pub(crate) fn parse_surname_variants(text: &str) -> Result<Vec<(&str, &str)>, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.windows(2).any(|pair| pair[0] > pair[1]) {
+        return Err("surname variants must be sorted".to_string());
+    }
+    let letters =
+        |field: &str| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_lowercase());
+    let mut variants: HashMap<&str, &str> = HashMap::default();
+    let mut pairs = Vec::with_capacity(lines.len());
+    for line in lines {
+        let fields: Vec<&str> = line.split(',').collect();
+        if fields.len() != 2 || !fields.iter().all(|field| letters(field)) {
+            return Err(format!("malformed surname variant line {line:?}"));
+        }
+        let (variant, canonical) = (fields[0], fields[1]);
+        if variant == canonical || variants.insert(variant, canonical).is_some() {
+            return Err(format!(
+                "repeated or self-mapped surname variant {variant:?}"
+            ));
+        }
+        pairs.push((variant, canonical));
+    }
+    if let Some(chained) = variants
+        .values()
+        .find(|canonical| variants.contains_key(**canonical))
+    {
+        return Err(format!(
+            "canonical surname spelling {chained:?} is also a variant"
+        ));
+    }
+    Ok(pairs)
+}
+
 fn surname_variants() -> &'static HashMap<&'static str, &'static str> {
     static VARIANTS: std::sync::OnceLock<HashMap<&'static str, &'static str>> =
         std::sync::OnceLock::new();
     VARIANTS.get_or_init(|| {
-        SURNAME_VARIANTS
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                line.split_once(',')
-                    .expect("surname variant lines are `variant,canonical`")
-            })
+        // The table is compiled in; a bad table fails the first lookup and the unit test.
+        parse_surname_variants(SURNAME_VARIANTS)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .into_iter()
             .collect()
     })
+}
+
+/// The packaged surname variant map (`mueller` -> `muller`).
+pub(crate) fn surname_variant_map() -> &'static HashMap<&'static str, &'static str> {
+    surname_variants()
 }
 
 // Longest first is not needed: no ending is a suffix of another.
@@ -271,6 +308,11 @@ pub(crate) fn spelled_reading_forms<'t>(
     let mut tokens: Vec<&str> = tokens.collect();
     // "Johanna IP" canonicalizes to "johanna ip"; read it as "johanna i p".
     spell_middle_tokens(&mut tokens, other_value);
+    reading_forms_of_tokens(&tokens)
+}
+
+/// The J and W readings that already-spelled name tokens spell exactly.
+pub(crate) fn reading_forms_of_tokens(tokens: &[&str]) -> Vec<String> {
     let mut forms = Vec::new();
     let Some(first) = tokens.first() else {
         return forms;
@@ -562,7 +604,6 @@ fn uncovered_first_tail_start(tokens: &[&str], other: &[&str]) -> usize {
     start
 }
 
-#[cfg(test)]
 /// Return the middle-name tokens that the hard name constraint compares.
 ///
 /// Mirrors `s2and.text.constraint_middle_tokens`. Call it only for compatible
@@ -649,7 +690,6 @@ pub(crate) fn middle_names_conflict(middle_1: &[&str], middle_2: &[&str]) -> boo
     conflicting_initials || conflicting_full_names
 }
 
-#[cfg(test)]
 pub(crate) fn name_tuple_contains(
     map: &HashMap<String, HashSet<String>>,
     a: &str,
@@ -660,7 +700,6 @@ pub(crate) fn name_tuple_contains(
     map.get(a).map_or(false, |vals| vals.contains(b))
 }
 
-#[cfg(test)]
 pub(crate) fn first_names_name_compatible(
     first_1: &str,
     first_2: &str,

@@ -1,10 +1,22 @@
 """Apply incremental seed-link decisions without model or dataset dependencies."""
 
+from __future__ import annotations
+
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Mapping, Sequence, Set
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from s2and.text import CanonicalNameParts, first_names_name_compatible, is_joined_reading, joined_initials_match
+from s2and.text import (
+    CanonicalNameParts,
+    first_names_name_compatible,
+    is_joined_reading,
+    joined_initials_match,
+    name_rules,
+)
+
+if TYPE_CHECKING:
+    from s2and.text.name_rules import NameRules
 
 
 @dataclass(frozen=True)
@@ -74,7 +86,7 @@ def _seed_name_compatible(
     seed_cjk: str | None,
     query_first: str,
     query_cjk: str | None,
-    name_tuples: Set[tuple[str, str]],
+    name_tuples: NameRules,
 ) -> bool:
     # Complete CJK names with one script tag compare whole, as in canonical_names_conflict.
     if seed_cjk and query_cjk and seed_cjk[0] == query_cjk[0] and seed_cjk[0] in "HKG":
@@ -147,6 +159,8 @@ def apply_seed_links(
         New cluster lists, queries needing residual clustering, and queries whose
         links were rejected by name compatibility. Input collections are unchanged.
     """
+    # One native rule object for all compatibility checks of this assignment.
+    name_tuples = name_rules(name_tuples)
     compatibility_members = (
         split_cluster_seeds_require_inverse
         if split_cluster_seeds_require_inverse is not None

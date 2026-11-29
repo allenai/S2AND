@@ -17,40 +17,8 @@ from text_unidecode import unidecode as unidecode
 
 from s2and.consts import NUMPY_NAN as NUMPY_NAN
 
-from .canonical_names import _ARMENIAN_CONTEXT_SKIPPED_CATEGORIES as _ARMENIAN_CONTEXT_SKIPPED_CATEGORIES
-from .canonical_names import _ARMENIAN_LIGATURES as _ARMENIAN_LIGATURES
-from .canonical_names import _ARMENIAN_ROMANIZATION as _ARMENIAN_ROMANIZATION
-from .canonical_names import _ARMENIAN_SMALL_FROM_CAPITAL as _ARMENIAN_SMALL_FROM_CAPITAL
-from .canonical_names import _CANONICAL_NAME_TRANSLATION as _CANONICAL_NAME_TRANSLATION
-from .canonical_names import _CJK_NAME_RANGES as _CJK_NAME_RANGES
-from .canonical_names import _CJK_SCRIPT_TAGS as _CJK_SCRIPT_TAGS
-from .canonical_names import _DOTTED_GIVEN_NAME_ABBREVIATIONS as _DOTTED_GIVEN_NAME_ABBREVIATIONS
-from .canonical_names import _GEORGIAN_MTAVRULI_OFFSET as _GEORGIAN_MTAVRULI_OFFSET
-from .canonical_names import _GEORGIAN_ROMANIZATION as _GEORGIAN_ROMANIZATION
-from .canonical_names import _HAN_NAME_RANGES as _HAN_NAME_RANGES
-from .canonical_names import _HANGUL_NAME_RANGES as _HANGUL_NAME_RANGES
-from .canonical_names import _JOINED_INITIALS_GIVEN_NAMES as _JOINED_INITIALS_GIVEN_NAMES
-from .canonical_names import _KANA_NAME_RANGES as _KANA_NAME_RANGES
-from .canonical_names import _MIXED_CASE_INITIALS_VOWELS as _MIXED_CASE_INITIALS_VOWELS
-from .canonical_names import _MIXED_CASE_NON_INITIALS as _MIXED_CASE_NON_INITIALS
-from .canonical_names import _NAME_INVISIBLE_FORMAT_CHARS as _NAME_INVISIBLE_FORMAT_CHARS
-from .canonical_names import _RE_ARMENIAN_LETTER as _RE_ARMENIAN_LETTER
-from .canonical_names import _RE_ASCII_LOWERCASE as _RE_ASCII_LOWERCASE
-from .canonical_names import _RE_ASCII_UPPERCASE as _RE_ASCII_UPPERCASE
-from .canonical_names import _RE_CANONICAL_NON_LETTER as _RE_CANONICAL_NON_LETTER
-from .canonical_names import _RE_JOINED_INITIALS as _RE_JOINED_INITIALS
-from .canonical_names import _RE_MIXED_CASE_INITIALS as _RE_MIXED_CASE_INITIALS
-from .canonical_names import _SLAVIC_SKY_ENDING as _SLAVIC_SKY_ENDING
-from .canonical_names import NAME_APOSTROPHE_LIKE_CHARS as NAME_APOSTROPHE_LIKE_CHARS
 from .canonical_names import SURNAME_VARIANTS_FILENAME as SURNAME_VARIANTS_FILENAME
 from .canonical_names import CanonicalNameParts as CanonicalNameParts
-from .canonical_names import _canonical_name_pretranslate as _canonical_name_pretranslate
-from .canonical_names import _canonical_name_tokens as _canonical_name_tokens
-from .canonical_names import _cjk_script_tag as _cjk_script_tag
-from .canonical_names import _is_cjk_name_character as _is_cjk_name_character
-from .canonical_names import _joined_initials as _joined_initials
-from .canonical_names import _romanize_armenian as _romanize_armenian
-from .canonical_names import _widen_kana as _widen_kana
 from .canonical_names import canonical_lasts_equivalent as canonical_lasts_equivalent
 from .canonical_names import canonical_name_count_keys as canonical_name_count_keys
 from .canonical_names import canonical_surname_family as canonical_surname_family
@@ -60,11 +28,6 @@ from .canonical_names import cjk_given_name_for_constraint as cjk_given_name_for
 from .canonical_names import is_cjk_given_name as is_cjk_given_name
 from .canonical_names import last_name_allows_joined_initials as last_name_allows_joined_initials
 from .canonical_names import surname_variant_map as surname_variant_map
-from .name_rules import _MIDDLE_NON_INITIALS as _MIDDLE_NON_INITIALS
-from .name_rules import _RE_INITIAL_THEN_NAME as _RE_INITIAL_THEN_NAME
-from .name_rules import _RE_SHORT_GIVEN_NAME as _RE_SHORT_GIVEN_NAME
-from .name_rules import _ordinary_names_conflict as _ordinary_names_conflict
-from .name_rules import _uncovered_first_tail as _uncovered_first_tail
 from .name_rules import canonical_name_tuple_pair as canonical_name_tuple_pair
 from .name_rules import canonical_names_conflict as canonical_names_conflict
 from .name_rules import constraint_middle_tokens as constraint_middle_tokens
@@ -74,6 +37,7 @@ from .name_rules import is_joined_reading as is_joined_reading
 from .name_rules import joined_initials_for_constraint as joined_initials_for_constraint
 from .name_rules import joined_initials_match as joined_initials_match
 from .name_rules import middle_names_conflict as middle_names_conflict
+from .name_rules import name_rules as name_rules
 from .name_rules import same_prefix_tokens as same_prefix_tokens
 from .name_rules import spell_middle_initials as spell_middle_initials
 from .name_rules import spelled_middle_initials_for_constraint as spelled_middle_initials_for_constraint
@@ -107,8 +71,8 @@ __all__ = [
     "DASH_CHARS",
     "DROPPED_AFFIXES",
     "LanguageDetection",
-    "NAME_APOSTROPHE_LIKE_CHARS",
     "NAME_DASH_CHARS",
+    "NameRules",
     "NAME_PREFIXES",
     "NUMPY_NAN",
     "NamedTuple",
@@ -145,6 +109,7 @@ __all__ = [
     "logging",
     "lru_cache",
     "middle_names_conflict",
+    "name_rules",
     "normalize_orcid",
     "normalize_orcid_compact",
     "normalize_text",
@@ -160,7 +125,12 @@ __all__ = [
     "unidecode",
 ]
 
-_HAN_NAME_RANGES: tuple[tuple[int, int], ...]
-_CJK_NAME_RANGES: tuple[tuple[int, int], ...]
-_HANGUL_NAME_RANGES: tuple[tuple[int, int], ...]
-_KANA_NAME_RANGES: tuple[tuple[int, int], ...]
+
+def __getattr__(name: str) -> Any:
+    # `NameRules` is the extension class; reading it loads the extension.
+    if name == "NameRules":
+        # The package's `name_rules` attribute is the function, so read the class directly.
+        from .canonical_names import _native
+
+        return _native().NameRules
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

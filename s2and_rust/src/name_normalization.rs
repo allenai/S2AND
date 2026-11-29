@@ -79,18 +79,26 @@ pub fn canonical_name_count_keys(parts: &CanonicalNameParts) -> CanonicalNameCou
     }
 }
 
-#[pyfunction(name = "canonicalize_name_parts", signature = (first_raw, middle_raw, last_raw))]
+/// `last_allows_initials` overrides the D9 last-name guard, for callers that canonicalize
+/// a first name apart from its last name (the count producer keeps both outputs).
+#[pyfunction(
+    name = "canonicalize_name_parts",
+    signature = (first_raw, middle_raw, last_raw, *, last_allows_initials = None)
+)]
 fn py_canonicalize_name_parts(
     first_raw: Option<&str>,
     middle_raw: Option<&str>,
     last_raw: Option<&str>,
+    last_allows_initials: Option<bool>,
 ) -> (String, String, String) {
-    let parts = canonicalize_name_parts(
+    crate::text_compat::canonicalize_name_parts_with_guard(
         first_raw.unwrap_or(""),
         middle_raw.unwrap_or(""),
         last_raw.unwrap_or(""),
-    );
-    (parts.first, parts.middle, parts.last)
+        name_prefixes(),
+        None,
+        last_allows_initials,
+    )
 }
 
 #[pyfunction(name = "canonicalize_name_text", signature = (raw))]
@@ -189,11 +197,12 @@ mod tests {
     #[test]
     fn optional_python_inputs_match_empty_rust_fields() {
         assert_eq!(
-            py_canonicalize_name_parts(None, None, None),
+            py_canonicalize_name_parts(None, None, None, None),
             (String::new(), String::new(), String::new())
         );
         assert_eq!(py_canonicalize_name_text(None), canonicalize_name_text(""));
-        let parts = py_canonicalize_name_parts(Some("Dr Anne–Marie Louise"), None, Some("O’Brien"));
+        let parts =
+            py_canonicalize_name_parts(Some("Dr Anne–Marie Louise"), None, Some("O’Brien"), None);
         assert_eq!(
             parts,
             ("anne marie".into(), "louise".into(), "obrien".into())

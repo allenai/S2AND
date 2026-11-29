@@ -62,20 +62,30 @@ def load_guardrails(path: Path | None, *, fields: Collection[str]) -> dict[str, 
 
 
 def normalizer_sha256() -> str:
-    """Hash every source file of the `s2and.text` package.
+    """Hash the name normalizer that this run actually loads.
 
-    The name normalizer spans several modules. Hashing only the package
-    initializer would let a resume reuse counts built with older rules.
+    The rules live in the native extension, so the hash covers the loaded
+    extension's source digest and its surname-variant table, plus every source
+    file of the `s2and.text` package that forwards to it. Hashing checkout
+    files would label an old binary with new rules. Any Rust edit changes the
+    source digest, so a count run cannot resume across one.
 
     Returns:
-        A hex SHA-256 over each module's relative path and bytes, in path order.
+        A hex SHA-256 over those parts, each length-prefixed.
     """
     import s2and.text as text_package
+    from s2and.runtime import load_s2and_rust_extension
 
+    build_info = load_s2and_rust_extension().get_build_info()
     root = Path(text_package.__file__).resolve().parent
-    digest = hashlib.sha256()
+    parts: list[bytes] = [
+        str(build_info["source_digest"]).encode("utf-8"),
+        str(build_info["surname_variants"]).encode("utf-8"),
+    ]
     for path in sorted(root.rglob("*.py")):
-        # Length prefixes keep file boundaries unambiguous.
-        for part in (path.relative_to(root).as_posix().encode("utf-8"), path.read_bytes()):
-            digest.update(len(part).to_bytes(8, "big") + part)
+        parts += [path.relative_to(root).as_posix().encode("utf-8"), path.read_bytes()]
+    digest = hashlib.sha256()
+    for part in parts:
+        # Length prefixes keep part boundaries unambiguous.
+        digest.update(len(part).to_bytes(8, "big") + part)
     return digest.hexdigest()

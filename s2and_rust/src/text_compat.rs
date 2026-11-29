@@ -534,7 +534,7 @@ fn is_cjk_name_character(ch: char) -> bool {
 /// Python `is_cjk_given_name`). The given name is the raw first and middle
 /// fields together. It needs one CJK character, and its other characters must
 /// transliterate to no letter.
-fn is_cjk_given_name(
+pub(crate) fn is_cjk_given_name(
     first_raw: &str,
     middle_raw: &str,
     unidecode_char_map: Option<&HashMap<char, String>>,
@@ -843,10 +843,35 @@ pub(crate) fn canonicalize_name_parts_compat(
     name_prefixes: &HashSet<String>,
     unidecode_char_map: Option<&HashMap<char, String>>,
 ) -> (String, String, String) {
+    canonicalize_name_parts_with_guard(
+        first_raw,
+        middle_raw,
+        last_raw,
+        name_prefixes,
+        unidecode_char_map,
+        None,
+    )
+}
+
+/// `canonicalize_name_parts_compat` with the D9 last-name guard optionally given.
+///
+/// The count producer canonicalizes first names apart from their last names and
+/// keeps both D9 outputs, so it passes the guard explicitly. `None` computes it
+/// from `last_raw`.
+pub(crate) fn canonicalize_name_parts_with_guard(
+    first_raw: &str,
+    middle_raw: &str,
+    last_raw: &str,
+    name_prefixes: &HashSet<String>,
+    unidecode_char_map: Option<&HashMap<char, String>>,
+    last_allows_initials: Option<bool>,
+) -> (String, String, String) {
     let middle_text = canonicalize_name_text_compat(middle_raw, unidecode_char_map);
     let last = canonicalize_name_text_compat(last_raw, unidecode_char_map);
     if let Some(initials) = joined_initials(first_raw, name_prefixes) {
-        if last_name_allows_joined_initials(last_raw, unidecode_char_map) {
+        let allows = last_allows_initials
+            .unwrap_or_else(|| last_name_allows_joined_initials(last_raw, unidecode_char_map));
+        if allows {
             let mut middle_tokens: Vec<String> = initials[1..].chars().map(String::from).collect();
             if !middle_text.is_empty() {
                 middle_tokens.push(middle_text);
@@ -1152,23 +1177,13 @@ mod tests {
     }
 
     #[test]
-    fn mixed_case_non_initials_match_python_source() {
-        let python_source = include_str!("../../s2and/text/canonical_names.py");
-        let literal = python_source
-            .split_once("_MIXED_CASE_NON_INITIALS = frozenset(")
-            .expect("Python non-initials set")
-            .1
-            .split_once("\n)\n")
-            .expect("Python non-initials set end")
-            .0;
-        let python: HashSet<&str> = literal
-            .lines()
-            .filter(|line| !line.trim_start().starts_with('#'))
-            .flat_map(|line| line.split('"').skip(1).step_by(2))
-            .collect();
+    fn mixed_case_non_initials_are_distinct_lowercase_strings() {
+        // Rust is the only copy of this list now; keep it well formed.
         let rust: HashSet<&str> = MIXED_CASE_NON_INITIALS.into_iter().collect();
         assert_eq!(rust.len(), MIXED_CASE_NON_INITIALS.len());
-        assert_eq!(rust, python);
+        assert!(MIXED_CASE_NON_INITIALS
+            .iter()
+            .all(|value| value.bytes().all(|byte| byte.is_ascii_lowercase())));
     }
 
     #[test]

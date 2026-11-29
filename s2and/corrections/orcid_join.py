@@ -9,9 +9,13 @@ from __future__ import annotations
 import logging
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence, Set
+from typing import TYPE_CHECKING
 
 from s2and.corrections.name_conflict_repair import leading_orcids
-from s2and.text import CanonicalNameParts, canonical_names_conflict
+from s2and.text import CanonicalNameParts, canonical_names_conflict, name_rules
+
+if TYPE_CHECKING:
+    from s2and.text.name_rules import NameRules
 
 logger = logging.getLogger("s2and.orcid_join")
 
@@ -64,7 +68,7 @@ def _names_conflict_across(
     groups: Sequence[str],
     clusters: Mapping[str, Sequence[str]],
     names: Mapping[str, tuple[str, str]],
-    name_tuples: Set[tuple[str, str]],
+    name_tuples: NameRules,
 ) -> bool:
     """Return whether two clusters of ``groups`` hold supported name forms that the hard name rule keeps apart.
 
@@ -123,6 +127,7 @@ def join_orcids_across_subblocks(
     across clusters, such as different full middle names or different compound first names, is
     not joined. Check the whole group at once to avoid pair scans and transitive joins.
     """
+    rules = name_rules(name_tuples)
     candidates: dict[tuple[str, str], list[str]] = defaultdict(list)
     anchor_subblocks: dict[str, set[str]] = {}
     anchor_counts: dict[str, int] = {}
@@ -159,7 +164,7 @@ def join_orcids_across_subblocks(
             if (
                 len(set(sources)) == len(sources)
                 and _can_join(groups, clusters, forbidden, seed_groups)
-                and not _names_conflict_across(groups, clusters, names, name_tuples)
+                and not _names_conflict_across(groups, clusters, names, rules)
             ):
                 parent.update((label, groups[0]) for label in groups[1:])
                 logger.info(

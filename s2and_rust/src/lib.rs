@@ -36,6 +36,7 @@ mod matrix_ops;
 mod name_conflict_repair;
 mod name_counts;
 pub mod name_normalization;
+mod name_rules_py;
 mod orcid;
 mod pair_indexing;
 mod promoted_linker;
@@ -915,6 +916,7 @@ fn _s2and_rust(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     artifact_hash::add_to_module(m)?;
     name_normalization::add_to_module(m)?;
+    name_rules_py::add_to_module(m)?;
     m.add_function(wrap_pyfunction!(raw_arrow_labeled_candidate_plan, m)?)?;
     m.add_class::<RawArrowLabeledCandidatePlanner>()?;
     promoted_linker::add_to_module(m)?;

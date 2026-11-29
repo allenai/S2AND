@@ -120,19 +120,31 @@ Freeze them again after any change to the benchmark Arrow data or the count inde
 
 Write the published bundles with `write_release_bundles.py`.
 The command proves that the benchmark Arrow data rebuilds the snapshot's prepared populations.
-It hashes and scrubs emails in every bundle tree, then writes the dataset model plan.
-Last, it scans every staged file, including file names, gzip members, and Arrow and Parquet metadata.
-It fails on any remaining address and on any file type the scan cannot read.
+It hashes and scrubs emails in the replay and source trees, then writes the dataset model plan.
+It only verifies the benchmark and pairwise trees, because intake redacted them and manifests pin their hashes.
+If a value there still needs redaction, re-run intake with the release key and repackage the snapshot.
+Last, it scans every staged file, including file names, gzip members, Arrow and Parquet text and
+binary columns, and schema and field metadata.
+It fails on any remaining address, on any file type the scan cannot read, and on any file holding the key.
+The command builds the release in a sibling staging folder and renames it into place only after every check passes.
+A failure leaves nothing at the output path.
 
 ### Email key
 
 Intake, request conversion, and `write_release_bundles.py` hash email fields with a release key.
-They fail without it.
+They fail without it, even for data without emails.
+Private conversions, such as the tutorial `--json-dir` route, never redact and need no key.
+
+Email fields hold `s2e1:<key id>:<local hash>@<domain hash>`.
+The key id is the first 8 hex digits of an HMAC of a fixed label, so it identifies the key without revealing it.
+Unkeyed hashes from releases up to `1.4` are re-keyed to the value the plaintext address gets.
+Values with the current key id pass through; values with another key id fail.
 
 - Set `S2AND_EMAIL_HMAC_KEY`, or pass `--email-hmac-key-file <path>` to a file holding the key.
 - Use at least 32 characters, for example `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
 - Use one key for every dataset in a release, so equal addresses hash equally across datasets.
 - Keep the key outside the repository, logs, and bundles, for example in a password manager.
+  `write_release_bundles.py` rejects a `--email-hmac-key-file` inside the snapshot or model folder.
 - Generate a new key for each data release; a leaked key lets anyone test guessed addresses.
   Hashes from different keys do not match, so rebuild every published dataset of a release with its one key.
 See [release bundles](../scripts/release/README.md#release-bundles).

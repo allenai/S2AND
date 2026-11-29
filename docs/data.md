@@ -184,7 +184,9 @@ See [giant-block EPS review](eps_calibration.md) for the commands and the `1.3` 
 
 Runtime records and vectors use Arrow IPC.
 Public email fields contain separate hashes of the normalized local part and domain, joined by `@`.
-From the `1.5` data release, these are keyed hashes (HMAC-SHA256 with one secret key for the whole release).
+From the `1.5` data release, these are keyed hashes (HMAC-SHA256 with one secret key for the whole release),
+written as `s2e1:<key id>:<local hash>@<domain hash>`. The key id is a short, non-secret key fingerprint.
+Unkeyed hashes from earlier releases are re-keyed to the same value as the plaintext address.
 Equal addresses keep equal hashes, so pairwise email equality and incremental email features survive.
 Malformed emails remain missing feature evidence after hashing.
 From `1.5`, email addresses in free text (titles, abstracts, venues, author names, and affiliations)
@@ -218,9 +220,10 @@ free-text addresses become `[***]`, and dedicated email fields become keyed hash
 The detector catches plain addresses, spaces around the at-sign, dots lost before a known
 top-level domain, the fullwidth at-sign, and bracketed spellings such as `[at]`, `(at)`, `{dot}`.
 It leaves plain words "at" and "dot" alone.
-Intake writes into a staging folder, redacts, and scans with two independent detectors.
-Only then does it build indexes and manifests and rename the folder into place.
-A remaining address fails the conversion and leaves nothing at the output path.
+Intake writes into a private staging folder, copies in retained files from an earlier output,
+redacts, and scans with two independent detectors. The scrubber removes everything either detector flags.
+Only then does it build indexes and manifests and swap the folder into place.
+A remaining address fails the conversion and leaves the earlier output, or nothing, at the output path.
 Datasets built before `1.5` store normalized text; their stored title languages were also detected on the raw title.
 
 ## Update rules

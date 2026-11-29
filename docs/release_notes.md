@@ -7,20 +7,36 @@
   when it builds a featurizer. Both store the title language detected on the raw title; request
   intake fills only languages a request lacks.
 - Emails are the only change to source text. Free-text addresses become `[***]`. Dedicated email
-  fields hold HMAC-SHA256 hashes of the normalized local part and domain, keyed with one secret per
-  release. Set `S2AND_EMAIL_HMAC_KEY` or pass `--email-hmac-key-file`; publishing commands fail without
-  a key of at least 32 characters. See [the email key](release.md#email-key).
+  fields hold `s2e1:<key id>:<local>@<domain>`: HMAC-SHA256 hashes of the normalized local part and
+  domain, keyed with one secret per release. The key id is a short, non-secret fingerprint of the key.
+  Set `S2AND_EMAIL_HMAC_KEY` or pass `--email-hmac-key-file`; publishing commands fail without a key of
+  at least 32 characters, even for data without emails. See [the email key](release.md#email-key).
+- Unkeyed hashes from earlier releases (`<64 hex>@<64 hex>` and `sha256:<64 hex>`) are re-keyed to
+  the value the plaintext address gets, so old and new data still match. Values keyed with the
+  current key pass through unchanged; values keyed with another key fail publication.
+- `convert_runtime_dataset_to_arrow` takes a required `redact_emails` keyword. Publication intake
+  passes `True`; the tutorial `--json-dir` route and service JSON conversion pass `False` and need
+  no key. `requests_to_datasets.py` records the key id and refuses to extend a snapshot keyed with
+  another key.
 - The email detector also catches spaces around the at-sign, dots lost before a known top-level
   domain, closing brackets and parenthesized local parts before the at-sign, the fullwidth at-sign,
   and bracketed spellings (`[at]`, `(dot)`). It still skips plain "at" and "dot" and chemical formulas.
   A glued numeric affiliation ID after an address is kept.
-- Intake publishes atomically: it stages, redacts, scans, then writes indexes, manifest, and
-  provenance and renames the folder. A remaining address leaves nothing at the output path.
-- `write_release_bundles.py` scrubs free text and verifies by default; `--scrub-free-text-emails`
-  and `--verify-no-plaintext-emails` became `--no-scrub-free-text-emails` and
-  `--no-verify-no-plaintext-emails`. It now redacts benchmark, pairwise, and source trees too, and its
-  strict scan reads gzip members, Arrow and Parquet schema metadata, pickles, and file names, and
-  rejects other file types.
+- Intake publishes atomically: it stages in a private folder, copies retained files in, redacts,
+  scans, then writes indexes, manifest, and provenance and swaps the folder into place. A remaining
+  address leaves the previous output untouched, or nothing at a new output path.
+- The scrubber removes everything either detector flags, so scrubbed text passes the scan.
+- `write_release_bundles.py` now scrubs free text by default: `--scrub-free-text-emails` became
+  `--no-scrub-free-text-emails`. Verification was already on by default
+  (`--no-verify-no-plaintext-emails` is unchanged).
+- `write_release_bundles.py` assembles the release in a sibling staging folder and renames it only
+  after every check passes; any failure, including a corrupt gzip, leaves nothing at the output path.
+  It redacts replay and source trees, and only verifies benchmark and pairwise trees: those were
+  redacted at intake and are pinned by manifests, so an unredacted or legacy value there fails with
+  a request to re-run intake. It rejects a key file inside the snapshot or model, and fails if any
+  output file contains the key. Its strict scan reads gzip members, Arrow and Parquet text and binary
+  columns, schema and nested field names and metadata, pickles, and file names, rejects other file
+  types, and never prints a matched address.
 
 ## 1.0.0b14 and model 1.4 (2026-11-23)
 

@@ -31,7 +31,10 @@ uv run --no-sync python scripts/release/write_release_bundles.py `
 ```
 
 The command needs the release email key from `--email-hmac-key-file` or `S2AND_EMAIL_HMAC_KEY`; see [the email key](../../docs/release.md#email-key).
-It hashes and scrubs emails in every bundle, then scans every staged file and fails on any remaining address.
+It hashes and scrubs emails in the replay and source trees and verifies that intake already redacted the benchmark and pairwise trees.
+Then it scans every staged file and fails on any remaining address or any file holding the key.
+Keep the key file outside the snapshot and model folders; the command rejects one inside them.
+It builds the release in a sibling staging folder and renames it into place only after every check passes.
 The command writes `inference`, `dataset`, and `source` under the output root.
 Each bundle mirrors one S3 prefix.
 `--model` is optional, because the dataset bundle exists before the final model.

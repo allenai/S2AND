@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence, Set
 from typing import TYPE_CHECKING
 
 from s2and.corrections.name_conflict_repair import leading_orcids
-from s2and.text import CanonicalNameParts, canonical_names_conflict, name_rules
+from s2and.text import CanonicalNameParts, build_name_rules, canonical_names_conflict
 
 if TYPE_CHECKING:
     from s2and.text.name_rules import NameRules
@@ -127,7 +127,7 @@ def join_orcids_across_subblocks(
     across clusters, such as different full middle names or different compound first names, is
     not joined. Check the whole group at once to avoid pair scans and transitive joins.
     """
-    rules = name_rules(name_tuples)
+    rules = build_name_rules(name_tuples)
     candidates: dict[tuple[str, str], list[str]] = defaultdict(list)
     anchor_subblocks: dict[str, set[str]] = {}
     anchor_counts: dict[str, int] = {}

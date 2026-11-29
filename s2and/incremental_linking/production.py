@@ -38,10 +38,10 @@ from s2and.prediction_state import PredictionState
 from s2and.runtime import RuntimeContext
 from s2and.text import (
     CanonicalNameParts,
+    build_name_rules,
     canonical_names_conflict,
     canonicalize_name_parts,
     given_name_for_constraint,
-    name_rules,
     normalize_orcid,
 )
 from s2and.thread_config import resolve_n_jobs
@@ -417,7 +417,7 @@ def _new_link_name_conflict(
     """
 
     # One native rule object for the request; each verdict then crosses into Rust once.
-    name_tuples = name_rules(name_tuples_for_incremental_rules(dataset.name_tuples))
+    name_tuples = build_name_rules(name_tuples_for_incremental_rules(dataset.name_tuples))
     if names is None:
         names = {}
     cached_names = names

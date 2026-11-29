@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Set
 from typing import TYPE_CHECKING, Any
 
-from .canonical_names import CanonicalNameParts, _native
+from .canonical_names import CanonicalNameParts, _native, _tolerant
 
 if TYPE_CHECKING:
     NameRules = Any
@@ -27,12 +27,34 @@ def __getattr__(name: str) -> Any:
 
 AliasSet = Set[tuple[str, str]]
 
+# Rules built from a frozenset, keyed by the set's identity. Each entry holds the set itself so
+# its id cannot be reused. The packaged alias set and each request's resolved set are frozensets
+# that live for the process or the request, so their rules are built once, not per pass.
+_RULES_BY_ALIAS_SET: dict[int, tuple[frozenset[tuple[str, str]], Any]] = {}
+_RULES_CACHE_SIZE = 8
 
-def name_rules(name_tuples: NameRules | AliasSet) -> NameRules:
-    """Return ``name_tuples`` as a ``NameRules``, building one from a plain alias set."""
+
+def build_name_rules(name_tuples: NameRules | AliasSet) -> NameRules:
+    """Return ``name_tuples`` as a ``NameRules``.
+
+    A ``NameRules`` is returned unchanged. A frozenset reuses the rules last built from that
+    same object; any other alias set builds new rules (slow on large sets, about 1.7 ms for the
+    packaged table), so hot callers should pass a frozenset or a ``NameRules``.
+    """
 
     rules_type = _native().NameRules
-    return name_tuples if isinstance(name_tuples, rules_type) else rules_type(name_tuples)
+    if isinstance(name_tuples, rules_type):
+        return name_tuples
+    if not isinstance(name_tuples, frozenset):
+        return rules_type(name_tuples)
+    cached = _RULES_BY_ALIAS_SET.get(id(name_tuples))
+    if cached is not None and cached[0] is name_tuples:
+        return cached[1]
+    rules = rules_type(name_tuples)
+    if len(_RULES_BY_ALIAS_SET) >= _RULES_CACHE_SIZE:
+        _RULES_BY_ALIAS_SET.pop(next(iter(_RULES_BY_ALIAS_SET)))
+    _RULES_BY_ALIAS_SET[id(name_tuples)] = (name_tuples, rules)
+    return rules
 
 
 def is_joined_reading(value: str | None) -> bool:
@@ -47,7 +69,7 @@ def joined_initials_for_constraint(first_raw: str | None, middle_raw: str | None
     meaning M. Arfan. A pair verdict changes only when the other name spells exactly
     these initials (see ``joined_initials_match``).
     """
-    return _native().joined_initials_for_constraint(first_raw, middle_raw)
+    return _tolerant(_native().joined_initials_for_constraint, first_raw, middle_raw)
 
 
 def spelled_middle_initials_for_constraint(first_raw: str | None, middle_raw: str | None) -> str | None:
@@ -55,7 +77,7 @@ def spelled_middle_initials_for_constraint(first_raw: str | None, middle_raw: st
 
     "Johanna IP" gives "Sip": canonical names keep "IP" as the one token "ip".
     """
-    return _native().spelled_middle_initials_for_constraint(first_raw, middle_raw)
+    return _tolerant(_native().spelled_middle_initials_for_constraint, first_raw, middle_raw)
 
 
 def given_name_for_constraint(first_raw: str | None, middle_raw: str | None) -> str | None:
@@ -64,7 +86,7 @@ def given_name_for_constraint(first_raw: str | None, middle_raw: str | None) -> 
     The values never overlap: CJK given names are not ASCII, joined-initials readings
     have no middle name, and spelled middle initials need one.
     """
-    return _native().given_name_for_constraint(first_raw, middle_raw)
+    return _tolerant(_native().given_name_for_constraint, first_raw, middle_raw)
 
 
 def spell_middle_initials(name: CanonicalNameParts, value: str | None) -> CanonicalNameParts:
@@ -118,7 +140,7 @@ def first_names_name_compatible(first_a: str, first_b: str, name_tuples: NameRul
     prefix-compatible per ``same_prefix_tokens``, or when the pair is a curated alias.
     """
 
-    return name_rules(name_tuples).first_names_compatible(first_a, first_b)
+    return build_name_rules(name_tuples).first_names_compatible(first_a, first_b)
 
 
 def constraint_middle_tokens(first_a: str, middle_a: str, first_b: str, middle_b: str) -> tuple[list[str], list[str]]:
@@ -162,6 +184,6 @@ def canonical_names_conflict(
     """
 
     given_a, given_b = cjk_given_names
-    return name_rules(name_tuples).names_conflict(
+    return build_name_rules(name_tuples).names_conflict(
         name_a[0], name_a[1], name_a[2], given_a, name_b[0], name_b[1], name_b[2], given_b
     )

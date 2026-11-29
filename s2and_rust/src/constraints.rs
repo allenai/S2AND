@@ -690,6 +690,7 @@ pub(crate) fn middle_names_conflict(middle_1: &[&str], middle_2: &[&str]) -> boo
     conflicting_initials || conflicting_full_names
 }
 
+#[cfg(test)]
 pub(crate) fn name_tuple_contains(
     map: &HashMap<String, HashSet<String>>,
     a: &str,
@@ -700,6 +701,7 @@ pub(crate) fn name_tuple_contains(
     map.get(a).map_or(false, |vals| vals.contains(b))
 }
 
+#[cfg(test)]
 pub(crate) fn first_names_name_compatible(
     first_1: &str,
     first_2: &str,

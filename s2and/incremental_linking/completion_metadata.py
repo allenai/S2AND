@@ -95,11 +95,15 @@ class SignatureOrcids(Mapping[str, str | None]):
 def name_tuples_for_incremental_rules(
     name_tuples: set[tuple[str, str]] | frozenset[tuple[str, str]] | None,
 ) -> set[tuple[str, str]] | frozenset[tuple[str, str]]:
-    """Resolve aliases once at the completion boundary, retaining canonical sets."""
+    """Resolve aliases once at the completion boundary, retaining canonical sets.
+
+    A caller's set becomes a frozenset, so every later pass passes the same object and its
+    native name rules are built once per request.
+    """
     if isinstance(name_tuples, frozenset):
         return name_tuples
     if isinstance(name_tuples, set):
-        return {canonical_name_tuple_pair(first_a, first_b) for first_a, first_b in name_tuples}
+        return frozenset(canonical_name_tuple_pair(first_a, first_b) for first_a, first_b in name_tuples)
     if name_tuples is None:
         return load_packaged_name_tuple_artifact().pairs
     raise TypeError("name_tuples must be None or a set/frozenset of (first_a, first_b) tuples")

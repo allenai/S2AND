@@ -139,8 +139,20 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
   their signatures and results and forward to the same code that hard constraints, features and
   subblocking use. Their outputs match the removed Python code exactly on 187,862 production,
   benchmark and giant-block names and 1,465,223 name pairs. New `s2and.text.NameRules` holds one
-  alias set; build it once with `name_rules(aliases)` and pass it to the comparison functions, which
-  also accept a plain alias set at a per-call cost. Removed: `NAME_APOSTROPHE_LIKE_CHARS` and the
+  alias set, and `s2and.text.build_name_rules(aliases)` returns one. A frozenset reuses the rules
+  last built from that same object, so the packaged aliases and each request's resolved aliases
+  build once; the comparison functions also accept a plain set at a per-call cost (about 1.7 ms
+  for the packaged table). `name_tuples_for_incremental_rules` now returns a frozenset for a
+  caller's set. Behavior that differs from the removed Python code:
+  - Code points that Unicode 15.1 leaves unassigned but Unicode 17 assigns (for example U+1C89)
+    follow the extension's Unicode 17 tables. The hard constraints already used those tables, so
+    this removes a Python/Rust disagreement on such names; a regenerated count index can key them
+    differently.
+  - Malformed alias sets raise instead of returning a verdict, and `canonical_name_count_keys`
+    rejects `None` fields.
+  - `len(NameRules)` counts each alias in both directions.
+  - Lone surrogates (from escaped JSON) still read as separators, as before.
+  Removed: `NAME_APOSTROPHE_LIKE_CHARS` and the
   private tables and helpers that `s2and.text` re-exported (`_GEORGIAN_ROMANIZATION`,
   `_ARMENIAN_ROMANIZATION`, `_MIXED_CASE_NON_INITIALS`, the CJK range tables, `_joined_initials`,
   `_canonical_name_tokens`, `_ordinary_names_conflict` and the like). The surname variant table is

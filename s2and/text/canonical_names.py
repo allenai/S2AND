@@ -8,8 +8,10 @@ use. These functions forward to it. The durable contract is in
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from functools import cache, lru_cache
-from typing import NamedTuple
+from typing import Any, NamedTuple, TypeVar
 
 from s2and import runtime
 
@@ -18,6 +20,26 @@ from s2and import runtime
 def _native():  # noqa: ANN202 - the extension module has no stubs
     """Load the extension on first use, so importing `s2and.text` stays light."""
     return runtime.load_s2and_rust_extension()
+
+
+_T = TypeVar("_T")
+_LONE_SURROGATE = re.compile("[\\ud800-\\udfff]")
+_SURROGATE_STAND_IN = chr(0x25A1)
+
+
+def _tolerant(function: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    """Call a raw-text binding; retry with lone surrogates replaced if they cannot cross into Rust.
+
+    The removed Python rules read a lone surrogate (from an escaped JSON string) as a non-letter
+    separator. U+25A1 (a symbol) behaves the same in the Rust rules: equal outputs on 3,000 random
+    surrogate strings at a11efe26. U+FFFD does not: Rust deletes it, joining the tokens around it.
+    Valid text pays nothing.
+    """
+    try:
+        return function(*args, **kwargs)
+    except UnicodeEncodeError:
+        cleaned = [_LONE_SURROGATE.sub(_SURROGATE_STAND_IN, arg) if isinstance(arg, str) else arg for arg in args]
+        return function(*cleaned, **kwargs)
 
 
 SURNAME_VARIANTS_FILENAME = "s2and_surname_variants_canonical.txt"
@@ -45,7 +67,7 @@ def canonicalize_name_text(raw: str | None) -> str:
     operate on complete name strings (name tuples, ORCID prefix counts).
     """
 
-    return _native().canonicalize_name_text(raw)
+    return _tolerant(_native().canonicalize_name_text, raw)
 
 
 def last_name_allows_joined_initials(last_raw: str | None) -> bool:
@@ -55,7 +77,7 @@ def last_name_allows_joined_initials(last_raw: str | None) -> bool:
     lowercase letter and no more uppercase than lowercase letters.
     """
 
-    return _native().last_name_allows_joined_initials(last_raw)
+    return _tolerant(_native().last_name_allows_joined_initials, last_raw)
 
 
 def canonicalize_name_parts(
@@ -79,7 +101,13 @@ def canonicalize_name_parts(
     """
 
     return CanonicalNameParts(
-        *_native().canonicalize_name_parts(first_raw, middle_raw, last_raw, last_allows_initials=last_allows_initials)
+        *_tolerant(
+            _native().canonicalize_name_parts,
+            first_raw,
+            middle_raw,
+            last_raw,
+            last_allows_initials=last_allows_initials,
+        )
     )
 
 
@@ -103,7 +131,7 @@ def is_cjk_given_name(first_raw: str | None, middle_raw: str | None) -> bool:
     one CJK character, and its other characters must transliterate to no letter.
     """
 
-    return _native().is_cjk_given_name(first_raw, middle_raw)
+    return _tolerant(_native().is_cjk_given_name, first_raw, middle_raw)
 
 
 def cjk_given_name_for_constraint(first_raw: str | None, middle_raw: str | None) -> str | None:
@@ -115,7 +143,7 @@ def cjk_given_name_for_constraint(first_raw: str | None, middle_raw: str | None)
     and share a script; otherwise the ordinary rules apply.
     """
 
-    return _native().cjk_given_name_for_constraint(first_raw, middle_raw)
+    return _tolerant(_native().cjk_given_name_for_constraint, first_raw, middle_raw)
 
 
 def canonical_lasts_equivalent(last_a: str, last_b: str) -> bool:
@@ -140,7 +168,8 @@ def surname_variant_map() -> dict[str, str]:
     variant, and no chains.
     """
 
-    return _native().surname_variant_map()
+    # Sorted by variant, as the table file and the removed Python loader returned it.
+    return dict(sorted(_native().surname_variant_map().items()))
 
 
 def canonical_surname_family(last: str) -> str:

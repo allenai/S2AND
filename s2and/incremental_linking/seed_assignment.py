@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING
 
 from s2and.text import (
     CanonicalNameParts,
+    build_name_rules,
     first_names_name_compatible,
     is_joined_reading,
     joined_initials_match,
-    name_rules,
 )
 
 if TYPE_CHECKING:
@@ -160,7 +160,7 @@ def apply_seed_links(
         links were rejected by name compatibility. Input collections are unchanged.
     """
     # One native rule object for all compatibility checks of this assignment.
-    name_tuples = name_rules(name_tuples)
+    name_tuples = build_name_rules(name_tuples)
     compatibility_members = (
         split_cluster_seeds_require_inverse
         if split_cluster_seeds_require_inverse is not None

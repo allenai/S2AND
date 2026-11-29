@@ -1177,13 +1177,18 @@ mod tests {
     }
 
     #[test]
-    fn mixed_case_non_initials_are_distinct_lowercase_strings() {
-        // Rust is the only copy of this list now; keep it well formed.
-        let rust: HashSet<&str> = MIXED_CASE_NON_INITIALS.into_iter().collect();
-        assert_eq!(rust.len(), MIXED_CASE_NON_INITIALS.len());
-        assert!(MIXED_CASE_NON_INITIALS
-            .iter()
-            .all(|value| value.bytes().all(|byte| byte.is_ascii_lowercase())));
+    fn mixed_case_non_initials_are_the_reviewed_list() {
+        // Rust is the only copy of this list now. Pin it exactly (the reviewed Python list at
+        // a11efe26), so a changed entry is a deliberate edit to this test, not a silent swap.
+        let mut rust: Vec<&str> = MIXED_CASE_NON_INITIALS.to_vec();
+        rust.sort_unstable();
+        let mut reviewed = vec![
+            "ch", "chr", "cs", "dzh", "fr", "gh", "kh", "khr", "lj", "ll", "md", "mhd", "ph", "sh",
+            "sk", "st", "sw", "sz", "th", "vl", "wm", "zh", "zs", "ds", "hjh", "lt", "mst", "rr",
+            "smt", "jr", "sr", "lv", "ng", "tsz", "ltd",
+        ];
+        reviewed.sort_unstable();
+        assert_eq!(rust, reviewed);
     }
 
     #[test]

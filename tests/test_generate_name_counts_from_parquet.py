@@ -275,3 +275,22 @@ def test_normalizer_hash_covers_every_text_module(tmp_path: Path, monkeypatch: p
     with (copy / "canonical_names.py").open("a", encoding="utf-8") as module:
         module.write("\n# changed rule\n")
     assert normalizer_sha256() != before
+
+
+@pytest.mark.parametrize("field", ["source_digest", "surname_variants"])
+def test_normalizer_hash_follows_the_loaded_extension(monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+    """A different native rule build must change the count producer identity."""
+    import s2and.runtime as runtime_module
+    from scripts.intake.counts._run_support import normalizer_sha256
+
+    native = runtime_module.load_s2and_rust_extension()
+    before = normalizer_sha256()
+
+    class _Changed:
+        def get_build_info(self) -> dict:
+            info = dict(native.get_build_info())
+            info[field] = f"{info[field]}-changed"
+            return info
+
+    monkeypatch.setattr(runtime_module, "load_s2and_rust_extension", lambda: _Changed())
+    assert normalizer_sha256() != before

@@ -28,6 +28,7 @@ from .canonical_names import cjk_given_name_for_constraint as cjk_given_name_for
 from .canonical_names import is_cjk_given_name as is_cjk_given_name
 from .canonical_names import last_name_allows_joined_initials as last_name_allows_joined_initials
 from .canonical_names import surname_variant_map as surname_variant_map
+from .name_rules import build_name_rules as build_name_rules
 from .name_rules import canonical_name_tuple_pair as canonical_name_tuple_pair
 from .name_rules import canonical_names_conflict as canonical_names_conflict
 from .name_rules import constraint_middle_tokens as constraint_middle_tokens
@@ -37,7 +38,6 @@ from .name_rules import is_joined_reading as is_joined_reading
 from .name_rules import joined_initials_for_constraint as joined_initials_for_constraint
 from .name_rules import joined_initials_match as joined_initials_match
 from .name_rules import middle_names_conflict as middle_names_conflict
-from .name_rules import name_rules as name_rules
 from .name_rules import same_prefix_tokens as same_prefix_tokens
 from .name_rules import spell_middle_initials as spell_middle_initials
 from .name_rules import spelled_middle_initials_for_constraint as spelled_middle_initials_for_constraint
@@ -86,6 +86,7 @@ __all__ = [
     "Set",
     "TYPE_CHECKING",
     "VENUE_STOP_WORDS",
+    "build_name_rules",
     "canonical_lasts_equivalent",
     "canonical_name_count_keys",
     "canonical_name_tuple_pair",
@@ -109,7 +110,6 @@ __all__ = [
     "logging",
     "lru_cache",
     "middle_names_conflict",
-    "name_rules",
     "normalize_orcid",
     "normalize_orcid_compact",
     "normalize_text",
@@ -129,7 +129,6 @@ __all__ = [
 def __getattr__(name: str) -> Any:
     # `NameRules` is the extension class; reading it loads the extension.
     if name == "NameRules":
-        # The package's `name_rules` attribute is the function, so read the class directly.
         from .canonical_names import _native
 
         return _native().NameRules

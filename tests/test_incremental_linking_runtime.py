@@ -36,9 +36,8 @@ from s2and.incremental_linking.runtime import (
     compute_candidate_batch_pairwise_model_and_aggregate_stats,
 )
 from s2and.model import _IncrementalSeedSetup
-from s2and.model_pairwise import predict_pairwise_class0
 from tests.helpers import build_arrow_training_dataset, build_dummy_dataset, incremental_seed_setup
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier, threshold_distance_classifier
 from tests.promoted_linking_helpers import build_tiny_promoted_booster, synthetic_pairwise_bundle_binding
 from tests.raw_arrow_helpers import minimal_raw_candidate_plan
 
@@ -73,41 +72,6 @@ class StaticArtifact:
         assert max_rows_per_chunk is None or max_rows_per_chunk >= 1
         self.last_num_threads = num_threads
         return self.probabilities
-
-
-class FirstColumnDistanceClassifier:
-    def predict_proba(self, features: np.ndarray, num_threads: int | None = None) -> np.ndarray:
-        distances = np.asarray(features, dtype=np.float64)[:, 0]
-        return np.column_stack((distances, 1.0 - distances))
-
-
-class RejectsNumThreadsClassifier:
-    def predict_proba(self, features: np.ndarray) -> np.ndarray:
-        distances = np.asarray(features, dtype=np.float64)[:, 0]
-        return np.column_stack((distances, 1.0 - distances))
-
-
-class PositiveProbabilityClassifier:
-    def predict_proba_positive(self, features: np.ndarray) -> np.ndarray:
-        return np.asarray(features, dtype=np.float64)[:, 0]
-
-    def predict_proba(self, features: np.ndarray) -> np.ndarray:
-        raise AssertionError("predict_proba should not be called when predict_proba_positive is available")
-
-
-class TwoFeatureClassifier:
-    n_features_in_ = 2
-
-    def predict_proba(self, features: np.ndarray) -> np.ndarray:
-        raise AssertionError("feature-count mismatch must fail before prediction")
-
-
-def test_pairwise_predict_class0_supports_classifier_interfaces_and_checks_width() -> None:
-    features = np.asarray([[0.25], [0.75]], dtype=np.float64)
-    np.testing.assert_allclose(predict_pairwise_class0(RejectsNumThreadsClassifier(), features), [0.25, 0.75])
-    np.testing.assert_allclose(predict_pairwise_class0(PositiveProbabilityClassifier(), features), [0.75, 0.25])
-    with pytest.raises(ValueError, match="feature count does not match fitted schema"):
-        predict_pairwise_class0(TwoFeatureClassifier(), features)
 
 
 def test_pairwise_model_feature_indices_match_sorted_featurizer_order() -> None:
@@ -369,7 +333,7 @@ class FakeProductionClusterer:
         self.recluster_map = dict(recluster_map or {})
         self.default_label = float(default_label)
         self.n_jobs = 1
-        self.classifier = FirstColumnDistanceClassifier()
+        self.classifier = None
         self.featurizer_info = FeaturizationInfo(features_to_use=["name_similarity"])
         self.nameless_classifier = None
         self.nameless_featurizer_info = None
@@ -583,6 +547,7 @@ def _fake_pairwise_result(candidate_batch: LinkerCandidateBatch) -> CandidateBat
 
 
 def test_fused_native_features_scoring_and_constraints(tmp_path, monkeypatch):
+    """Fail if model scoring keeps a NaN that the model policy replaces with zero."""
     model_nan, aggregate_nan = 0.0, np.nan
     dataset = build_arrow_training_dataset(build_dummy_dataset("fused", name_counts_index=True), tmp_path)
     native = runtime_module.feature_port._get_rust_featurizer(dataset)
@@ -601,17 +566,23 @@ def test_fused_native_features_scoring_and_constraints(tmp_path, monkeypatch):
     raw_features = np.asarray(native.featurize_pairs_matrix_indexed(pairs, None, 1, np.nan))
     assert np.isnan(raw_features[np.isnan(labels), :7]).any()
 
-    class RecordingClassifier(ConstantDistanceClassifier):
-        def predict_proba(self, features):
-            self.features = features.copy()
-            return super().predict_proba(features)
+    main_info = FeaturizationInfo(features_to_use=["name_similarity"])
+    nameless_info = FeaturizationInfo(features_to_use=["affiliation_similarity"])
 
-    main, nameless = RecordingClassifier(0.2), RecordingClassifier(0.6)
+    def scorer_with_missing_branch(info: FeaturizationInfo, distance: float):
+        values = raw_features[np.isnan(labels)][:, info.selected_feature_indices()]
+        missing = np.flatnonzero(np.isnan(values).any(axis=0))
+        if not missing.size:
+            return constant_distance_classifier(distance, features=info)
+        return threshold_distance_classifier(int(missing[0]), -0.5, at_most=0.9, above=distance, features=info)
+
+    main = scorer_with_missing_branch(main_info, 0.2)
+    nameless = scorer_with_missing_branch(nameless_info, 0.6)
     # Observe both native boundaries while still executing their actual implementations.
     monkeypatch.setattr("s2and.thread_config.os.cpu_count", lambda: 5)
     threads = []
     for name in (
-        "build_linker_pair_features_and_aggregate_stats_arrays_rust",
+        "score_linker_pair_features_and_aggregate_stats_rust",
         "build_linker_pair_distance_accumulators_rust",
     ):
         original = getattr(runtime_module.feature_port, name)
@@ -626,9 +597,9 @@ def test_fused_native_features_scoring_and_constraints(tmp_path, monkeypatch):
         dataset,
         candidate_batch,
         classifier=main,
-        featurizer_info=FeaturizationInfo(features_to_use=["name_similarity"]),
+        featurizer_info=main_info,
         nameless_classifier=nameless,
-        nameless_featurizer_info=FeaturizationInfo(features_to_use=["affiliation_similarity"]),
+        nameless_featurizer_info=nameless_info,
         pair_labels=labels,
         n_jobs=-1,
         featurizer=native,
@@ -636,12 +607,6 @@ def test_fused_native_features_scoring_and_constraints(tmp_path, monkeypatch):
         pairwise_aggregate_nan_value=aggregate_nan,
     )
     assert threads == [5, 5]
-    for scorer, indices in ((main, range(6)), (nameless, [6])):
-        expected = raw_features[np.isnan(labels)][:, indices].copy()
-        if not np.isnan(model_nan):
-            expected[np.isnan(expected)] = model_nan
-        np.testing.assert_array_equal(scorer.features, expected)
-
     # Dense reduction is an independent oracle for the fused native aggregation.
     aggregate = raw_features[:, PROMOTED_PAIRWISE_AGG_FEATURE_INDICES].copy()
     assert np.isnan(aggregate).any()
@@ -697,7 +662,7 @@ def test_fused_native_aggregates_across_chunks_match_dense_reference(
     result = compute_candidate_batch_pairwise_model_and_aggregate_stats(
         dataset,
         candidate_batch,
-        classifier=ConstantDistanceClassifier(0.2),
+        classifier=constant_distance_classifier(0.2, features=6),
         featurizer_info=FeaturizationInfo(features_to_use=["name_similarity"]),
         pair_labels=labels,
         pairwise_aggregate_nan_value=aggregate_nan,
@@ -756,7 +721,7 @@ def _native_scorer_on_pairs(native: Any, pairs: list[tuple[int, int]], info: Fea
         (False, 0.0, 0.0, 3, False),
     ],
 )
-def test_fused_native_linker_scoring_matches_matrix_path(
+def test_fused_native_linker_scoring_matches_per_pair_reference(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     with_labels: bool,
@@ -765,7 +730,7 @@ def test_fused_native_linker_scoring_matches_matrix_path(
     n_jobs: int,
     with_nameless: bool,
 ) -> None:
-    """Native boosters scored inside the feature pass must match the matrix path bit for bit."""
+    """Fail on any distance, row-signal, or aggregate bit that differs from per-pair scoring."""
     monkeypatch.setattr(memory_budget, "RUST_BATCH_MAX_CHUNK_PAIRS", 700)
     dataset = build_arrow_training_dataset(build_dummy_dataset("fused-native-linker", name_counts_index=True), tmp_path)
     native = runtime_module.feature_port._get_rust_featurizer(dataset)  # noqa: SLF001
@@ -802,34 +767,91 @@ def test_fused_native_linker_scoring_matches_matrix_path(
         "pairwise_model_nan_value": model_nan,
         "pairwise_aggregate_nan_value": aggregate_nan,
     }
-    fused_calls: list[int | None] = []
+    scored_chunks = []
+    thread_counts = []
     original = runtime_module.feature_port.score_linker_pair_features_and_aggregate_stats_rust
 
     def record(*args, **call_kwargs):
-        fused_calls.append(call_kwargs["num_threads"])
-        return original(*args, **call_kwargs)
+        thread_counts.append(call_kwargs["num_threads"])
+        chunk = original(*args, **call_kwargs)
+        scored_chunks.append(chunk[0])
+        return chunk
 
     monkeypatch.setattr(runtime_module.feature_port, "score_linker_pair_features_and_aggregate_stats_rust", record)
-    fused = compute_candidate_batch_pairwise_model_and_aggregate_stats(dataset, candidate_batch, **kwargs)
-    assert len(fused_calls) == 3
-    monkeypatch.setattr(runtime_module, "_FUSED_LINKER_SCORING", False)
-    matrix = compute_candidate_batch_pairwise_model_and_aggregate_stats(dataset, candidate_batch, **kwargs)
-    assert len(fused_calls) == 3
+    result = compute_candidate_batch_pairwise_model_and_aggregate_stats(dataset, candidate_batch, **kwargs)
+    assert thread_counts == [n_jobs] * 3
+    assert result.telemetry["chunk_count"] == 3
+    assert result.telemetry["predict_seconds"] == 0.0
+    chunk_size = 700
+    assert result.pairwise_stats.chunk_plan.chunk_pairs == chunk_size
 
-    assert fused.telemetry["chunk_count"] == matrix.telemetry["chunk_count"] == 3
-    assert fused.telemetry["hard_disallow_distance_pair_count"] == matrix.telemetry["hard_disallow_distance_pair_count"]
-    for name, expected in matrix.row_signals.items():
-        assert expected.dtype == np.float32
-        np.testing.assert_array_equal(fused.row_signals[name].view(np.uint32), expected.view(np.uint32))
-    np.testing.assert_array_equal(fused.pairwise_stats.counts, matrix.pairwise_stats.counts)
-    np.testing.assert_array_equal(fused.pairwise_stats.valid_counts, matrix.pairwise_stats.valid_counts)
-    for name in ("sums", "mins", "maxs"):
-        np.testing.assert_array_equal(
-            getattr(fused.pairwise_stats, name).view(np.uint64),
-            getattr(matrix.pairwise_stats, name).view(np.uint64),
+    def scores(classifier, info: FeaturizationInfo) -> np.ndarray:
+        features = native.featurize_pairs_matrix_indexed(pairs, list(info.selected_feature_indices()), 1, model_nan)
+        return 1.0 - classifier.predict_proba_positive(features)
+
+    distances = scores(main, main_info)
+    if with_nameless:
+        distances = (distances + scores(nameless, nameless_info)) / 2
+    if labels is None:
+        labels = np.full(pair_count, np.nan)
+    distances[~np.isnan(labels)] = 0.0
+    np.testing.assert_array_equal(np.concatenate(scored_chunks).view(np.uint64), distances.view(np.uint64))
+
+    aggregate = native.featurize_pairs_matrix_indexed(
+        pairs, list(PROMOTED_PAIRWISE_AGG_FEATURE_INDICES), 1, aggregate_nan
+    )
+    shape = (row_count, aggregate.shape[1])
+    valid_counts = np.zeros(shape, dtype=np.uint64)
+    sums = np.zeros(shape)
+    mins = np.full(shape, np.inf)
+    maxs = np.full(shape, -np.inf)
+    counts = np.zeros(row_count, dtype=np.uint64)
+    distance_sums = np.zeros(row_count)
+    distance_mins = np.full(row_count, np.inf)
+    top = np.full((row_count, 5), np.inf)
+    hard_disallows = 0
+    for start in range(0, pair_count, chunk_size):
+        chunk = slice(start, start + chunk_size)
+        chunk_sums = np.zeros(shape)
+        for row, features in zip(rows[chunk], aggregate[chunk], strict=True):
+            valid = ~np.isnan(features)
+            valid_counts[row, valid] += 1
+            chunk_sums[row, valid] += features[valid]
+            mins[row, valid] = np.minimum(mins[row, valid], features[valid])
+            maxs[row, valid] = np.maximum(maxs[row, valid], features[valid])
+        sums += chunk_sums
+        chunk_count, chunk_sum, chunk_min, chunk_top, chunk_disallows = _python_distance_accumulators(
+            row_indices=rows[chunk], row_count=row_count, model_distances=distances[chunk], labels=labels[chunk]
         )
-    # The distances vary across rows, so the comparison is not of constants.
-    assert len(np.unique(matrix.row_signals["mean_distance"])) > 10
+        counts += chunk_count
+        distance_sums += chunk_sum
+        distance_mins = np.minimum(distance_mins, chunk_min)
+        top = np.sort(np.concatenate((top, chunk_top), axis=1), axis=1)[:, :5]
+        hard_disallows += chunk_disallows
+
+    def top_mean(row: np.ndarray, limit: int) -> float:
+        finite = row[:limit][np.isfinite(row[:limit])]
+        return float(np.cumsum(finite)[-1] / len(finite)) if len(finite) else 1.0
+
+    expected_signals = {
+        "min_distance": np.where(counts > 0, distance_mins, 1.0),
+        "mean_distance": np.divide(distance_sums, counts, where=counts > 0, out=np.ones(row_count)),
+        "top3_mean_distance": np.asarray([top_mean(row, 3) for row in top]),
+        "top5_mean_distance": np.asarray([top_mean(row, 5) for row in top]),
+        "pair_count": counts,
+    }
+    assert result.telemetry["hard_disallow_distance_pair_count"] == hard_disallows
+    for name, expected in expected_signals.items():
+        assert result.row_signals[name].dtype == np.float32
+        np.testing.assert_array_equal(
+            result.row_signals[name].view(np.uint32), expected.astype(np.float32).view(np.uint32)
+        )
+    stats = result.pairwise_stats
+    np.testing.assert_array_equal(stats.counts, counts)
+    np.testing.assert_array_equal(stats.valid_counts, valid_counts)
+    for observed, expected in ((stats.sums, sums), (stats.mins, mins), (stats.maxs, maxs)):
+        np.testing.assert_array_equal(observed.view(np.uint64), expected.view(np.uint64))
+    assert len(np.unique(expected_signals["mean_distance"])) > 10
 
 
 def test_fused_pairwise_model_rust_distance_accumulator_matches_python_large(
@@ -865,7 +887,7 @@ def test_fused_pairwise_model_rust_distance_accumulator_matches_python_large(
     labels[::43] = float(LARGE_DISTANCE - LARGE_INTEGER)
 
     common_kwargs = {
-        "classifier": FirstColumnDistanceClassifier(),
+        "classifier": threshold_distance_classifier(0, 0.5, at_most=0.2, above=0.8, features=6),
         "featurizer_info": FeaturizationInfo(features_to_use=["name_similarity"]),
         "pair_labels": labels,
         "n_jobs": 2,

@@ -9,7 +9,6 @@ import numpy as np
 
 from s2and.consts import LARGE_DISTANCE, LARGE_INTEGER
 from s2and.incremental_linking.array_validation import as_uint32_1d
-from s2and.runtime import load_s2and_rust_extension
 from s2and.thread_config import resolve_n_jobs
 
 
@@ -19,33 +18,6 @@ def _six_array_result(result: Any, method_name: str) -> tuple[Any, Any, Any, Any
     if not isinstance(result, tuple) or len(result) != 6:
         raise RuntimeError(f"RustFeaturizer.{method_name} violated its six-array result contract")
     return result
-
-
-def take_feature_columns_rust(
-    features: np.ndarray,
-    columns: Sequence[int],
-    *,
-    num_threads: int | None = None,
-) -> np.ndarray:
-    """Return ``np.take(features, columns, axis=1)``, gathered on the Rust pool.
-
-    numpy gathers columns on one thread; feature matrices hold millions of rows.
-
-    Args:
-        features: Float64 feature matrix in any memory layout.
-        columns: Column positions to copy, in output order.
-        num_threads: Rust pool size; None uses the default pool.
-
-    Returns:
-        A C-ordered float64 matrix with one column per entry of ``columns``.
-    """
-
-    resolved_num_threads = None if num_threads is None else resolve_n_jobs(num_threads)
-    return load_s2and_rust_extension().take_feature_columns(
-        features,
-        [int(column) for column in columns],
-        resolved_num_threads,
-    )
 
 
 def get_constraints_matrix_indexed_rust(
@@ -164,7 +136,7 @@ def score_linker_pair_features_and_aggregate_stats_rust(
 
     Returns the model distances, ``0.0`` for labeled pairs, followed by the
     counts, valid counts, sums, mins and maxs that
-    :func:`build_linker_pair_features_and_aggregate_stats_arrays_rust` returns.
+    :func:`build_linker_pair_aggregate_stats_arrays_rust` returns.
     No pair-feature matrix is built.
     """
 
@@ -198,39 +170,6 @@ def score_linker_pair_features_and_aggregate_stats_rust(
         np.asarray(mins, dtype=np.float64),
         np.asarray(maxs, dtype=np.float64),
     )
-
-
-def get_constraints_block_upper_triangle_indexed_rust(
-    block_signature_indices: list[int],
-    *,
-    featurizer: Any,
-    start_offset: int = 0,
-    max_pairs: int | None = None,
-    low_value: float = 0.0,
-    high_value: float = LARGE_DISTANCE,
-    dont_merge_cluster_seeds: bool = True,
-    incremental_dont_use_cluster_seeds: bool = False,
-    num_threads: int | None = None,
-    suppress_orcid: bool = False,
-    orcid_name_waiver: tuple[int, float] | None = None,
-) -> tuple[list[int], list[int], list[float | None]]:
-    resolved_num_threads = None if num_threads is None else resolve_n_jobs(num_threads)
-
-    left_indices, right_indices, values = featurizer.get_constraints_block_upper_triangle_indexed(
-        block_signature_indices,
-        start_offset,
-        max_pairs,
-        low_value,
-        high_value,
-        dont_merge_cluster_seeds,
-        incremental_dont_use_cluster_seeds,
-        resolved_num_threads,
-        suppress_orcid=suppress_orcid,
-        orcid_name_waiver=orcid_name_waiver,
-    )
-    # PyO3 converts the native Vec<u32> and Vec<Option<f64>> directly to
-    # list[int] and list[float | None]; no per-pair Python coercion is needed.
-    return left_indices, right_indices, values
 
 
 def _get_constraint_labels_block_upper_triangle_indexed_rust(
@@ -269,53 +208,6 @@ def _get_constraint_labels_block_upper_triangle_indexed_rust(
     )
 
 
-def build_linker_pair_features_and_aggregate_stats_arrays_rust(
-    left_signature_indices: np.ndarray,
-    right_signature_indices: np.ndarray,
-    row_indices: np.ndarray,
-    row_count: int,
-    *,
-    featurizer: Any,
-    matrix_indices: list[int] | None = None,
-    aggregate_indices: list[int] | None = None,
-    num_threads: int | None = None,
-    nan_value: float = np.nan,
-    aggregate_nan_value: float | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build pair features and row-level aggregate stats from numeric index arrays.
-
-    ``nan_value`` controls the pair-feature matrix returned for model prediction.
-    ``aggregate_nan_value`` can differ when callers need separate missing-value
-    policies for the pairwise model matrix and promoted ``pw_*`` aggregates.
-    """
-
-    resolved_num_threads = None if num_threads is None else resolve_n_jobs(num_threads)
-    resolved_aggregate_nan_value = nan_value if aggregate_nan_value is None else float(aggregate_nan_value)
-    result = featurizer.linker_pair_index_arrays_and_aggregate_stats(
-        as_uint32_1d("left_signature_indices", left_signature_indices),
-        as_uint32_1d("right_signature_indices", right_signature_indices),
-        as_uint32_1d("row_indices", row_indices),
-        int(row_count),
-        matrix_indices,
-        aggregate_indices,
-        resolved_num_threads,
-        nan_value,
-        resolved_aggregate_nan_value,
-    )
-    matrix, counts, valid_counts, sums, mins, maxs = _six_array_result(
-        result,
-        "linker_pair_index_arrays_and_aggregate_stats",
-    )
-    return (
-        np.asarray(matrix, dtype=np.float64),
-        np.asarray(counts, dtype=np.uint32),
-        np.asarray(valid_counts, dtype=np.uint64),
-        np.asarray(sums, dtype=np.float64),
-        np.asarray(mins, dtype=np.float64),
-        np.asarray(maxs, dtype=np.float64),
-    )
-
-
 def build_linker_pair_aggregate_stats_arrays_rust(
     left_signature_indices: np.ndarray,
     right_signature_indices: np.ndarray,
@@ -332,21 +224,14 @@ def build_linker_pair_aggregate_stats_arrays_rust(
 
     resolved_num_threads = None if num_threads is None else resolve_n_jobs(num_threads)
     resolved_aggregate_nan_value = nan_value if aggregate_nan_value is None else float(aggregate_nan_value)
-    result = featurizer.linker_pair_index_arrays_and_aggregate_stats(
+    counts, valid_counts, sums, mins, maxs = featurizer.linker_pair_index_arrays_and_aggregate_stats(
         as_uint32_1d("left_signature_indices", left_signature_indices),
         as_uint32_1d("right_signature_indices", right_signature_indices),
         as_uint32_1d("row_indices", row_indices),
         int(row_count),
-        None,
         aggregate_indices,
         resolved_num_threads,
-        nan_value,
         resolved_aggregate_nan_value,
-        False,
-    )
-    _matrix, counts, valid_counts, sums, mins, maxs = _six_array_result(
-        result,
-        "linker_pair_index_arrays_and_aggregate_stats",
     )
     return (
         np.asarray(counts, dtype=np.uint32),
@@ -355,25 +240,3 @@ def build_linker_pair_aggregate_stats_arrays_rust(
         np.asarray(mins, dtype=np.float64),
         np.asarray(maxs, dtype=np.float64),
     )
-
-
-def build_block_upper_triangle_feature_matrix_indexed_rust(
-    block_signature_indices: list[int],
-    *,
-    featurizer: Any,
-    start_offset: int = 0,
-    max_pairs: int | None = None,
-    selected_indices: list[int] | None = None,
-    num_threads: int | None = None,
-    nan_value: float = np.nan,
-) -> np.ndarray:
-    resolved_num_threads = None if num_threads is None else resolve_n_jobs(num_threads)
-    matrix = featurizer.featurize_block_upper_triangle_matrix_indexed(
-        block_signature_indices,
-        start_offset,
-        max_pairs,
-        selected_indices,
-        resolved_num_threads,
-        nan_value,
-    )
-    return np.asarray(matrix, dtype=np.float64)

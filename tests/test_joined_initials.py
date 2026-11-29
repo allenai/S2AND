@@ -156,6 +156,8 @@ def test_reading_repair_keeps_required_seed_groups_apart_when_linkage_ignores_th
         {"block": [str(i) for i in range(len(names))]},
         route,
         threshold=None,
+        # Keep the seeds in separate linkage groups before testing the repair's veto.
+        distance=0.4,
         incremental_dont_use_cluster_seeds=True,
     )
     assert not any({"1", "5"} <= set(members) for members in found.values())

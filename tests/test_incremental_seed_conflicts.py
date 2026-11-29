@@ -7,7 +7,7 @@ from s2and.consts import LARGE_DISTANCE
 from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer, FastCluster
 from tests.incremental_test_helpers import _dataset, attach_tiny_incremental_linker, prepare_seed_arrow_bundle
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 CONFLICT = "incremental_seed_disallow_conflict"
 
@@ -15,7 +15,7 @@ CONFLICT = "incremental_seed_disallow_conflict"
 def _predict(tmp_path, dataset, *, enabled=True, partial=None, threshold=None, signatures=None, classifier=None):
     clusterer = Clusterer(
         FeaturizationInfo(["year_diff"]),
-        ConstantDistanceClassifier(0.1) if classifier is None else classifier,
+        constant_distance_classifier(0.1, features=1) if classifier is None else classifier,
         cluster_model=FastCluster(eps=0.4),
         n_jobs=1,
         use_default_constraints_as_supervision=enabled,
@@ -37,11 +37,6 @@ def _predict(tmp_path, dataset, *, enabled=True, partial=None, threshold=None, s
     return sorted(sorted(members) for members in result["clusters"].values())
 
 
-class _RejectScoringClassifier(ConstantDistanceClassifier):
-    def predict_proba(self, features):
-        raise AssertionError("Conflicting original seed membership reached model scoring")
-
-
 @pytest.mark.parametrize(
     ("enabled", "source"),
     [(True, "dataset"), (False, "caller")],
@@ -60,7 +55,7 @@ def test_original_seed_conflicts_are_rejected_before_scoring(tmp_path, monkeypat
         reject_promoted_scoring,
     )
     with pytest.raises(ValueError, match=CONFLICT):
-        _predict(tmp_path, dataset, enabled=enabled, partial=partial, classifier=_RejectScoringClassifier())
+        _predict(tmp_path, dataset, enabled=enabled, partial=partial, classifier=object())
 
 
 @pytest.mark.parametrize(

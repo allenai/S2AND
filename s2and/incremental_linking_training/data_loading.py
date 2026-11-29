@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from s2and.model import _ensure_lightgbm_fitted
 from s2and.production_bundle_contract import CALIBRATED_EPS_CALIBRATION
 from s2and.production_model import _load_pairwise_staging_model
 
@@ -24,8 +23,6 @@ def load_clusterer(
         expected_eps_calibration=CALIBRATED_EPS_CALIBRATION,
         expected_artifact_hashes=expected_artifact_hashes,
     )
-    _ensure_lightgbm_fitted(clusterer.classifier)
-    _ensure_lightgbm_fitted(clusterer.nameless_classifier)
     clusterer.n_jobs = int(n_jobs)
     return clusterer
 

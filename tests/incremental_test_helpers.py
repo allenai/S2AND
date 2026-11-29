@@ -11,7 +11,7 @@ from s2and.incremental_linking.feature_block_arrow import write_raw_arrow_batch_
 from s2and.model import Clusterer, FastCluster
 from scripts.common.arrow_conversion_helpers import write_raw_planner_arrow_from_anddata
 from tests.helpers import write_test_arrow_artifact_manifest
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 from tests.promoted_linking_helpers import (
     build_tiny_promoted_booster,
     synthetic_pairwise_bundle_binding,
@@ -77,7 +77,7 @@ def _predict(
 ):
     clusterer = Clusterer(
         FeaturizationInfo(["year_diff"]),
-        ConstantDistanceClassifier(distance) if classifier is None else classifier,
+        constant_distance_classifier(distance, features=1) if classifier is None else classifier,
         cluster_model=FastCluster(linkage=linkage, eps=0.5),
         n_jobs=1,
         use_default_constraints_as_supervision=kwargs.pop("use_default_constraints_as_supervision", True),

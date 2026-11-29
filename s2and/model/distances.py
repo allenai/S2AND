@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
@@ -23,15 +22,10 @@ from s2and.incremental_linking.policy import (
     require_dataset_name_counts_binding_for_clusterer,
     require_rust_featurizer_name_counts_binding_for_clusterer,
 )
-from s2and.model_pairwise import FastCluster, native_pairwise_scorers, predict_pairwise_class0
+from s2and.model_pairwise import native_pairwise_scorers
 from s2and.prediction_state import PredictionState
 from s2and.runtime import RuntimeContext, build_runtime_context, require_arrow_backed_dataset
-from s2and.rust_calls import (
-    _get_constraint_labels_block_upper_triangle_indexed_rust,
-    build_block_upper_triangle_feature_matrix_indexed_rust,
-    get_constraints_block_upper_triangle_indexed_rust,
-    take_feature_columns_rust,
-)
+from s2and.rust_calls import _get_constraint_labels_block_upper_triangle_indexed_rust
 from s2and.supervision import normalize_partial_supervision
 from s2and.thread_config import resolve_n_jobs
 
@@ -45,9 +39,6 @@ from .incremental import _estimator_cache_fingerprint
 if TYPE_CHECKING:
     from .clusterer import Clusterer
     from .incremental import _AttachmentBlockState
-
-_PREDICT_FEATURE_COPY_MAX_BYTES = 128 * (1 << 20)
-
 
 # Blocks up to this size fill their distance matrices concurrently; larger
 # ones have enough tiles to use the pool alone.
@@ -64,73 +55,6 @@ def _count_selected_features(featurizer_info: FeaturizationInfo) -> int:
 
 def _selected_feature_indices(featurizer_info: FeaturizationInfo) -> list[int]:
     return featurizer_info.selected_feature_indices()
-
-
-def _build_block_feature_matrices_indexed_rust(
-    block_signature_indices: list[int],
-    *,
-    featurizer: Any,
-    start_offset: int,
-    max_pairs: int,
-    main_indices: list[int],
-    nameless_indices: list[int] | None,
-    num_threads: int,
-    scored_rows: np.ndarray | None = None,
-    compact: bool = False,
-) -> tuple[np.ndarray, np.ndarray | None]:
-    """Build shared pair features, optionally omitting rows fixed by supervision.
-
-    Args:
-        scored_rows: Chunk-relative rows consumed by the classifiers. Other
-            rows retain NaN placeholders and must be masked before scoring.
-        compact: Return only scored rows when scored_rows is supplied.
-
-    Returns:
-        Main and optional nameless matrices, compact only when requested.
-    """
-    union_indices = list(dict.fromkeys(main_indices + (nameless_indices or [])))
-    if scored_rows is None:
-        union_features = build_block_upper_triangle_feature_matrix_indexed_rust(
-            block_signature_indices,
-            start_offset=start_offset,
-            max_pairs=max_pairs,
-            selected_indices=union_indices,
-            num_threads=num_threads,
-            nan_value=np.nan,
-            featurizer=featurizer,
-        )
-    else:
-        # Rust derives the scored rows' pairs itself; Python tuples for millions of
-        # pairs cost more than featurizing them.
-        sparse_features = featurizer.featurize_block_upper_triangle_rows_indexed(
-            block_signature_indices,
-            start_offset,
-            max_pairs,
-            np.ascontiguousarray(scored_rows, dtype=np.int64),
-            union_indices,
-            num_threads,
-            np.nan,
-        )
-        # The bulk consumer can keep scored rows compact. Other callers retain
-        # full matrix shapes and mask constrained rows before classification.
-        if compact:
-            union_features = sparse_features
-        else:
-            union_features = np.full((max_pairs, len(union_indices)), np.nan, dtype=np.float64)
-            union_features[scored_rows] = sparse_features
-        del sparse_features
-    position_by_index = {index: position for position, index in enumerate(union_indices)}
-
-    def project(indices: list[int]) -> np.ndarray:
-        if indices == union_indices:
-            return union_features
-        return take_feature_columns_rust(
-            union_features,
-            [position_by_index[index] for index in indices],
-            num_threads=num_threads,
-        )
-
-    return project(main_indices), None if nameless_indices is None else project(nameless_indices)
 
 
 def _condensed_pair_index(block_size: int, left: int, right: int) -> int:
@@ -240,27 +164,17 @@ def _predict_pair_chunk_plan(
     return pair_chunk_size, batch_chunk_plan
 
 
-def _predict_distance_matrix_bytes(
-    block_size: int,
-    *,
-    uses_fastcluster: bool,
-    fastcluster_fused_dtype: Any,
-) -> int:
-    """Estimate bytes needed for the per-block distance matrix allocation."""
+def _predict_distance_matrix_bytes(block_size: int) -> int:
+    """Return the bytes of one block's condensed float64 distance matrix."""
     if block_size <= 1:
         return 0
-    if uses_fastcluster:
-        itemsize = int(np.dtype(fastcluster_fused_dtype).itemsize)
-        return int(block_size * (block_size - 1) // 2 * itemsize)
-    return int(block_size * block_size * np.dtype(np.float16).itemsize)
+    return int(block_size * (block_size - 1) // 2 * np.dtype(np.float64).itemsize)
 
 
 def _guard_predict_block_matrix_allocation(
     *,
     block_key: str,
     block_size: int,
-    uses_fastcluster: bool,
-    fastcluster_fused_dtype: Any,
     total_ram_bytes: int | None,
     copies_codes: bool = False,
     extra_bytes: int = 0,
@@ -280,12 +194,8 @@ def _guard_predict_block_matrix_allocation(
         detect_total_fn=memory_budget.detect_total_ram_bytes_best_effort,
         current_rss_fn=memory_budget.current_rss_bytes_best_effort,
     )
-    matrix_bytes = _predict_distance_matrix_bytes(
-        block_size,
-        uses_fastcluster=uses_fastcluster,
-        fastcluster_fused_dtype=fastcluster_fused_dtype,
-    )
-    if copies_codes and uses_fastcluster:
+    matrix_bytes = _predict_distance_matrix_bytes(block_size)
+    if copies_codes:
         matrix_bytes += int(block_size * (block_size - 1) // 2)
     matrix_bytes += extra_bytes
     if matrix_bytes <= int(snapshot.available_bytes):
@@ -299,279 +209,8 @@ def _guard_predict_block_matrix_allocation(
     )
 
 
-def _ensure_lightgbm_fitted(clf: Any) -> None:
-    if clf is None:
-        return
-    inner = getattr(clf, "classifier", None)
-    if inner is not None and inner is not clf:
-        _ensure_lightgbm_fitted(inner)
-    # A LightGBM estimator exists only after LightGBM was imported, so prediction never imports it here.
-    lgb = sys.modules.get("lightgbm")
-    if lgb is None or not hasattr(lgb, "LGBMModel") or not isinstance(clf, lgb.LGBMModel):
-        return
-    booster = getattr(clf, "_Booster", None)
-    if booster is None:
-        raise RuntimeError(
-            "LightGBM estimator has no fitted booster (_Booster is None); fit the estimator before prediction."
-        )
-    if not getattr(clf, "fitted_", False):
-        logger.debug("Patching missing LightGBM fitted_ flag for estimator=%s", type(clf).__name__)
-        clf.fitted_ = True
-    if not hasattr(clf, "n_features_in_"):
-        n_feat = getattr(clf, "_n_features", None)
-        if n_feat is not None:
-            logger.debug(
-                "Patching missing LightGBM n_features_in_ from _n_features=%d for estimator=%s",
-                int(n_feat),
-                type(clf).__name__,
-            )
-            clf.n_features_in_ = n_feat
-
-
-def _predict_class0_with_runtime(
-    classifier: Any,
-    features: np.ndarray,
-    *,
-    total_ram_bytes: int | None = None,
-) -> tuple[np.ndarray, float, str]:
-    raw_features = np.asarray(features)
-    native_backend = str(getattr(classifier, "prediction_backend", "python")) == "rust_lightgbm"
-    features_2d = raw_features if native_backend else np.asarray(raw_features, dtype=np.float64, order="C")
-    if features_2d.size == 0:
-        return np.asarray([], dtype=np.float64), 0.0, "none"
-
-    if native_backend:
-        if features_2d.ndim != 2:
-            raise ValueError(f"native scorer features must be 2D, got shape={features_2d.shape}")
-        if features_2d.dtype not in {np.dtype(np.float32), np.dtype(np.float64)}:
-            raise ValueError(f"native scorer features must be float32 or float64, got {features_2d.dtype}")
-        if not features_2d.flags.c_contiguous:
-            raise ValueError("native scorer features must be C-contiguous")
-        scorer_plan = memory_budget.compute_native_scorer_chunk_plan(
-            row_count=int(features_2d.shape[0]),
-            feature_count=int(features_2d.shape[1]),
-            input_itemsize=int(features_2d.dtype.itemsize),
-            total_ram_bytes=total_ram_bytes,
-        )
-        started = time.perf_counter()
-        positive = classifier.predict_proba_positive(
-            features_2d,
-            max_rows_per_chunk=max(1, scorer_plan.chunk_rows),
-        )
-        logger.info(
-            "Telemetry: native_scorer rows=%d features=%d dtype=%s chunk_rows=%d chunks=%d "
-            "predicted_peak_delta_bytes=%d predicted_peak_rss_bytes=%d",
-            int(features_2d.shape[0]),
-            int(features_2d.shape[1]),
-            str(features_2d.dtype),
-            int(scorer_plan.chunk_rows),
-            int(scorer_plan.chunk_count),
-            int(scorer_plan.predicted_peak_delta_bytes),
-            int(scorer_plan.predicted_peak_rss_bytes),
-        )
-        backend = "rust_lightgbm_chunked" if scorer_plan.chunk_count > 1 else "rust_lightgbm"
-        return 1.0 - np.asarray(positive, dtype=np.float64), time.perf_counter() - started, backend
-
-    python_start = time.perf_counter()
-    predictions = predict_pairwise_class0(classifier, features_2d)
-    backend = str(getattr(classifier, "prediction_backend", "python"))
-    return predictions, time.perf_counter() - python_start, backend
-
-
-def _predict_and_combine(
-    classifier: Any,
-    nameless_classifier: Any | None,
-    features: np.ndarray,
-    labels: np.ndarray,
-    nameless_features: np.ndarray | None,
-    batch_label: int | str,
-    *,
-    total_ram_bytes: int | None = None,
-    compact_rows: np.ndarray | None = None,
-) -> tuple[np.ndarray, float]:
-    """Predict with main (and optional nameless) classifier, log telemetry, return (predictions, seconds)."""
-    row_count = int(features.shape[0] if compact_rows is None else len(labels))
-    if row_count <= 0:
-        return np.asarray([], dtype=np.float64), 0.0
-
-    predict_flag = np.isnan(labels)
-    not_predict_flag = ~predict_flag
-    predicted_rows = int(np.count_nonzero(predict_flag))
-    predictions = np.zeros(row_count)
-    seconds = 0.0
-
-    def _predict_rows(
-        main_matrix: np.ndarray,
-        nameless_matrix: np.ndarray | None,
-        *,
-        row_total: int,
-    ) -> tuple[np.ndarray, float]:
-        main_pred, main_sec, main_backend = _predict_class0_with_runtime(
-            classifier,
-            main_matrix,
-            total_ram_bytes=total_ram_bytes,
-        )
-        if nameless_classifier is not None:
-            if nameless_matrix is None:
-                raise RuntimeError("nameless_classifier is configured but nameless feature matrix is missing")
-            nl_pred, nl_sec, nl_backend = _predict_class0_with_runtime(
-                nameless_classifier,
-                nameless_matrix,
-                total_ram_bytes=total_ram_bytes,
-            )
-            logger.info(
-                "Telemetry: model_predict batch=%s main=%s nameless=%s main_s=%.3f nl_s=%.3f rows=%d",
-                batch_label,
-                main_backend,
-                nl_backend,
-                main_sec,
-                nl_sec,
-                row_total,
-            )
-            return (main_pred + nl_pred) / 2, main_sec + nl_sec
-
-        logger.info(
-            "Telemetry: model_predict batch=%s main=%s main_s=%.3f rows=%d",
-            batch_label,
-            main_backend,
-            main_sec,
-            row_total,
-        )
-        return main_pred, main_sec
-
-    # Boolean indexing creates a large temporary copy (often comparable to the full
-    # feature matrix) when most rows are predicted. Keep each copy bounded without
-    # exposing constrained sentinel rows to the classifiers.
-    # Compact inputs retain the same call boundaries and independent writable
-    # copies: arbitrary classifiers may depend on batching or mutate their input.
-    would_copy_bytes = 0
-    if predicted_rows > 0 and predicted_rows < row_count:
-        would_copy_bytes += int(predicted_rows) * int(features.shape[1]) * int(features.dtype.itemsize)
-        if nameless_classifier is not None and nameless_features is not None:
-            would_copy_bytes += (
-                int(predicted_rows) * int(nameless_features.shape[1]) * int(nameless_features.dtype.itemsize)
-            )
-
-    # Compact rows are the predicted rows in order, so each batch is a contiguous
-    # range. The native scorer copies its input and scores rows independently,
-    # so it takes those ranges as views; the copies cost seconds per giant block.
-    compact_views = compact_rows is not None and all(
-        model is None or str(getattr(model, "prediction_backend", "python")) == "rust_lightgbm"
-        for model in (classifier, nameless_classifier)
-    )
-    if predicted_rows > 0:
-        if predicted_rows == row_count:
-            combined_predictions, batch_seconds = _predict_rows(
-                features,
-                nameless_features,
-                row_total=predicted_rows,
-            )
-            predictions[:] = combined_predictions
-            seconds += batch_seconds
-        elif would_copy_bytes >= _PREDICT_FEATURE_COPY_MAX_BYTES:
-            predicted_indices = np.flatnonzero(predict_flag)
-            bytes_per_row = max(1, would_copy_bytes // predicted_rows)
-            rows_per_chunk = max(1, _PREDICT_FEATURE_COPY_MAX_BYTES // bytes_per_row)
-            for start in range(0, predicted_rows, rows_per_chunk):
-                row_indices = predicted_indices[start : start + rows_per_chunk]
-                if compact_views:
-                    feature_rows: Any = slice(start, start + len(row_indices))
-                elif compact_rows is None:
-                    feature_rows = row_indices
-                else:
-                    feature_rows = np.arange(start, start + len(row_indices))
-                predict_features = features[feature_rows, :]
-                predict_nameless_features = (
-                    nameless_features[feature_rows, :] if nameless_features is not None else None
-                )
-                combined_predictions, batch_seconds = _predict_rows(
-                    predict_features,
-                    predict_nameless_features,
-                    row_total=len(row_indices),
-                )
-                predictions[row_indices] = combined_predictions
-                seconds += batch_seconds
-        else:
-            if compact_views:
-                feature_rows = slice(0, predicted_rows)
-            elif compact_rows is None:
-                feature_rows = predict_flag
-            else:
-                feature_rows = np.arange(predicted_rows)
-            predict_features = features[feature_rows, :]
-            predict_nameless_features = nameless_features[feature_rows, :] if nameless_features is not None else None
-            combined_predictions, batch_seconds = _predict_rows(
-                predict_features,
-                predict_nameless_features,
-                row_total=predicted_rows,
-            )
-            predictions[predict_flag] = combined_predictions
-            seconds += batch_seconds
-
-    if np.any(not_predict_flag):
-        # Fill rows where we already had constraints/partial supervision.
-        # Undo the LARGE_INTEGER offset that was applied when labels were staged.
-        # For classifier outputs, index 0 corresponds to p(not the same).
-        predictions[not_predict_flag] = labels[not_predict_flag] + LARGE_INTEGER
-    return predictions, seconds
-
-
-def _native_block_scorers(classifier: Any, nameless_classifier: Any | None) -> tuple[Any, Any | None] | None:
-    """Return the Rust boosters of native classifiers, for fused block scoring.
-
-    Fused scoring reproduces `_predict_and_combine` for native boosters only;
-    other classifiers keep the feature-matrix path. Returns None when either
-    classifier is not native, or when fused scoring is switched off.
-    """
-
-    if not _FUSED_BLOCK_SCORING:
-        return None
-    return native_pairwise_scorers(classifier, nameless_classifier)
-
-
-# Tests compare the fused block scorer against the feature-matrix path.
-_FUSED_BLOCK_SCORING = True
-
-
-# Tests compare the one-pass block fill against the chunked fused loop.
-_ONE_PASS_BLOCK_FILL = True
-
-
 # Tests shrink the one-pass tiles to cross tile edges in small blocks.
 _one_pass_tile_overrides: dict[str, int] = {}
-
-
-def _upper_triangle_indices_for_range(
-    block_size: int,
-    start_offset: int,
-    max_pairs: int | None,
-) -> tuple[np.ndarray, np.ndarray]:
-    total_pairs = int(block_size * (block_size - 1) // 2)
-    start = int(start_offset)
-    if start < 0 or start > total_pairs:
-        raise ValueError(f"start_offset must be in [0, {total_pairs}], got {start}")
-    count = total_pairs - start if max_pairs is None else min(int(max_pairs), total_pairs - start)
-    if count <= 0:
-        return np.zeros(0, dtype=np.intp), np.zeros(0, dtype=np.intp)
-
-    linear = np.arange(start, start + count, dtype=np.int64)
-    block_size_int = int(block_size)
-    discriminant = (2 * block_size_int - 1) ** 2 - 8 * linear
-    left = np.floor(((2 * block_size_int - 1) - np.sqrt(discriminant)) / 2).astype(np.int64)
-    row_start = left * (2 * block_size_int - left - 1) // 2
-
-    too_high = row_start > linear
-    if np.any(too_high):
-        left[too_high] -= 1
-        row_start = left * (2 * block_size_int - left - 1) // 2
-    next_row_start = (left + 1) * (2 * block_size_int - left - 2) // 2
-    too_low = next_row_start <= linear
-    if np.any(too_low):
-        left[too_low] += 1
-        row_start = left * (2 * block_size_int - left - 1) // 2
-
-    right = left + 1 + (linear - row_start)
-    return left.astype(np.intp, copy=False), right.astype(np.intp, copy=False)
 
 
 def _request_rust_featurizer(
@@ -726,8 +365,6 @@ def _fill_cached_residual_model_distances(
             _guard_predict_block_matrix_allocation(
                 block_key="attachment queries",
                 block_size=len(signatures),
-                uses_fastcluster=True,
-                fastcluster_fused_dtype=output.dtype,
                 total_ram_bytes=total_ram_bytes,
                 extra_bytes=retained_bytes + index_bytes,
             )
@@ -785,8 +422,6 @@ def _make_distance_matrices_from_verified_rust_featurizer(
         runtime_context = build_runtime_context("cluster_predict_rust_featurizer")
     if partial_supervision is None:
         partial_supervision = {}
-    _ensure_lightgbm_fitted(self.classifier)
-    _ensure_lightgbm_fitted(self.nameless_classifier)
 
     if signature_index_by_id is None:
         signature_index_by_id = _build_signature_index_by_id(rust_featurizer)
@@ -803,17 +438,14 @@ def _make_distance_matrices_from_verified_rust_featurizer(
     if pair_chunk_size is not None:
         resolved_pair_chunk_size = min(resolved_pair_chunk_size, max(1, int(pair_chunk_size)))
 
-    uses_fastcluster = isinstance(self.cluster_model, FastCluster)
-    fastcluster_dtype = np.float64 if uses_fastcluster else np.float16
-    block_scorers = _native_block_scorers(self.classifier, self.nameless_classifier) if uses_fastcluster else None
+    # Load the boosters before the allocation guard reads resident memory.
+    # A request without pairs needs no classifier.
+    block_scorers: tuple[Any, Any | None] = (
+        native_pairwise_scorers(self.classifier, self.nameless_classifier) if total_pairs else (None, None)
+    )
     pairwise_probas: dict[str, np.ndarray] = {}
     model_predict_seconds = 0.0
     constraint_seconds = 0.0
-    upper_triangle_index_seconds = 0.0
-    label_build_seconds = 0.0
-    feature_matrix_seconds = 0.0
-    nameless_feature_matrix_seconds = 0.0
-    matrix_write_seconds = 0.0
     chunk_count = 0
     total_start = time.perf_counter()
     for block_key, signatures in block_dict.items():
@@ -822,15 +454,10 @@ def _make_distance_matrices_from_verified_rust_featurizer(
         _guard_predict_block_matrix_allocation(
             block_key=block_key,
             block_size=block_size,
-            uses_fastcluster=uses_fastcluster,
-            fastcluster_fused_dtype=fastcluster_dtype,
             total_ram_bytes=total_ram_bytes,
             copies_codes=corrections_copy_codes(self),
         )
-        if uses_fastcluster:
-            pairwise_proba = np.zeros(block_pair_count, dtype=fastcluster_dtype)
-        else:
-            pairwise_proba = np.zeros((block_size, block_size), dtype=np.float16)
+        pairwise_proba = np.zeros(block_pair_count, dtype=np.float64)
         pairwise_probas[block_key] = pairwise_proba
         if block_size <= 1:
             continue
@@ -840,51 +467,49 @@ def _make_distance_matrices_from_verified_rust_featurizer(
             signatures,
             partial_supervision,
         )
-        if block_scorers is not None and uses_fastcluster and _ONE_PASS_BLOCK_FILL:
-            # One native pass labels, scores and writes every pair, with the
-            # chunked loop's values; it holds no chunk-sized buffers.
+        main_booster, nameless_booster = block_scorers
+        stage_start = time.perf_counter()
+        # A NaN override clears a native label and needs the original model score.
+        if (
+            residual_reuse is not None
+            and not np.isnan(override_labels).any()
+            and _fill_cached_residual_model_distances(
+                self,
+                residual_reuse,
+                signatures,
+                pairwise_proba,
+                rust_featurizer=rust_featurizer,
+                block_signature_indices=block_signature_indices,
+                block_scorers=block_scorers,
+                selected_indices=selected_indices,
+                nameless_selected_indices=nameless_selected_indices,
+                total_ram_bytes=total_ram_bytes,
+            )
+        ):
+            model_predict_seconds += time.perf_counter() - stage_start
             stage_start = time.perf_counter()
-            main_booster, nameless_booster = block_scorers
-            # A NaN override clears a native label and needs the original model score.
-            if (
-                residual_reuse is not None
-                and not np.isnan(override_labels).any()
-                and _fill_cached_residual_model_distances(
-                    self,
-                    residual_reuse,
-                    signatures,
-                    pairwise_proba,
-                    rust_featurizer=rust_featurizer,
-                    block_signature_indices=block_signature_indices,
-                    block_scorers=block_scorers,
-                    selected_indices=selected_indices,
-                    nameless_selected_indices=nameless_selected_indices,
-                    total_ram_bytes=total_ram_bytes,
-                )
-            ):
-                model_predict_seconds += time.perf_counter() - stage_start
-                stage_start = time.perf_counter()
-                if self.use_default_constraints_as_supervision:
-                    for offset in range(0, block_pair_count, resolved_pair_chunk_size):
-                        count = min(resolved_pair_chunk_size, block_pair_count - offset)
-                        labels = _get_constraint_labels_block_upper_triangle_indexed_rust(
-                            block_signature_indices,
-                            large_integer=LARGE_INTEGER,
-                            start_offset=offset,
-                            max_pairs=count,
-                            dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
-                            incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-                            num_threads=self.n_jobs,
-                            featurizer=rust_featurizer,
-                            suppress_orcid=True,
-                        )
-                        constrained = ~np.isnan(labels)
-                        pairwise_proba[offset : offset + count][constrained] = labels[constrained] + LARGE_INTEGER
-                # Caller distances take precedence over the native constraint.
-                pairwise_proba[override_offsets] = override_labels + LARGE_INTEGER
-                constraint_seconds += time.perf_counter() - stage_start
-                chunk_count += 1
-                continue
+            if self.use_default_constraints_as_supervision:
+                for offset in range(0, block_pair_count, resolved_pair_chunk_size):
+                    count = min(resolved_pair_chunk_size, block_pair_count - offset)
+                    labels = _get_constraint_labels_block_upper_triangle_indexed_rust(
+                        block_signature_indices,
+                        large_integer=LARGE_INTEGER,
+                        start_offset=offset,
+                        max_pairs=count,
+                        dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
+                        incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
+                        num_threads=self.n_jobs,
+                        featurizer=rust_featurizer,
+                        suppress_orcid=True,
+                    )
+                    constrained = ~np.isnan(labels)
+                    pairwise_proba[offset : offset + count][constrained] = labels[constrained] + LARGE_INTEGER
+            # Caller distances take precedence over the native constraint.
+            pairwise_proba[override_offsets] = override_labels + LARGE_INTEGER
+            constraint_seconds += time.perf_counter() - stage_start
+        else:
+            # One native pass labels, scores and writes every pair; no pair
+            # features cross into Python.
             cast(Any, rust_featurizer).fill_block_distances_indexed(
                 block_signature_indices,
                 pairwise_proba,
@@ -906,170 +531,7 @@ def _make_distance_matrices_from_verified_rust_featurizer(
                 **_one_pass_tile_overrides,
             )
             model_predict_seconds += time.perf_counter() - stage_start
-            chunk_count += 1
-            continue
-        offset = 0
-        while offset < block_pair_count:
-            chunk_pair_count = int(min(resolved_pair_chunk_size, block_pair_count - offset))
-            chunk_count += 1
-            local_i_array: np.ndarray | None = None
-            local_j_array: np.ndarray | None = None
-            constraint_labels: np.ndarray | None = None
-            if self.use_default_constraints_as_supervision:
-                stage_start = time.perf_counter()
-                suppress_orcid = bool(getattr(self, "suppress_orcid", False))
-                if uses_fastcluster:
-                    constraint_labels = _get_constraint_labels_block_upper_triangle_indexed_rust(
-                        block_signature_indices,
-                        large_integer=LARGE_INTEGER,
-                        start_offset=offset,
-                        max_pairs=chunk_pair_count,
-                        dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
-                        incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-                        num_threads=self.n_jobs,
-                        featurizer=rust_featurizer,
-                        suppress_orcid=suppress_orcid,
-                        orcid_name_waiver=_orcid_name_waiver_setting(self),
-                    )
-                    constraint_seconds += time.perf_counter() - stage_start
-                else:
-                    local_i, local_j, constraint_values = get_constraints_block_upper_triangle_indexed_rust(
-                        block_signature_indices,
-                        start_offset=offset,
-                        max_pairs=chunk_pair_count,
-                        dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
-                        incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-                        num_threads=self.n_jobs,
-                        featurizer=rust_featurizer,
-                        suppress_orcid=suppress_orcid,
-                        orcid_name_waiver=_orcid_name_waiver_setting(self),
-                    )
-                    constraint_seconds += time.perf_counter() - stage_start
-                    stage_start = time.perf_counter()
-                    local_i_array = np.asarray(local_i, dtype=np.intp)
-                    local_j_array = np.asarray(local_j, dtype=np.intp)
-                    upper_triangle_index_seconds += time.perf_counter() - stage_start
-                    # NumPy reads None as NaN, which marks a pair without a constraint.
-                    constraint_labels = np.asarray(constraint_values, dtype=np.float64) - LARGE_INTEGER
-                    del local_i, local_j, constraint_values
-                label_count = int(len(constraint_labels))
-                if label_count != chunk_pair_count:
-                    raise RuntimeError(
-                        "Rust constraint row count mismatch for vector write: "
-                        f"block={block_key} start_offset={offset} "
-                        f"expected={chunk_pair_count} got={label_count}"
-                    )
-            elif uses_fastcluster:
-                label_count = chunk_pair_count
-            else:
-                stage_start = time.perf_counter()
-                local_i_array, local_j_array = _upper_triangle_indices_for_range(
-                    block_size,
-                    offset,
-                    chunk_pair_count,
-                )
-                upper_triangle_index_seconds += time.perf_counter() - stage_start
-                label_count = int(len(local_i_array))
-
-            stage_start = time.perf_counter()
-            if constraint_labels is None:
-                labels = np.full(label_count, np.nan, dtype=np.float64)
-            else:
-                labels = constraint_labels
-            # Partial supervision overrides the constraint label of its pairs.
-            first, stop = np.searchsorted(override_offsets, (offset, offset + label_count))
-            if first < stop:
-                labels[override_offsets[first:stop] - offset] = override_labels[first:stop]
-            label_build_seconds += time.perf_counter() - stage_start
-
-            stage_start = time.perf_counter()
-            scored_rows = np.flatnonzero(np.isnan(labels))
-            if block_scorers is not None:
-                # Rust featurizes and scores each tile of pairs in one pass,
-                # so no chunk-sized feature matrix exists.
-                main_booster, nameless_booster = block_scorers
-                scored_probabilities = cast(Any, rust_featurizer).score_block_upper_triangle_rows_indexed(
-                    block_signature_indices,
-                    offset,
-                    chunk_pair_count,
-                    None if len(scored_rows) == label_count else scored_rows.astype(np.int64, copy=False),
-                    selected_indices,
-                    main_booster,
-                    nameless_selected_indices,
-                    nameless_booster,
-                    resolve_n_jobs(self.n_jobs),
-                )
-                batch_predictions = np.zeros(label_count, dtype=np.float64)
-                batch_predictions[scored_rows] = scored_probabilities
-                not_scored = ~np.isnan(labels)
-                # The LARGE_INTEGER offset of staged labels is undone, as in
-                # _predict_and_combine.
-                batch_predictions[not_scored] = labels[not_scored] + LARGE_INTEGER
-                model_predict_seconds += time.perf_counter() - stage_start
-                stage_start = time.perf_counter()
-                end = offset + int(len(batch_predictions))
-                pairwise_proba[offset:end] = batch_predictions
-                matrix_write_seconds += time.perf_counter() - stage_start
-                offset += chunk_pair_count
-                del batch_predictions, scored_probabilities, not_scored, constraint_labels, labels, scored_rows
-                continue
-            # Use indexed pairs only when supervision resolves a majority;
-            # otherwise retain the cheaper contiguous triangle traversal.
-            if len(scored_rows) * 2 >= label_count:
-                scored_rows = None
-            batch_features, batch_nameless_features = _build_block_feature_matrices_indexed_rust(
-                block_signature_indices,
-                featurizer=rust_featurizer,
-                start_offset=offset,
-                max_pairs=chunk_pair_count,
-                main_indices=selected_indices,
-                nameless_indices=nameless_selected_indices,
-                num_threads=self.n_jobs,
-                scored_rows=scored_rows,
-                compact=True,
-            )
-            feature_matrix_seconds += time.perf_counter() - stage_start
-            batch_predictions, batch_seconds = _predict_and_combine(
-                self.classifier,
-                self.nameless_classifier,
-                batch_features,
-                labels,
-                batch_nameless_features,
-                f"{block_key}:{offset}",
-                total_ram_bytes=total_ram_bytes,
-                compact_rows=scored_rows,
-            )
-            model_predict_seconds += float(batch_seconds)
-            stage_start = time.perf_counter()
-            if uses_fastcluster:
-                end = offset + int(len(batch_predictions))
-                pairwise_proba[offset:end] = np.asarray(batch_predictions, dtype=pairwise_proba.dtype)
-            else:
-                if local_i_array is None or local_j_array is None:
-                    raise RuntimeError("Non-FastCluster matrix write requires upper-triangle index arrays")
-                pairwise_proba[local_i_array, local_j_array] = np.asarray(
-                    batch_predictions,
-                    dtype=pairwise_proba.dtype,
-                )
-            matrix_write_seconds += time.perf_counter() - stage_start
-            offset += chunk_pair_count
-            # Chunk sizing assumes one feature payload at a time. Release
-            # every consumed native/Python buffer before the next builder
-            # allocates its right-hand side.
-            del (
-                batch_features,
-                batch_nameless_features,
-                batch_predictions,
-                constraint_labels,
-                labels,
-                scored_rows,
-                local_i_array,
-                local_j_array,
-            )
-
-        if not uses_fastcluster:
-            pairwise_proba += pairwise_proba.T
-            np.fill_diagonal(pairwise_proba, 0)
+        chunk_count += 1
 
     logger.info(
         "Telemetry stage: stage=model_predict_rust_featurizer_total seconds=%.3f blocks=%d",
@@ -1079,12 +541,7 @@ def _make_distance_matrices_from_verified_rust_featurizer(
     telemetry = {
         "total_seconds": float(time.perf_counter() - total_start),
         "constraint_seconds": float(constraint_seconds),
-        "upper_triangle_index_seconds": float(upper_triangle_index_seconds),
-        "label_build_seconds": float(label_build_seconds),
-        "feature_matrix_seconds": float(feature_matrix_seconds),
-        "nameless_feature_matrix_seconds": float(nameless_feature_matrix_seconds),
         "model_predict_seconds": float(model_predict_seconds),
-        "matrix_write_seconds": float(matrix_write_seconds),
         "block_count": int(len(block_dict)),
         "pair_count": int(total_pairs),
         "chunk_count": int(chunk_count),
@@ -1093,18 +550,11 @@ def _make_distance_matrices_from_verified_rust_featurizer(
     prediction_state.telemetry["rust_featurizer_make_dists"] = telemetry
     logger.info(
         "Telemetry stage: stage=rust_featurizer_make_dists total_seconds=%.3f "
-        "constraint_seconds=%.3f upper_triangle_index_seconds=%.3f "
-        "label_build_seconds=%.3f feature_matrix_seconds=%.3f "
-        "nameless_feature_matrix_seconds=%.3f model_predict_seconds=%.3f "
-        "matrix_write_seconds=%.3f blocks=%d pairs=%d chunks=%d pair_chunk_size=%d",
+        "constraint_seconds=%.3f model_predict_seconds=%.3f "
+        "blocks=%d pairs=%d chunks=%d pair_chunk_size=%d",
         telemetry["total_seconds"],
         telemetry["constraint_seconds"],
-        telemetry["upper_triangle_index_seconds"],
-        telemetry["label_build_seconds"],
-        telemetry["feature_matrix_seconds"],
-        telemetry["nameless_feature_matrix_seconds"],
         telemetry["model_predict_seconds"],
-        telemetry["matrix_write_seconds"],
         telemetry["block_count"],
         telemetry["pair_count"],
         telemetry["chunk_count"],

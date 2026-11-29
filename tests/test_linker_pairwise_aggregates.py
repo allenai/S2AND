@@ -52,15 +52,16 @@ def test_pairwise_featurizer_resolver_requires_dataset_without_featurizer() -> N
         linker_pairwise.resolve_linker_pairwise_featurizer(None, None)
 
 
-def test_combined_array_feature_wrapper_requires_exact_six_array_result():
-    featurizer = SimpleNamespace(linker_pair_index_arrays_and_aggregate_stats=lambda *args: ([],) * 5)
+def test_scored_array_feature_wrapper_requires_exact_six_array_result():
+    featurizer = SimpleNamespace(score_linker_pair_index_arrays_and_aggregate_stats=lambda *args: ([],) * 5)
     with pytest.raises(RuntimeError, match="violated its six-array result contract"):
-        feature_port.build_linker_pair_features_and_aggregate_stats_arrays_rust(
+        feature_port.score_linker_pair_features_and_aggregate_stats_rust(
             np.asarray([0], dtype=np.uint32),
             np.asarray([1], dtype=np.uint32),
             np.asarray([0], dtype=np.uint32),
             1,
-            matrix_indices=[0],
+            main_indices=[0],
+            main_booster=object(),
             aggregate_indices=[0],
             featurizer=featurizer,
         )
@@ -187,16 +188,14 @@ def test_dense_and_sparse_signature_index_layouts_produce_identical_features(tmp
             rows,
             len(pairs),
             selected_indices,
-            selected_indices,
             1,
             0.0,
-            0.0,
-            True,
         )
 
-    dense_matrix, dense_counts, dense_valid, dense_sums, dense_mins, dense_maxs = array_result(dense_pairs)
-    sparse_matrix, sparse_counts, sparse_valid, sparse_sums, sparse_mins, sparse_maxs = array_result([target_pair])
-    np.testing.assert_allclose(np.asarray(sparse_matrix)[0], np.asarray(dense_matrix)[0], rtol=0.0, atol=0.0)
+    dense_counts, dense_valid, dense_sums, dense_mins, dense_maxs = array_result(dense_pairs)
+    sparse_counts, sparse_valid, sparse_sums, sparse_mins, sparse_maxs = array_result([target_pair])
+    # Each pair is its own row, so the sums of a row are the feature values of its pair.
+    np.testing.assert_array_equal(np.asarray(dense_sums), dense_owned)
     np.testing.assert_array_equal(np.asarray(sparse_counts), np.asarray(dense_counts)[:1])
     np.testing.assert_array_equal(np.asarray(sparse_valid), np.asarray(dense_valid)[:1])
     np.testing.assert_allclose(np.asarray(sparse_sums), np.asarray(dense_sums)[:1], rtol=0.0, atol=0.0)

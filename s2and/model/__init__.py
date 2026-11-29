@@ -93,7 +93,6 @@ from s2and.model_pairwise import PairwiseModeler as PairwiseModeler
 from s2and.model_pairwise import clone_cluster_model as clone_cluster_model
 from s2and.model_pairwise import intify as intify
 from s2and.model_pairwise import native_pairwise_scorers as native_pairwise_scorers
-from s2and.model_pairwise import predict_pairwise_class0 as predict_pairwise_class0
 from s2and.name_conflict_repair import DEFAULT_MAX_AVERAGE_DISTANCE as DEFAULT_MAX_AVERAGE_DISTANCE
 from s2and.orcid_join import join_orcids_across_subblocks as join_orcids_across_subblocks
 from s2and.orcid_prefix_counts import DEFAULT_ORCID_PREFIX_COUNTS_DATA_SHA256 as DEFAULT_ORCID_PREFIX_COUNTS_DATA_SHA256
@@ -109,14 +108,7 @@ from s2and.runtime import build_runtime_context as build_runtime_context
 from s2and.rust_calls import (
     _get_constraint_labels_block_upper_triangle_indexed_rust,  # noqa: F401
 )
-from s2and.rust_calls import (
-    build_block_upper_triangle_feature_matrix_indexed_rust as build_block_upper_triangle_feature_matrix_indexed_rust,
-)
-from s2and.rust_calls import (
-    get_constraints_block_upper_triangle_indexed_rust as get_constraints_block_upper_triangle_indexed_rust,
-)
 from s2and.rust_calls import get_constraints_matrix_indexed_rust as get_constraints_matrix_indexed_rust
-from s2and.rust_calls import take_feature_columns_rust as take_feature_columns_rust
 from s2and.seed_merging import filter_generated_seed_negatives as filter_generated_seed_negatives
 from s2and.seed_merging import merge_seed_labels as merge_seed_labels
 from s2and.seed_merging import pack_seed_components as pack_seed_components
@@ -174,26 +166,17 @@ from .constraints import (
 )
 from .distances import _CONCURRENT_DISTANCE_BLOCK_MAX_SIZE as _CONCURRENT_DISTANCE_BLOCK_MAX_SIZE
 from .distances import _CONCURRENT_DISTANCE_BLOCKS as _CONCURRENT_DISTANCE_BLOCKS
-from .distances import _FUSED_BLOCK_SCORING as _FUSED_BLOCK_SCORING
-from .distances import _ONE_PASS_BLOCK_FILL as _ONE_PASS_BLOCK_FILL
-from .distances import _PREDICT_FEATURE_COPY_MAX_BYTES as _PREDICT_FEATURE_COPY_MAX_BYTES
-from .distances import _build_block_feature_matrices_indexed_rust as _build_block_feature_matrices_indexed_rust
 from .distances import (
     _build_partial_supervision_offset_maps_for_block as _build_partial_supervision_offset_maps_for_block,
 )
 from .distances import _compute_predict_batch_chunk_plan as _compute_predict_batch_chunk_plan
 from .distances import _condensed_pair_index as _condensed_pair_index
 from .distances import _count_selected_features as _count_selected_features
-from .distances import _ensure_lightgbm_fitted as _ensure_lightgbm_fitted
 from .distances import _guard_predict_block_matrix_allocation as _guard_predict_block_matrix_allocation
-from .distances import _native_block_scorers as _native_block_scorers
 from .distances import _one_pass_tile_overrides as _one_pass_tile_overrides
 from .distances import _partial_supervision_label_overrides_for_block as _partial_supervision_label_overrides_for_block
-from .distances import _predict_and_combine as _predict_and_combine
-from .distances import _predict_class0_with_runtime as _predict_class0_with_runtime
 from .distances import _predict_distance_matrix_bytes as _predict_distance_matrix_bytes
 from .distances import _selected_feature_indices as _selected_feature_indices
-from .distances import _upper_triangle_indices_for_range as _upper_triangle_indices_for_range
 from .incremental import _ALTERED_PRESPLIT_CACHE_INIT_LOCK as _ALTERED_PRESPLIT_CACHE_INIT_LOCK
 from .incremental import _ALTERED_PRESPLIT_CACHE_MAX_ENTRIES as _ALTERED_PRESPLIT_CACHE_MAX_ENTRIES
 from .incremental import _NO_ORCID_SIGNATURE_INFO as _NO_ORCID_SIGNATURE_INFO
@@ -268,7 +251,6 @@ __all__ = [
     "arrow_string_array",
     "average_linkage_cut",
     "b3_precision_recall_fscore",
-    "build_block_upper_triangle_feature_matrix_indexed_rust",
     "build_runtime_context",
     "build_rust_featurizer_from_arrow_dataset",
     "canonicalize_name_parts",
@@ -289,7 +271,6 @@ __all__ = [
     "field",
     "filter_generated_seed_negatives",
     "gc",
-    "get_constraints_block_upper_triangle_indexed_rust",
     "get_constraints_matrix_indexed_rust",
     "hashlib",
     "intify",
@@ -313,7 +294,6 @@ __all__ = [
     "partial",
     "pickle",
     "predict_incremental_promoted_linker_from_arrow",
-    "predict_pairwise_class0",
     "release_rust_handle",
     "request_cluster_seed_disallow_parts",
     "require_dataset_name_counts_binding_for_clusterer",
@@ -326,7 +306,6 @@ __all__ = [
     "start_background_seed_planner",
     "subblocking_name_parts",
     "sys",
-    "take_feature_columns_rust",
     "temporary_cluster_seed_sidecars",
     "threading",
     "time",

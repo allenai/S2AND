@@ -15,7 +15,7 @@ from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer
 from s2and.model_pairwise import FastCluster, constrained_linkage
 from scripts.eps import sweep_eps_on_linking_gold
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 pytestmark = pytest.mark.tooling
 
@@ -179,7 +179,7 @@ def test_eps_sweep_clusters_cached_distances_as_fastcluster_does(monkeypatch: py
     signature_ids = [str(index) for index in range(2 * SIZE)]
     clusterer = Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
-        classifier=ConstantDistanceClassifier(0.4),
+        classifier=constant_distance_classifier(0.4, features=6),
         cluster_model=FastCluster(linkage="average", eps=EPS),
         n_jobs=1,
     )

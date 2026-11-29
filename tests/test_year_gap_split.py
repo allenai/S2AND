@@ -23,7 +23,7 @@ from s2and.text import canonical_name_count_keys, canonicalize_name_parts
 from s2and.year_gap_split import split_year_gaps, split_years
 from tests.helpers import build_arrow_training_dataset
 from tests.incremental_test_helpers import _dataset
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 # Mentions o0 and o1 are old papers; n0..n9 are one modern career. x is an undated stranger
 # whose name conflicts with o0, which keeps the codes non-empty, as in any block the repair reads.
@@ -186,7 +186,7 @@ def _model(close_pair_bonus: float) -> Clusterer:
         cluster_model.close_pair_distance = 0.05
     return Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
-        classifier=ConstantDistanceClassifier(0.4),
+        classifier=constant_distance_classifier(0.4, features=6),
         cluster_model=cluster_model,
         n_jobs=1,
         use_default_constraints_as_supervision=False,

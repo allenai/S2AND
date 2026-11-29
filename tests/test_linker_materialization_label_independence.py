@@ -18,18 +18,11 @@ from s2and.incremental_linking.linker_pairwise import LinkerCandidateBatch
 from s2and.runtime import build_runtime_context
 from scripts.linker import train_linker_and_finalize as materializer
 from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
+from tests.model_helpers import constant_distance_classifier
 
 pytestmark = pytest.mark.tooling
 
 _MEMORY_BUDGET = 100_000_000
-
-
-class ConstantPairwise:
-    """Isolate feature-generation differences with a fixed, valid predictor."""
-
-    def predict_proba_positive(self, features: np.ndarray) -> np.ndarray:
-        """Return the same probability for every unresolved signature pair."""
-        return np.full(len(features), 0.8)
 
 
 @pytest.mark.parametrize(
@@ -62,7 +55,7 @@ def test_materialized_features_ignore_labels_and_match_runtime(
         max_block_component_size=1,
     )
     clusterer = SimpleNamespace(
-        classifier=ConstantPairwise(),
+        classifier=constant_distance_classifier(0.2, features=1),
         featurizer_info=FeaturizationInfo(["year_diff"]),
         nameless_classifier=None,
         nameless_featurizer_info=None,

@@ -62,6 +62,29 @@
 - Every paper in the `1.4` data is in the 2026-11-17 S2AG snapshot. Abstract text appears only
   where sharing is permitted, and emails are hashed.
 
+- `Clusterer` scores pairs only inside the Rust extension. Its `classifier` and
+  `nameless_classifier` must be `NativeLightGBMBinaryClassifier` objects; scoring a pair with
+  any other classifier raises `TypeError`. To cluster with a fitted `PairwiseModeler`, save its
+  booster and load the file, as [the training guide](training.md#fit-the-clusterer) shows.
+  Loaded production models are unchanged, and so are their outputs. Precomputed distances
+  still need no classifier. A request with at least one pair needs one, even when constraints
+  or supervision decide every pair.
+- Removed with the Python scoring path: `predict_pairwise_class0`, `take_feature_columns_rust`,
+  `build_block_upper_triangle_feature_matrix_indexed_rust`,
+  `get_constraints_block_upper_triangle_indexed_rust`,
+  `build_linker_pair_features_and_aggregate_stats_arrays_rust`, and the extension's
+  `take_feature_columns`, `featurize_block_upper_triangle_matrix_indexed`,
+  `featurize_block_upper_triangle_rows_indexed`, `score_block_upper_triangle_rows_indexed` and
+  `get_constraints_block_upper_triangle_indexed`. Use `featurize_pairs_matrix_indexed` for a
+  pair-feature matrix. The `rust_featurizer_make_dists` telemetry drops five timers that
+  only the removed path set.
+- `Clusterer` clusters only with `FastCluster`. Passing any other `cluster_model` raises
+  `TypeError`, and distance matrices are always condensed `float64`; the square `float16`
+  matrices that other cluster models read are gone. `clone_cluster_model` takes a `FastCluster`.
+- The extension's `linker_pair_index_arrays_and_aggregate_stats` no longer returns a
+  pair-feature matrix. It takes `(left, right, rows, row_count, aggregate_indices,
+  num_threads, aggregate_nan_value)` and returns the five aggregate arrays.
+
 - Linker source preflight resolves calibration and test assignments with the trainer's selector
   and rejects missing eligible rows, mismatched `base_group_id` values, inconsistent eval-table
   paths, labels for missing replay datasets, and duplicate or conflicting candidates, before any copy.
@@ -274,7 +297,7 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
   `s2and[plots]` for the plots of `s2and.eval.pairwise_eval`. See [install](install.md#repo-checkout).
 - `s2and.model`, `s2and.text` and the linker training module are now packages,
   and the correction modules live in `s2and.corrections`. Old import paths still
-  work. Module constants such as `s2and.model._FUSED_BLOCK_SCORING` are read
+  work. Module constants such as `s2and.model._CONCURRENT_DISTANCE_BLOCKS` are read
   in their new modules, so assigning them through the old path has no effect.
 - Scripts moved into one folder per pipeline stage under `scripts/`: `intake`,
   `judging`, `pairwise`, `linker`, `eps`, `release` and `dev`, with shared

@@ -117,14 +117,20 @@ calibrated, voting, stacking, or non-tree classifiers, pass `skip_shap=True` to
 
 ## Fit the clusterer
 
+Clustering scores pairs inside the Rust extension, so the clusterer takes the
+fitted LightGBM model as a native classifier loaded from its saved text. A
+Python classifier raises `TypeError` when pairs are scored.
+
 ```python
 from hyperopt import hp
 
 from s2and.model import Clusterer, FastCluster
+from s2and.production_model import NativeLightGBMBinaryClassifier
 
+pairwise_model.classifier.booster_.save_model("pairwise_model.txt")
 clusterer = Clusterer(
     featurization_info,
-    pairwise_model,
+    NativeLightGBMBinaryClassifier("pairwise_model.txt"),
     cluster_model=FastCluster(linkage="average"),
     search_space={"eps": hp.uniform("eps", 0, 1)},
     n_iter=25,

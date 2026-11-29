@@ -109,13 +109,14 @@ class Clusterer:
     Args:
         featurizer_info: FeaturizationInfo
             Featurization information
-        classifier: sklearn compatible model
-            Classifier which uses pairwise features to make a distance matrix
+        classifier: NativeLightGBMBinaryClassifier
+            Native LightGBM model whose pair scores fill the distance matrix.
+            Scoring a pair with any other classifier raises TypeError.
         val_blocks_size: int
             How many blocks to use during hyperparam optimization.
             Defaults to None, which uses all of them.
-        cluster_model: sklearn compatible model
-            Clusterer model
+        cluster_model: FastCluster
+            Clustering model. Any other type raises TypeError.
             Defaults to None, which uses FastCluster with average linking.
         search_space: Dict
             Search space for the hyperpamater optimization.
@@ -129,7 +130,7 @@ class Clusterer:
             These are high precision and can save a lot of compute/time.
         random_state: int
             Random state
-        nameless_classifier: sklearn compatible model
+        nameless_classifier: NativeLightGBMBinaryClassifier
             A second classifier which uses pairwise features excluding all name information, and
             whose predictions are averaged with the main classifier. Won't be used if None
         nameless_featurizer_info: FeaturizationInfo
@@ -173,7 +174,7 @@ class Clusterer:
         featurizer_info: FeaturizationInfo,
         classifier: Any,
         val_blocks_size: int | None = None,
-        cluster_model: Any | None = None,
+        cluster_model: FastCluster | None = None,
         search_space: dict[str, Any] | None = None,
         n_iter: int = 25,
         n_jobs: int = 16,
@@ -200,8 +201,10 @@ class Clusterer:
         self.suppress_orcid = suppress_orcid
         if cluster_model is None:
             self.cluster_model = FastCluster(linkage="average")
-        else:
+        elif isinstance(cluster_model, FastCluster):
             self.cluster_model = copy.deepcopy(cluster_model)
+        else:
+            raise TypeError(f"cluster_model must be a FastCluster, got {type(cluster_model).__name__}")
 
         self.search_space = search_space
 

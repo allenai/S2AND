@@ -11,6 +11,7 @@ import sys
 import textwrap
 from collections.abc import Iterator
 from dataclasses import replace
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -21,10 +22,11 @@ import s2and.incremental_linking.artifact as incremental_artifact_module
 import s2and.production_bundle as production_bundle_module
 import s2and.production_model as production_model_module
 from s2and.arrow_inputs import ArrowDataset
+from s2and.consts import LARGE_INTEGER
 from s2and.data import ANDData
 from s2and.incremental_linking.artifact import save_incremental_linking_artifact
 from s2and.incremental_linking.logistic_gate import logistic_gate_config
-from s2and.model import Clusterer, _ensure_lightgbm_fitted, _selected_feature_indices
+from s2and.model import Clusterer, _selected_feature_indices
 from s2and.model_pairwise import _validated_classifier_features
 from s2and.production_bundle import (
     finalize_pairwise_eps,
@@ -51,7 +53,9 @@ from s2and.production_model import (
 from s2and.production_model import (
     _load_pairwise_staging_model as _load_pairwise_staging_model_with_state,
 )
+from s2and.rust_calls import _get_constraint_labels_block_upper_triangle_indexed_rust
 from tests.helpers import build_arrow_training_dataset, tiny_name_counts_index
+from tests.model_helpers import constant_distance_classifier, native_classifier
 from tests.promoted_linking_helpers import (
     build_tiny_promoted_booster,
     tiny_binary_booster,
@@ -171,30 +175,38 @@ def _load_dummy_inference_dataset(name: str) -> ANDData:
     )
 
 
-def _prepare_prediction_clusterer(clusterer):
-    _ensure_lightgbm_fitted(clusterer.classifier)
-    _ensure_lightgbm_fitted(clusterer.nameless_classifier)
-    clusterer.n_jobs = 1
-    return clusterer
+def _reference_bundle_distances(clusterer: Clusterer, dataset: ANDData, signatures: list[str]) -> np.ndarray:
+    """Score the training featurizer's pair rows with the original fitted estimators."""
+    from s2and.model import distances
+    from s2and.model.constraints import _orcid_name_waiver_setting
 
+    native = distances._request_rust_featurizer(clusterer, dataset)
+    by_id = {sid: index for index, sid in enumerate(native.signature_ids())}
+    indices = [by_id[sid] for sid in signatures]
+    pairs = list(combinations(indices, 2))
 
-def _predict_dummy_block(clusterer, *, batching_threshold: int | None) -> dict[str, list[str]]:
-    import tempfile
+    def score(classifier, info):
+        features = native.featurize_pairs_matrix_indexed(pairs, info.selected_feature_indices(), 1, np.nan)
+        return classifier.predict_proba(_validated_classifier_features(classifier, features))[:, 0]
 
-    source = _load_dummy_inference_dataset(f"dummy-predict-{batching_threshold}")
-    block = {
-        "a sattar": [str(signature_index) for signature_index in range(9)],
-    }
-    with tempfile.TemporaryDirectory(prefix="s2and_dummy_predict_") as tmp:
-        dataset = build_arrow_training_dataset(source, Path(tmp))
-        assert dataset.arrow_dataset is not None
-        try:
-            predictions, dists = clusterer.predict(block, dataset, batching_threshold=batching_threshold)
-        finally:
-            dataset.arrow_dataset.close()
-
-    assert dists is None
-    return predictions
+    assert clusterer.nameless_featurizer_info is not None
+    expected = (
+        score(clusterer.classifier, clusterer.featurizer_info)
+        + score(clusterer.nameless_classifier, clusterer.nameless_featurizer_info)
+    ) / 2
+    if clusterer.use_default_constraints_as_supervision:
+        labels = _get_constraint_labels_block_upper_triangle_indexed_rust(
+            indices,
+            featurizer=native,
+            large_integer=LARGE_INTEGER,
+            num_threads=1,
+            dont_merge_cluster_seeds=clusterer.dont_merge_cluster_seeds,
+            suppress_orcid=bool(getattr(clusterer, "suppress_orcid", False)),
+            orcid_name_waiver=_orcid_name_waiver_setting(clusterer),
+        )
+        labeled = ~np.isnan(labels)
+        expected[labeled] = labels[labeled] + LARGE_INTEGER
+    return expected
 
 
 def test_production_name_count_model_requires_exact_binding(
@@ -370,7 +382,9 @@ def test_complete_bundle_native_inference_does_not_load_training_libraries(
 
 def test_native_pairwise_bundle_preserves_predictions_and_runtime_settings(
     synthetic_pairwise_bundle: tuple[Path, Clusterer],
+    tmp_path: Path,
 ) -> None:
+    """Fail if the native bundle changes the source estimators’ clusters or runtime settings."""
     bundle_dir, source_clusterer = synthetic_pairwise_bundle
     (bundle_dir / "pairwise" / "stale.lgb").write_text("ignored", encoding="utf-8")
     native_clusterer = _load_pairwise_staging_model(bundle_dir)
@@ -395,11 +409,19 @@ def test_native_pairwise_bundle_preserves_predictions_and_runtime_settings(
     assert native_clusterer.random_state == source_clusterer.random_state
 
     assert getattr(native_clusterer, "suppress_orcid", False) == getattr(source_clusterer, "suppress_orcid", False)
-    expected_clusterer = _prepare_prediction_clusterer(copy.deepcopy(source_clusterer))
-    _prepare_prediction_clusterer(native_clusterer)
-    assert _predict_dummy_block(native_clusterer, batching_threshold=None) == _predict_dummy_block(
-        expected_clusterer, batching_threshold=None
-    )
+    source_clusterer.n_jobs = native_clusterer.n_jobs = 1
+    dataset = build_arrow_training_dataset(_load_dummy_inference_dataset("bundle-prediction"), tmp_path / "arrow")
+    assert dataset.arrow_dataset is not None
+    signatures = [str(index) for index in range(9)]
+    blocks = {"a sattar": signatures}
+    try:
+        expected = _reference_bundle_distances(source_clusterer, dataset, signatures)
+        expected_clusters, _ = source_clusterer.predict(blocks, dataset, dists={"a sattar": expected})
+        clusters, dists = native_clusterer.predict(blocks, dataset)
+    finally:
+        dataset.arrow_dataset.close()
+    assert dists is None
+    assert clusters == expected_clusters
 
     assert isinstance(native_clusterer.classifier, NativeLightGBMBinaryClassifier)
     assert isinstance(native_clusterer.nameless_classifier, NativeLightGBMBinaryClassifier)
@@ -1521,58 +1543,53 @@ def contract_one_inference(
         yield clusterer, arrow
 
 
+def _score_stamped_year(clusterer: Clusterer) -> None:
+    """Score 0.25 only when the legacy year-difference feature is 50."""
+    info = clusterer.nameless_featurizer_info
+    assert info is not None
+    clusterer.classifier = constant_distance_classifier(0.5, features=clusterer.featurizer_info)
+    clusterer.nameless_classifier = native_classifier(
+        "Tree=0\nnum_leaves=3\nnum_cat=0\n"
+        "split_feature=0 0\nthreshold=49.5 50.5\ndecision_type=10 10\n"
+        "left_child=-1 -2\nright_child=1 -3\nleaf_value=-1000 1000 -1000\n",
+        info,
+    )
+
+
 def test_contract_one_prediction_and_eps_replay_stamped_year(
     contract_one_inference, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """Fail if Arrow prediction, incremental row features, or EPS caches lose the stamped year."""
     import s2and.incremental_linking.runtime as linker_runtime
-    from s2and.model import distances
     from scripts.eps import sweep_eps_on_linking_gold as sweep
 
     clusterer, arrow = contract_one_inference
+    _score_stamped_year(clusterer)
     pair_ids = ["q1", "s1"]
     blocks = {"a wang": pair_ids}
-    year_diffs: list[float] = []
     row_years: list[int] = []
-    original_bulk_predict = distances._predict_class0_with_runtime
-    original_incremental_predict = linker_runtime.predict_pairwise_class0
+    row_distances: list[float] = []
     original_row_features = linker_runtime.build_promoted_non_pairwise_row_features_with_telemetry
-
-    def record_features(classifier, features):
-        if classifier is clusterer.nameless_classifier:
-            year_diffs.extend(features[:, 0].tolist())
-
-    def bulk_predict(classifier, features, **kwargs):
-        record_features(classifier, features)
-        return original_bulk_predict(classifier, features, **kwargs)
-
-    def incremental_predict(classifier, features):
-        record_features(classifier, features)
-        return original_incremental_predict(classifier, features)
 
     def record_row_features(candidate_batch, signals, *, legacy_paper_years):
         assert legacy_paper_years
         row_years.extend(signals["query_year"].tolist())
+        row_distances.extend(signals["min_distance"].tolist())
         return original_row_features(candidate_batch, signals, legacy_paper_years=legacy_paper_years)
 
-    # Use the supported unfused scoring paths to observe the real native feature matrices.
-    monkeypatch.setattr(distances, "_native_block_scorers", lambda *_: None)
-    monkeypatch.setattr(linker_runtime, "_FUSED_LINKER_SCORING", False)
-    monkeypatch.setattr(distances, "_predict_class0_with_runtime", bulk_predict)
-    monkeypatch.setattr(linker_runtime, "predict_pairwise_class0", incremental_predict)
     monkeypatch.setattr(linker_runtime, "build_promoted_non_pairwise_row_features_with_telemetry", record_row_features)
-    clusters, _ = clusterer.predict_from_arrow(blocks, arrow, name_tuples=frozenset())
-    assert sorted(sid for members in clusters.values() for sid in members) == sorted(pair_ids)
-    assert year_diffs == [50.0]
+    clusters, _ = clusterer.predict_from_arrow(
+        blocks, arrow, name_tuples=frozenset(), cluster_model_params={"eps": 0.5}
+    )
+    assert [sorted(members) for members in clusters.values()] == [pair_ids]
 
-    year_diffs.clear()
     result = clusterer.predict_incremental_from_arrow(
         pair_ids, arrow, cluster_seeds_require={"s1": "1"}, name_tuples=frozenset()
     )
     assert sorted(sid for members in result["clusters"].values() for sid in members) == sorted(pair_ids)
     assert row_years == [1800]
-    assert year_diffs == [50.0]
+    assert row_distances == [0.25]
 
-    year_diffs.clear()
     args = argparse.Namespace(
         model_path=clusterer.production_model_bundle_dir,
         arrow_root=tmp_path,
@@ -1587,7 +1604,7 @@ def test_contract_one_prediction_and_eps_replay_stamped_year(
     )
     caches = sweep._ensure_distance_caches(args, clusterer, blocks, tmp_path / "cache", arrow)
     assert caches[0]["computed"]
-    assert year_diffs == [50.0]
+    np.testing.assert_array_equal(sweep._load_cached_distance(Path(caches[0]["cache_path"]), caches[0]), [0.25])
 
 
 def test_contract_one_cached_production_route_skips_bulk_featurizer(contract_one_inference) -> None:
@@ -1610,6 +1627,7 @@ def test_contract_one_cached_production_route_skips_bulk_featurizer(contract_one
 def test_contract_one_disallow_rescore_cache_miss_replays_stamped_year(
     contract_one_inference: tuple[Clusterer, ArrowDataset], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Fail if a cache miss rebuilds features without the legacy paper-year rule."""
     from s2and import memory_budget
     from s2and.incremental_linking import production, runtime
     from s2and.runtime import build_runtime_context, load_s2and_rust_extension
@@ -1619,16 +1637,15 @@ def test_contract_one_disallow_rescore_cache_miss_replays_stamped_year(
     assert artifact is not None
     seeds = {"s1": "c_match", "s2": "c_other"}
     seed_path = arrow.root / "cluster_seeds.arrow"
+    _score_stamped_year(clusterer)
     observed: list[float] = []
-    predict = runtime.predict_pairwise_class0
+    row_features = runtime.build_promoted_non_pairwise_row_features_with_telemetry
 
-    def record(classifier, features):
-        if classifier is clusterer.nameless_classifier:
-            observed.extend(features[:, 0].tolist())
-        return predict(classifier, features)
+    def record(candidate_batch, signals, *, legacy_paper_years):
+        observed.extend(signals["min_distance"].tolist())
+        return row_features(candidate_batch, signals, legacy_paper_years=legacy_paper_years)
 
-    monkeypatch.setattr(runtime, "_FUSED_LINKER_SCORING", False)
-    monkeypatch.setattr(runtime, "predict_pairwise_class0", record)
+    monkeypatch.setattr(runtime, "build_promoted_non_pairwise_row_features_with_telemetry", record)
     planner = load_s2and_rust_extension().RawBlockQueryCandidatePlanner.from_auto_queries(
         arrow.native, str(seed_path), top_k=2, orcid_enabled=False, num_threads=1, legacy_paper_years=True
     )
@@ -1656,62 +1673,44 @@ def test_contract_one_disallow_rescore_cache_miss_replays_stamped_year(
         )
         result = production._rescore_query_disallow_endpoint(context, "q1", {"c_other"})
         assert result.telemetry["featurizer_build_count"] == 1
-        assert observed == [50.0]
+        assert observed == [0.25]
     finally:
         planner.release()
 
 
 def test_contract_one_dataset_distances_replay_stamped_year(
-    contract_one_inference: tuple[Clusterer, ArrowDataset], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    contract_one_inference: tuple[Clusterer, ArrowDataset], tmp_path: Path
 ) -> None:
+    """Fail if the dataset featurizer yields a missing year instead of a difference of 50."""
     from s2and.model import distances
-    from tests.helpers import build_arrow_training_dataset
     from tests.test_feature_port_parity import _load_dataset_from_dir
 
     clusterer, _ = contract_one_inference
+    _score_stamped_year(clusterer)
     raw = _load_dataset_from_dir(str(Path(__file__).parent / "dummy"), "stamped_chunk")
     for sid, year in (("0", 1800), ("2", 2010)):
         paper_id = str(raw.signatures[sid].paper_id)
         raw.papers[paper_id] = raw.papers[paper_id]._replace(year=year)
     dataset = build_arrow_training_dataset(raw, tmp_path / "training")
-    observed: list[float] = []
-    predict = distances._predict_class0_with_runtime
-
-    def record(classifier, features, **kwargs):
-        if classifier is clusterer.nameless_classifier:
-            observed.extend(features[:, 0].tolist())
-        return predict(classifier, features, **kwargs)
-
-    monkeypatch.setattr(distances, "_native_block_scorers", lambda *_: None)
-    monkeypatch.setattr(distances, "_predict_class0_with_runtime", record)
-    # make_distance_matrices hands the dataset's featurizer to this path after its binding checks.
-    clusterer._make_distance_matrices_from_verified_rust_featurizer(
+    # Resolve the dataset's featurizer as make_distance_matrices does after checking its binding.
+    scored = clusterer._make_distance_matrices_from_verified_rust_featurizer(
         {"a wang": ["0", "2"]}, distances._request_rust_featurizer(clusterer, dataset)
     )
-    assert observed == [50.0]
+    np.testing.assert_array_equal(scored["a wang"], [0.25])
 
 
 def test_prebuilt_native_prediction_preserves_contract_one(
-    contract_one_inference: tuple[Clusterer, ArrowDataset], monkeypatch: pytest.MonkeyPatch
+    contract_one_inference: tuple[Clusterer, ArrowDataset],
 ) -> None:
+    """Fail if losing the legacy year splits the pair at EPS 0.5."""
     from s2and.feature_port import build_rust_featurizer_from_arrow_dataset
-    from s2and.model import distances
 
     clusterer, arrow = contract_one_inference
+    _score_stamped_year(clusterer)
     ids = ["q1", "s1"]
     native = build_rust_featurizer_from_arrow_dataset(arrow, signature_ids=ids, name_tuples=frozenset(), num_threads=1)
-    observed: list[float] = []
-    predict = distances._predict_class0_with_runtime
-
-    def record(classifier, features, **kwargs):
-        if classifier is clusterer.nameless_classifier:
-            observed.extend(features[:, 0].tolist())
-        return predict(classifier, features, **kwargs)
-
-    monkeypatch.setattr(distances, "_native_block_scorers", lambda *_: None)
-    monkeypatch.setattr(distances, "_predict_class0_with_runtime", record)
-    clusterer.predict_from_rust_featurizer({"a wang": ids}, native)
-    assert observed == [50.0]
+    clusters, _ = clusterer.predict_from_rust_featurizer({"a wang": ids}, native, cluster_model_params={"eps": 0.5})
+    assert [sorted(members) for members in clusters.values()] == [ids]
 
 
 def test_background_planner_preserves_contract_one_stamped_query(

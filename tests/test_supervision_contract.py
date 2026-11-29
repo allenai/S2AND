@@ -5,13 +5,13 @@ import pytest
 
 from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer, FastCluster
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 
 def _clusterer() -> Clusterer:
     return Clusterer(
         FeaturizationInfo(["year_diff"]),
-        ConstantDistanceClassifier(0.9),
+        constant_distance_classifier(0.9, features=1),
         cluster_model=FastCluster(eps=0.5),
         n_jobs=1,
     )
@@ -134,7 +134,7 @@ def test_bulk_prediction_preserves_predict_helper_overrides(override, monkeypatc
     clusterer_type = CustomClusterer if override == "subclass" else Clusterer
     clusterer = clusterer_type(
         FeaturizationInfo(["year_diff"]),
-        ConstantDistanceClassifier(0.9),
+        constant_distance_classifier(0.9, features=1),
         cluster_model=FastCluster(eps=0.5),
         n_jobs=1,
         use_default_constraints_as_supervision=False,

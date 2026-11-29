@@ -1,5 +1,6 @@
 """Verify the middle-name prefix policy of the native hard constraints."""
 
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +9,7 @@ import pytest
 from s2and.consts import CLUSTER_SEEDS_LOOKUP, LARGE_DISTANCE
 from s2and.data import ANDData
 from s2and.feature_port import _get_rust_featurizer
+from s2and.rust_calls import get_constraints_matrix_indexed_rust
 from tests.helpers import build_arrow_training_dataset
 from tests.incremental_test_helpers import _dataset
 
@@ -59,10 +61,11 @@ def test_middle_prefix_constraints(prefix_dataset: tuple[ANDData, Any, dict[str,
         (signature_ids, expected),
         (signature_ids[::-1], {(right, left): distance for (left, right), distance in expected.items()}),
     ):
-        left, right, distances = native.get_constraints_block_upper_triangle_indexed(
-            [indices[signature_id] for signature_id in order], num_threads=1
+        ordered_pairs = list(combinations(order, 2))
+        distances = get_constraints_matrix_indexed_rust(
+            [(indices[left], indices[right]) for left, right in ordered_pairs], featurizer=native, num_threads=1
         )
-        values = {(order[i], order[j]): value for i, j, value in zip(left, right, distances, strict=True)}
+        values = dict(zip(ordered_pairs, distances, strict=True))
         assert {pair: values[pair] for pair in pairs} == pairs
 
 
@@ -84,9 +87,9 @@ def test_middle_prefix_preserves_seed_precedence(
     dataset, native, indices = prefix_dataset
     overlay = native.with_cluster_seeds(require, disallow)
     for left, right in (("0", "1"), ("1", "0")):
-        assert overlay.get_constraints_block_upper_triangle_indexed([indices[left], indices[right]], num_threads=1)[
-            2
-        ] == [expected]
+        assert get_constraints_matrix_indexed_rust(
+            [(indices[left], indices[right])], featurizer=overlay, num_threads=1
+        ) == [expected]
 
 
 def test_middle_prefix_preserves_orcid_precedence(tmp_path: Path) -> None:
@@ -101,10 +104,11 @@ def test_middle_prefix_preserves_orcid_precedence(tmp_path: Path) -> None:
     indices = {signature_id: index for index, signature_id in enumerate(native.signature_ids())}
     for suppress_orcid, expected in ((False, -2.0), (True, 23.0)):
         for left, right in (("0", "1"), ("1", "0")):
-            assert native.get_constraints_block_upper_triangle_indexed(
-                [indices[left], indices[right]],
+            assert get_constraints_matrix_indexed_rust(
+                [(indices[left], indices[right])],
+                featurizer=native,
                 low_value=-2,
                 high_value=23,
                 suppress_orcid=suppress_orcid,
                 num_threads=1,
-            )[2] == [expected]
+            ) == [expected]

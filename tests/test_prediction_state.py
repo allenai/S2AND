@@ -11,7 +11,7 @@ from s2and.model import Clusterer
 from s2and.prediction_state import PredictionState
 from s2and.runtime import build_runtime_context
 from tests.helpers import build_arrow_training_dataset, tiny_name_counts_index
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 
 @pytest.fixture
@@ -31,7 +31,7 @@ def shared_prediction_objects(tmp_path) -> tuple[Clusterer, ANDData]:
     dataset.altered_cluster_signatures = ["0"]
     clusterer = Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
-        classifier=ConstantDistanceClassifier(0.0),
+        classifier=constant_distance_classifier(0.0, features=6),
         n_jobs=1,
         use_default_constraints_as_supervision=False,
     )

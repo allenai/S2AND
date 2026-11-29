@@ -12,7 +12,7 @@ from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer, FastCluster
 from s2and.runtime import build_runtime_context
 from tests.helpers import build_arrow_training_dataset, tiny_name_counts_index
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 
 def test_seed_packing_prefers_full_names_and_keeps_native_representatives() -> None:
@@ -62,7 +62,7 @@ def test_seed_restoration_accepts_equal_reverse_supervision(tmp_path: Path, back
     )
     clusterer = Clusterer(
         FeaturizationInfo(features_to_use=["year_diff"]),
-        classifier=None,
+        classifier=constant_distance_classifier(0.5, features=1),
         cluster_model=FastCluster(eps=0.3),
         n_jobs=1,
     )
@@ -125,7 +125,9 @@ def test_batched_prediction_preserves_initial_only_seed_member(
         name_counts_index=tiny_name_counts_index(),
     )
     clusterer = Clusterer(
-        FeaturizationInfo(features_to_use=["year_diff", "misc_features"]), ConstantDistanceClassifier(0.9), n_jobs=1
+        FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
+        constant_distance_classifier(0.9, features=6),
+        n_jobs=1,
     )
     blocks = {"a sattar": ["0", "1", "2"]}
     if override == "dataset_disallow":
@@ -248,7 +250,7 @@ def test_predict_eps_grid_matches_predict_at_each_eps(close_pair: tuple[float, f
     dists = {key: rng.uniform(0.0, 1.0, len(members) * (len(members) - 1) // 2) for key, members in blocks.items()}
     clusterer = Clusterer(
         FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
-        ConstantDistanceClassifier(0.9),
+        constant_distance_classifier(0.9, features=6),
         cluster_model=FastCluster(linkage="average", close_pair_bonus=close_pair[0], close_pair_distance=close_pair[1]),
         n_jobs=1,
     )

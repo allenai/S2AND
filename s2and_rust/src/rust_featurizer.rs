@@ -992,10 +992,12 @@ impl LinkerPairDistanceAccumulator {
 }
 
 impl RustFeaturizer {
-    fn constraints_block_upper_triangle_indexed_impl(
+    /// Return `value - large_integer` per pair, or NaN when no constraint applies.
+    fn constraint_labels_block_upper_triangle_indexed_impl(
         &self,
         py: Python<'_>,
         block_signature_indices: Vec<u32>,
+        large_integer: f64,
         start_offset: usize,
         max_pairs: Option<usize>,
         low_value: f64,
@@ -1004,12 +1006,11 @@ impl RustFeaturizer {
         incremental_dont_use_cluster_seeds: bool,
         num_threads: Option<usize>,
         suppress_orcid: bool,
-        include_coordinates: bool,
         orcid_name_waiver: Option<(usize, f64)>,
-    ) -> PyResult<(Vec<u32>, Vec<u32>, Vec<Option<f64>>)> {
+    ) -> PyResult<Vec<f64>> {
         let orcid_name_waiver = checked_orcid_name_waiver(orcid_name_waiver)?;
         if block_signature_indices.len() <= 1 {
-            return Ok((Vec::new(), Vec::new(), Vec::new()));
+            return Ok(Vec::new());
         }
 
         let signature_ids = self.signature_id_order();
@@ -1043,18 +1044,10 @@ impl RustFeaturizer {
             num_threads,
         )?;
         if local_pairs.is_empty() {
-            return Ok((Vec::new(), Vec::new(), Vec::new()));
+            return Ok(Vec::new());
         }
 
-        let (left_indices, right_indices) = if include_coordinates {
-            (
-                local_pairs.iter().map(|(left, _)| *left as u32).collect(),
-                local_pairs.iter().map(|(_, right)| *right as u32).collect(),
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let values = py.allow_threads(|| {
+        let labels = py.allow_threads(|| {
             let compute = || {
                 let mut keys = self.constraint_keys(&block_lookup);
                 if let (Some((min_full_names, max_conflict_share)), false) =
@@ -1080,12 +1073,13 @@ impl RustFeaturizer {
                             incremental_dont_use_cluster_seeds,
                             suppress_orcid,
                         )
+                        .map_or(f64::NAN, |value| value - large_integer)
                     })
                     .collect::<Vec<_>>()
             };
             install_with_optional_rayon_pool(num_threads, compute)
         });
-        Ok((left_indices, right_indices, values))
+        Ok(labels)
     }
 
     fn cluster_seeds_disallow_index(&self) -> &HashMap<String, HashSet<String>> {
@@ -1879,40 +1873,6 @@ impl RustFeaturizer {
         buffer
             .par_chunks_mut(out_cols)
             .zip(pairs.par_iter())
-            .for_each(|(out_row, (left_idx, right_idx))| {
-                let (s1, p1) = lookup(*left_idx);
-                let (s2, p2) = lookup(*right_idx);
-                let row = self.featurize_pair_data(s1, s2, p1, p2);
-                for (dest, idx) in out_row.iter_mut().zip(indices.iter()) {
-                    let mut value = row[*idx];
-                    if value.is_nan() && !nan_value.is_nan() {
-                        value = nan_value;
-                    }
-                    *dest = value;
-                }
-            });
-        buffer
-    }
-
-    fn featurize_pair_index_arrays_matrix<'data, Lookup>(
-        &'data self,
-        left_indices: &[u32],
-        right_indices: &[u32],
-        indices: &[usize],
-        nan_value: f64,
-        lookup: &Lookup,
-    ) -> Vec<f64>
-    where
-        Lookup: Fn(u32) -> (&'data SignatureData, &'data PaperData) + Sync,
-    {
-        let out_cols = indices.len();
-        let mut buffer = vec![0.0_f64; left_indices.len() * out_cols];
-        if out_cols == 0 {
-            return buffer;
-        }
-        buffer
-            .par_chunks_mut(out_cols)
-            .zip(left_indices.par_iter().zip(right_indices.par_iter()))
             .for_each(|(out_row, (left_idx, right_idx))| {
                 let (s1, p1) = lookup(*left_idx);
                 let (s2, p2) = lookup(*right_idx);
@@ -3164,50 +3124,6 @@ impl RustFeaturizer {
         ))
     }
 
-    #[pyo3(
-        signature = (
-            block_signature_indices,
-            start_offset = 0,
-            max_pairs = None,
-            low_value = 0.0,
-            high_value = 10000.0,
-            dont_merge_cluster_seeds = true,
-            incremental_dont_use_cluster_seeds = false,
-            num_threads = None,
-            suppress_orcid = false,
-            orcid_name_waiver = None
-        )
-    )]
-    fn get_constraints_block_upper_triangle_indexed(
-        &self,
-        py: Python<'_>,
-        block_signature_indices: Vec<u32>,
-        start_offset: usize,
-        max_pairs: Option<usize>,
-        low_value: f64,
-        high_value: f64,
-        dont_merge_cluster_seeds: bool,
-        incremental_dont_use_cluster_seeds: bool,
-        num_threads: Option<usize>,
-        suppress_orcid: bool,
-        orcid_name_waiver: Option<(usize, f64)>,
-    ) -> PyResult<(Vec<u32>, Vec<u32>, Vec<Option<f64>>)> {
-        self.constraints_block_upper_triangle_indexed_impl(
-            py,
-            block_signature_indices,
-            start_offset,
-            max_pairs,
-            low_value,
-            high_value,
-            dont_merge_cluster_seeds,
-            incremental_dont_use_cluster_seeds,
-            num_threads,
-            suppress_orcid,
-            true,
-            orcid_name_waiver,
-        )
-    }
-
     /// Return `value - large_integer` per pair, or NaN when no constraint applies.
     ///
     /// Bulk prediction uses these as model labels. One array avoids a Python float per pair.
@@ -3241,9 +3157,10 @@ impl RustFeaturizer {
         suppress_orcid: bool,
         orcid_name_waiver: Option<(usize, f64)>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let (_, _, values) = self.constraints_block_upper_triangle_indexed_impl(
+        let labels = self.constraint_labels_block_upper_triangle_indexed_impl(
             py,
             block_signature_indices,
+            large_integer,
             start_offset,
             max_pairs,
             low_value,
@@ -3252,16 +3169,8 @@ impl RustFeaturizer {
             incremental_dont_use_cluster_seeds,
             num_threads,
             suppress_orcid,
-            false,
             orcid_name_waiver,
         )?;
-        let labels: Vec<f64> = values
-            .into_iter()
-            .map(|value| match value {
-                Some(value) => value - large_integer,
-                None => f64::NAN,
-            })
-            .collect();
         Ok(numpy::ndarray::Array1::from_vec(labels).into_pyarray(py))
     }
 
@@ -3505,262 +3414,16 @@ impl RustFeaturizer {
         Ok(array.into_pyarray(py))
     }
 
-    /// Features of chosen rows of one chunk of a block's upper triangle.
-    ///
-    /// Equals `featurize_pairs_matrix_indexed` over the pairs of those rows, in
-    /// the order given, without building the pairs as Python tuples. `scored_rows`
-    /// are offsets into the chunk `[start_offset, start_offset + max_pairs)`.
-    #[pyo3(signature = (
-        block_signature_indices,
-        start_offset,
-        max_pairs,
-        scored_rows,
-        selected_indices = None,
-        num_threads = None,
-        nan_value = f64::NAN
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn featurize_block_upper_triangle_rows_indexed<'py>(
-        &self,
-        py: Python<'py>,
-        block_signature_indices: Vec<u32>,
-        start_offset: usize,
-        max_pairs: Option<usize>,
-        scored_rows: PyReadonlyArray1<'py, i64>,
-        selected_indices: Option<Vec<usize>>,
-        num_threads: Option<usize>,
-        nan_value: f64,
-    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let block_size = block_signature_indices.len();
-        let chunk_pair_count = upper_triangle_range_len(block_size, start_offset, max_pairs)?;
-        // Each scored row's pair comes from its offset; listing the whole chunk
-        // only to pick a few rows cost a pass over millions of pairs.
-        let pairs = scored_rows
-            .as_slice()?
-            .iter()
-            .map(|&row| {
-                usize::try_from(row)
-                    .ok()
-                    .filter(|row| *row < chunk_pair_count)
-                    .map(|row| {
-                        let (left, right) = upper_triangle_pair_at(block_size, start_offset + row);
-                        (
-                            block_signature_indices[left],
-                            block_signature_indices[right],
-                        )
-                    })
-                    .ok_or_else(|| {
-                        pyo3::exceptions::PyIndexError::new_err(format!(
-                            "scored row {} is outside the chunk of {} pairs",
-                            row, chunk_pair_count
-                        ))
-                    })
-            })
-            .collect::<PyResult<Vec<(u32, u32)>>>()?;
-        self.featurize_pairs_matrix_indexed(py, pairs, selected_indices, num_threads, nan_value)
-    }
-
-    /// Class-0 probabilities of chosen rows of one chunk of a block's upper
-    /// triangle, featurized and scored tile by tile on the pool.
-    ///
-    /// Equals featurizing the rows with `main_indices` and `nameless_indices`,
-    /// scoring each matrix with its booster, and averaging the class-0
-    /// probabilities as `((1 - p_main) + (1 - p_nameless)) / 2`, or taking
-    /// `1 - p_main` without a nameless booster. No feature matrix is built,
-    /// so the batch path's copies, column gathers and page faults are gone.
-    /// `scored_rows` are offsets into the chunk; None scores every row.
-    #[pyo3(signature = (
-        block_signature_indices,
-        start_offset,
-        max_pairs,
-        scored_rows,
-        main_indices,
-        main_booster,
-        nameless_indices = None,
-        nameless_booster = None,
-        num_threads = None
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn score_block_upper_triangle_rows_indexed<'py>(
-        &self,
-        py: Python<'py>,
-        block_signature_indices: Vec<u32>,
-        start_offset: usize,
-        max_pairs: Option<usize>,
-        scored_rows: Option<PyReadonlyArray1<'py, i64>>,
-        main_indices: Vec<usize>,
-        main_booster: PyRef<'py, RustLightGBMBooster>,
-        nameless_indices: Option<Vec<usize>>,
-        nameless_booster: Option<PyRef<'py, RustLightGBMBooster>>,
-        num_threads: Option<usize>,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let tile = FUSED_SCORING_TILE;
-
-        let signature_ids = self.signature_id_order();
-        let signature_count = signature_ids.len();
-        for signature_index in block_signature_indices.iter() {
-            let global_idx = *signature_index as usize;
-            if global_idx >= signature_count {
-                return Err(pyo3::exceptions::PyIndexError::new_err(format!(
-                    "block signature index out of range: index={} signature_count={}",
-                    global_idx, signature_count
-                )));
-            }
-        }
-        let full_cols = self.full_feature_count();
-        let main_indices = resolve_feature_indices("main_indices", Some(main_indices), full_cols)?;
-        let nameless_indices = match nameless_indices {
-            Some(indices) => Some(resolve_feature_indices(
-                "nameless_indices",
-                Some(indices),
-                full_cols,
-            )?),
-            None => None,
-        };
-        if nameless_indices.is_some() != nameless_booster.is_some() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "nameless_indices and nameless_booster must be given together",
-            ));
-        }
-        let main: &RustLightGBMBooster = &main_booster;
-        let nameless: Option<&RustLightGBMBooster> = nameless_booster.as_deref();
-        if main.feature_width() != main_indices.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "main booster expects {} features, got {} main_indices",
-                main.feature_width(),
-                main_indices.len()
-            )));
-        }
-        let nameless_cols = nameless_indices.as_ref().map_or(0, Vec::len);
-        if let Some(booster) = nameless {
-            if booster.feature_width() != nameless_cols {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "nameless booster expects {} features, got {} nameless_indices",
-                    booster.feature_width(),
-                    nameless_cols
-                )));
-            }
-        }
-
-        let mut block_lookup: Vec<(&SignatureData, &PaperData)> =
-            Vec::with_capacity(block_signature_indices.len());
-        for signature_index in block_signature_indices.iter() {
-            let global_idx = *signature_index as usize;
-            let signature_id = &signature_ids[global_idx];
-            let signature = self
-                .signatures
-                .get(signature_id)
-                .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(signature_id.clone()))?;
-            let paper = self.papers.get(&signature.paper_id).ok_or_else(|| {
-                pyo3::exceptions::PyKeyError::new_err(signature.paper_id.to_string())
-            })?;
-            block_lookup.push((signature, paper));
-        }
-        let block_size = block_lookup.len();
-        let chunk_pair_count = upper_triangle_range_len(block_size, start_offset, max_pairs)?;
-        let scored_rows: Option<&[i64]> = match scored_rows.as_ref() {
-            Some(rows) => Some(rows.as_slice()?),
-            None => None,
-        };
-        if let Some(rows) = scored_rows {
-            if let Some(row) = rows
-                .iter()
-                .find(|row| usize::try_from(**row).map_or(true, |row| row >= chunk_pair_count))
-            {
-                return Err(pyo3::exceptions::PyIndexError::new_err(format!(
-                    "scored row {} is outside the chunk of {} pairs",
-                    row, chunk_pair_count
-                )));
-            }
-        }
-        let row_count = scored_rows.map_or(chunk_pair_count, <[i64]>::len);
-        let main_cols = main_indices.len();
-        let mut out = vec![0.0f64; row_count];
-        py.allow_threads(|| {
-            install_with_optional_rayon_pool(num_threads, || {
-                out.par_chunks_mut(tile).enumerate().for_each_init(
-                    || {
-                        (
-                            vec![0.0f64; tile * main_cols],
-                            vec![0.0f64; tile * nameless_cols],
-                        )
-                    },
-                    |(main_tile, nameless_tile), (tile_index, out_tile)| {
-                        let rows = out_tile.len();
-                        // Contiguous rows step from the tile's first pair; chosen
-                        // rows take each pair from its offset.
-                        let mut next_pair = scored_rows.is_none().then(|| {
-                            upper_triangle_pair_at(block_size, start_offset + tile_index * tile)
-                        });
-                        for row in 0..rows {
-                            let (left, right) = match scored_rows {
-                                Some(scored) => upper_triangle_pair_at(
-                                    block_size,
-                                    start_offset + scored[tile_index * tile + row] as usize,
-                                ),
-                                None => {
-                                    let current = next_pair.expect("stepping holds a pair");
-                                    next_pair = Some(if current.1 + 1 < block_size {
-                                        (current.0, current.1 + 1)
-                                    } else {
-                                        (current.0 + 1, current.0 + 2)
-                                    });
-                                    current
-                                }
-                            };
-                            let (s1, p1) = block_lookup[left];
-                            let (s2, p2) = block_lookup[right];
-                            let features = self.featurize_pair_data(s1, s2, p1, p2);
-                            let main_row = &mut main_tile[row * main_cols..(row + 1) * main_cols];
-                            for (dest, index) in main_row.iter_mut().zip(main_indices.iter()) {
-                                *dest = features[*index];
-                            }
-                            if let Some(indices) = nameless_indices.as_ref() {
-                                let nameless_row = &mut nameless_tile
-                                    [row * nameless_cols..(row + 1) * nameless_cols];
-                                for (dest, index) in nameless_row.iter_mut().zip(indices.iter()) {
-                                    *dest = features[*index];
-                                }
-                            }
-                        }
-                        let main_positive =
-                            main.probabilities_serial(&main_tile[..rows * main_cols], main_cols);
-                        match nameless {
-                            Some(booster) => {
-                                let nameless_positive = booster.probabilities_serial(
-                                    &nameless_tile[..rows * nameless_cols],
-                                    nameless_cols,
-                                );
-                                for row in 0..rows {
-                                    out_tile[row] = ((1.0 - main_positive[row])
-                                        + (1.0 - nameless_positive[row]))
-                                        / 2.0;
-                                }
-                            }
-                            None => {
-                                for row in 0..rows {
-                                    out_tile[row] = 1.0 - main_positive[row];
-                                }
-                            }
-                        }
-                    },
-                );
-            })
-        });
-        Ok(out.into_pyarray(py))
-    }
-
     /// Fill a block's condensed distance matrix `out` in one pass.
     ///
-    /// Equals the chunked loop over `_constraint_labels_block_upper_triangle_indexed`
-    /// and `score_block_upper_triangle_rows_indexed`. A pair's label is its
-    /// override label if it has one, else its constraint value minus
-    /// `large_integer` (NaN without a constraint). A labeled pair stores
-    /// `label + large_integer`; an unlabeled pair stores the fused model
-    /// distance. Pairs are visited in tiles of `row_band` rows by
-    /// `column_block` columns, so one tile's records stay cached across its
-    /// rows; each pair is computed exactly as before and written to its own
-    /// offset. A tile's unlabeled pairs are scored together, so pairs that
+    /// A pair's label is its override label if it has one, else its
+    /// constraint value minus `large_integer` (NaN without a constraint). A
+    /// labeled pair stores `label + large_integer`. An unlabeled pair stores
+    /// the model distance `1 - p_main`, or `((1 - p_main) + (1 - p_nameless)) / 2`
+    /// with a nameless booster, from features that equal
+    /// `featurize_pairs_matrix_indexed`. Pairs are visited in tiles of
+    /// `row_band` rows by `column_block` columns, so one tile's records stay
+    /// cached across its rows; each pair is written to its own offset. A tile's unlabeled pairs are scored together, so pairs that
     /// share name values or missing features share fixed splits. Returns
     /// the labeled and scored pair counts.
     #[pyo3(signature = (
@@ -4180,18 +3843,19 @@ impl RustFeaturizer {
         Ok(())
     }
 
+    /// Build row aggregates of index-array pair features without returning the features.
+    ///
+    /// Returns `(counts, valid_counts, sums, mins, maxs)`: the raw feature
+    /// values walked in pair order under `aggregate_nan_value`.
     #[pyo3(
         signature = (
             left_signature_indices,
             right_signature_indices,
             row_indices,
             row_count,
-            matrix_indices = None,
             aggregate_indices = None,
             num_threads = None,
-            nan_value = f64::NAN,
-            aggregate_nan_value = None,
-            emit_matrix = true
+            aggregate_nan_value = f64::NAN
         )
     )]
     fn linker_pair_index_arrays_and_aggregate_stats<'py>(
@@ -4201,14 +3865,10 @@ impl RustFeaturizer {
         right_signature_indices: PyReadonlyArray1<'py, u32>,
         row_indices: PyReadonlyArray1<'py, u32>,
         row_count: usize,
-        matrix_indices: Option<Vec<usize>>,
         aggregate_indices: Option<Vec<usize>>,
         num_threads: Option<usize>,
-        nan_value: f64,
-        aggregate_nan_value: Option<f64>,
-        emit_matrix: bool,
+        aggregate_nan_value: f64,
     ) -> PyResult<(
-        Bound<'py, PyArray2<f64>>,
         Bound<'py, PyArray1<u32>>,
         Bound<'py, PyArray2<u64>>,
         Bound<'py, PyArray2<f64>>,
@@ -4244,218 +3904,85 @@ impl RustFeaturizer {
         }
 
         let full_cols = self.full_feature_count();
-        if !emit_matrix {
-            let resolved_aggregate_indices =
-                resolve_feature_indices("aggregate_indices", aggregate_indices, full_cols)?;
-            let resolved_aggregate_nan_value = aggregate_nan_value.unwrap_or(nan_value);
-            let row_ranges = Self::pair_aggregate_row_ranges(owner_row_indices);
-            let aggregate_cols = resolved_aggregate_indices.len();
-            let aggregate_buffers = py.allow_threads(|| {
-                let compute = || match &lookup {
-                    BorrowedSignaturePaperLookup::Dense(dense_lookup) => self
-                        .aggregate_pair_index_arrays(
-                            left_indices,
-                            right_indices,
-                            owner_row_indices,
-                            row_ranges.as_deref(),
-                            row_count,
-                            &resolved_aggregate_indices,
-                            resolved_aggregate_nan_value,
-                            &|index| {
-                                dense_lookup[index as usize].expect(
-                                    "dense signature index was validated before aggregation",
-                                )
-                            },
-                        ),
-                    BorrowedSignaturePaperLookup::Compact {
-                        lookup: compact_lookup,
-                        left_indices: compact_left,
-                        right_indices: compact_right,
-                    } => self.aggregate_pair_index_arrays(
-                        compact_left,
-                        compact_right,
+        let resolved_aggregate_indices =
+            resolve_feature_indices("aggregate_indices", aggregate_indices, full_cols)?;
+        let row_ranges = Self::pair_aggregate_row_ranges(owner_row_indices);
+        let aggregate_cols = resolved_aggregate_indices.len();
+        let aggregate_buffers = py.allow_threads(|| {
+            let compute = || match &lookup {
+                BorrowedSignaturePaperLookup::Dense(dense_lookup) => self
+                    .aggregate_pair_index_arrays(
+                        left_indices,
+                        right_indices,
                         owner_row_indices,
                         row_ranges.as_deref(),
                         row_count,
                         &resolved_aggregate_indices,
-                        resolved_aggregate_nan_value,
-                        &|index| compact_lookup[index as usize],
-                    ),
-                };
-                install_with_optional_rayon_pool(num_threads, compute)
-            });
-            let matrix_array = numpy::ndarray::Array2::<f64>::zeros((pair_count, 0));
-            let valid_counts_array = numpy::ndarray::Array2::from_shape_vec(
-                (row_count, aggregate_cols),
-                aggregate_buffers.valid_counts,
-            )
-            .map_err(|err| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Failed to build aggregate valid counts matrix: {}",
-                    err
-                ))
-            })?;
-            let sums_array = numpy::ndarray::Array2::from_shape_vec(
-                (row_count, aggregate_cols),
-                aggregate_buffers.sums,
-            )
-            .map_err(|err| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Failed to build aggregate sums matrix: {}",
-                    err
-                ))
-            })?;
-            let mins_array = numpy::ndarray::Array2::from_shape_vec(
-                (row_count, aggregate_cols),
-                aggregate_buffers.mins,
-            )
-            .map_err(|err| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Failed to build aggregate mins matrix: {}",
-                    err
-                ))
-            })?;
-            let maxs_array = numpy::ndarray::Array2::from_shape_vec(
-                (row_count, aggregate_cols),
-                aggregate_buffers.maxs,
-            )
-            .map_err(|err| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Failed to build aggregate maxs matrix: {}",
-                    err
-                ))
-            })?;
-            return Ok((
-                matrix_array.into_pyarray(py),
-                numpy::ndarray::Array1::from_vec(aggregate_buffers.counts).into_pyarray(py),
-                valid_counts_array.into_pyarray(py),
-                sums_array.into_pyarray(py),
-                mins_array.into_pyarray(py),
-                maxs_array.into_pyarray(py),
-            ));
-        }
-
-        let index_selection =
-            resolve_matrix_aggregate_indices(matrix_indices, aggregate_indices, full_cols)?;
-        let resolved_matrix_indices = index_selection.matrix_indices;
-        let resolved_aggregate_indices = index_selection.aggregate_indices;
-        let aggregate_matrix_positions = index_selection.aggregate_matrix_positions;
-
-        let out_cols = resolved_matrix_indices.len();
-        let aggregate_cols = resolved_aggregate_indices.len();
-        let resolved_aggregate_nan_value = aggregate_nan_value.unwrap_or(nan_value);
-        // Preserve raw NaNs until aggregate statistics have applied their own
-        // missing-value policy. The returned matrix policy is applied below.
-        let mut matrix_buffer = py.allow_threads(|| {
-            let compute = || match &lookup {
-                BorrowedSignaturePaperLookup::Dense(dense_lookup) => self
-                    .featurize_pair_index_arrays_matrix(
-                        left_indices,
-                        right_indices,
-                        &resolved_matrix_indices,
-                        f64::NAN,
+                        aggregate_nan_value,
                         &|index| {
                             dense_lookup[index as usize]
-                                .expect("dense signature index was validated before featurization")
+                                .expect("dense signature index was validated before aggregation")
                         },
                     ),
                 BorrowedSignaturePaperLookup::Compact {
                     lookup: compact_lookup,
                     left_indices: compact_left,
                     right_indices: compact_right,
-                } => self.featurize_pair_index_arrays_matrix(
+                } => self.aggregate_pair_index_arrays(
                     compact_left,
                     compact_right,
-                    &resolved_matrix_indices,
-                    f64::NAN,
+                    owner_row_indices,
+                    row_ranges.as_deref(),
+                    row_count,
+                    &resolved_aggregate_indices,
+                    aggregate_nan_value,
                     &|index| compact_lookup[index as usize],
                 ),
             };
             install_with_optional_rayon_pool(num_threads, compute)
         });
-
-        let mut counts = vec![0_u32; row_count];
-        let mut valid_counts = vec![0_u64; row_count * aggregate_cols];
-        let mut sums = vec![0.0_f64; row_count * aggregate_cols];
-        let mut mins = vec![f64::INFINITY; row_count * aggregate_cols];
-        let mut maxs = vec![f64::NEG_INFINITY; row_count * aggregate_cols];
-        if aggregate_cols > 0 {
-            for (pair_offset, row_index) in owner_row_indices.iter().enumerate() {
-                let row_offset = *row_index as usize;
-                counts[row_offset] = counts[row_offset].saturating_add(1);
-                let matrix_row_start = pair_offset * out_cols;
-                let aggregate_row_start = row_offset * aggregate_cols;
-                for (aggregate_position, matrix_position) in
-                    aggregate_matrix_positions.iter().enumerate()
-                {
-                    let stats_index = aggregate_row_start + aggregate_position;
-                    Self::update_pair_aggregate_cell(
-                        &mut valid_counts[stats_index],
-                        &mut sums[stats_index],
-                        &mut mins[stats_index],
-                        &mut maxs[stats_index],
-                        matrix_buffer[matrix_row_start + *matrix_position],
-                        resolved_aggregate_nan_value,
-                    );
-                }
-            }
-        } else {
-            for row_index in owner_row_indices.iter() {
-                counts[*row_index as usize] = counts[*row_index as usize].saturating_add(1);
-            }
-        }
-
-        if !nan_value.is_nan() {
-            py.allow_threads(|| {
-                matrix_buffer.par_iter_mut().for_each(|value| {
-                    if value.is_nan() {
-                        *value = nan_value;
-                    }
-                });
-            });
-        }
-
-        let matrix_array =
-            numpy::ndarray::Array2::from_shape_vec((pair_count, out_cols), matrix_buffer).map_err(
-                |err| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Failed to build pair feature matrix: {}",
-                        err
-                    ))
-                },
-            )?;
-        let valid_counts_array =
-            numpy::ndarray::Array2::from_shape_vec((row_count, aggregate_cols), valid_counts)
-                .map_err(|err| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Failed to build aggregate valid counts matrix: {}",
-                        err
-                    ))
-                })?;
-        let sums_array = numpy::ndarray::Array2::from_shape_vec((row_count, aggregate_cols), sums)
-            .map_err(|err| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Failed to build aggregate sums matrix: {}",
-                    err
-                ))
-            })?;
-        let mins_array = numpy::ndarray::Array2::from_shape_vec((row_count, aggregate_cols), mins)
-            .map_err(|err| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Failed to build aggregate mins matrix: {}",
-                    err
-                ))
-            })?;
-        let maxs_array = numpy::ndarray::Array2::from_shape_vec((row_count, aggregate_cols), maxs)
-            .map_err(|err| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Failed to build aggregate maxs matrix: {}",
-                    err
-                ))
-            })?;
+        let valid_counts_array = numpy::ndarray::Array2::from_shape_vec(
+            (row_count, aggregate_cols),
+            aggregate_buffers.valid_counts,
+        )
+        .map_err(|err| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "Failed to build aggregate valid counts matrix: {}",
+                err
+            ))
+        })?;
+        let sums_array = numpy::ndarray::Array2::from_shape_vec(
+            (row_count, aggregate_cols),
+            aggregate_buffers.sums,
+        )
+        .map_err(|err| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "Failed to build aggregate sums matrix: {}",
+                err
+            ))
+        })?;
+        let mins_array = numpy::ndarray::Array2::from_shape_vec(
+            (row_count, aggregate_cols),
+            aggregate_buffers.mins,
+        )
+        .map_err(|err| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "Failed to build aggregate mins matrix: {}",
+                err
+            ))
+        })?;
+        let maxs_array = numpy::ndarray::Array2::from_shape_vec(
+            (row_count, aggregate_cols),
+            aggregate_buffers.maxs,
+        )
+        .map_err(|err| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "Failed to build aggregate maxs matrix: {}",
+                err
+            ))
+        })?;
         Ok((
-            matrix_array.into_pyarray(py),
-            numpy::ndarray::Array1::from_vec(counts).into_pyarray(py),
+            numpy::ndarray::Array1::from_vec(aggregate_buffers.counts).into_pyarray(py),
             valid_counts_array.into_pyarray(py),
             sums_array.into_pyarray(py),
             mins_array.into_pyarray(py),
@@ -4466,12 +3993,13 @@ impl RustFeaturizer {
     /// Score index-array pairs with native boosters and build row aggregates
     /// in one fused pass.
     ///
-    /// Returns `(distances, counts, valid_counts, sums, mins, maxs)`. The
-    /// distances equal `_predict_pairwise_model_distances` over the matrix
-    /// that `linker_pair_index_arrays_and_aggregate_stats` returns for the
-    /// model columns with `nan_value` applied; a pair with a label is not
-    /// scored and reads `0.0`. The aggregates equal that call's: the raw
-    /// feature values walked in pair order under `aggregate_nan_value`.
+    /// Returns `(distances, counts, valid_counts, sums, mins, maxs)`. A
+    /// distance is `1 - p_main`, or `((1 - p_main) + (1 - p_nameless)) / 2`
+    /// with a nameless booster, over the model columns with `nan_value`
+    /// applied; a pair with a label is not scored and reads `0.0`. The
+    /// aggregates equal those of
+    /// `linker_pair_index_arrays_and_aggregate_stats`: the raw feature
+    /// values walked in pair order under `aggregate_nan_value`.
     #[pyo3(signature = (
         left_signature_indices,
         right_signature_indices,
@@ -4681,105 +4209,5 @@ impl RustFeaturizer {
                 "aggregate maxs",
             )?,
         ))
-    }
-
-    #[pyo3(
-        signature = (
-            block_signature_indices,
-            start_offset = 0,
-            max_pairs = None,
-            selected_indices = None,
-            num_threads = None,
-            nan_value = f64::NAN
-        )
-    )]
-    fn featurize_block_upper_triangle_matrix_indexed<'py>(
-        &self,
-        py: Python<'py>,
-        block_signature_indices: Vec<u32>,
-        start_offset: usize,
-        max_pairs: Option<usize>,
-        selected_indices: Option<Vec<usize>>,
-        num_threads: Option<usize>,
-        nan_value: f64,
-    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let signature_ids = self.signature_id_order();
-        let signature_count = signature_ids.len();
-        for signature_index in block_signature_indices.iter() {
-            let global_idx = *signature_index as usize;
-            if global_idx >= signature_count {
-                return Err(pyo3::exceptions::PyIndexError::new_err(format!(
-                    "block signature index out of range: index={} signature_count={}",
-                    global_idx, signature_count
-                )));
-            }
-        }
-        let full_cols = self.full_feature_count();
-        let indices = resolve_feature_indices("selected_indices", selected_indices, full_cols)?;
-        let out_cols = indices.len();
-
-        let mut block_lookup: Vec<(&SignatureData, &PaperData)> =
-            Vec::with_capacity(block_signature_indices.len());
-        for signature_index in block_signature_indices.iter() {
-            let global_idx = *signature_index as usize;
-            let signature_id = &signature_ids[global_idx];
-            let signature = self
-                .signatures
-                .get(signature_id)
-                .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(signature_id.clone()))?;
-            let paper = self.papers.get(&signature.paper_id).ok_or_else(|| {
-                pyo3::exceptions::PyKeyError::new_err(signature.paper_id.to_string())
-            })?;
-            block_lookup.push((signature, paper));
-        }
-
-        let local_pairs = upper_triangle_pairs_for_range(
-            block_lookup.len(),
-            start_offset,
-            max_pairs,
-            num_threads,
-        )?;
-        let row_count = local_pairs.len();
-        if row_count == 0 {
-            let empty = numpy::ndarray::Array2::<f64>::zeros((0, out_cols));
-            return Ok(empty.into_pyarray(py));
-        }
-
-        if out_cols == 0 {
-            let empty_cols = numpy::ndarray::Array2::<f64>::zeros((row_count, 0));
-            return Ok(empty_cols.into_pyarray(py));
-        }
-
-        let out = py.allow_threads(|| {
-            let compute = || {
-                let mut buffer = vec![0.0_f64; row_count * out_cols];
-                buffer
-                    .par_chunks_mut(out_cols)
-                    .zip(local_pairs.par_iter())
-                    .for_each(|(out_row, (left_idx, right_idx))| {
-                        let (s1, p1) = block_lookup[*left_idx];
-                        let (s2, p2) = block_lookup[*right_idx];
-                        let row = self.featurize_pair_data(s1, s2, p1, p2);
-                        for (dest, idx) in out_row.iter_mut().zip(indices.iter()) {
-                            let mut value = row[*idx];
-                            if value.is_nan() && !nan_value.is_nan() {
-                                value = nan_value;
-                            }
-                            *dest = value;
-                        }
-                    });
-                buffer
-            };
-            install_with_optional_rayon_pool(num_threads, compute)
-        });
-
-        let array =
-            numpy::ndarray::Array2::from_shape_vec((row_count, out_cols), out).map_err(|err| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Failed to build output matrix: {}",
-                    err
-                ))
-            })?;
-        Ok(array.into_pyarray(py))
     }
 }

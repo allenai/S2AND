@@ -19,12 +19,9 @@ from s2and.feature_schema import FEATURE_SCHEMA
 from s2and.name_tuple_artifact import is_packaged_name_tuple_pairs, load_packaged_name_tuple_artifact
 from s2and.runtime import load_s2and_rust_extension
 from s2and.rust_calls import (
-    build_block_upper_triangle_feature_matrix_indexed_rust,
     build_linker_pair_aggregate_stats_arrays_rust,
     build_linker_pair_distance_accumulators_rust,
-    build_linker_pair_features_and_aggregate_stats_arrays_rust,
     get_constraint_labels_index_arrays_rust,
-    get_constraints_block_upper_triangle_indexed_rust,
     get_constraints_matrix_indexed_rust,
     score_linker_pair_features_and_aggregate_stats_rust,
 )
@@ -499,17 +496,14 @@ def warm_rust_featurizer(
 
 __all__ = [
     "build_rust_featurizer",
-    "build_block_upper_triangle_feature_matrix_indexed_rust",
     "build_linker_pair_aggregate_stats_arrays_rust",
     "build_linker_pair_distance_accumulators_rust",
-    "build_linker_pair_features_and_aggregate_stats_arrays_rust",
     "build_rust_featurizer_from_arrow_dataset",
     "build_rust_featurizer_from_planner",
     "build_verified_rust_featurizer",
     "evict_rust_featurizer",
     "featurize_pairs_with_rust",
     "get_constraint_labels_index_arrays_rust",
-    "get_constraints_block_upper_triangle_indexed_rust",
     "get_constraints_matrix_indexed_rust",
     "release_rust_handle",
     "score_linker_pair_features_and_aggregate_stats_rust",

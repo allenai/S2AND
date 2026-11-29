@@ -1191,12 +1191,6 @@ pub(crate) fn name_text_features(name1: Option<&str>, name2: Option<&str>) -> [f
     [lev, pref, lcs, jaro]
 }
 
-pub(crate) struct MatrixAggregateIndexSelection {
-    pub(crate) matrix_indices: Vec<usize>,
-    pub(crate) aggregate_indices: Vec<usize>,
-    pub(crate) aggregate_matrix_positions: Vec<usize>,
-}
-
 /// Resolve optional feature indices to concrete feature columns.
 ///
 /// Contract: `None` expands to `0..full_cols`; explicit lists are returned
@@ -1226,68 +1220,6 @@ pub(crate) fn validate_feature_indices(
         }
     }
     Ok(())
-}
-
-/// Map aggregate feature indices onto already materialized matrix columns.
-///
-/// Contract: one output position is produced for each aggregate index, in
-/// aggregate-index order. Matrix indices keep caller order and duplicates;
-/// duplicate matrix features map to their first matrix position because all
-/// duplicate columns contain the same feature value for a row.
-pub(crate) fn matrix_positions_for_feature_indices(
-    matrix_indices: &[usize],
-    aggregate_indices: &[usize],
-) -> PyResult<Vec<usize>> {
-    let mut first_position_by_feature: HashMap<usize, usize> =
-        HashMap::with_capacity_and_hasher(matrix_indices.len(), Default::default());
-    for (position, feature_index) in matrix_indices.iter().enumerate() {
-        first_position_by_feature
-            .entry(*feature_index)
-            .or_insert(position);
-    }
-
-    let mut positions = Vec::with_capacity(aggregate_indices.len());
-    for feature_index in aggregate_indices.iter() {
-        let Some(matrix_position) = first_position_by_feature.get(feature_index) else {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "aggregate index {} is not present in matrix_indices; include it to avoid recomputation",
-                feature_index
-            )));
-        };
-        positions.push(*matrix_position);
-    }
-    Ok(positions)
-}
-
-/// Resolve paired matrix and aggregate feature-index contracts.
-///
-/// Contract: `aggregate_indices=None` mirrors the resolved matrix columns; when
-/// explicit, aggregates must be valid feature indices and already present in
-/// `matrix_indices` so downstream aggregation reads the computed matrix instead
-/// of recomputing feature rows.
-pub(crate) fn resolve_matrix_aggregate_indices(
-    matrix_indices: Option<Vec<usize>>,
-    aggregate_indices: Option<Vec<usize>>,
-    full_cols: usize,
-) -> PyResult<MatrixAggregateIndexSelection> {
-    let resolved_matrix_indices =
-        resolve_feature_indices("matrix_indices", matrix_indices, full_cols)?;
-    let resolved_aggregate_indices = match aggregate_indices {
-        Some(indices) => {
-            validate_feature_indices("aggregate_indices", &indices, full_cols)?;
-            indices
-        }
-        None => resolved_matrix_indices.clone(),
-    };
-    let aggregate_matrix_positions = matrix_positions_for_feature_indices(
-        &resolved_matrix_indices,
-        &resolved_aggregate_indices,
-    )?;
-    Ok(MatrixAggregateIndexSelection {
-        matrix_indices: resolved_matrix_indices,
-        aggregate_indices: resolved_aggregate_indices,
-        aggregate_matrix_positions,
-    })
 }
 
 #[cfg(test)]

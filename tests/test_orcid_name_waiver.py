@@ -1,5 +1,6 @@
 """Verify that block constraints drop a name conflict an ORCID's own mentions disprove."""
 
+from itertools import combinations
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,10 +14,10 @@ from s2and.data import ANDData
 from s2and.feature_port import _get_rust_featurizer
 from s2and.featurizer import FeaturizationInfo
 from s2and.model import DEFAULT_ORCID_NAME_WAIVER, Clusterer, FastCluster
-from s2and.model import distances as distance_module
 from s2and.production_model import NativeLightGBMBinaryClassifier
 from s2and.rust_calls import _get_constraint_labels_block_upper_triangle_indexed_rust
 from tests.helpers import build_arrow_training_dataset
+from tests.model_helpers import constant_distance_classifier
 
 MIXED, OTHER = "0000-0002-1825-0097", "0000-0001-5109-3700"
 # (first, middle, ORCID). The first ORCID holds 40 full first names: one "A." and two "J.".
@@ -80,11 +81,15 @@ def native(tmp_path_factory: pytest.TempPathFactory) -> Any:
     return featurizer
 
 
-def _block_values(native: Any, **kwargs: Any) -> dict[tuple[int, int], float | None]:
-    left, right, values = native.get_constraints_block_upper_triangle_indexed(
-        list(range(len(MENTIONS))), high_value=LARGE_DISTANCE, num_threads=2, **kwargs
+def _block_values(native: Any, indices: list[int] | None = None, **kwargs: Any) -> dict[tuple[int, int], float | None]:
+    indices = list(range(len(MENTIONS))) if indices is None else indices
+    labels = _get_constraint_labels_block_upper_triangle_indexed_rust(
+        indices, featurizer=native, large_integer=LARGE_INTEGER, high_value=LARGE_DISTANCE, num_threads=2, **kwargs
     )
-    return dict(zip(zip(left, right, strict=True), values, strict=True))
+    return {
+        pair: None if np.isnan(label) else label + LARGE_INTEGER
+        for pair, label in zip(combinations(range(len(indices)), 2), labels, strict=True)
+    }
 
 
 def test_waiver_drops_only_the_disproved_conflicts(native: Any) -> None:
@@ -130,19 +135,11 @@ def test_waiver_counts_a_repeated_signature_once(native: Any) -> None:
     """Count five ORCID mentions as five when the block lists each twice."""
     once = [0, 1, A_FORM, J_FORM, J_FORM_2]
     for waiver, value in (((5, 0.25), None), ((6, 0.25), LARGE_DISTANCE)):
-        left, right, values = native.get_constraints_block_upper_triangle_indexed(
-            [*once, *once, J_PLAIN], high_value=LARGE_DISTANCE, num_threads=2, orcid_name_waiver=waiver
-        )
-        by_pair = dict(zip(zip(left, right, strict=True), values, strict=True))
+        by_pair = _block_values(native, [*once, *once, J_PLAIN], orcid_name_waiver=waiver)
         assert by_pair[2, 10] == by_pair[7, 10] == value
     # One "André J." mention listed twice is still one.
-    left, right, values = native.get_constraints_block_upper_triangle_indexed(
-        [0, 1, 2, 3, A_FORM, J_FORM, J_FORM, J_PLAIN],
-        high_value=LARGE_DISTANCE,
-        num_threads=2,
-        orcid_name_waiver=(5, 0.25),
-    )
-    assert dict(zip(zip(left, right, strict=True), values, strict=True))[4, 7] == LARGE_DISTANCE
+    indices = [0, 1, 2, 3, A_FORM, J_FORM, J_FORM, J_PLAIN]
+    assert _block_values(native, indices, orcid_name_waiver=(5, 0.25))[4, 7] == LARGE_DISTANCE
 
 
 @pytest.mark.parametrize("waiver", [(0, 0.1), (5, float("nan"))])
@@ -161,21 +158,20 @@ def test_clusterer_rejects_a_malformed_setting(waiver: Any) -> None:
         model_module._orcid_name_waiver_setting(SimpleNamespace(orcid_name_waiver=waiver))
 
 
-def test_label_path_matches_value_path(native: Any) -> None:
-    """Give the chunked label path the waiver the value path applies."""
+def test_waiver_labels_match_at_nonzero_offset(native: Any) -> None:
+    """Preserve the waiver and pair offsets when reading a suffix of the block."""
     indices = list(range(len(MENTIONS)))
     waived = _block_values(native, orcid_name_waiver=DEFAULT_ORCID_NAME_WAIVER)
     expected = np.asarray([np.nan if value is None else value - LARGE_INTEGER for value in waived.values()])
-    for start in (0, 100):
-        labels = _get_constraint_labels_block_upper_triangle_indexed_rust(
-            indices,
-            featurizer=native,
-            large_integer=LARGE_INTEGER,
-            start_offset=start,
-            num_threads=2,
-            orcid_name_waiver=DEFAULT_ORCID_NAME_WAIVER,
-        )
-        np.testing.assert_array_equal(labels, expected[start:])
+    labels = _get_constraint_labels_block_upper_triangle_indexed_rust(
+        indices,
+        featurizer=native,
+        large_integer=LARGE_INTEGER,
+        start_offset=100,
+        num_threads=2,
+        orcid_name_waiver=DEFAULT_ORCID_NAME_WAIVER,
+    )
+    np.testing.assert_array_equal(labels.view(np.uint64), expected[100:].view(np.uint64))
 
 
 @pytest.fixture(scope="module")
@@ -191,10 +187,8 @@ def scorer(tmp_path_factory: pytest.TempPathFactory) -> Any:
 
 
 @pytest.mark.parametrize("waiver", [DEFAULT_ORCID_NAME_WAIVER, None])
-def test_one_pass_fill_matches_the_chunked_route(
-    native: Any, scorer: Any, monkeypatch: pytest.MonkeyPatch, waiver: Any
-) -> None:
-    """Give the one-pass block fill the distances of the chunked constraint calls."""
+def test_one_pass_fill_matches_per_pair_scores_and_constraint_labels(native: Any, scorer: Any, waiver: Any) -> None:
+    """Fail if the block fill changes a score, constraint, or waived pair."""
     ids = [f"{index:02d}" for index in range(len(MENTIONS))]
     clusterer = Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "name_similarity"]),
@@ -205,45 +199,51 @@ def test_one_pass_fill_matches_the_chunked_route(
     )
     clusterer.orcid_name_waiver = waiver
 
-    def distances() -> np.ndarray:
-        return clusterer._make_distance_matrices_from_verified_rust_featurizer(
-            {"block": ids}, native, signature_index_by_id={s: i for i, s in enumerate(ids)}, partial_supervision={}
-        )["block"]
-
-    one_pass = distances()
-    monkeypatch.setattr(distance_module, "_ONE_PASS_BLOCK_FILL", False)
-    np.testing.assert_array_equal(one_pass, distances())
+    one_pass = clusterer._make_distance_matrices_from_verified_rust_featurizer(
+        {"block": ids}, native, signature_index_by_id={s: i for i, s in enumerate(ids)}
+    )["block"]
+    indices = list(range(len(ids)))
+    pairs = list(combinations(indices, 2))
+    features = native.featurize_pairs_matrix_indexed(
+        pairs, list(clusterer.featurizer_info.selected_feature_indices()), 1, np.nan
+    )
+    expected = 1.0 - scorer.predict_proba_positive(features)
+    for start in range(0, len(pairs), 37):
+        labels = _get_constraint_labels_block_upper_triangle_indexed_rust(
+            indices,
+            featurizer=native,
+            large_integer=LARGE_INTEGER,
+            start_offset=start,
+            max_pairs=37,
+            num_threads=1,
+            orcid_name_waiver=waiver,
+        )
+        present = ~np.isnan(labels)
+        expected[start : start + len(labels)][present] = labels[present] + LARGE_INTEGER
+    np.testing.assert_array_equal(one_pass.view(np.uint64), expected.view(np.uint64))
     offset = A_FORM * len(ids) - A_FORM * (A_FORM + 1) // 2 + J_PLAIN - A_FORM - 1
     assert (one_pass[offset] == LARGE_DISTANCE) == (waiver is None)
 
 
 @pytest.mark.parametrize("waiver", [None, [5, 0.1]])
-def test_clusterer_passes_its_setting_to_block_constraints(monkeypatch: pytest.MonkeyPatch, waiver: Any) -> None:
+def test_clusterer_passes_its_setting_to_block_constraints(waiver: Any) -> None:
     """Send ``Clusterer.orcid_name_waiver`` with each block constraint call."""
     assert Clusterer.orcid_name_waiver == DEFAULT_ORCID_NAME_WAIVER == (5, 0.1)
     seen: list[Any] = []
 
-    def constraint_labels(indices: list[int], *, max_pairs: int, **kwargs: Any) -> np.ndarray:
+    def fill_distances(*_args: Any, **kwargs: Any) -> None:
         seen.append(kwargs["orcid_name_waiver"])
-        return np.zeros(max_pairs)
 
-    monkeypatch.setattr(distance_module, "_get_constraint_labels_block_upper_triangle_indexed_rust", constraint_labels)
-    monkeypatch.setattr(
-        distance_module,
-        "_build_block_feature_matrices_indexed_rust",
-        lambda _i, *, max_pairs, **_k: (np.zeros((max_pairs, 1)), None),
-    )
-    monkeypatch.setattr(
-        distance_module, "_predict_and_combine", lambda _c, _n, _f, labels, *_a, **_k: (np.zeros(len(labels)), 0.0)
-    )
     clusterer = Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff"]),
-        classifier=None,
+        classifier=constant_distance_classifier(features=1),
         cluster_model=FastCluster(linkage="average"),
         n_jobs=2,
     )
     clusterer.orcid_name_waiver = waiver
     clusterer._make_distance_matrices_from_verified_rust_featurizer(
-        {"block": ["0", "1", "2"]}, SimpleNamespace(), signature_index_by_id={"0": 0, "1": 1, "2": 2}
+        {"block": ["0", "1", "2"]},
+        SimpleNamespace(fill_block_distances_indexed=fill_distances),
+        signature_index_by_id={"0": 0, "1": 1, "2": 2},
     )
     assert seen == [None if waiver is None else (5, 0.1)]

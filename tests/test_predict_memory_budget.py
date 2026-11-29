@@ -8,13 +8,13 @@ from s2and.data import ANDData
 from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer
 from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 
 def _build_dummy_clusterer_and_dataset(*, name: str = "dummy_predict_memory") -> tuple[Clusterer, ANDData]:
     clusterer = Clusterer(
         FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
-        ConstantDistanceClassifier(),
+        constant_distance_classifier(features=6),
         n_jobs=1,
         use_default_constraints_as_supervision=False,
     )

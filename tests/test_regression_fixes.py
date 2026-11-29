@@ -1,6 +1,5 @@
 import copy
 import pickle
-from itertools import combinations, islice
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,6 +13,7 @@ from s2and.incremental_linking.completion_metadata import SignatureFirstNames, S
 from s2and.model import Clusterer, bulk
 from s2and.sampling import sampling
 from tests.helpers import write_minimal_arrow_prediction_bundle
+from tests.model_helpers import constant_distance_classifier
 
 
 def _subblocking_signature(first_name: str, *, middle_name: str = "", orcid: str | None = None):
@@ -43,26 +43,6 @@ def test_altered_presplit_cache_does_not_make_clusterer_unserializable() -> None
     for restored in (copy.deepcopy(clusterer), pickle.loads(pickle.dumps(clusterer))):
         assert model_module._get_altered_presplit_cache_entry(restored, ("state",)) == (("s1", "s2"),)
         assert not hasattr(restored, "_s2and_altered_presplit_cache_lock")
-
-
-def test_upper_triangle_indices_for_range_matches_row_major_order():
-    cases = (
-        ("small-first", 6, 0, 4),
-        ("small-interior", 6, 1, 4),
-        ("small-last", 6, 14, 4),
-        ("small-end", 6, 15, 4),
-        ("large-first", 2000, 0, 7),
-        ("large-row-end", 2000, 1998, 7),
-        ("large-next-row", 2000, 1999, 7),
-        ("large-middle", 2000, 999_500, 7),
-        ("large-last-window", 2000, 1_998_995, 7),
-        ("large-end", 2000, 1_999_000, 7),
-    )
-    for case_id, block_size, start_offset, max_pairs in cases:
-        left, right = model_module._upper_triangle_indices_for_range(block_size, start_offset, max_pairs)
-        actual = list(zip(left.tolist(), right.tolist(), strict=True))
-        expected = list(islice(combinations(range(block_size), 2), start_offset, start_offset + max_pairs))
-        assert actual == expected, case_id
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -95,15 +75,13 @@ def test_rust_featurizer_distance_matrix_guards_allocation_before_matrix_build()
         def signature_ids(self):
             return [str(i) for i in range(100)]
 
-        def get_constraints_block_upper_triangle_indexed(self, *_args, **_kwargs):
-            raise AssertionError("guard should run before constraint evaluation")
+        def fill_block_distances_indexed(self, *_args, **_kwargs):
+            raise AssertionError("guard should run before filling distances")
 
-        def featurize_block_upper_triangle_matrix_indexed(self, *_args, **_kwargs):
-            raise AssertionError("guard should run before feature evaluation")
-
+    info = FeaturizationInfo(features_to_use=["year_diff", "misc_features"])
     clusterer = Clusterer(
-        featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
-        classifier=None,
+        featurizer_info=info,
+        classifier=constant_distance_classifier(0.5, features=info),
         n_jobs=1,
     )
 
@@ -136,8 +114,6 @@ def test_matrix_guard_budgets_the_correction_codes(monkeypatch, copies_codes, bl
         model_module._guard_predict_block_matrix_allocation(
             block_key="block",
             block_size=block_size,
-            uses_fastcluster=True,
-            fastcluster_fused_dtype=np.float64,
             total_ram_bytes=available,
             copies_codes=copies_codes,
         )

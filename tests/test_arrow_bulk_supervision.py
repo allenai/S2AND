@@ -11,7 +11,7 @@ from s2and.model import Clusterer, FastCluster
 from tests.helpers import build_arrow_training_dataset
 from tests.incremental_test_helpers import _dataset, _predict, attach_tiny_incremental_linker, prepare_seed_arrow_bundle
 from tests.incremental_test_helpers import empty_orcid_priors as empty_orcid_priors
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 CASES = {
     "between_residual_queries": (
@@ -38,7 +38,7 @@ CASES = {
 def _clusterer(distance):
     return Clusterer(
         FeaturizationInfo(["year_diff"]),
-        ConstantDistanceClassifier(distance),
+        constant_distance_classifier(distance, features=1),
         cluster_model=FastCluster(linkage="average", eps=0.5),
         n_jobs=1,
     )
@@ -175,7 +175,7 @@ def test_bulk_context_survives_public_wrappers_and_is_isolated(tmp_path):
 
     clusterer = WrappedClusterer(
         FeaturizationInfo(["year_diff"]),
-        ConstantDistanceClassifier(0.9),
+        constant_distance_classifier(0.9, features=1),
         cluster_model=FastCluster(linkage="average", eps=0.5),
         n_jobs=1,
     )
@@ -255,7 +255,10 @@ def test_incremental_keeps_a_required_link_to_an_altered_profile(tmp_path, preve
     dataset = _dataset(names, {"0": "anchor", "1": "anchor"})
     prepare_seed_arrow_bundle(dataset, tmp_path / "arrow")
     clusterer = Clusterer(
-        FeaturizationInfo(["year_diff"]), ConstantDistanceClassifier(0.1), cluster_model=FastCluster(eps=0.5), n_jobs=1
+        FeaturizationInfo(["year_diff"]),
+        constant_distance_classifier(0.1, features=1),
+        cluster_model=FastCluster(eps=0.5),
+        n_jobs=1,
     )
     attach_tiny_incremental_linker(clusterer, tmp_path / "linker", link=False)
 

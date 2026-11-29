@@ -225,39 +225,6 @@ def test_rust_indexed_featurization_keeps_empty_shape_and_validation(arrow_datas
     with pytest.raises(ValueError, match="selected_indices contains out-of-range index"):
         rust_featurizer.featurize_pairs_matrix_indexed([], [10_000], 1, np.nan)
 
-    signature_count = len(rust_featurizer.signature_ids())
-
-    singleton = np.asarray(
-        rust_featurizer.featurize_block_upper_triangle_matrix_indexed([0], 0, None, [0, 1], 1, np.nan),
-        dtype=np.float64,
-    )
-    empty_block = np.asarray(
-        rust_featurizer.featurize_block_upper_triangle_matrix_indexed([], 0, None, [0, 1], 1, np.nan),
-        dtype=np.float64,
-    )
-    capped_empty = np.asarray(
-        rust_featurizer.featurize_block_upper_triangle_matrix_indexed([0, 1], 0, 0, [0, 1], 1, np.nan),
-        dtype=np.float64,
-    )
-
-    assert singleton.shape == (0, 2)
-    assert empty_block.shape == (0, 2)
-    assert capped_empty.shape == (0, 2)
-
-    with pytest.raises(ValueError, match="selected_indices contains out-of-range index"):
-        rust_featurizer.featurize_block_upper_triangle_matrix_indexed([0], 0, None, [10_000], 1, np.nan)
-    with pytest.raises(ValueError, match="selected_indices contains out-of-range index"):
-        rust_featurizer.featurize_block_upper_triangle_matrix_indexed([0, 1], 0, 0, [10_000], 1, np.nan)
-    with pytest.raises(IndexError, match="block signature index out of range"):
-        rust_featurizer.featurize_block_upper_triangle_matrix_indexed(
-            [signature_count],
-            0,
-            None,
-            [0, 1],
-            1,
-            np.nan,
-        )
-
 
 def test_single_initial_name_text_features_are_computed(tmp_path):
     signatures = {

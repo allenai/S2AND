@@ -23,6 +23,7 @@ from scripts.linker.train_linker_and_finalize import (
     _resolve_arrow_rust_pair_labels,
 )
 from tests.helpers import build_arrow_training_dataset, build_dummy_dataset, write_minimal_arrow_prediction_bundle
+from tests.model_helpers import constant_distance_classifier
 
 pytestmark = pytest.mark.tooling
 
@@ -346,12 +347,8 @@ def test_materialization_preserves_mixed_query_views_and_source_row_order(
     arrow_dataset = dataset.arrow_dataset
     assert isinstance(arrow_dataset, ArrowDataset)
 
-    class ConstantPairwise:
-        def predict_proba_positive(self, features: np.ndarray) -> np.ndarray:
-            return np.full(len(features), 0.8)
-
     clusterer = SimpleNamespace(
-        classifier=ConstantPairwise(),
+        classifier=constant_distance_classifier(0.2, features=1),
         featurizer_info=FeaturizationInfo(["year_diff"]),
         nameless_classifier=None,
         nameless_featurizer_info=None,

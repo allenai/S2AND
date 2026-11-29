@@ -187,12 +187,12 @@ def _spans_a_year_gap(block_signatures: Sequence[str], years: Mapping[str, int])
     return len(dated) >= 2 and max(dated) - min(dated) > YEAR_DIFF_CAP
 
 
-def average_linkage_cut(cluster_model: Any, params: Mapping[str, Any] | None) -> float | None:
-    """Return the EPS cut of an average-linkage FastCluster, else None.
+def average_linkage_cut(cluster_model: FastCluster, params: Mapping[str, Any] | None) -> float | None:
+    """Return the EPS cut of average linkage over condensed distances, else None.
 
     The repair's reading step merges two clusters under this cut, as linkage would have.
     """
-    if not isinstance(cluster_model, FastCluster) or cluster_model.input_as_observation_matrix:
+    if cluster_model.input_as_observation_matrix:
         return None
     settings = {**cluster_model.get_params(), **(params or {})}
     if settings.get("linkage") != "average" or settings.get("eps") is None:

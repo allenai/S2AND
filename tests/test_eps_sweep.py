@@ -19,7 +19,7 @@ from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer, FastCluster
 from scripts.eps import sweep_curves, sweep_eps_on_linking_gold
 from tests.incremental_test_helpers import _dataset, prepare_seed_arrow_bundle
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 pytestmark = pytest.mark.tooling
 
@@ -157,7 +157,7 @@ def test_distance_cache_recomputes_for_the_new_name_policy(tmp_path) -> None:
     )
     scorer = Clusterer(
         FeaturizationInfo(["year_diff"]),
-        ConstantDistanceClassifier(0.1),
+        constant_distance_classifier(0.1, features=1),
         cluster_model=FastCluster(eps=0.5),
         n_jobs=1,
     )

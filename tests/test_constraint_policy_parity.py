@@ -10,7 +10,7 @@ from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer, FastCluster
 from tests.incremental_test_helpers import _dataset, _predict, attach_tiny_incremental_linker, prepare_seed_arrow_bundle
 from tests.incremental_test_helpers import empty_orcid_priors as empty_orcid_priors
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 
 def _partition(clusters: Mapping[object, list[str]]) -> list[list[str]]:
@@ -21,7 +21,7 @@ def _incremental_predictions(tmp_path, dataset, *, enabled, partial_supervision)
     """Use real retrieval and scoring with deterministic pair and linker models."""
     clusterer = Clusterer(
         FeaturizationInfo(["year_diff"]),
-        ConstantDistanceClassifier(0.1),
+        constant_distance_classifier(0.1, features=1),
         cluster_model=FastCluster(eps=0.5),
         n_jobs=1,
         use_default_constraints_as_supervision=enabled,

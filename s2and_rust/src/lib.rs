@@ -32,7 +32,6 @@ mod features;
 mod ingest_dataset;
 mod language_detection;
 mod lightgbm_booster;
-mod matrix_ops;
 mod name_conflict_repair;
 mod name_counts;
 pub mod name_normalization;
@@ -68,10 +67,7 @@ pub(crate) use ingest_dataset::*;
 use language_detection::detect_language_compat;
 use name_counts::{NameCountsData, NameCountsIndex, RawNameCountKind, RawNameCountMaps};
 use orcid::normalize_orcid_compact_owned;
-use pair_indexing::{
-    upper_triangle_pair_at, upper_triangle_pairs_for_range, upper_triangle_range_len,
-    upper_triangle_total_pairs,
-};
+use pair_indexing::{upper_triangle_pairs_for_range, upper_triangle_total_pairs};
 use raw_arrow::readers::{
     read_raw_arrow_cluster_seed_disallows, read_raw_arrow_cluster_seeds,
     read_raw_arrow_query_signatures, signature_batch_paper_ids, RawArrowAuthorSignalData,
@@ -450,20 +446,6 @@ mod tests {
         assert!(result.is_err());
         let message = py_err_message(result.err().expect("error was asserted"));
         assert!(message.contains("selected_indices contains out-of-range index 3 for 3 columns"));
-    }
-
-    #[test]
-    fn aggregate_matrix_positions_preserve_aggregate_order_and_duplicate_mapping() {
-        assert_eq!(
-            matrix_positions_for_feature_indices(&[2, 2, 3], &[2, 3, 2])
-                .expect("aggregate features are present"),
-            vec![0, 2, 0]
-        );
-
-        let result = resolve_matrix_aggregate_indices(Some(vec![2, 2]), Some(vec![3]), 4);
-        assert!(result.is_err());
-        let message = py_err_message(result.err().expect("error was asserted"));
-        assert!(message.contains("aggregate index 3 is not present in matrix_indices"));
     }
 
     #[test]
@@ -886,7 +868,6 @@ fn _s2and_rust(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         RAW_ARROW_QUERY_SIGNATURE_PLANNER_METHODS.to_vec(),
     )?;
     m.add_function(wrap_pyfunction!(get_build_info, m)?)?;
-    m.add_function(wrap_pyfunction!(matrix_ops::take_feature_columns, m)?)?;
     m.add_function(wrap_pyfunction!(
         name_conflict_repair::quantize_block_distances,
         m

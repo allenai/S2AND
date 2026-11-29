@@ -11,7 +11,7 @@ on Windows) is unavailable, native build-freshness tests skip without `uv` or
 ```bash
 uv run pytest -q
 uv run pytest -q tests/test_arrow_inputs.py
-uv run pytest -q tests/test_predict_and_combine.py -k real_native
+uv run pytest -q tests/test_bulk_sparse_features.py -k featurize_then_score
 uv run pytest -q --cov=s2and --cov-branch --cov-report=term-missing --durations=25
 uv run ruff check s2and scripts tests
 ```

@@ -1,25 +1,23 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import pytest
-from sklearn.cluster import DBSCAN
 
 import s2and.model as model_module
 from s2and.consts import LARGE_DISTANCE
-from s2and.data import ANDData
 from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer, bulk, distances
 from s2and.prediction_state import PredictionState
-from s2and.runtime import RuntimeContext
 from tests.helpers import build_dummy_dataset
+from tests.model_helpers import constant_distance_classifier
 
 
 def _clusterer(
     *,
-    cluster_model: object | None,
+    cluster_model: model_module.FastCluster | None,
     use_default_constraints_as_supervision: bool = False,
 ) -> Clusterer:
     return Clusterer(
@@ -32,86 +30,10 @@ def _clusterer(
     )
 
 
-def _rust_dataset(name: str) -> ANDData:
-    dataset = build_dummy_dataset(name, name_counts_index=None)
-    cast(Any, dataset).arrow_dataset = object()
-    dataset.runtime_context = RuntimeContext(
-        operation="test_distance_matrix_orchestration",
-        run_id=name,
-    )
-    return dataset
-
-
-def test_block_feature_union_is_built_once_and_projected(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[dict[str, Any]] = []
-
-    def build_features(
-        block_signature_indices: list[int],
-        *,
-        start_offset: int,
-        max_pairs: int,
-        selected_indices: list[int],
-        num_threads: int,
-        nan_value: float,
-        featurizer: object,
-    ) -> np.ndarray:
-        calls.append(
-            {
-                "block_signature_indices": block_signature_indices,
-                "start_offset": start_offset,
-                "max_pairs": max_pairs,
-                "selected_indices": selected_indices,
-                "num_threads": num_threads,
-                "nan_value": nan_value,
-                "featurizer": featurizer,
-            }
-        )
-        return np.asarray(
-            [[float(index) for index in selected_indices], [100.0 + float(index) for index in selected_indices]],
-            dtype=np.float64,
-        )
-
-    monkeypatch.setattr(
-        distances,
-        "build_block_upper_triangle_feature_matrix_indexed_rust",
-        build_features,
-    )
-    featurizer = object()
-
-    main, nameless = model_module._build_block_feature_matrices_indexed_rust(
-        [7, 8, 9],
-        featurizer=featurizer,
-        start_offset=3,
-        max_pairs=2,
-        main_indices=[4, 1, 4],
-        nameless_indices=[9, 1, 0],
-        num_threads=5,
-    )
-
-    assert len(calls) == 1
-    call = calls[0]
-    nan_value = call.pop("nan_value")
-    assert np.isnan(nan_value)
-    assert call == {
-        "block_signature_indices": [7, 8, 9],
-        "start_offset": 3,
-        "max_pairs": 2,
-        "selected_indices": [4, 1, 9, 0],
-        "num_threads": 5,
-        "featurizer": featurizer,
-    }
-    np.testing.assert_array_equal(main, [[4.0, 1.0, 4.0], [104.0, 101.0, 104.0]])
-    assert nameless is not None
-    np.testing.assert_array_equal(nameless, [[9.0, 1.0, 0.0], [109.0, 101.0, 100.0]])
-    assert main.flags.c_contiguous
-    assert nameless.flags.c_contiguous
-
-
 def test_rust_distance_matrix_propagates_ram_bounded_chunk_plan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Fail if the plan or matrix guard loses the RAM limit before the native fill."""
     captured: dict[str, Any] = {}
 
     def chunk_plan(_num_features: int, **kwargs: Any) -> SimpleNamespace:
@@ -121,73 +43,38 @@ def test_rust_distance_matrix_propagates_ram_bounded_chunk_plan(
 
     def allocation_guard(**kwargs: Any) -> None:
         captured["guard_total_ram_bytes"] = kwargs["total_ram_bytes"]
+        # The guard reads resident memory, which must already hold the booster.
+        captured["guard_saw_loaded_booster"] = clusterer.classifier._scorer is not None
 
-    def build_features(*_args: Any, max_pairs: int, **_kwargs: Any) -> tuple[np.ndarray, None]:
-        captured["feature_max_pairs"] = max_pairs
-        return np.zeros((max_pairs, 2), dtype=np.float64), None
-
-    def predict_and_combine(
-        _classifier: Any,
-        _nameless_classifier: Any,
-        _features: np.ndarray,
-        labels: np.ndarray,
-        *_args: Any,
-        total_ram_bytes: int | None = None,
-        **_kwargs: Any,
-    ) -> tuple[np.ndarray, float]:
-        captured["scorer_total_ram_bytes"] = total_ram_bytes
-        return np.full(len(labels), 0.25, dtype=np.float64), 0.0
+    def fill_distances(indices: list[int], output: np.ndarray, *_args: Any, **_kwargs: Any) -> None:
+        captured["filled_indices"] = indices
+        captured["filled_dtype"] = output.dtype
+        output[:] = 0.25
 
     monkeypatch.setattr(distances, "_compute_predict_batch_chunk_plan", chunk_plan)
     monkeypatch.setattr(distances, "_guard_predict_block_matrix_allocation", allocation_guard)
-    monkeypatch.setattr(distances, "_get_rust_featurizer", lambda *_args, **_kwargs: featurizer)
-    monkeypatch.setattr(distances, "_build_block_feature_matrices_indexed_rust", build_features)
-    monkeypatch.setattr(distances, "_predict_and_combine", predict_and_combine)
-    featurizer = SimpleNamespace(signature_ids=lambda: ["0", "1"])
-
-    output = _clusterer(cluster_model=object()).make_distance_matrices(
+    featurizer = SimpleNamespace(signature_ids=lambda: ["0", "1"], fill_block_distances_indexed=fill_distances)
+    clusterer = _clusterer(cluster_model=None)
+    clusterer.classifier = constant_distance_classifier(0.25, features=clusterer.featurizer_info)
+    state = PredictionState()
+    output = clusterer._make_distance_matrices_from_verified_rust_featurizer(
         {"block": ["0", "1"]},
-        _rust_dataset("ram-bounded-chunks"),
-        disable_tqdm=True,
+        featurizer,
         total_ram_bytes=123,
+        prediction_state=state,
     )
 
     assert captured == {
         "guard_total_ram_bytes": 123,
+        "guard_saw_loaded_booster": True,
         "plan_total_pairs": 1,
         "plan_total_ram_bytes": 123,
-        "feature_max_pairs": 1,
-        "scorer_total_ram_bytes": 123,
+        "filled_indices": [0, 1],
+        "filled_dtype": np.float64,
     }
-    np.testing.assert_allclose(
-        output["block"],
-        np.asarray([[0.0, 0.25], [0.25, 0.0]], dtype=np.float16),
-    )
-
-
-def test_fastcluster_rejects_native_constraint_count_mismatch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    featurizer = SimpleNamespace(
-        signature_ids=lambda: ["0", "1", "2"],
-        featurize_block_upper_triangle_matrix_indexed=lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("features must not be built after a constraint count mismatch")
-        ),
-    )
-    monkeypatch.setattr(
-        distances,
-        "_get_constraint_labels_block_upper_triangle_indexed_rust",
-        lambda _indices, *, max_pairs, **_kwargs: np.full(max_pairs - 1, np.nan),
-    )
-
-    with pytest.raises(RuntimeError, match="Rust constraint row count mismatch"):
-        _clusterer(
-            cluster_model=model_module.FastCluster(linkage="average"),
-            use_default_constraints_as_supervision=True,
-        ).make_distance_matrices_from_rust_featurizer(
-            {"block": ["0", "1", "2"]},
-            featurizer,
-        )
+    assert state.telemetry["rust_featurizer_make_dists"]["resolved_pair_chunk_size"] == 1
+    assert output["block"].dtype == np.float64
+    np.testing.assert_array_equal(output["block"], [0.25])
 
 
 def test_predict_from_rust_featurizer_streams_only_nontrivial_blocks(
@@ -217,7 +104,7 @@ def test_predict_from_rust_featurizer_streams_only_nontrivial_blocks(
             "block_count": 1,
             "pair_count": len(signatures) * (len(signatures) - 1) // 2,
         }
-        return {block_key: np.zeros((len(signatures), len(signatures)), dtype=np.float16)}
+        return {block_key: np.zeros(len(signatures) * (len(signatures) - 1) // 2)}
 
     def cluster_block(
         _self: Clusterer,
@@ -415,16 +302,10 @@ def test_rust_prediction_telemetry_isolated_during_nested_request(
     assert vars(clusterer) == original_attributes
 
 
-@pytest.mark.parametrize("cluster_model", [model_module.FastCluster(), DBSCAN(metric="precomputed", min_samples=1)])
-def test_precomputed_prediction_handles_trivial_blocks_and_requires_every_matrix(cluster_model):
-    clusterer = _clusterer(cluster_model=cluster_model)
+def test_precomputed_prediction_handles_trivial_blocks_and_requires_every_matrix():
+    clusterer = _clusterer(cluster_model=None)
     dataset = build_dummy_dataset("precomputed")
-    pair_matrix = (
-        np.asarray([0.2])
-        if isinstance(cluster_model, model_module.FastCluster)
-        else np.asarray([[0.0, 0.2], [0.2, 0.0]])
-    )
-    matrices = {"empty": np.empty((0, 0)), "singleton": None, "pair": pair_matrix}
+    matrices = {"empty": np.empty(0), "singleton": None, "pair": np.asarray([0.2])}
     clusters, returned_matrices = clusterer.predict_helper(
         {"empty": [], "singleton": ["2"], "pair": ["0", "1"]}, dataset, dists=matrices
     )

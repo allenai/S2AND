@@ -14,7 +14,7 @@ from s2and.prediction_state import PredictionState
 from s2and.production_model import NativeLightGBMBinaryClassifier
 from tests.incremental_test_helpers import _dataset, attach_tiny_incremental_linker, prepare_seed_arrow_bundle
 from tests.incremental_test_helpers import empty_orcid_priors as empty_orcid_priors
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 
 def test_setup_reuse_across_eps(tmp_path, monkeypatch):
@@ -24,7 +24,7 @@ def test_setup_reuse_across_eps(tmp_path, monkeypatch):
     blocks = {"w wang": list(dataset.signatures)}
     clusterer = Clusterer(
         FeaturizationInfo(["year_diff"]),
-        ConstantDistanceClassifier(0.39),
+        constant_distance_classifier(0.39, features=1),
         cluster_model=FastCluster(linkage="average"),
         n_jobs=1,
     )

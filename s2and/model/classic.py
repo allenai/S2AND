@@ -25,7 +25,7 @@ from s2and.incremental_linking.policy import (
     require_name_counts_manifest_sha256,
 )
 from s2and.metrics import b3_precision_recall_fscore
-from s2and.model_pairwise import FastCluster, clone_cluster_model, intify
+from s2and.model_pairwise import clone_cluster_model, intify
 from s2and.prediction_state import PredictionState
 from s2and.runtime import RuntimeContext, build_runtime_context, require_arrow_backed_dataset
 from s2and.supervision import normalize_partial_supervision, validate_seed_group_separations
@@ -39,7 +39,6 @@ from .constraints import (
     _RustFeaturizerPredictDataset,
 )
 from .distances import (
-    _ensure_lightgbm_fitted,
     _predict_pair_chunk_plan,
     _request_rust_featurizer,
 )
@@ -459,11 +458,7 @@ def predict_eps_grid(
         The signatures in block order, and per EPS one cluster id per
         signature. Ids are unique across blocks.
     """
-    if (
-        not isinstance(self.cluster_model, FastCluster)
-        or self.cluster_model.input_as_observation_matrix
-        or _prediction_cluster_model_params(self, None) is not None
-    ):
+    if self.cluster_model.input_as_observation_matrix or _prediction_cluster_model_params(self, None) is not None:
         raise ValueError("predict_eps_grid needs a FastCluster over condensed distances and no prediction params")
     from scipy.cluster.hierarchy import fcluster
 
@@ -653,13 +648,9 @@ def _predict_with_normalized_supervision(
     # nothing here can tell those from name conflicts. Only distances built in this call are repaired.
     corrections = None if dists is not None else corrections_from_dataset(self, block_dict, dataset)
 
-    effective_cluster_model_params = cluster_model_params
-    if isinstance(self.cluster_model, FastCluster):
-        fastcluster_params: dict[str, Any] = dict(cluster_model_params or {})
-        # Reused matrices should stay immutable by default; single-use fused path favors lower peak memory.
-        if "preserve_input" not in fastcluster_params:
-            fastcluster_params["preserve_input"] = bool(dists is not None)
-        effective_cluster_model_params = fastcluster_params
+    effective_cluster_model_params: dict[str, Any] = dict(cluster_model_params or {})
+    # Reused matrices should stay immutable by default; single-use fused path favors lower peak memory.
+    effective_cluster_model_params.setdefault("preserve_input", dists is not None)
 
     if dists is not None:
         # precomputed dists (hyperopt path) — cluster from existing matrices
@@ -683,9 +674,6 @@ def _predict_with_normalized_supervision(
         return dict(pred_clusters), dists
 
     # fused path: build one block's matrix, cluster it, free it, repeat
-    _ensure_lightgbm_fitted(self.classifier)
-    _ensure_lightgbm_fitted(self.nameless_classifier)
-
     seen_block_keys: set[str] = set()
     num_pairs = sum(len(sigs) * (len(sigs) - 1) // 2 for sigs in block_dict.values())
     logger.info("Predict helper: total_pairs=%d", num_pairs)

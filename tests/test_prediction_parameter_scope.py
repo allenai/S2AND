@@ -19,14 +19,14 @@ from s2and.model import (
 )
 from s2and.runtime import build_runtime_context
 from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 
 def clusterer(eps: float = 0.5) -> Clusterer:
     """Create a small deterministic clustering model."""
     return Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
-        classifier=ConstantDistanceClassifier(0.6),
+        classifier=constant_distance_classifier(0.6, features=6),
         cluster_model=FastCluster(eps=eps),
         n_jobs=1,
         use_default_constraints_as_supervision=False,

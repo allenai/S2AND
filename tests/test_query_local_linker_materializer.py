@@ -19,6 +19,7 @@ from s2and.incremental_linking.feature_block import write_raw_arrow_batch_lookup
 from s2and.incremental_linking.retrieval import RawArrowPlanBundle, build_linker_retrieval_batch_from_raw_plan_bundle
 from scripts.common.initial_query_sources import derived_query_id
 from scripts.linker import train_linker_and_finalize as trainer
+from tests.model_helpers import constant_distance_classifier
 from tests.raw_arrow_helpers import base_arrow_paths, open_arrow_dataset, write_ipc
 
 pytestmark = pytest.mark.tooling
@@ -41,11 +42,6 @@ def _context_paths(root: Path) -> dict[str, str]:
         paths[key] = write_ipc(root / f"context_{key}.arrow", pa.Table.from_pylist(rows, schema=table.schema))
     paths, _metrics = write_raw_arrow_batch_lookup_indexes(paths, root)
     return paths
-
-
-class _ConstantPairwise:
-    def predict_proba_positive(self, features: np.ndarray) -> np.ndarray:
-        return np.full(len(features), 0.8)
 
 
 def test_materializer_ranks_match_the_native_labeled_plan(tmp_path: Path) -> None:
@@ -129,7 +125,7 @@ def test_materializer_ranks_match_the_native_labeled_plan(tmp_path: Path) -> Non
             },
             name_tuples=frozenset(),
             clusterer=SimpleNamespace(
-                classifier=_ConstantPairwise(),
+                classifier=constant_distance_classifier(0.2, features=1),
                 featurizer_info=FeaturizationInfo(["year_diff"]),
                 nameless_classifier=None,
                 nameless_featurizer_info=None,
@@ -232,7 +228,7 @@ def test_initial_clone_matches_public_overlay_and_keeps_origin_constraints(tmp_p
         ]
     )
     clusterer = SimpleNamespace(
-        classifier=_ConstantPairwise(),
+        classifier=constant_distance_classifier(0.2, features=1),
         featurizer_info=FeaturizationInfo(["year_diff"]),
         nameless_classifier=None,
         nameless_featurizer_info=None,

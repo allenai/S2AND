@@ -41,7 +41,7 @@ from tests.helpers import (
     write_minimal_arrow_prediction_bundle,
     write_test_arrow_artifact_manifest,
 )
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 from tests.promoted_orchestration_helpers import (
     _minimal_arrow_dataset,
     _mock_promoted_limits,
@@ -347,7 +347,7 @@ def _build_dummy_clusterer_and_dataset(*, name: str = "dummy_chunked") -> tuple[
     featurizer_info = FeaturizationInfo(features_to_use=["year_diff", "misc_features"])
     clusterer = Clusterer(
         featurizer_info=featurizer_info,
-        classifier=ConstantDistanceClassifier(),
+        classifier=constant_distance_classifier(features=featurizer_info),
         n_jobs=1,
         use_default_constraints_as_supervision=True,
     )

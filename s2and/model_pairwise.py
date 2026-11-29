@@ -190,41 +190,27 @@ def _validated_classifier_features(
     return pd.DataFrame(values, columns=pd.Index(fitted_names), copy=False)
 
 
-def predict_pairwise_class0(classifier: Any, features: np.ndarray) -> np.ndarray:
-    """Predict class-0 probabilities with native positive-probability fast path support."""
-
-    predict_proba_positive = getattr(classifier, "predict_proba_positive", None)
-    raw_features = np.asarray(features)
-    features_2d = np.asarray(
-        raw_features,
-        dtype=np.float32 if callable(predict_proba_positive) and raw_features.dtype == np.float32 else np.float64,
-        order="C",
-    )
-    if features_2d.size == 0:
-        return np.asarray([], dtype=np.float64)
-
-    if callable(predict_proba_positive):
-        return 1.0 - np.asarray(predict_proba_positive(features_2d), dtype=np.float64).reshape(-1)
-
-    probabilities = classifier.predict_proba(_validated_classifier_features(classifier, features_2d))
-    return np.asarray(probabilities, dtype=np.float64)[:, 0]
+def _native_pairwise_scorer(classifier: Any, role: str) -> Any:
+    if str(getattr(classifier, "prediction_backend", "python")) != "rust_lightgbm":
+        raise TypeError(
+            f"Clustering scores pairs in Rust, so the {role} classifier must be a native LightGBM model, "
+            f"got {type(classifier).__name__}. Save the fitted booster with `booster_.save_model(path)` "
+            "and pass `NativeLightGBMBinaryClassifier(path)`."
+        )
+    return classifier._rust_scorer
 
 
-def native_pairwise_scorers(classifier: Any, nameless_classifier: Any | None) -> tuple[Any, Any | None] | None:
-    """Return the Rust boosters of native classifiers, for fused featurize-and-score passes.
+def native_pairwise_scorers(classifier: Any, nameless_classifier: Any | None) -> tuple[Any, Any | None]:
+    """Return the Rust boosters that score pairs inside the native feature pass.
 
-    Fused scoring reproduces `predict_pairwise_class0` for native boosters only;
-    other classifiers keep the feature-matrix path. Returns None when either
-    classifier is not native.
+    Raises:
+        TypeError: A classifier is not a native LightGBM model.
     """
 
-    if str(getattr(classifier, "prediction_backend", "python")) != "rust_lightgbm":
-        return None
+    main_scorer = _native_pairwise_scorer(classifier, "pairwise")
     if nameless_classifier is None:
-        return classifier._rust_scorer, None
-    if str(getattr(nameless_classifier, "prediction_backend", "python")) != "rust_lightgbm":
-        return None
-    return classifier._rust_scorer, nameless_classifier._rust_scorer
+        return main_scorer, None
+    return main_scorer, _native_pairwise_scorer(nameless_classifier, "nameless")
 
 
 _NUM_LEAVES_RE = re.compile(r"^num_leaves=(\d+)$", re.MULTILINE)
@@ -693,14 +679,6 @@ class FastCluster:
         raise NotImplementedError("FastCluster has no inductive mode. Use 'fit' or 'fit_transform' instead.")
 
 
-def clone_cluster_model(cluster_model: Any) -> Any:
-    """Return an unfitted copy of a clustering estimator with the same parameters.
-
-    A FastCluster copies itself, so prediction does not import scikit-learn.
-    Other estimators use ``sklearn.base.clone``.
-    """
-    if isinstance(cluster_model, FastCluster):
-        return type(cluster_model)(**cluster_model.get_params())
-    from sklearn.base import clone
-
-    return clone(cluster_model)
+def clone_cluster_model(cluster_model: FastCluster) -> FastCluster:
+    """Return an unfitted FastCluster with the same parameters, without importing scikit-learn."""
+    return type(cluster_model)(**cluster_model.get_params())

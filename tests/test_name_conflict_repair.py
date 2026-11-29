@@ -31,7 +31,7 @@ from s2and.pair_codes import quantize_distances
 from s2and.prediction_state import PredictionState
 from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
 from tests.incremental_test_helpers import _dataset, attach_tiny_incremental_linker, prepare_seed_arrow_bundle
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 # Mentions a0..a5 and b0..b4 are one person. a5 carries a wrong name that the
 # name rules call impossible against every b mention. c0..c4 are someone else.
@@ -544,7 +544,7 @@ def _repair_from_rust_featurizer(model: Any, block_dict: Any, featurizer: Any) -
 def _model() -> Clusterer:
     return Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
-        classifier=ConstantDistanceClassifier(0.4),
+        classifier=constant_distance_classifier(0.4, features=6),
         cluster_model=FastCluster(eps=0.5),
         n_jobs=1,
         use_default_constraints_as_supervision=False,
@@ -633,7 +633,7 @@ def test_predict_eps_grid_cuts_as_predict_does_and_repairs(tmp_path: Path) -> No
     dists = {"a smith": squareform(_square())}
     model = Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
-        classifier=ConstantDistanceClassifier(0.4),
+        classifier=constant_distance_classifier(0.4, features=6),
         cluster_model=FastCluster(eps=0.5),
         n_jobs=1,
     )
@@ -682,7 +682,7 @@ def _near_model() -> Clusterer:
     """Every pair scores 0.1, so only impossible pairs keep signatures apart."""
     return Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff"]),
-        classifier=ConstantDistanceClassifier(0.1),
+        classifier=constant_distance_classifier(0.1, features=1),
         cluster_model=FastCluster(eps=0.5),
         n_jobs=1,
     )

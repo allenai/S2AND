@@ -25,7 +25,6 @@ from s2and.incremental_linking.linker_pairwise import (
     PairwiseAggregateStats,
     compute_candidate_batch_pairwise_aggregate_stats_rust,
     compute_linker_pair_chunk_plan,
-    iter_candidate_batch_pair_feature_chunks_rust,
     iter_candidate_batch_scored_chunks_rust,
     resolve_linker_pairwise_featurizer,
 )
@@ -45,9 +44,8 @@ from s2and.incremental_linking.retrieval import (
     build_linker_retrieval_batch_from_raw_plan_bundle,
 )
 from s2and.incremental_linking.row_features import build_promoted_non_pairwise_row_features_with_telemetry
-from s2and.model_pairwise import native_pairwise_scorers, predict_pairwise_class0
+from s2and.model_pairwise import native_pairwise_scorers
 from s2and.runtime import build_runtime_context
-from s2and.rust_calls import take_feature_columns_rust
 from s2and.thread_config import resolve_n_jobs
 
 LinkAction = Literal["link", "abstain"]
@@ -56,9 +54,6 @@ LinkAction = Literal["link", "abstain"]
 # NaNs internally; only the exported pw_* aggregate features are zero-filled.
 _PAIRWISE_MODEL_NAN_VALUE: float = float("nan")
 _PAIRWISE_AGGREGATE_NAN_VALUE: float = 0.0
-# Native boosters score candidate pairs inside the Rust feature pass. Off, the
-# pair-feature matrix is built and scored from Python; both give the same bits.
-_FUSED_LINKER_SCORING = True
 
 
 @dataclass(frozen=True)
@@ -829,38 +824,6 @@ def promoted_pairwise_memory_feature_counts(clusterer: Any) -> tuple[int, int]:
     return len(matrix_indices), len(aggregate_indices)
 
 
-def _matrix_positions(matrix_indices: Sequence[int], selected_indices: Sequence[int]) -> tuple[int, ...]:
-    position_by_index = {int(index): position for position, index in enumerate(matrix_indices)}
-    missing = [int(index) for index in selected_indices if int(index) not in position_by_index]
-    if missing:
-        raise ValueError(f"selected pairwise model feature indices are missing from matrix_indices: {missing[:5]}")
-    return tuple(position_by_index[int(index)] for index in selected_indices)
-
-
-def _predict_pairwise_model_distances(
-    *,
-    classifier: Any,
-    features: np.ndarray,
-    labels: np.ndarray,
-    nameless_classifier: Any | None = None,
-    nameless_features: np.ndarray | None = None,
-) -> np.ndarray:
-    predictions = np.zeros(len(labels), dtype=np.float64)
-    predict = np.isnan(labels)
-    if np.any(predict):
-        # Production pairs carry no labels; a full boolean mask would copy every row.
-        predict_all = bool(np.all(predict))
-        predicted = predict_pairwise_class0(classifier, features if predict_all else features[predict])
-        if nameless_classifier is not None and nameless_features is not None:
-            nameless_predicted = predict_pairwise_class0(
-                nameless_classifier,
-                nameless_features if predict_all else nameless_features[predict],
-            )
-            predicted = (predicted + nameless_predicted) / 2.0
-        predictions[predict] = predicted
-    return predictions
-
-
 def _merge_top_distances(top_distances: np.ndarray, rows: np.ndarray, chunk_top_distances: np.ndarray) -> None:
     """Keep each row's smallest distances from its current values and a chunk's finite ones.
 
@@ -991,8 +954,6 @@ def compute_candidate_batch_pairwise_model_and_aggregate_stats(
     )
     aggregate_indices = tuple(int(index) for index in PROMOTED_PAIRWISE_AGG_FEATURE_INDICES)
     matrix_indices = tuple(dict.fromkeys((*main_indices, *nameless_indices, *aggregate_indices)))
-    main_positions = _matrix_positions(matrix_indices, main_indices)
-    nameless_positions = _matrix_positions(matrix_indices, nameless_indices) if nameless_indices else ()
     aggregate_feature_names = tuple(PROMOTED_PAIRWISE_AGG_BASE_FEATURE_NAMES)
     aggregate_columns = tuple(PROMOTED_PAIRWISE_AGG_FEATURE_COLUMNS)
     plan = compute_linker_pair_chunk_plan(
@@ -1014,47 +975,27 @@ def compute_candidate_batch_pairwise_model_and_aggregate_stats(
     hard_disallow_distance_pair_count = 0
     featurizer = resolve_linker_pairwise_featurizer(dataset, featurizer, runtime_context=runtime_context)
 
-    native_scorers = (
-        native_pairwise_scorers(classifier, nameless_classifier if nameless_indices else None)
-        if _FUSED_LINKER_SCORING
-        else None
+    main_booster, nameless_booster = native_pairwise_scorers(
+        classifier, nameless_classifier if nameless_indices else None
     )
-    if native_scorers is not None:
-        main_booster, nameless_booster = native_scorers
-        chunks = iter_candidate_batch_scored_chunks_rust(
-            candidate_batch,
-            featurizer=featurizer,
-            chunk_plan=plan,
-            main_indices=main_indices,
-            main_booster=main_booster,
-            nameless_indices=nameless_indices if nameless_booster is not None else None,
-            nameless_booster=nameless_booster,
-            aggregate_indices=aggregate_indices,
-            pair_labels=labels,
-            n_jobs=n_jobs,
-            nan_value=float(pairwise_model_nan_value),
-            aggregate_nan_value=float(pairwise_aggregate_nan_value),
-        )
-    else:
-        chunks = iter_candidate_batch_pair_feature_chunks_rust(
-            dataset,
-            candidate_batch,
-            matrix_indices=matrix_indices,
-            aggregate_indices=aggregate_indices,
-            n_jobs=n_jobs,
-            total_ram_bytes=total_ram_bytes,
-            nan_value=float(pairwise_model_nan_value),
-            aggregate_nan_value=float(pairwise_aggregate_nan_value),
-            runtime_context=runtime_context,
-            featurizer=featurizer,
-            chunk_plan=plan,
-        )
+    chunks = iter_candidate_batch_scored_chunks_rust(
+        candidate_batch,
+        featurizer=featurizer,
+        chunk_plan=plan,
+        main_indices=main_indices,
+        main_booster=main_booster,
+        nameless_indices=nameless_indices if nameless_booster is not None else None,
+        nameless_booster=nameless_booster,
+        aggregate_indices=aggregate_indices,
+        pair_labels=labels,
+        n_jobs=n_jobs,
+        nan_value=float(pairwise_model_nan_value),
+        aggregate_nan_value=float(pairwise_aggregate_nan_value),
+    )
 
     chunk_count = 0
     feature_seconds = 0.0
-    predict_seconds = 0.0
     for chunk in chunks:
-        pair_features = chunk.pair_features
         feature_seconds += float(chunk.feature_seconds)
         chunk_count += 1
 
@@ -1062,38 +1003,16 @@ def compute_candidate_batch_pairwise_model_and_aggregate_stats(
         if np.any(observed):
             rows = chunk.global_row_indices[observed]
             aggregate_counts[rows] += chunk.counts[observed].astype(np.uint64, copy=False)
-            if chunk.valid_counts is None:
-                raise RuntimeError("nan-aware pairwise aggregate chunks must include valid_counts")
             aggregate_valid_counts[rows] += chunk.valid_counts[observed]
             aggregate_sums[rows] += chunk.sums[observed]
             aggregate_mins[rows] = np.minimum(aggregate_mins[rows], chunk.mins[observed])
             aggregate_maxs[rows] = np.maximum(aggregate_maxs[rows], chunk.maxs[observed])
 
-        predict_start = time.perf_counter()
         labels_chunk = labels[chunk.start : chunk.stop]
-        if chunk.model_distances is not None:
-            model_distances = chunk.model_distances
-        else:
-            model_pair_features = pair_features
-            if not np.isnan(float(pairwise_model_nan_value)):
-                model_pair_features = pair_features.copy()
-                model_pair_features[np.isnan(model_pair_features)] = float(pairwise_model_nan_value)
-            model_distances = _predict_pairwise_model_distances(
-                classifier=classifier,
-                features=take_feature_columns_rust(model_pair_features, main_positions, num_threads=n_jobs),
-                labels=labels_chunk,
-                nameless_classifier=nameless_classifier,
-                nameless_features=(
-                    take_feature_columns_rust(model_pair_features, nameless_positions, num_threads=n_jobs)
-                    if nameless_positions
-                    else None
-                ),
-            )
-        predict_seconds += time.perf_counter() - predict_start
         distance_accumulators = _accumulate_pairwise_distance_chunk(
             row_indices=chunk.local_row_indices,
             row_count=len(chunk.global_row_indices),
-            model_distances=model_distances,
+            model_distances=chunk.model_distances,
             labels=labels_chunk,
             n_jobs=n_jobs,
             featurizer=featurizer,
@@ -1130,7 +1049,8 @@ def compute_candidate_batch_pairwise_model_and_aggregate_stats(
         "matrix_feature_count": int(len(matrix_indices)),
         "aggregate_feature_count": int(len(aggregate_indices)),
         "feature_seconds": float(feature_seconds),
-        "predict_seconds": float(predict_seconds),
+        # Scoring runs inside the feature pass, so it has no separate time.
+        "predict_seconds": 0.0,
         "total_seconds": float(time.perf_counter() - start_seconds),
         "hard_disallow_distance_pair_count": int(hard_disallow_distance_pair_count),
     }

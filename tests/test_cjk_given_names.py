@@ -6,14 +6,17 @@ different given names such as 重喜 ("zhong xi") and 重郷 ("zhong xiang") pas
 the prefix rules, and production merged them (blocks 重 鈴木, 勝 井上, 孝 清水).
 """
 
+from itertools import combinations
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from s2and.arrow_inputs import ArrowDataset
-from s2and.consts import LARGE_DISTANCE
+from s2and.consts import LARGE_DISTANCE, LARGE_INTEGER
 from s2and.feature_port import build_rust_featurizer_from_arrow_dataset
 from s2and.model import DEFAULT_ORCID_NAME_WAIVER
+from s2and.rust_calls import _get_constraint_labels_block_upper_triangle_indexed_rust
 from s2and.text import (
     canonical_names_conflict,
     canonicalize_name_parts,
@@ -136,13 +139,16 @@ def test_orcid_name_waiver_is_independent_of_mixed_script_input_order(tmp_path: 
         ids = native.signature_ids()
 
         def values(order: list[str], waiver: tuple[int, float] | None):
-            left, right, distances = native.get_constraints_block_upper_triangle_indexed(
+            labels = _get_constraint_labels_block_upper_triangle_indexed_rust(
                 [ids.index(signature_id) for signature_id in order],
+                featurizer=native,
+                large_integer=LARGE_INTEGER,
                 orcid_name_waiver=waiver,
                 num_threads=1,
             )
             return {
-                frozenset((order[i], order[j])): distance for i, j, distance in zip(left, right, distances, strict=True)
+                frozenset(pair): None if np.isnan(label) else label + LARGE_INTEGER
+                for pair, label in zip(combinations(order, 2), labels, strict=True)
             }
 
         order = list(map(str, range(len(names))))

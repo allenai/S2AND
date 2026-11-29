@@ -11,7 +11,7 @@ from s2and.model import Clusterer, FastCluster
 from tests.helpers import build_arrow_training_dataset
 from tests.incremental_test_helpers import _dataset, prepare_seed_arrow_bundle
 from tests.incremental_test_helpers import empty_orcid_priors as empty_orcid_priors
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 ORCID = "0000-0001-2345-6789"
 
@@ -19,7 +19,7 @@ ORCID = "0000-0001-2345-6789"
 def _model(distance: float) -> Clusterer:
     model = Clusterer(
         FeaturizationInfo(["year_diff"]),
-        ConstantDistanceClassifier(distance),
+        constant_distance_classifier(distance, features=1),
         cluster_model=FastCluster(linkage="average", eps=0.5),
         n_jobs=1,
     )

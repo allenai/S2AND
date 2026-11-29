@@ -1,11 +1,11 @@
 """Public prediction regressions for block-local, atomic claimed profiles."""
 
-import numpy as np
 import pytest
 
 from tests.helpers import RustConstraints
 from tests.incremental_test_helpers import _dataset, _predict
 from tests.incremental_test_helpers import empty_orcid_priors as empty_orcid_priors
+from tests.model_helpers import threshold_distance_classifier
 
 
 def _assert_partition(clusters, blocks):
@@ -173,14 +173,6 @@ def test_legacy_author_id_prediction_does_not_pack_unused_seeds(tmp_path):
     assert result == {f"legacy-{sid}": [sid] for sid in dataset.signatures}
 
 
-class _YearDistanceClassifier:
-    """Make two tight groups whose average distance dilutes one negative."""
-
-    def predict_proba(self, features: np.ndarray) -> np.ndarray:
-        distances = np.where(features[:, 0] == 0, 0.0, 0.1)
-        return np.column_stack([distances, 1.0 - distances])
-
-
 @pytest.mark.parametrize("route", ["arrow"])
 @pytest.mark.parametrize(("source", "exclude_query"), [("dataset", False), ("caller", True)])
 def test_generated_bulk_seed_negatives_do_not_reject_initial_attachment(tmp_path, route, source, exclude_query):
@@ -238,7 +230,7 @@ def test_average_linkage_keeps_bulk_negative_apart_in_large_merge(tmp_path, rout
         blocks,
         route,
         threshold=400,
-        classifier=_YearDistanceClassifier(),
+        classifier=threshold_distance_classifier(0, 0.0, at_most=0.0, above=0.1, features=1),
         partial_supervision=partial_supervision,
     )
 

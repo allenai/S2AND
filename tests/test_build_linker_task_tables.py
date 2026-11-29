@@ -36,6 +36,7 @@ from scripts.linker.build_linker_task_tables import (
 )
 from scripts.linker.train_linker_and_finalize import _materialize_frozen_linker_tasks
 from tests.helpers import write_arrow_tables_bundle, write_test_arrow_artifact_manifest
+from tests.model_helpers import constant_distance_classifier
 from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
 from tests.stage0_world import build_stage0_world
 
@@ -44,11 +45,6 @@ pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
 
 _OUTSIDE_HOME = "0000-0002-1694-233X"
 _ORCIDS = ("0000-0001-5000-0007", "0000-0002-9079-593X", "0000-0002-1825-0855")
-
-
-class _Pairwise:
-    def predict_proba_positive(self, features: np.ndarray) -> np.ndarray:
-        return np.full(len(features), 0.8)
 
 
 def _block_inputs(
@@ -258,7 +254,7 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
     assert not rows["label"].any()
 
     clusterer = SimpleNamespace(
-        classifier=_Pairwise(),
+        classifier=constant_distance_classifier(0.2, features=1),
         featurizer_info=FeaturizationInfo(["year_diff"]),
         nameless_classifier=None,
         nameless_featurizer_info=None,

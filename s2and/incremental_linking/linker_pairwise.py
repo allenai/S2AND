@@ -71,12 +71,10 @@ PROMOTED_PAIRWISE_AGG_FEATURE_INDICES: tuple[int, ...] = tuple(
 
 @dataclass(frozen=True)
 class LinkerPairFeatureChunk:
-    """One memory-bounded Rust pair-feature chunk plus aggregate stats."""
+    """One memory-bounded chunk of model distances plus aggregate stats."""
 
     start: int
     stop: int
-    pair_features: np.ndarray
-    matrix_indices: tuple[int, ...]
     aggregate_indices: tuple[int, ...]
     global_row_indices: np.ndarray
     local_row_indices: np.ndarray
@@ -84,10 +82,9 @@ class LinkerPairFeatureChunk:
     sums: np.ndarray
     mins: np.ndarray
     maxs: np.ndarray
-    valid_counts: np.ndarray | None = None
+    valid_counts: np.ndarray
+    model_distances: np.ndarray
     feature_seconds: float = 0.0
-    # Set by the fused native pass, which scores the pairs instead of returning features.
-    model_distances: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -237,10 +234,6 @@ def _as_uint32_1d(name: str, values: Sequence[Any] | np.ndarray) -> np.ndarray:
     return as_uint32_1d(name, values)
 
 
-def _ordered_union(left: Sequence[int], right: Sequence[int]) -> tuple[int, ...]:
-    return tuple(dict.fromkeys([int(value) for value in (*left, *right)]))
-
-
 def _localize_row_indices(row_chunk: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return global rows plus chunk-local row indices for a pair-owner row slice."""
 
@@ -299,79 +292,6 @@ def resolve_linker_pairwise_featurizer(
     return feature_port._get_rust_featurizer(dataset)  # noqa: SLF001
 
 
-def iter_candidate_batch_pair_feature_chunks_rust(
-    dataset: ANDData | None,
-    candidate_batch: LinkerCandidateBatch,
-    *,
-    matrix_indices: Sequence[int] | None = None,
-    aggregate_indices: Sequence[int] = PROMOTED_PAIRWISE_AGG_FEATURE_INDICES,
-    n_jobs: int = 1,
-    total_ram_bytes: int | None = None,
-    nan_value: float = math.nan,
-    aggregate_nan_value: float | None = None,
-    runtime_context: Any | None = None,
-    featurizer: Any | None = None,
-    chunk_plan: memory_budget.RustBatchChunkPlan | None = None,
-) -> Iterator[LinkerPairFeatureChunk]:
-    """Yield feature chunks from a numeric candidate batch without tuple materialization."""
-
-    if candidate_batch.pair_count == 0:
-        return
-    resolved_aggregate_indices = tuple(int(index) for index in aggregate_indices)
-    if matrix_indices is None:
-        requested_matrix_indices = tuple(PROD_PAIRWISE_FEATURE_INDICES)
-    else:
-        requested_matrix_indices = tuple(int(index) for index in matrix_indices)
-    resolved_matrix_indices = _ordered_union(requested_matrix_indices, resolved_aggregate_indices)
-    plan = chunk_plan
-    if plan is None:
-        plan = compute_linker_pair_chunk_plan(
-            total_pairs=candidate_batch.pair_count,
-            row_count=candidate_batch.row_count,
-            matrix_feature_count=len(resolved_matrix_indices),
-            aggregate_feature_count=len(resolved_aggregate_indices),
-            total_ram_bytes=total_ram_bytes,
-        )
-    chunk_pairs = _chunk_plan_pairs(plan)
-    featurizer = resolve_linker_pairwise_featurizer(dataset, featurizer, runtime_context=runtime_context)
-
-    for start in range(0, candidate_batch.pair_count, chunk_pairs):
-        stop = min(candidate_batch.pair_count, start + chunk_pairs)
-        row_chunk = candidate_batch.pair_row_indices[start:stop]
-        global_rows, local_row_indices = _localize_row_indices(row_chunk)
-        feature_start = time.perf_counter()
-        pair_features, counts, valid_counts, sums, mins, maxs = (
-            feature_port.build_linker_pair_features_and_aggregate_stats_arrays_rust(
-                candidate_batch.left_signature_indices[start:stop],
-                candidate_batch.right_signature_indices[start:stop],
-                local_row_indices,
-                len(global_rows),
-                featurizer=featurizer,
-                matrix_indices=list(resolved_matrix_indices),
-                aggregate_indices=list(resolved_aggregate_indices),
-                num_threads=resolve_n_jobs(n_jobs),
-                nan_value=float(nan_value),
-                aggregate_nan_value=aggregate_nan_value,
-            )
-        )
-        feature_seconds = time.perf_counter() - feature_start
-        yield LinkerPairFeatureChunk(
-            start=int(start),
-            stop=int(stop),
-            pair_features=pair_features,
-            matrix_indices=resolved_matrix_indices,
-            aggregate_indices=resolved_aggregate_indices,
-            global_row_indices=global_rows,
-            local_row_indices=local_row_indices,
-            counts=counts,
-            sums=sums,
-            mins=mins,
-            maxs=maxs,
-            valid_counts=valid_counts,
-            feature_seconds=float(feature_seconds),
-        )
-
-
 def iter_candidate_batch_scored_chunks_rust(
     candidate_batch: LinkerCandidateBatch,
     *,
@@ -389,10 +309,9 @@ def iter_candidate_batch_scored_chunks_rust(
 ) -> Iterator[LinkerPairFeatureChunk]:
     """Yield each chunk's aggregates and model distances from one fused Rust pass.
 
-    Chunks follow ``chunk_plan`` as :func:`iter_candidate_batch_pair_feature_chunks_rust`
-    does, so the aggregates sum in the same order. Each chunk carries
-    ``model_distances`` instead of pair features: the native boosters score the
-    unlabeled pairs tile by tile, without the chunk's feature matrix.
+    Chunks follow ``chunk_plan``, which fixes the order the aggregates sum in.
+    The native boosters score the unlabeled pairs tile by tile, so no chunk
+    holds a feature matrix.
     """
 
     if candidate_batch.pair_count == 0:
@@ -424,8 +343,6 @@ def iter_candidate_batch_scored_chunks_rust(
         yield LinkerPairFeatureChunk(
             start=int(start),
             stop=int(stop),
-            pair_features=np.empty((stop - start, 0), dtype=np.float64),
-            matrix_indices=(),
             aggregate_indices=resolved_aggregate_indices,
             global_row_indices=global_rows,
             local_row_indices=local_row_indices,
@@ -434,8 +351,8 @@ def iter_candidate_batch_scored_chunks_rust(
             mins=mins,
             maxs=maxs,
             valid_counts=valid_counts,
-            feature_seconds=float(time.perf_counter() - chunk_start),
             model_distances=distances,
+            feature_seconds=float(time.perf_counter() - chunk_start),
         )
 
 

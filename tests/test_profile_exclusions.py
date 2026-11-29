@@ -21,7 +21,7 @@ from s2and.profile_exclusions import (
     validate_profile_exclusions,
 )
 from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
-from tests.model_helpers import ConstantDistanceClassifier
+from tests.model_helpers import constant_distance_classifier
 
 # Mentions: p0, p1 placed on the profile; w0..w3 the person's other work;
 # x sits inside that work but the user excluded it from the profile.
@@ -140,7 +140,7 @@ def test_predict_routes_evict_excluded_mention(route: str, tmp_path: Path, monke
     dataset = build_dummy_dataset("profile_exclusions")
     model = Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
-        classifier=ConstantDistanceClassifier(0.4),
+        classifier=constant_distance_classifier(0.4, features=6),
         cluster_model=FastCluster(eps=0.5),
         n_jobs=1,
         use_default_constraints_as_supervision=False,
@@ -167,7 +167,7 @@ def test_excluded_mention_leaves_with_its_required_group(tmp_path: Path) -> None
     dataset.cluster_seeds_disallow = set()
     model = Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
-        classifier=ConstantDistanceClassifier(0.4),
+        classifier=constant_distance_classifier(0.4, features=6),
         cluster_model=FastCluster(eps=0.5),
         n_jobs=1,
         use_default_constraints_as_supervision=True,

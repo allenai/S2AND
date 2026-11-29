@@ -53,7 +53,7 @@ from s2and.incremental_linking.policy import (
 from s2and.incremental_linking.policy import (
     require_arrow_name_counts_index_for_clusterer as _require_arrow_name_counts_index_for_clusterer,
 )
-from s2and.model_pairwise import _NATIVE_LINKAGE_TRANSFORM, FastCluster, clone_cluster_model, intify
+from s2and.model_pairwise import _NATIVE_LINKAGE_TRANSFORM, clone_cluster_model, intify
 from s2and.orcid_prefix_counts import (
     DEFAULT_ORCID_PREFIX_COUNTS_DATA_SHA256,
     ORCID_PREFIX_COUNTS_DATA_SHA256_FIELD,
@@ -322,11 +322,8 @@ def _predict_from_prepared_rust_featurizer(
             rust_featurizer,
             prediction_state.small_block_signatures,
         )
-        effective_cluster_model_params = cluster_model_params
-        if isinstance(self.cluster_model, FastCluster):
-            fastcluster_params: dict[str, Any] = dict(cluster_model_params or {})
-            fastcluster_params.setdefault("preserve_input", False)
-            effective_cluster_model_params = fastcluster_params
+        effective_cluster_model_params: dict[str, Any] = dict(cluster_model_params or {})
+        effective_cluster_model_params.setdefault("preserve_input", False)
         make_dists_seconds = 0.0
         cluster_seconds = 0.0
         make_dists_telemetry: dict[str, int | float | str] = {}
@@ -1522,8 +1519,6 @@ def _cluster_one_block(
     block_exclusions = {
         anchor: excluded for anchor, excluded in (profile_exclusions or {}).items() if anchor in block_signature_set
     }
-    if block_exclusions and not isinstance(self.cluster_model, FastCluster):
-        raise ValueError("profile exclusions require the FastCluster cluster model")
     # FastCluster may overwrite its input; keep the model distances for relinking.
     original_distances = np.array(dist_matrix, copy=True) if block_exclusions else None
     # When clustering consumes its input, the caller's matrix is spent after
@@ -1537,10 +1532,9 @@ def _cluster_one_block(
         cluster_model = clone_cluster_model(self.cluster_model)
         params = {k: intify(v) for k, v in (cluster_model_params or {}).items()}
         cluster_model.set_params(**params)
-        cluster_model.fit(matrix)
         return self._finish_block_labels(
             block_signatures,
-            cluster_model.labels_,
+            cluster_model.fit_transform(matrix),
             dataset,
             disallow_adjacency,
             incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
@@ -1609,13 +1603,7 @@ def _finish_block_labels(
     incremental_dont_use_cluster_seeds: bool = False,
     prediction_state: PredictionState | None = None,
 ) -> np.ndarray | list[int]:
-    """Relabel outliers and join seed groups after a block's cluster-model fit."""
-    max_label = labels.max()
-    # In HDBSCAN, label -1 denotes outliers.
-    # Give each outlier its own unique label starting at max_label + 1.
-    negative_one_label_locations = np.where(labels == -1)[0]
-    for i, loc in enumerate(negative_one_label_locations):
-        labels[loc] = max_label + 1 + i
+    """Join seed groups after a block's cluster-model fit."""
     cluster_seeds_require = self._enforced_cluster_seeds_require(
         dataset, prediction_state, incremental_dont_use_cluster_seeds
     )

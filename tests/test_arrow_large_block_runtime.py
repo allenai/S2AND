@@ -10,6 +10,7 @@ from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer, bulk, incremental
 from s2and.prediction_state import PredictionState
 from tests.helpers import write_minimal_arrow_prediction_bundle
+from tests.model_helpers import constant_distance_classifier
 
 
 @pytest.mark.parametrize("case", ["equal_reverse_soft", "initial_only"])
@@ -49,7 +50,8 @@ def test_public_arrow_subblocking_preserves_effective_seed_disallows(
     write_test_arrow_artifact_manifest(tmp_path / "arrow", paths)
     monkeypatch.setattr("s2and.subblocking._resolved_orcid_prefix_counts", lambda counts: {})
 
-    clusterer = Clusterer(FeaturizationInfo(["year_diff"]), classifier=None, n_jobs=1)
+    info = FeaturizationInfo(["year_diff"])
+    clusterer = Clusterer(info, classifier=constant_distance_classifier(0.5, features=info), n_jobs=1)
     booster, _ = build_tiny_promoted_booster()
     artifact_dir = tmp_path / "linker"
     save_incremental_linking_artifact(

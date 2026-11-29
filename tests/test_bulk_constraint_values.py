@@ -1,12 +1,16 @@
 """Verify the coordinate-free constraint label path against the public native API."""
 
+from itertools import combinations, islice
 from typing import Any
 
 import numpy as np
 import pytest
 
 from s2and.consts import LARGE_INTEGER
-from s2and.rust_calls import _get_constraint_labels_block_upper_triangle_indexed_rust
+from s2and.rust_calls import (
+    _get_constraint_labels_block_upper_triangle_indexed_rust,
+    get_constraints_matrix_indexed_rust,
+)
 
 
 def _labels_from_values(values: list[float | None]) -> np.ndarray:
@@ -36,9 +40,9 @@ def test_labels_match_values_bit_for_bit(
     native = native_constraints
     indices = list(range(min(4, len(native.signature_ids()))))[::-1]
     indices.append(indices[0])
+    stop = None if max_pairs is None else start_offset + max_pairs
+    pairs = list(islice(combinations(indices, 2), start_offset, stop))
     kwargs = {
-        "start_offset": start_offset,
-        "max_pairs": max_pairs,
         "low_value": -0.0,
         "high_value": float("inf"),
         "dont_merge_cluster_seeds": bool(flags & 1),
@@ -46,9 +50,14 @@ def test_labels_match_values_bit_for_bit(
         "suppress_orcid": bool(flags & 4),
         "num_threads": 1,
     }
-    values = native.get_constraints_block_upper_triangle_indexed(indices, **kwargs)[2]
+    values = get_constraints_matrix_indexed_rust(pairs, featurizer=native, **kwargs)
     actual = _get_constraint_labels_block_upper_triangle_indexed_rust(
-        indices, featurizer=native, large_integer=LARGE_INTEGER, **kwargs
+        indices,
+        featurizer=native,
+        large_integer=LARGE_INTEGER,
+        start_offset=start_offset,
+        max_pairs=max_pairs,
+        **kwargs,
     )
     assert isinstance(actual, np.ndarray)
     assert actual.dtype == np.float64
@@ -60,35 +69,33 @@ def test_labels_cover_both_constraint_values(native_constraints: Any) -> None:
     """Exercise the real production constraint values, not only missing ones."""
     native = native_constraints
     indices = list(range(len(native.signature_ids())))
-    from s2and.rust_calls import get_constraints_block_upper_triangle_indexed_rust
-
-    coordinates_and_values = native.get_constraints_block_upper_triangle_indexed(indices, num_threads=1)
-    values = coordinates_and_values[2]
-    assert any(value is not None for value in values), "the fixture must produce constraint values"
+    seeded = native.with_cluster_seeds({"0": "a", "1": "a"}, {("0", "2")})
+    values = get_constraints_matrix_indexed_rust(list(combinations(indices, 2)), featurizer=seeded, num_threads=1)
+    assert 0.0 in values
+    assert any(value is not None and value > 1 for value in values)
     actual = _get_constraint_labels_block_upper_triangle_indexed_rust(
-        indices, featurizer=native, large_integer=LARGE_INTEGER, num_threads=1
+        indices, featurizer=seeded, large_integer=LARGE_INTEGER, num_threads=1
     )
     np.testing.assert_array_equal(actual.view(np.uint64), _labels_from_values(values).view(np.uint64))
-    wrapped = get_constraints_block_upper_triangle_indexed_rust(indices, featurizer=native, num_threads=1)
-    assert wrapped == coordinates_and_values
-    assert all(type(column) is list for column in wrapped)
-    assert all(type(value) is int for column in wrapped[:2] for value in column)
-    assert all(value is None or type(value) is float for value in wrapped[2])
 
 
 @pytest.mark.parametrize(
-    ("indices", "start_offset"),
-    [([999999], 0), ([0, 999999], 0), ([-1, 0], 0), ([0, 1], -1), ([0, 1], 99)],
+    ("indices", "start_offset", "error"),
+    [
+        ([999999], 0, None),
+        ([0, 999999], 0, IndexError),
+        ([-1, 0], 0, OverflowError),
+        ([0, 1], -1, OverflowError),
+        ([0, 1], 99, ValueError),
+    ],
 )
 def test_labels_preserve_boundary_results_and_errors(
-    native_constraints: Any, indices: list[int], start_offset: int
+    native_constraints: Any, indices: list[int], start_offset: int, error: type[Exception] | None
 ) -> None:
     """Keep extraction errors and even the existing singleton early return."""
     native = native_constraints
-    try:
-        values = native.get_constraints_block_upper_triangle_indexed(indices, start_offset=start_offset)[2]
-    except (IndexError, OverflowError, ValueError) as error:
-        with pytest.raises(type(error)):
+    if error is not None:
+        with pytest.raises(error):
             native._constraint_labels_block_upper_triangle_indexed(
                 indices, float(LARGE_INTEGER), start_offset=start_offset
             )
@@ -96,4 +103,4 @@ def test_labels_preserve_boundary_results_and_errors(
         actual = native._constraint_labels_block_upper_triangle_indexed(
             indices, float(LARGE_INTEGER), start_offset=start_offset
         )
-        np.testing.assert_array_equal(actual.view(np.uint64), _labels_from_values(values).view(np.uint64))
+        np.testing.assert_array_equal(actual, np.empty(0, dtype=np.float64))

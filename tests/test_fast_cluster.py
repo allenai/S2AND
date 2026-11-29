@@ -3,7 +3,6 @@
 import numpy as np
 import pytest
 from sklearn.base import clone
-from sklearn.cluster import DBSCAN
 
 from s2and.model_pairwise import FastCluster, clone_cluster_model
 
@@ -35,9 +34,3 @@ def test_clones_are_unfitted_with_the_same_parameters() -> None:
         assert copied is not model
         assert copied.get_params() == model.get_params()
         assert copied.labels_ is None
-
-    fallback = DBSCAN(eps=0.2, metric="precomputed")
-    copied_fallback = clone_cluster_model(fallback)
-    assert type(copied_fallback) is DBSCAN
-    assert copied_fallback is not fallback
-    assert copied_fallback.get_params() == fallback.get_params()

@@ -29,6 +29,7 @@ from s2and.featurizer import (
 from s2and.model import Clusterer, FastCluster
 from s2and.name_counts_index import NameCountsIndex
 from s2and.name_tuple_artifact import load_name_tuple_artifact
+from s2and.production_model import NativeLightGBMBinaryClassifier
 from scripts.pairwise import release_pairwise, train_pairwise
 from tests.pairwise_release_helpers import (
     convert_release_arrow,
@@ -295,6 +296,7 @@ def test_unknown_signature_retains_its_effect_on_cluster_predictions(release_inp
 
 def test_rust_training_features_and_cluster_partitions_match_the_generic_route(
     release_inputs: dict[str, Any],
+    tmp_path: Path,
 ) -> None:
     """Release clustering (selection-only dataset, subset featurizer) partitions like the generic Arrow route."""
 
@@ -304,12 +306,14 @@ def test_rust_training_features_and_cluster_partitions_match_the_generic_route(
         arrow_reference = _arrow_reference(release_inputs, arrow_dataset)
         reference_train = _reference_features(train_pairs, arrow_reference)
         features, labels, nameless_features = reference_train
-        classifiers = [
-            LGBMClassifier(
+        classifiers = []
+        for index, matrix in enumerate((features, nameless_features)):
+            model = LGBMClassifier(
                 n_estimators=25, num_leaves=5, min_child_samples=2, random_state=0, n_jobs=1, verbose=-1
             ).fit(matrix, labels)
-            for matrix in (features, nameless_features)
-        ]
+            path = tmp_path / f"model_{index}.txt"
+            model.booster_.save_model(str(path))
+            classifiers.append(NativeLightGBMBinaryClassifier(path, n_jobs=1))
         clusterer = Clusterer(
             MAIN_INFO,
             classifiers[0],
@@ -362,7 +366,7 @@ def test_rust_training_features_and_cluster_partitions_match_the_generic_route(
             ), eps
 
 
-def test_subset_featurizer_matches_a_full_build_bit_for_bit(release_inputs: dict[str, Any]) -> None:
+def test_subset_featurizer_matches_a_full_build_bit_for_bit(release_inputs: dict[str, Any], tmp_path: Path) -> None:
     dataset = _json_dataset(release_inputs)
     blocks = dict(sorted(dataset.get_blocks().items()))
     first_key, second_key = list(blocks)[:2]
@@ -375,11 +379,14 @@ def test_subset_featurizer_matches_a_full_build_bit_for_bit(release_inputs: dict
 
     with _open(release_inputs) as arrow_dataset:
         full = build_rust_featurizer_from_arrow_dataset(arrow_dataset, name_tuples=dataset.name_tuples, num_threads=1)
+        model = LGBMClassifier(
+            n_estimators=5, num_leaves=3, min_child_samples=1, random_state=0, n_jobs=1, verbose=-1
+        ).fit(np.nan_to_num(_rust_features(pairs, full)[0]), [1, 0, 0])
+        path = tmp_path / "model.txt"
+        model.booster_.save_model(str(path))
         clusterer = Clusterer(
             MAIN_INFO,
-            LGBMClassifier(n_estimators=5, num_leaves=3, min_child_samples=1, random_state=0, verbose=-1).fit(
-                np.nan_to_num(_rust_features(pairs, full)[0]), [1, 0, 0]
-            ),
+            NativeLightGBMBinaryClassifier(path, n_jobs=1),
             cluster_model=FastCluster(linkage="average", eps=0.5),
             n_jobs=1,
             use_default_constraints_as_supervision=True,

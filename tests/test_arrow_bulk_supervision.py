@@ -8,6 +8,7 @@ from s2and.arrow_inputs import ArrowDataset
 from s2and.consts import LARGE_DISTANCE
 from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer, FastCluster
+from tests.helpers import build_arrow_training_dataset
 from tests.incremental_test_helpers import _dataset, _predict, attach_tiny_incremental_linker, prepare_seed_arrow_bundle
 from tests.incremental_test_helpers import empty_orcid_priors as empty_orcid_priors
 from tests.model_helpers import ConstantDistanceClassifier
@@ -289,7 +290,7 @@ def test_incremental_residuals_keep_equivalent_cjk_given_names_together(tmp_path
     assert sorted(sorted(members) for members in result["clusters"].values()) == [["0"], ["1", "2"]]
 
 
-@pytest.mark.parametrize("route", ["python", "arrow"])
+@pytest.mark.parametrize("route", ["arrow"])
 def test_bulk_caller_distances_preserve_seed_groups(tmp_path, route):
     dataset = _dataset([("Ada", "", "Smith")] * 4, {"0": "profileA", "1": "profileA", "2": "profileB", "3": "profileA"})
     clusterer = _clusterer(0.1)
@@ -302,24 +303,23 @@ def test_bulk_caller_distances_preserve_seed_groups(tmp_path, route):
         clusters, _ = predict({("0", "2"): LARGE_DISTANCE, ("2", "3"): 0.0, ("0", "1"): 0.2})
         assert sorted(sorted(members) for members in clusters.values()) == [["0", "1"], ["2"], ["3"]]
 
-    if route == "python":
-        check(lambda supervision: clusterer.predict(blocks, dataset, partial_supervision=supervision))
-    else:
-        prepare_seed_arrow_bundle(dataset, tmp_path / "arrow")
-        with ArrowDataset.open(tmp_path / "arrow") as arrow_dataset:
-            check(
-                lambda supervision: clusterer.predict_from_arrow(
-                    blocks,
-                    arrow_dataset,
-                    partial_supervision=supervision,
-                    cluster_seeds_require=dataset.cluster_seeds_require,
-                    name_tuples=frozenset(),
-                )
+    prepare_seed_arrow_bundle(dataset, tmp_path / "arrow")
+    with ArrowDataset.open(tmp_path / "arrow") as arrow_dataset:
+        check(
+            lambda supervision: clusterer.predict_from_arrow(
+                blocks,
+                arrow_dataset,
+                partial_supervision=supervision,
+                cluster_seeds_require=dataset.cluster_seeds_require,
+                name_tuples=frozenset(),
             )
+        )
 
 
-def test_predict_helper_limits_seed_validation_to_the_requested_block():
-    dataset = _dataset([("Ada", "", "Smith")] * 4, {"0": "profileA", "1": "profileB"})
+def test_predict_helper_limits_seed_validation_to_the_requested_block(tmp_path):
+    source = _dataset([("Ada", "", "Smith")] * 4, {"0": "profileA", "1": "profileB"})
+    dataset = build_arrow_training_dataset(source, tmp_path)
+    dataset.cluster_seeds_require = dict(source.cluster_seeds_require)
     clusterer = _clusterer(0.1)
     supervision = {("0", "1"): 0.0, ("2", "3"): 0.1}
 

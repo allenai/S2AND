@@ -37,7 +37,6 @@ def _rust_dataset(name: str) -> ANDData:
     cast(Any, dataset).arrow_dataset = object()
     dataset.runtime_context = RuntimeContext(
         operation="test_distance_matrix_orchestration",
-        backend="rust",
         run_id=name,
     )
     return dataset

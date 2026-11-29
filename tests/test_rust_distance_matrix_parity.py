@@ -30,22 +30,22 @@ class _DeterministicClassifier:
 
 @pytest.fixture(scope="module")
 def parity_datasets(tmp_path_factory: pytest.TempPathFactory) -> tuple[ANDData, ANDData]:
-    """Build matching Python and Arrow-backed Rust dummy datasets."""
+    """Build the source dummy dataset and its Arrow-backed copy, both with request seeds."""
 
-    python_dataset = build_dummy_dataset(
-        "distance_matrix_python_parity",
+    source_dataset = build_dummy_dataset(
+        "distance_matrix_source",
         name_counts_index=True,
     )
     rust_dataset = build_arrow_training_dataset(
-        python_dataset,
+        source_dataset,
         tmp_path_factory.mktemp("distance_matrix_rust_parity"),
     )
     cluster_seeds_require = {"3": "seed-a", "4": "seed-a", "5": "seed-b"}
     cluster_seeds_disallow = {("5", "6")}
-    for dataset in (python_dataset, rust_dataset):
+    for dataset in (source_dataset, rust_dataset):
         dataset.cluster_seeds_require = dict(cluster_seeds_require)
         dataset.cluster_seeds_disallow = set(cluster_seeds_disallow)
-    return python_dataset, rust_dataset
+    return source_dataset, rust_dataset
 
 
 def _clusterer(
@@ -64,22 +64,13 @@ def _clusterer(
     )
 
 
-def test_python_and_rust_square_distance_matrices_and_constraints_match(
+def test_anddata_and_direct_square_distance_matrices_and_constraints_match(
     parity_datasets: tuple[ANDData, ANDData],
 ) -> None:
     pair_chunk_size = 1
-    python_dataset, rust_dataset = parity_datasets
+    _, rust_dataset = parity_datasets
     block = {"mixed": ["3", "4", "5", "6"]}
 
-    python_matrix = _clusterer(
-        fastcluster=False,
-        batch_size=pair_chunk_size,
-        use_default_constraints_as_supervision=True,
-    ).make_distance_matrices(
-        block,
-        python_dataset,
-        disable_tqdm=True,
-    )["mixed"]
     rust_entry_matrix = _clusterer(
         fastcluster=False,
         batch_size=pair_chunk_size,
@@ -99,7 +90,6 @@ def test_python_and_rust_square_distance_matrices_and_constraints_match(
         pair_chunk_size=pair_chunk_size,
     )["mixed"]
 
-    np.testing.assert_allclose(rust_entry_matrix, python_matrix, rtol=0.0, atol=np.finfo(np.float16).eps)
     np.testing.assert_array_equal(rust_direct_matrix, rust_entry_matrix)
     assert rust_entry_matrix[0, 1] == 0.0  # same required seed
     assert rust_entry_matrix[0, 2] == LARGE_DISTANCE  # different required seeds
@@ -171,12 +161,12 @@ def test_predict_from_arrow_filters_real_rust_featurizer(
     assert telemetry["pair_count"] == 6
 
 
-def test_python_and_rust_paths_give_linkage_identical_hard_negatives(
+def test_every_path_gives_linkage_identical_hard_negatives(
     parity_datasets: tuple[ANDData, ANDData],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Every matrix builder and clustering path gives linkage the same input."""
-    python_dataset, rust_dataset = parity_datasets
+    _, rust_dataset = parity_datasets
     block = {"mixed": ["3", "4", "5", "6"]}
     partial_supervision = {("6", "3"): LARGE_DISTANCE}
     linkage_inputs: list[NDArray[np.float64]] = []
@@ -192,8 +182,9 @@ def test_python_and_rust_paths_give_linkage_identical_hard_negatives(
     clusterer.classifier = ConstantDistanceClassifier(0.2)
     rust_featurizer = _get_rust_featurizer(rust_dataset)
     stored = [
-        clusterer.make_distance_matrices(block, dataset, partial_supervision=partial_supervision, disable_tqdm=True)
-        for dataset in (python_dataset, rust_dataset)
+        clusterer.make_distance_matrices(
+            block, rust_dataset, partial_supervision=partial_supervision, disable_tqdm=True
+        )
     ]
     stored.append(
         clusterer.make_distance_matrices_from_rust_featurizer(
@@ -201,20 +192,20 @@ def test_python_and_rust_paths_give_linkage_identical_hard_negatives(
         )
     )
     for dists in stored:
-        clusterer.predict(block, python_dataset, dists=dists)
-    clusterer.predict(block, python_dataset, partial_supervision=partial_supervision)
+        clusterer.predict(block, rust_dataset, dists=dists)
+    clusterer.predict(block, rust_dataset, partial_supervision=partial_supervision)
     clusterer.predict_from_rust_featurizer(
         block,
         rust_featurizer,
         partial_supervision=partial_supervision,
-        cluster_seeds_require=python_dataset.cluster_seeds_require,
-        cluster_seeds_disallow=python_dataset.cluster_seeds_disallow,
+        cluster_seeds_require=rust_dataset.cluster_seeds_require,
+        cluster_seeds_disallow=rust_dataset.cluster_seeds_disallow,
     )
 
     # Pairs in condensed order: (3,4) (3,5) (3,6) (4,5) (4,6) (5,6).
     expected = np.where(stored[0]["mixed"] == LARGE_DISTANCE, HARD_LINKAGE_DISTANCE, stored[0]["mixed"])
     assert set(np.flatnonzero(expected == HARD_LINKAGE_DISTANCE)) >= {1, 2, 3, 5}
-    assert len(linkage_inputs) == 5
+    assert len(linkage_inputs) == 4
     for linkage_input in linkage_inputs:
         np.testing.assert_array_equal(linkage_input, expected)
 
@@ -263,14 +254,15 @@ def _assert_fastcluster_precision_parity(
     expected_clusters: set[frozenset[str]],
 ) -> None:
     """Exercise stored matrices and streaming prediction with real featurizers."""
-    python_dataset, rust_dataset = parity_datasets
+    _, rust_dataset = parity_datasets
     block = {"threshold": ["0", "1", "2"]}
     clusterer = _clusterer(fastcluster=True, batch_size=pair_chunk_size)
     clusterer.classifier = ConstantDistanceClassifier(distance)
     rust_featurizer = _get_rust_featurizer(rust_dataset)
     matrices = [
-        clusterer.make_distance_matrices(block, dataset, partial_supervision=partial_supervision, disable_tqdm=True)
-        for dataset in (python_dataset, rust_dataset)
+        clusterer.make_distance_matrices(
+            block, rust_dataset, partial_supervision=partial_supervision, disable_tqdm=True
+        )
     ]
     matrices.append(
         clusterer.make_distance_matrices_from_rust_featurizer(
@@ -287,14 +279,14 @@ def _assert_fastcluster_precision_parity(
     params = {"eps": 0.5}
     for stored in matrices:
         for clusters, _ in (
-            clusterer.predict(block, python_dataset, dists=stored, cluster_model_params=params),
+            clusterer.predict(block, rust_dataset, dists=stored, cluster_model_params=params),
             clusterer.predict_from_rust_featurizer(
                 block, rust_featurizer, dists=stored, cluster_model_params=params, cluster_seeds_require={}
             ),
         ):
             assert {frozenset(members) for members in clusters.values()} == expected_clusters
     for clusters, returned_distances in (
-        clusterer.predict(block, python_dataset, cluster_model_params=params, partial_supervision=partial_supervision),
+        clusterer.predict(block, rust_dataset, cluster_model_params=params, partial_supervision=partial_supervision),
         clusterer.predict_from_rust_featurizer(
             block,
             rust_featurizer,

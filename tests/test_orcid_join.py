@@ -8,6 +8,7 @@ from s2and.arrow_inputs import ArrowDataset
 from s2and.data import ANDData
 from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer, FastCluster
+from tests.helpers import build_arrow_training_dataset
 from tests.incremental_test_helpers import _dataset, prepare_seed_arrow_bundle
 from tests.incremental_test_helpers import empty_orcid_priors as empty_orcid_priors
 from tests.model_helpers import ConstantDistanceClassifier
@@ -166,11 +167,12 @@ def test_arrow_prediction_reads_small_blocks_only_for_the_split(
     assert len(calls) == scans
 
 
-def test_same_orcid_mentions_of_one_block_end_in_one_cluster() -> None:
+def test_same_orcid_mentions_of_one_block_end_in_one_cluster(tmp_path) -> None:
     # Why no join runs inside a block: equal ORCIDs get distance 0 before the name rules, so
     # linkage merges their mentions first, however far apart the model puts them.
-    dataset = _dataset([("Ada", "", "Smith")] * 6, {})
-    _set_orcids(dataset, dict.fromkeys("0134", ORCID))
+    source = _dataset([("Ada", "", "Smith")] * 6, {})
+    _set_orcids(source, dict.fromkeys("0134", ORCID))
+    dataset = build_arrow_training_dataset(source, tmp_path)
     model = _model(0.99)
     clusters, _ = model.predict({"block": list(dataset.signatures)}, dataset)
     holding = [members for members in clusters.values() if {"0", "1", "3", "4"} & set(members)]

@@ -13,6 +13,7 @@ from s2and.text import (
     canonicalize_name_text,
     surname_variant_map,
 )
+from tests.helpers import RustConstraints
 
 
 def test_canonical_lasts_equivalent_is_space_insensitive_compare_policy():
@@ -104,7 +105,7 @@ def _constraint_dataset(
     )
 
 
-def test_constraint_treats_joined_and_spaced_last_names_as_equivalent():
+def test_constraint_treats_joined_and_spaced_last_names_as_equivalent(tmp_path):
     # "ouyang" and "ou yang" are distinct canonical STRINGS (storage is spaced,
     # D5) but equivalent at compare time (canonical_lasts_equivalent): upstream
     # blocking groups surname spelling variants, and the within-block constraint
@@ -114,24 +115,24 @@ def test_constraint_treats_joined_and_spaced_last_names_as_equivalent():
         name_tuples={("qi xin", "qadir"), ("qadir", "qi xin")},
     )
 
-    assert dataset.get_constraint("s1", "s2") is None
+    assert RustConstraints(dataset, tmp_path / "arrow").value("s1", "s2") is None
 
 
-def test_constraint_disallows_genuinely_different_last_names():
+def test_constraint_disallows_genuinely_different_last_names(tmp_path):
     dataset = _constraint_dataset(
         last_2="Li",
         name_tuples={("qi xin", "qadir"), ("qadir", "qi xin")},
     )
 
-    assert dataset.get_constraint("s1", "s2") is not None
+    assert RustConstraints(dataset, tmp_path / "arrow").value("s1", "s2") is not None
 
 
-def test_constraint_name_tuples_use_exact_canonical_forms_only():
+def test_constraint_name_tuples_use_exact_canonical_forms_only(tmp_path):
     # The legacy joined ("qixin") and first-token ("qi") probing forms are
     # retired: a tuple curated in a non-canonical form no longer matches.
-    for stale_tuples in ({("qixin", "qadir")}, {("qi", "qadir")}):
+    for index, stale_tuples in enumerate(({("qixin", "qadir")}, {("qi", "qadir")})):
         dataset = _constraint_dataset(name_tuples=stale_tuples)
-        assert dataset.get_constraint("s1", "s2") is not None
+        assert RustConstraints(dataset, tmp_path / f"stale{index}").value("s1", "s2") is not None
 
     dataset = _constraint_dataset(name_tuples={("qi xin", "qadir")})
-    assert dataset.get_constraint("s1", "s2") is None
+    assert RustConstraints(dataset, tmp_path / "arrow").value("s1", "s2") is None

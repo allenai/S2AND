@@ -92,28 +92,35 @@ def test_arrow_route_predicts_every_block_and_writes_new_output(
         tutorial.main(arguments)
 
 
-def test_json_route_builds_inference_data_and_predicts_its_blocks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from s2and import data
+def test_json_route_converts_to_arrow_and_predicts_its_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.intake import convert_to_arrow
 
-    built: list[dict] = []
-
-    class Dataset:
-        def __init__(self, **options: object) -> None:
-            built.append(options)
-
-        def get_blocks(self) -> dict[str, list[str]]:
-            return {"a lovelace": ["s1"]}
-
-    def predict(block_dict, dataset):
-        assert block_dict == {"a lovelace": ["s1"]} and isinstance(dataset, Dataset)
-        return {"c1": ["s1"]}, None
-
-    _load(monkeypatch, SimpleNamespace(predict=predict))
-    monkeypatch.setattr(data, "ANDData", Dataset)
-    monkeypatch.setenv("OMP_NUM_THREADS", "1")
     records = tmp_path / "qian"
+    records.mkdir()
+    for name, text in (("signatures.json", "{}"), ("papers.json", "{}")):
+        (records / name).write_text(text, encoding="utf-8")
+    specter = tmp_path / "specter2.pkl"
+    specter.write_bytes(b"embeddings")
+    conversions: list[dict] = []
+    predictions: list[tuple[Path, int | None]] = []
+
+    def convert(**options: object) -> dict:
+        sources = options["sources"]
+        # The converter reads copies laid out as one benchmark dataset.
+        assert Path(sources.signatures_path).read_text(encoding="utf-8") == "{}"
+        assert Path(sources.specter2_path).read_bytes() == b"embeddings"
+        conversions.append(options)
+        return {}
+
+    def predict_arrow(clusterer, dataset_dir, *, batching_threshold, total_ram_bytes):
+        del clusterer, total_ram_bytes
+        predictions.append((dataset_dir, batching_threshold))
+        return {"c1": ["s1"]}
+
+    _load(monkeypatch, SimpleNamespace())
+    monkeypatch.setattr(convert_to_arrow, "convert_runtime_dataset_to_arrow", convert)
+    monkeypatch.setattr(tutorial, "predict_arrow", predict_arrow)
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
 
     tutorial.main(
         [
@@ -122,25 +129,20 @@ def test_json_route_builds_inference_data_and_predicts_its_blocks(
             "--json-dir",
             str(records),
             "--specter-pickle",
-            "specter2.pkl",
+            str(specter),
             "--name-counts-index",
             "index",
             "--n-jobs",
             "1",
+            "--batching-threshold",
+            "17",
         ]
     )
 
-    assert built == [
-        {
-            "signatures": str(records / "signatures.json"),
-            "papers": str(records / "papers.json"),
-            "name": "qian",
-            "mode": "inference",
-            "specter_embeddings": "specter2.pkl",
-            "name_counts_index": "index",
-            "n_jobs": 1,
-        }
-    ]
+    assert len(conversions) == 1
+    assert conversions[0]["name_counts_index_root"] == Path("index")
+    assert conversions[0]["selected_embedding"] == "specter2"
+    assert predictions == [(conversions[0]["output_dir"], 17)]
 
 
 @pytest.mark.parametrize("missing", ["--specter-pickle", "--name-counts-index"])
@@ -153,20 +155,6 @@ def test_json_route_requires_embeddings_and_index(missing: str) -> None:
 
     with pytest.raises(SystemExit):
         tutorial.main(arguments)
-
-
-def test_json_route_rejects_batching_threshold_before_loading(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    loads = _load(monkeypatch, SimpleNamespace())
-    arguments = ["--model-path", "model", "--json-dir", "records", "--specter-pickle", "specter2.pkl"]
-    arguments += ["--name-counts-index", "index", "--batching-threshold", "17"]
-
-    with pytest.raises(SystemExit):
-        tutorial.main(arguments)
-
-    assert loads == []
-    assert "--batching-threshold requires --arrow-dataset" in capsys.readouterr().err
 
 
 def test_incremental_route_links_one_block_against_seeded_profiles(

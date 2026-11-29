@@ -8,6 +8,7 @@ import pytest
 
 from s2and.data import ANDData
 from s2and.featurizer import FeaturizationInfo, many_pairs_featurize, resolve_selection_pairs
+from tests.helpers import build_arrow_training_dataset
 
 
 def test_reordered_fixed_pair_csv_preserves_splits_features_and_labels(tmp_path: Path) -> None:
@@ -41,8 +42,9 @@ def test_reordered_fixed_pair_csv_preserves_splits_features_and_labels(tmp_path:
     ]
 
     info = FeaturizationInfo()
-    observed_features, observed_labels, _ = many_pairs_featurize(train, dataset, info, n_jobs=1)
-    expected_features, expected_labels, _ = many_pairs_featurize([("2", "0", 1)], dataset, info, n_jobs=1)
+    arrow_backed = build_arrow_training_dataset(dataset, tmp_path / "arrow", name_counts="empty")
+    observed_features, observed_labels, _ = many_pairs_featurize(train, arrow_backed, info, n_jobs=1)
+    expected_features, expected_labels, _ = many_pairs_featurize([("2", "0", 1)], arrow_backed, info, n_jobs=1)
     np.testing.assert_array_equal(observed_features, expected_features)
     np.testing.assert_array_equal(observed_labels, expected_labels)
     assert observed_labels.tolist() == [1.0]

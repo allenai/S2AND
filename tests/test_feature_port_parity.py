@@ -16,7 +16,6 @@ from s2and.feature_port import (
     get_constraint_labels_index_arrays_rust,
     get_constraints_matrix_indexed_rust,
 )
-from s2and.featurizer import _single_pair_featurize
 from s2and.text import canonicalize_name_parts, detect_language
 from scripts.intake.convert_to_arrow import join_canonical_benchmark_names
 from tests.helpers import build_arrow_training_dataset, equalish, tiny_name_counts_index
@@ -125,11 +124,6 @@ def _attach_fake_specter_embeddings(ds, max_papers=2, dim=8):
     return ds
 
 
-def _reset_featurizer_env_caches():
-    featurizer_mod.__dict__["_RUST_BATCH_CHUNK_SIZE_CACHE"] = None
-    featurizer_mod.__dict__["_RUST_BATCH_MAX_CHUNK_MB_CACHE"] = None
-
-
 def _build_labeled_pairs(sig_ids, count=20, seed=123):
     rng = random.Random(seed)
     pairs = []
@@ -144,9 +138,6 @@ def _build_labeled_pairs(sig_ids, count=20, seed=123):
 
 @pytest.fixture(scope="session")
 def source_dataset():
-    # Avoid reusing stale process-level env caches between parity fixtures.
-    _reset_featurizer_env_caches()
-
     data_dir = os.path.join(PROJECT_ROOT_PATH, "tests", "dummy")
     with open(os.path.join(data_dir, "signatures.json"), encoding="utf-8") as infile:
         raw_signatures = json.load(infile)
@@ -268,8 +259,7 @@ def test_rust_indexed_featurization_keeps_empty_shape_and_validation(arrow_datas
         )
 
 
-def test_single_initial_name_text_features_match_rust(tmp_path):
-    _reset_featurizer_env_caches()
+def test_single_initial_name_text_features_are_computed(tmp_path):
     signatures = {
         "s1": {
             "signature_id": "s1",
@@ -330,33 +320,18 @@ def test_single_initial_name_text_features_match_rust(tmp_path):
     }
     ds = _build_two_signature_dataset(signatures, papers, "single_initial_name_text_parity")
     arrow_dataset = build_arrow_training_dataset(ds, tmp_path, name_counts="empty")
-    ref_features, _ = _single_pair_featurize(("s1", "s2"), dataset=ds)
     rust_features = _featurize_pair_indexed_rust(arrow_dataset, "s1", "s2")
     feature_names = featurizer_mod.FeaturizationInfo().get_feature_names()
 
     assert {signature.paper_id for signature in arrow_dataset.signatures.values()} == {"app:1", "app:2"}
     assert rust_features.shape == (len(feature_names),)
-    assert ds.get_constraint("s1", "s2") is None
     assert _constraint_indexed_rust(arrow_dataset, "s1", "s2") is None
     for feature_name in ("levenshtein", "prefix", "lcs", "jaro"):
-        idx = feature_names.index(feature_name)
-        assert not math.isnan(ref_features[idx])
-        assert equalish(ref_features[idx], rust_features[idx])
-
-
-def test_indexed_pair_matrix_rust_parity(source_dataset, arrow_dataset, sample_pairs):
-    for s1, s2 in sample_pairs:
-        ref_features, _ = _single_pair_featurize((s1, s2), dataset=source_dataset)
-        rust_features = _featurize_pair_indexed_rust(arrow_dataset, s1, s2)
-        assert len(ref_features) == len(rust_features)
-        for idx, (ref_val, got_val) in enumerate(zip(ref_features, rust_features, strict=True)):
-            assert equalish(ref_val, got_val), (
-                f"Featurize pair mismatch at index {idx} for pair {s1},{s2}: ref={ref_val}, got={got_val}"
-            )
+        assert not math.isnan(rust_features[feature_names.index(feature_name)])
 
 
 @pytest.mark.parametrize("year", [*sorted(PLACEHOLDER_YEARS), 1600, 1602, 1799, 1801, 2005, None, 0])
-def test_python_and_rust_pair_years_treat_corpus_placeholders_as_missing(tmp_path, year):
+def test_pair_years_treat_corpus_placeholders_as_missing(tmp_path, year):
     dataset = _load_dataset_from_dir(os.path.join(PROJECT_ROOT_PATH, "tests", "dummy"), "year_diff_parity")
     left, right = "0", "2"
     for signature, new_year in ((left, year), (right, 2010)):
@@ -367,13 +342,11 @@ def test_python_and_rust_pair_years_treat_corpus_placeholders_as_missing(tmp_pat
     expected = (
         np.nan if year is None or year == 0 or year in PLACEHOLDER_YEARS else min(abs(year - 2010), YEAR_DIFF_CAP)
     )
-    python_features, _ = _single_pair_featurize((left, right), dataset=dataset)
-    np.testing.assert_equal(python_features[year_idx], expected)
     for first, second in ((left, right), (right, left)):
         np.testing.assert_equal(_featurize_pair_indexed_rust(arrow_dataset, first, second)[year_idx], expected)
 
 
-def test_language_reliability_min_is_pair_order_invariant_in_python_and_rust(tmp_path):
+def test_language_reliability_min_is_pair_order_invariant(tmp_path):
     data_dir = os.path.join(PROJECT_ROOT_PATH, "tests", "dummy")
     dataset = _load_dataset_from_dir(data_dir, "dummy_language_reliability_pair_order")
     signature_id_1 = "0"
@@ -394,20 +367,12 @@ def test_language_reliability_min_is_pair_order_invariant_in_python_and_rust(tmp
     feature_names = featurizer_mod.FeaturizationInfo().get_feature_names()
     reliability_index = feature_names.index("language_reliability_min")
 
-    python_forward, _ = _single_pair_featurize((signature_id_1, signature_id_2), dataset=dataset)
-    python_reverse, _ = _single_pair_featurize((signature_id_2, signature_id_1), dataset=dataset)
     rust_forward = _featurize_pair_indexed_rust(arrow_dataset, signature_id_1, signature_id_2)
     rust_reverse = _featurize_pair_indexed_rust(arrow_dataset, signature_id_2, signature_id_1)
 
-    observed = [
-        python_forward[reliability_index],
-        python_reverse[reliability_index],
-        rust_forward[reliability_index],
-        rust_reverse[reliability_index],
-    ]
+    observed = [rust_forward[reliability_index], rust_reverse[reliability_index]]
     assert all(equalish(float(value), 0.25) for value in observed), observed
     for left, right in ((signature_id_1, signature_id_2), (signature_id_2, signature_id_1)):
-        assert dataset.get_constraint(left, right) is None
         assert _constraint_indexed_rust(arrow_dataset, left, right) is None
 
 
@@ -416,7 +381,7 @@ def test_language_reliability_min_is_pair_order_invariant_in_python_and_rust(tmp
     ["\u001c", "\u0080"],
     ids=["c0-file-separator", "c1-padding-character"],
 )
-def test_raw_arrow_language_detection_matches_python_for_rejected_controls(tmp_path, control):
+def test_raw_arrow_language_detection_rejects_control_characters(tmp_path, control):
     data_dir = os.path.join(PROJECT_ROOT_PATH, "tests", "dummy")
     dataset = _load_dataset_from_dir(data_dir, "dummy_rejected_language_control_parity")
     signature_id_1 = "0"
@@ -447,7 +412,6 @@ def test_raw_arrow_language_detection_matches_python_for_rejected_controls(tmp_p
         is_reliable=control_detection.is_reliable,
         language_reliability=control_detection.language_reliability,
     )
-    python_features, _ = _single_pair_featurize((signature_id_1, signature_id_2), dataset=dataset)
 
     for paper_id in (paper_id_1, paper_id_2):
         dataset.papers[paper_id] = dataset.papers[paper_id]._replace(
@@ -461,48 +425,7 @@ def test_raw_arrow_language_detection_matches_python_for_rejected_controls(tmp_p
 
     for feature_name in ("same_language", "language_reliability_min"):
         feature_index = feature_names.index(feature_name)
-        assert equalish(python_features[feature_index], rust_features[feature_index])
-        assert equalish(python_features[feature_index], 0.0)
-
-
-def test_many_pairs_end_to_end_parity_python_vs_rust(tmp_path):
-    data_dir = os.path.join(PROJECT_ROOT_PATH, "tests", "dummy")
-
-    _reset_featurizer_env_caches()
-    ds_python = _load_dataset_from_dir(data_dir, "dummy_python_end_to_end")
-    ds_python = _attach_fake_specter_embeddings(ds_python)
-    sig_ids = list(ds_python.signatures.keys())
-    pairs = _build_labeled_pairs(sig_ids, count=25, seed=7)
-    featurizer_info = featurizer_mod.FeaturizationInfo()
-    features_python, labels_python, _ = featurizer_mod.many_pairs_featurize(
-        pairs,
-        ds_python,
-        featurizer_info,
-        n_jobs=2,
-        chunk_size=4,
-        nan_value=np.nan,
-    )
-
-    _reset_featurizer_env_caches()
-    ds_rust = build_arrow_training_dataset(ds_python, tmp_path)
-    signature = ds_python.signatures[sig_ids[0]]
-    paper_id = str(signature.paper_id)
-    assert ds_rust.signatures[sig_ids[0]] is not signature
-    assert ds_rust.papers[paper_id] is not ds_python.papers[paper_id]
-    features_rust, labels_rust, _ = featurizer_mod.many_pairs_featurize(
-        pairs,
-        ds_rust,
-        featurizer_info,
-        n_jobs=2,
-        chunk_size=4,
-        nan_value=np.nan,
-    )
-
-    assert np.array_equal(labels_python, labels_rust)
-    assert features_python.shape == features_rust.shape
-    close_mask = np.isclose(features_python, features_rust, rtol=0.0, atol=1e-6, equal_nan=True)
-    assert np.all(close_mask), f"Feature matrix mismatch count: {int((~close_mask).sum())}"
-    _reset_featurizer_env_caches()
+        assert equalish(rust_features[feature_index], 0.0)
 
 
 def test_indexed_constraint_rust_uses_dataset_name_tuple_aliases(tmp_path):
@@ -565,19 +488,9 @@ def test_indexed_constraint_rust_uses_dataset_name_tuple_aliases(tmp_path):
         name_tuples={("yu", "yi")},
     )
 
-    assert ds.get_constraint("s1", "s2") is None
     ds = build_arrow_training_dataset(ds, tmp_path, name_counts="empty")
     rust_featurizer = _get_rust_featurizer(ds)
     assert _constraint_indexed_rust(ds, "s1", "s2", featurizer=rust_featurizer) is None
-
-
-def test_get_constraints_matrix_indexed_rust_parity(source_dataset, arrow_dataset, constraint_pairs):
-    rust_featurizer = _get_rust_featurizer(arrow_dataset)
-    signature_index = {sid: index for index, sid in enumerate(rust_featurizer.signature_ids())}
-    indexed_pairs = [(signature_index[left], signature_index[right]) for left, right in constraint_pairs]
-    expected = [source_dataset.get_constraint(left, right) for left, right in constraint_pairs]
-    actual = get_constraints_matrix_indexed_rust(indexed_pairs, featurizer=rust_featurizer)
-    assert actual == expected
 
 
 @pytest.mark.parametrize(
@@ -638,7 +551,6 @@ def test_seed_group_constraints_have_independent_expected_values(tmp_path, const
     assert all(signature.author_info_orcid is None for signature in dataset.signatures.values())
     pairs = [("s1", "s2"), ("s3", "s4"), ("s1", "s3"), ("s4", "s2")]
 
-    assert [dataset.get_constraint(left, right, **constraint_kwargs) for left, right in pairs] == expected
     arrow_dataset = build_arrow_training_dataset(dataset, tmp_path, name_counts="empty")
     rust_featurizer = _get_rust_featurizer(arrow_dataset)
     signature_index = {sid: index for index, sid in enumerate(rust_featurizer.signature_ids())}

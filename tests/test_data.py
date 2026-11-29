@@ -9,8 +9,9 @@ import pandas as pd
 import pytest
 
 import s2and.data as data_module
+from s2and.consts import CLUSTER_SEEDS_LOOKUP
 from s2and.data import ANDData
-from tests.helpers import build_dummy_dataset, tiny_name_counts_index
+from tests.helpers import RustConstraints, build_dummy_dataset, tiny_name_counts_index
 
 
 def test_time_split_groups_placeholder_years_with_missing_dates() -> None:
@@ -49,7 +50,7 @@ def test_time_split_groups_placeholder_years_with_missing_dates() -> None:
     ],
     ids=["bridge", "disjoint", "cycle", "self", "disallow_only"],
 )
-def test_required_seed_components_preserve_transitive_constraints(seeds, expected):
+def test_required_seed_components_preserve_transitive_constraints(seeds, expected, tmp_path):
     dataset = ANDData(
         signatures="tests/dummy/signatures.json",
         papers="tests/dummy/papers.json",
@@ -63,34 +64,14 @@ def test_required_seed_components_preserve_transitive_constraints(seeds, expecte
 
     assert dataset.cluster_seeds_require == expected
     assert dataset.max_seed_cluster_id == len(set(expected.values()))
+    constraints = RustConstraints(dataset, tmp_path)
     for left, left_component in expected.items():
         for right, right_component in expected.items():
             constraint = "require" if left_component == right_component else "disallow"
-            assert dataset.get_constraint(left, right) == data_module.CLUSTER_SEEDS_LOOKUP[constraint]
+            assert constraints.value(left, right) == CLUSTER_SEEDS_LOOKUP[constraint]
 
 
-def test_unpreprocessed_signatures_skip_coauthor_sets() -> None:
-    """Coauthor sets are quadratic on huge author lists, so only preprocessing builds them."""
-
-    def load(preprocess: bool) -> ANDData:
-        return ANDData(
-            signatures="tests/dummy/signatures.json",
-            papers="tests/dummy/papers.json",
-            name="coauthors",
-            mode="inference",
-            name_counts_index=None,
-            name_tuples=set(),
-            preprocess=preprocess,
-        )
-
-    raw, prepared = load(False), load(True)
-    assert any(signature.author_info_coauthor_blocks for signature in prepared.signatures.values())
-    for signature in raw.signatures.values():
-        assert signature.author_info_coauthors is None
-        assert signature.author_info_coauthor_blocks is None
-
-
-def test_explicit_seed_disallow_survives_connected_require_groups():
+def test_explicit_seed_disallow_survives_connected_require_groups(tmp_path):
     dataset = ANDData(
         signatures="tests/dummy/signatures.json",
         papers="tests/dummy/papers.json",
@@ -104,11 +85,12 @@ def test_explicit_seed_disallow_survives_connected_require_groups():
 
     assert dataset.cluster_seeds_require == {"0": 0, "1": 0, "2": 0}
     assert dataset.cluster_seeds_disallow == {("0", "2")}
+    constraints = RustConstraints(dataset, tmp_path)
     for ignore_seeds in (False, True):
         for left, right in (("0", "2"), ("2", "0")):
             assert (
-                dataset.get_constraint(left, right, incremental_dont_use_cluster_seeds=ignore_seeds)
-                == data_module.CLUSTER_SEEDS_LOOKUP["disallow"]
+                constraints.value(left, right, incremental_dont_use_cluster_seeds=ignore_seeds)
+                == CLUSTER_SEEDS_LOOKUP["disallow"]
             )
 
 
@@ -332,7 +314,6 @@ def test_signature_full_name_uses_only_canonical_fields() -> None:
     assert signature.author_info_first_normalized == ""
     assert signature.author_info_full_name == "smith"
     assert dataset.papers["1"].title == "part 1"
-    assert dataset.papers["1"].title_ngrams_words["1"] == 1
 
 
 def test_split_pairs_global_balanced_classes_routes_split_signatures() -> None:
@@ -728,12 +709,13 @@ def test_fixed_pair_csv_keeps_signature_ids_as_text(tmp_path):
 
 
 @pytest.mark.parametrize("seed_id", [-2, "-1"])
-def test_negative_seed_ids_do_not_require_unseeded_signatures(seed_id):
+def test_negative_seed_ids_do_not_require_unseeded_signatures(seed_id, tmp_path):
     from tests.incremental_test_helpers import _dataset
 
     # Ada and Beth conflict by name; a seed ID equal to a missing-key sentinel must not force them together.
     dataset = _dataset([("Ada", "", "Smith"), ("Beth", "", "Smith")], {})
     dataset.cluster_seeds_require = {"1": seed_id}
 
-    assert dataset.get_constraint("0", "1") == dataset.get_constraint("1", "0")
-    assert dataset.get_constraint("0", "1") != 0
+    constraints = RustConstraints(dataset, tmp_path)
+    assert constraints.value("0", "1") == constraints.value("1", "0")
+    assert constraints.value("0", "1") != 0

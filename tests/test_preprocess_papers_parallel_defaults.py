@@ -14,13 +14,9 @@ def _make_paper(*, paper_id: int, title: str, venue: str, journal: str) -> Paper
         is_reliable=None,
         language_reliability=None,
         predicted_language=None,
-        title_ngrams_words=None,
         authors=[Author(author_name="John Smith", position=0)],
         venue=venue,
         journal_name=journal,
-        title_ngrams_chars=None,
-        venue_ngrams=None,
-        journal_ngrams=None,
         year=2020,
         paper_id=paper_id,
     )

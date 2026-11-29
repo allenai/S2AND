@@ -17,13 +17,9 @@ def test_preprocess_paper_1_spawn_respects_preprocess_flag():
         is_reliable=None,
         language_reliability=None,
         predicted_language=None,
-        title_ngrams_words=None,
         authors=[Author(author_name="John Smith", position=0)],
         venue="My Venue",
         journal_name="My Journal",
-        title_ngrams_chars=None,
-        venue_ngrams=None,
-        journal_ngrams=None,
         year=2020,
         paper_id=1,
     )

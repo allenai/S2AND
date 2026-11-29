@@ -49,8 +49,7 @@ def test_checked_in_manual_adjudication_matches_promoted_aliases() -> None:
 def test_gold_alias_additions_remove_real_first_name_vetoes(tmp_path: Path) -> None:
     """Preserve verified name variants without changes to the constraint policy."""
     from s2and.consts import LARGE_DISTANCE
-    from s2and.feature_port import _get_rust_featurizer
-    from tests.helpers import build_arrow_training_dataset
+    from tests.helpers import RustConstraints
     from tests.incremental_test_helpers import _dataset
 
     packaged = load_name_tuple_artifact(Path(_PACKAGE_DATA_DIR) / "s2and_name_tuples_canonical.txt").pairs
@@ -69,23 +68,13 @@ def test_gold_alias_additions_remove_real_first_name_vetoes(tmp_path: Path) -> N
     names = [(first.replace(" ", "-"), "", "Smith") for pair in pairs for first in pair]
     dataset = _dataset(names, {})
     dataset.name_tuples = set(packaged) - set(pairs)
-    for index in range(len(pairs)):
-        left, right = str(2 * index), str(2 * index + 1)
-        assert dataset.get_constraint(left, right) == LARGE_DISTANCE
-        assert dataset.get_constraint(right, left) == LARGE_DISTANCE
+    without_additions = RustConstraints(dataset, tmp_path / "without")
     dataset.name_tuples = set(packaged)
+    with_additions = RustConstraints(dataset, tmp_path / "with")
     for index in range(len(pairs)):
         left, right = str(2 * index), str(2 * index + 1)
-        assert dataset.get_constraint(left, right) is None
-        assert dataset.get_constraint(right, left) is None
-    arrow_dataset = build_arrow_training_dataset(dataset, tmp_path / "arrow")
-    native = _get_rust_featurizer(arrow_dataset)
-    signature_indices = {signature_id: index for index, signature_id in enumerate(native.signature_ids())}
-    for index in range(len(pairs)):
-        left, right = str(2 * index), str(2 * index + 1)
-        assert native.get_constraints_block_upper_triangle_indexed(
-            [signature_indices[left], signature_indices[right]], num_threads=1
-        )[2] == [None]
+        assert without_additions.values([(left, right), (right, left)]) == [LARGE_DISTANCE, LARGE_DISTANCE]
+        assert with_additions.values([(left, right), (right, left)]) == [None, None]
 
 
 def test_loader_reads_data_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

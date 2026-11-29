@@ -51,7 +51,7 @@ from s2and.production_model import (
 from s2and.production_model import (
     _load_pairwise_staging_model as _load_pairwise_staging_model_with_state,
 )
-from tests.helpers import tiny_name_counts_index
+from tests.helpers import build_arrow_training_dataset, tiny_name_counts_index
 from tests.promoted_linking_helpers import (
     build_tiny_promoted_booster,
     tiny_binary_booster,
@@ -179,11 +179,19 @@ def _prepare_prediction_clusterer(clusterer):
 
 
 def _predict_dummy_block(clusterer, *, batching_threshold: int | None) -> dict[str, list[str]]:
-    dataset = _load_dummy_inference_dataset(f"dummy-predict-{batching_threshold}")
+    import tempfile
+
+    source = _load_dummy_inference_dataset(f"dummy-predict-{batching_threshold}")
     block = {
         "a sattar": [str(signature_index) for signature_index in range(9)],
     }
-    predictions, dists = clusterer.predict(block, dataset, batching_threshold=batching_threshold)
+    with tempfile.TemporaryDirectory(prefix="s2and_dummy_predict_") as tmp:
+        dataset = build_arrow_training_dataset(source, Path(tmp))
+        assert dataset.arrow_dataset is not None
+        try:
+            predictions, dists = clusterer.predict(block, dataset, batching_threshold=batching_threshold)
+        finally:
+            dataset.arrow_dataset.close()
 
     assert dists is None
     return predictions
@@ -1399,7 +1407,6 @@ def test_loaded_pairwise_contract_replays_stamped_year(
     expected: float,
 ) -> None:
     from s2and.featurizer import many_pairs_featurize
-    from s2and.runtime import build_runtime_context
     from tests.helpers import build_arrow_training_dataset
     from tests.raw_arrow_helpers import base_arrow_paths, open_arrow_dataset
     from tests.test_feature_port_parity import _load_dataset_from_dir
@@ -1459,17 +1466,9 @@ def test_loaded_pairwise_contract_replays_stamped_year(
         dataset.papers[paper_id] = dataset.papers[paper_id]._replace(year=year)
     assert clusterer.nameless_featurizer_info is not None
     info = clusterer.nameless_featurizer_info
-    for backend in ("python", "rust"):
-        runtime = build_runtime_context("stamped", backend=backend)
-        source = dataset if backend == "python" else build_arrow_training_dataset(dataset, tmp_path / "stamped_arrow")
-        features, _, _ = many_pairs_featurize(
-            [(left, right, 1)],
-            source,
-            info,
-            n_jobs=1,
-            runtime_context=runtime,
-        )
-        np.testing.assert_equal(features[0, 0], expected)
+    source = build_arrow_training_dataset(dataset, tmp_path / "stamped_arrow")
+    features, _, _ = many_pairs_featurize([(left, right, 1)], source, info, n_jobs=1)
+    np.testing.assert_equal(features[0, 0], expected)
 
 
 @pytest.fixture
@@ -1644,7 +1643,7 @@ def test_contract_one_disallow_rescore_cache_miss_replays_stamped_year(
             name_tuples=frozenset(),
             retrieval_top_k=2,
             partial_supervision={},
-            runtime_context=build_runtime_context("rescore", backend="rust"),
+            runtime_context=build_runtime_context("rescore"),
             total_ram_bytes=2**35,
             cluster_seeds_require=seeds,
             cluster_seed_representative_by_component={value: key for key, value in seeds.items()},

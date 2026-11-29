@@ -72,13 +72,15 @@ def test_arrow_incremental_boundary_rejects_id_collisions_before_loading_data():
 
 
 @pytest.mark.parametrize("route", ["helper", "full"])
-def test_python_prediction_normalizes_supervision_once_per_request(route: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_anddata_prediction_normalizes_supervision_once_per_request(
+    route: str, monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
     """Nested blocks reuse validated overrides without caching later requests."""
     from s2and.model import classic, distances
-    from tests.helpers import build_dummy_dataset
+    from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
 
     _assert_conflicting_supervision_is_rejected("predict_helper" if route == "helper" else "predict")
-    dataset = build_dummy_dataset("supervision_normalization")
+    dataset = build_arrow_training_dataset(build_dummy_dataset("supervision_normalization"), tmp_path)
     clusterer = _clusterer()
     clusterer.use_default_constraints_as_supervision = False
     blocks = {"first": ["1", "0"], "second": ["3", "2"]}
@@ -114,11 +116,11 @@ def test_python_prediction_normalizes_supervision_once_per_request(route: str, m
 
 
 @pytest.mark.parametrize("override", ["subclass", "instance"])
-def test_bulk_prediction_preserves_predict_helper_overrides(override, monkeypatch):
+def test_bulk_prediction_preserves_predict_helper_overrides(override, monkeypatch, tmp_path):
     """The validation fast path must preserve existing custom helper dispatch."""
     from types import MethodType
 
-    from tests.helpers import build_dummy_dataset
+    from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
 
     calls = []
 
@@ -139,7 +141,7 @@ def test_bulk_prediction_preserves_predict_helper_overrides(override, monkeypatc
     )
     if override == "instance":
         monkeypatch.setattr(clusterer, "predict_helper", MethodType(record_prediction, clusterer))
-    dataset = build_dummy_dataset("supervision_helper_override")
+    dataset = build_arrow_training_dataset(build_dummy_dataset("supervision_helper_override"), tmp_path)
     blocks = {"first": ["1", "0"], "second": ["3", "2"]}
 
     clusters, _ = clusterer.predict(blocks, dataset, partial_supervision={("1", "0"): 0.2, ("3", "2"): 0.2})
@@ -174,9 +176,14 @@ def test_equal_reverse_supervision_matches_single_entry_on_real_public_routes(tm
     clusterer = _clusterer()
     data_arg = dataset
     extra = {}
-    if "arrow" in method or "rust" in method:
+    if "arrow" in method or "rust" in method or method == "make_distance_matrices":
         rust_dataset = build_arrow_training_dataset(dataset, tmp_path / "arrow")
-        data_arg = rust_dataset.arrow_dataset if "arrow" in method else _get_rust_featurizer(rust_dataset)
+        if "arrow" in method:
+            data_arg = rust_dataset.arrow_dataset
+        elif "rust" in method:
+            data_arg = _get_rust_featurizer(rust_dataset)
+        else:
+            data_arg = rust_dataset
     if "arrow" in method:
         extra = {"name_tuples": frozenset(), "cluster_seeds_require": seeds}
     if method == "predict_incremental_from_arrow":

@@ -34,6 +34,7 @@ from s2and.model import Clusterer, bulk, incremental
 from s2and.prediction_state import PredictionState
 from s2and.runtime import build_runtime_context
 from tests.helpers import (
+    build_arrow_training_dataset,
     incremental_seed_setup,
     tiny_name_counts_index,
     tiny_name_counts_tuple,
@@ -375,9 +376,10 @@ def test_predict_posthoc_seed_merge_respects_ignore_flag(ignore_seeds: bool, exp
     assert len(clusters) == expected_count
 
 
-def test_predict_ignore_seed_requires_preserves_explicit_disallows(clusterer_dataset_factory) -> None:
+def test_predict_ignore_seed_requires_preserves_explicit_disallows(clusterer_dataset_factory, tmp_path) -> None:
     """Disabling required seed groups must retain explicit cannot-link constraints."""
-    clusterer, dataset = clusterer_dataset_factory(name="ignore_seeds_disallow")
+    clusterer, source = clusterer_dataset_factory(name="ignore_seeds_disallow")
+    dataset = build_arrow_training_dataset(source, tmp_path)
     dataset.cluster_seeds_require = {"3": "claimed", "4": "claimed"}
     dataset.cluster_seeds_disallow = set()
     control, _ = clusterer.predict({"block": ["3", "4"]}, dataset, incremental_dont_use_cluster_seeds=True)
@@ -387,15 +389,16 @@ def test_predict_ignore_seed_requires_preserves_explicit_disallows(clusterer_dat
     assert len(clusters) == 2
 
 
-def test_altered_split_ids_do_not_collide_with_existing_profiles(clusterer_dataset_factory) -> None:
+def test_altered_split_ids_do_not_collide_with_existing_profiles(clusterer_dataset_factory, tmp_path) -> None:
     """Splitting profile ``claimed`` must not reuse another profile's ``claimed_0`` ID."""
     clusterer, dataset = clusterer_dataset_factory(name="altered_split_collision")
+    arrow_dataset = build_arrow_training_dataset(dataset, tmp_path).arrow_dataset
     dataset.cluster_seeds_require = {"0": "claimed", "3": "claimed", "5": "claimed_0"}
     dataset.cluster_seeds_disallow = set()
     dataset.altered_cluster_signatures = ["0"]
 
     setup = clusterer._build_incremental_seed_setup(
-        dataset, {}, runtime_context=build_runtime_context("altered_split_collision", backend="python")
+        dataset, {}, runtime_context=build_runtime_context("altered_split_collision"), arrow_dataset=arrow_dataset
     )
 
     assert set(setup.recluster_map.values()) == {"claimed"}
@@ -489,7 +492,7 @@ def test_direct_arrow_incremental_loads_full_altered_profiles_and_only_orcids_fo
     fake_load_signature_info = _signature_info_loader(captured, orcid_signature_id="5")
     seeds = {"3": "0", "4": "0", "8": "1"}
     block = ["3", "4", "5", "8"]
-    context = cast(Any, SimpleNamespace(backend="rust", run_id="test-direct-arrow"))
+    context = cast(Any, SimpleNamespace(run_id="test-direct-arrow"))
 
     def fake_load_orcid_info(_lease: Any, signature_ids: Any, **_kwargs: Any) -> dict[str, Any]:
         captured["orcid_signature_ids"] = tuple(signature_ids)
@@ -1468,7 +1471,6 @@ def _build_minimal_incremental_clusterer() -> Clusterer:
 def _strict_rust_context(run_id: str = "test-strict-rust") -> SimpleNamespace:
     return SimpleNamespace(
         operation="cluster_predict",
-        backend="rust",
         run_id=run_id,
     )
 

@@ -7,7 +7,7 @@ import shutil
 import tempfile
 import threading
 from argparse import Namespace
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -234,7 +234,7 @@ def build_arrow_training_dataset(
     dataset: ANDData,
     bundle_dir: Any,
     *,
-    name_counts: str = "tiny",
+    name_counts: str | tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]] = "tiny",
 ) -> ANDData:
     """Round-trip an ``ANDData`` through the fixed Rust-training constructor.
 
@@ -244,7 +244,8 @@ def build_arrow_training_dataset(
     (+ specter when the dataset carries embeddings) with the same writers
     production conversion uses, adds the raw-planner batch indexes and a
     ``name_counts_index`` sidecar (``"tiny"`` -> ``tiny_name_counts()``,
-    ``"empty"`` -> empty lookups so every name-count query misses), then
+    ``"empty"`` -> empty lookups so every name-count query misses, or explicit
+    ``(first, last, first_last, last_first_initial)`` count mappings), then
     returns a new fully initialized Rust-backed dataset.
     """
 
@@ -260,8 +261,11 @@ def build_arrow_training_dataset(
         loader = tiny_name_counts_tuple
     elif name_counts == "empty":
         loader = lambda: ({}, {}, {}, {})  # noqa: E731
+    elif isinstance(name_counts, tuple):
+        explicit_counts = name_counts
+        loader = lambda: explicit_counts  # noqa: E731
     else:
-        raise ValueError(f"name_counts must be 'tiny' or 'empty', got {name_counts!r}")
+        raise ValueError(f"name_counts must be 'tiny', 'empty' or four count mappings, got {name_counts!r}")
 
     include_specter = bool(getattr(dataset, "specter_embeddings", None))
     arrow_paths = write_raw_planner_arrow_from_anddata(
@@ -310,6 +314,46 @@ def build_arrow_training_dataset(
         n_jobs=int(getattr(dataset, "n_jobs", 1)),
         name_tuples=name_tuples,
     )
+
+
+class RustConstraints:
+    """Hard-constraint values for a JSON-built ``ANDData``, computed by the Rust featurizer.
+
+    The dataset is converted once to an Arrow training dataset. Seeds and alias pairs come
+    from the JSON dataset, so a test states its inputs once and asks Rust for the verdicts.
+    """
+
+    def __init__(self, dataset: ANDData, bundle_dir: Any, *, name_counts: str = "tiny") -> None:
+        from s2and.feature_port import _get_rust_feature_data
+
+        arrow_dataset = build_arrow_training_dataset(dataset, bundle_dir, name_counts=name_counts)
+        self._base = _get_rust_feature_data(arrow_dataset)
+        self._dataset = dataset
+        self._index = {str(signature_id): index for index, signature_id in enumerate(self._base.signature_ids())}
+
+    def values(
+        self,
+        pairs: Sequence[tuple[str, str]],
+        *,
+        cluster_seeds_require: Mapping[str, Any] | None = None,
+        cluster_seeds_disallow: set[tuple[str, str]] | None = None,
+        **kwargs: Any,
+    ) -> list[float | None]:
+        """Return one constraint value (or None) per pair; kwargs are the constraint flags and values."""
+        from s2and.rust_calls import get_constraints_matrix_indexed_rust
+
+        require = self._dataset.cluster_seeds_require if cluster_seeds_require is None else cluster_seeds_require
+        disallow = self._dataset.cluster_seeds_disallow if cluster_seeds_disallow is None else cluster_seeds_disallow
+        featurizer = self._base.with_cluster_seeds(dict(require), set(disallow))
+        return get_constraints_matrix_indexed_rust(
+            [(self._index[str(left)], self._index[str(right)]) for left, right in pairs],
+            featurizer=featurizer,
+            **kwargs,
+        )
+
+    def value(self, left: str, right: str, **kwargs: Any) -> float | None:
+        """Return the constraint value of one pair."""
+        return self.values([(left, right)], **kwargs)[0]
 
 
 def build_dummy_dataset(

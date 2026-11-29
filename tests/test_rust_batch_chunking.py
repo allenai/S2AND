@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 
 import s2and.featurizer as featurizer_mod
@@ -82,27 +84,26 @@ def test_rust_batch_uses_configured_plan_and_normalizes_integer_ids(monkeypatch)
         plan_kwargs.update(kwargs)
         return compute_plan(**{**kwargs, "base_chunk_pairs": 2, "max_chunk_pairs": 2})
 
-    monkeypatch.setattr(featurizer_mod, "_use_rust_featurizer", lambda _rc=None, _dataset=None: True)
     monkeypatch.setattr(memory_budget, "compute_rust_batch_chunk_plan", _plan)
-    monkeypatch.setattr(feature_port, "s2and_rust", object())
     monkeypatch.setattr(
         feature_port,
         "_get_rust_feature_data",
         lambda _dataset, **_kw: fake_rust_featurizer,
     )
 
+    # The fake featurizer stands in for the dataset's Arrow-built one.
+    arrow_backed = SimpleNamespace(name=dataset.name, arrow_dataset=object())
     features, labels, _ = many_pairs_featurize(
         pairs,  # type: ignore[arg-type]
-        dataset,
+        arrow_backed,  # type: ignore[arg-type]
         featurizer_info,
         n_jobs=2,
-        chunk_size=1,
         nan_value=np.nan,
         total_ram_bytes=2 * 1024 * 1024 * 1024,
     )
 
     assert call_sizes == [2, 2, 1]
-    assert plan_kwargs["fixed_overhead_bytes"] == memory_budget.RUST_BATCH_FIXED_OVERHEAD_BYTES
+    assert plan_kwargs["total_ram_bytes"] == 2 * 1024 * 1024 * 1024
     expected_indices = sorted(
         {
             idx

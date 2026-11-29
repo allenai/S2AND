@@ -1,4 +1,4 @@
-"""Verify middle-name prefix policy through the Python and native boundaries."""
+"""Verify the middle-name prefix policy of the native hard constraints."""
 
 from pathlib import Path
 from typing import Any
@@ -40,7 +40,7 @@ ALIASES = {("abol ghasem", "ali")}
 
 @pytest.fixture(scope="module")
 def prefix_dataset(tmp_path_factory: pytest.TempPathFactory) -> tuple[ANDData, Any, dict[str, int]]:
-    """Use real ingestion and Arrow conversion for both implementations."""
+    """Use real ingestion and Arrow conversion."""
     names = [name for left, right, _ in CASES for name in (left, right)]
     dataset = _dataset(names, {})
     dataset.name_tuples = set(ALIASES)
@@ -50,7 +50,7 @@ def prefix_dataset(tmp_path_factory: pytest.TempPathFactory) -> tuple[ANDData, A
     return dataset, native, indices
 
 
-def test_middle_prefix_constraint_parity(prefix_dataset: tuple[ANDData, Any, dict[str, int]]) -> None:
+def test_middle_prefix_constraints(prefix_dataset: tuple[ANDData, Any, dict[str, int]]) -> None:
     """Accept aligned prefixes and preserve each prior independent veto."""
     dataset, native, indices = prefix_dataset
     expected = {(str(2 * i), str(2 * i + 1)): distance for i, (_, _, distance) in enumerate(CASES)}
@@ -64,7 +64,6 @@ def test_middle_prefix_constraint_parity(prefix_dataset: tuple[ANDData, Any, dic
         )
         values = {(order[i], order[j]): value for i, j, value in zip(left, right, distances, strict=True)}
         assert {pair: values[pair] for pair in pairs} == pairs
-        assert {pair: dataset.get_constraint(*pair) for pair in pairs} == pairs
 
 
 @pytest.mark.parametrize(
@@ -85,10 +84,6 @@ def test_middle_prefix_preserves_seed_precedence(
     dataset, native, indices = prefix_dataset
     overlay = native.with_cluster_seeds(require, disallow)
     for left, right in (("0", "1"), ("1", "0")):
-        assert (
-            dataset._get_constraint(left, right, cluster_seeds_require=require, cluster_seeds_disallow=disallow)
-            == expected
-        )
         assert overlay.get_constraints_block_upper_triangle_indexed([indices[left], indices[right]], num_threads=1)[
             2
         ] == [expected]
@@ -106,10 +101,6 @@ def test_middle_prefix_preserves_orcid_precedence(tmp_path: Path) -> None:
     indices = {signature_id: index for index, signature_id in enumerate(native.signature_ids())}
     for suppress_orcid, expected in ((False, -2.0), (True, 23.0)):
         for left, right in (("0", "1"), ("1", "0")):
-            assert (
-                dataset.get_constraint(left, right, low_value=-2, high_value=23, suppress_orcid=suppress_orcid)
-                == expected
-            )
             assert native.get_constraints_block_upper_triangle_indexed(
                 [indices[left], indices[right]],
                 low_value=-2,

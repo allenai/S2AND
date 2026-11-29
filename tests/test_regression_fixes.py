@@ -2,31 +2,18 @@ import copy
 import pickle
 from itertools import combinations, islice
 from types import SimpleNamespace
-from typing import Any, cast
 
 import numpy as np
 import pytest
 
 import s2and.model as model_module
 from s2and.arrow_inputs import ArrowDataset
-from s2and.data import ANDData, _ordered_coauthors_for_signature
 from s2and.featurizer import FeaturizationInfo
 from s2and.incremental_linking.completion import first_initials, residual_first_initial_groups
 from s2and.incremental_linking.completion_metadata import SignatureFirstNames, SignatureOrcids
-from s2and.model import Clusterer, bulk, distances
-from s2and.runtime import RuntimeContext
+from s2and.model import Clusterer, bulk
 from s2and.sampling import sampling
 from tests.helpers import write_minimal_arrow_prediction_bundle
-
-
-def _as_anddata(dataset: object) -> ANDData:
-    if not hasattr(dataset, "runtime_context"):
-        cast(Any, dataset).runtime_context = RuntimeContext(
-            operation="test_classic_dataset",
-            backend="python",
-            run_id="test-classic-dataset",
-        )
-    return cast(ANDData, dataset)
 
 
 def _subblocking_signature(first_name: str, *, middle_name: str = "", orcid: str | None = None):
@@ -37,14 +24,6 @@ def _subblocking_signature(first_name: str, *, middle_name: str = "", orcid: str
         author_info_middle=middle_name,
         author_info_orcid=orcid,
     )
-
-
-def test_ordered_coauthors_rejects_missing_author_position() -> None:
-    signature = SimpleNamespace(signature_id="s1", paper_id="p1", author_info_position=None)
-    paper = SimpleNamespace(authors=[SimpleNamespace(author_name="Ada Lovelace", position=0)])
-
-    with pytest.raises(ValueError, match="missing author_info_position"):
-        _ordered_coauthors_for_signature(cast(Any, signature), {"p1": cast(Any, paper)})
 
 
 def test_cacheable_value_preserves_list_order_but_sorts_sets():
@@ -84,59 +63,6 @@ def test_upper_triangle_indices_for_range_matches_row_major_order():
         actual = list(zip(left.tolist(), right.tolist(), strict=True))
         expected = list(islice(combinations(range(block_size), 2), start_offset, start_offset + max_pairs))
         assert actual == expected, case_id
-
-
-def test_python_predicted_batches_use_effective_pair_chunk_size(monkeypatch):
-    dataset = _as_anddata(SimpleNamespace(cluster_seeds_require={}, cluster_seeds_disallow=set()))
-    clusterer = Clusterer(
-        featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
-        classifier=None,
-        n_jobs=1,
-        batch_size=10,
-    )
-    helper_items = [((f"s{i}", f"s{i + 1}", float("nan")), (0, i + 1), "block") for i in range(5)]
-
-    def fake_distance_matrix_helper(self, *_args, **_kwargs):
-        del self, _args, _kwargs
-        yield from helper_items
-
-    def fake_many_pairs_featurize(pairs, *_args, **_kwargs):
-        row_count = len(pairs)
-        return np.zeros((row_count, 1), dtype=np.float64), np.zeros(row_count, dtype=np.float64), None
-
-    def fake_predict_and_combine(
-        _classifier,
-        _nameless_classifier,
-        features,
-        labels,
-        _nameless_features,
-        _batch_label,
-        **_kwargs,
-    ):
-        del labels, _kwargs
-        return np.arange(len(features), dtype=np.float64), 0.0
-
-    monkeypatch.setattr(Clusterer, "distance_matrix_helper", fake_distance_matrix_helper)
-    monkeypatch.setattr(distances, "many_pairs_featurize", fake_many_pairs_featurize)
-    monkeypatch.setattr(distances, "_predict_and_combine", fake_predict_and_combine)
-
-    batches = list(
-        clusterer._iter_python_predicted_distance_matrix_batches(
-            {"block": ["s0", "s1", "s2", "s3", "s4", "s5"]},
-            dataset,
-            {},
-            incremental_dont_use_cluster_seeds=False,
-            runtime_context=RuntimeContext(
-                operation="model_predict",
-                backend="python",
-                run_id="test-python-batches",
-            ),
-            num_pairs=len(helper_items),
-            pair_chunk_size=2,
-        )
-    )
-
-    assert [len(batch.predictions) for batch in batches] == [2, 2, 1]
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -221,37 +147,6 @@ def test_matrix_guard_budgets_the_correction_codes(monkeypatch, copies_codes, bl
         guard(needed - 1)
 
 
-def test_make_distance_matrices_guards_allocation_before_pair_featurization(monkeypatch):
-    dataset = _as_anddata(SimpleNamespace(cluster_seeds_require={}, cluster_seeds_disallow=set()))
-    clusterer = Clusterer(
-        featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
-        classifier=None,
-        n_jobs=1,
-    )
-
-    monkeypatch.setattr(
-        distances,
-        "build_runtime_context",
-        lambda _operation: RuntimeContext(
-            operation="model_predict",
-            backend="python",
-            run_id="test-matrix-guard",
-        ),
-    )
-    monkeypatch.setattr(
-        distances,
-        "many_pairs_featurize",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("guard should run before pair featurization")),
-    )
-
-    with pytest.raises(MemoryError, match="Predict exact block exceeds memory budget"):
-        clusterer.make_distance_matrices(
-            {"block": [str(i) for i in range(100)]},
-            dataset,
-            total_ram_bytes=1,
-        )
-
-
 def test_residual_first_initial_groups_union_orcids_and_handle_blanks():
     signatures = {
         "s1": _subblocking_signature("alice", orcid="0000-0000-0000-0001"),
@@ -295,62 +190,6 @@ def test_sampling_balanced_homonym_synonym_respects_sample_size():
     )
     assert len(sampled) == 1
     assert sampled[0] in all_pairs
-
-
-def test_make_distance_matrices_fastcluster_cross_batch_preserves_per_block_order(monkeypatch):
-    dataset = _as_anddata(SimpleNamespace(cluster_seeds_require={}, cluster_seeds_disallow=set()))
-    featurizer_info = FeaturizationInfo(features_to_use=["year_diff", "misc_features"])
-    clusterer = Clusterer(
-        featurizer_info=featurizer_info,
-        classifier=None,
-        n_jobs=1,
-        batch_size=2,
-    )
-
-    batches = [
-        model_module._PredictedDistanceMatrixBatch(
-            batch_num=0,
-            blocks=["a", "a"],
-            indices=[(0, 1), (0, 2)],
-            predictions=np.asarray([0.1, 0.2], dtype=np.float64),
-            batch_seconds=0.0,
-        ),
-        model_module._PredictedDistanceMatrixBatch(
-            batch_num=1,
-            blocks=["b", "a"],
-            indices=[(0, 1), (0, 3)],
-            predictions=np.asarray([9.9, 0.3], dtype=np.float64),
-            batch_seconds=0.0,
-        ),
-        model_module._PredictedDistanceMatrixBatch(
-            batch_num=2,
-            blocks=["a", "a", "a"],
-            indices=[(1, 2), (1, 3), (2, 3)],
-            predictions=np.asarray([0.4, 0.5, 0.6], dtype=np.float64),
-            batch_seconds=0.0,
-        ),
-    ]
-
-    def fake_iter_python_batches(self, *_args, **_kwargs):
-        del self, _args, _kwargs
-        yield from batches
-
-    monkeypatch.setattr(
-        model_module.Clusterer,
-        "_iter_python_predicted_distance_matrix_batches",
-        fake_iter_python_batches,
-    )
-
-    output = clusterer.make_distance_matrices(
-        {"a": ["s1", "s2", "s3", "s4"], "b": ["t1", "t2"]},
-        dataset,
-        partial_supervision={},
-    )
-
-    expected_a = np.asarray([0.1, 0.2, 0.3, 0.4, 0.5, 0.6], dtype=np.float64)
-    expected_b = np.asarray([9.9], dtype=np.float64)
-    np.testing.assert_array_equal(output["a"], expected_a.astype(output["a"].dtype))
-    np.testing.assert_array_equal(output["b"], expected_b.astype(output["b"].dtype))
 
 
 def test_propagate_n_jobs_re_raises_unexpected_set_params_error():

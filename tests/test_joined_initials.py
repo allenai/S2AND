@@ -112,7 +112,7 @@ def test_joined_initials_keep_the_surname_rule():
 
 
 # Set model distances below the cut to exercise the name rule.
-@pytest.mark.parametrize("route", ["arrow", "python"])
+@pytest.mark.parametrize("route", ["arrow"])
 def test_full_block_prediction_applies_the_joined_initials_reading(tmp_path: Path, route: str) -> None:
     names = [
         ("Ka", "", "Hahn"),
@@ -133,7 +133,7 @@ def test_full_block_prediction_applies_the_joined_initials_reading(tmp_path: Pat
     assert sorted(sorted(members) for members in found.values()) == expected
 
 
-@pytest.mark.parametrize("route", ["arrow", "python"])
+@pytest.mark.parametrize("route", ["arrow"])
 def test_repair_rejoins_a_piece_that_a_joined_reading_keeps_apart(tmp_path: Path, route):
     # "Ec" spells "Edward C." but conflicts with a bare "Edward". With every model distance
     # at 0.1, linkage leaves "Ec" in a piece that the bare "Edward" mentions cannot join;
@@ -144,7 +144,7 @@ def test_repair_rejoins_a_piece_that_a_joined_reading_keeps_apart(tmp_path: Path
     assert len(found) == 1
 
 
-@pytest.mark.parametrize("route", ["arrow", "python"])
+@pytest.mark.parametrize("route", ["arrow"])
 def test_reading_repair_keeps_required_seed_groups_apart_when_linkage_ignores_them(tmp_path: Path, route):
     # Two Edward C. mentions in different required seed groups; linkage ignores the seeds, but
     # the repair still may not join the groups, on either route.

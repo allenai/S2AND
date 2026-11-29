@@ -54,7 +54,7 @@ def test_materialized_features_ignore_labels_and_match_runtime(
         dataset_name="label_independence",
         row_component_scope="block-local",
         pairwise_component_scope="block-local",
-        runtime_context=build_runtime_context("joint_safe_link_arrow_rust_featureization", backend="rust"),
+        runtime_context=build_runtime_context("joint_safe_link_arrow_rust_featureization"),
         arrow_dataset=arrow,
         component_members={"component": ("1",), "other": ("2",)},
         cluster_seeds_require={"0": "seed", "1": "seed", "2": "different"} if seed_holdout else {},

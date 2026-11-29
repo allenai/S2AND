@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from tests.helpers import RustConstraints
 from tests.incremental_test_helpers import _dataset, _predict
 from tests.incremental_test_helpers import empty_orcid_priors as empty_orcid_priors
 
@@ -102,7 +103,7 @@ def test_query_disallows_survive_subblocked_attachment(tmp_path, route, constrai
     )
     # A missing middle name is compatible with Alpha, so name rules cannot
     # accidentally mask a dropped explicit negative across initial-only groups.
-    assert dataset.get_constraint(*disallow) is None
+    assert RustConstraints(dataset, tmp_path / "name_rules").value(*disallow) is None
     kwargs = {}
     if constraint_source == "partial_supervision":
         kwargs["partial_supervision"] = {disallow: 10000.0}

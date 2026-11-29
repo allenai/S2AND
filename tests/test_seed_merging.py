@@ -11,7 +11,7 @@ from s2and.data import ANDData
 from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer, FastCluster
 from s2and.runtime import build_runtime_context
-from tests.helpers import tiny_name_counts_index
+from tests.helpers import build_arrow_training_dataset, tiny_name_counts_index
 from tests.model_helpers import ConstantDistanceClassifier
 
 
@@ -46,7 +46,7 @@ def test_combining_block_local_predictions_preserves_reserved_cluster_keys() -> 
     }
 
 
-@pytest.mark.parametrize(("backend", "reverse_block"), [("python", False), ("rust", True)])
+@pytest.mark.parametrize(("backend", "reverse_block"), [("anddata", False), ("rust", True)])
 def test_seed_restoration_accepts_equal_reverse_supervision(tmp_path: Path, backend: str, reverse_block: bool) -> None:
     """Seed restoration is independent of pair orientation and dictionary order."""
     from s2and.feature_port import _get_rust_featurizer
@@ -87,12 +87,15 @@ def test_seed_restoration_accepts_equal_reverse_supervision(tmp_path: Path, back
             for supervision in (reference, duplicate)
         ]
     else:
+        # The ANDData entry points on an Arrow-backed dataset carrying the same seeds.
+        arrow_dataset = build_arrow_training_dataset(dataset, tmp_path)
+        arrow_dataset.cluster_seeds_require = dict(dataset.cluster_seeds_require)
         matrices = [
-            clusterer.make_distance_matrices(blocks, dataset, partial_supervision=supervision)
+            clusterer.make_distance_matrices(blocks, arrow_dataset, partial_supervision=supervision)
             for supervision in (reference, duplicate)
         ]
         outputs = [
-            clusterer.predict(blocks, dataset, partial_supervision=supervision)[0]
+            clusterer.predict(blocks, arrow_dataset, partial_supervision=supervision)[0]
             for supervision in (reference, duplicate)
         ]
     np.testing.assert_array_equal(matrices[0]["block"], matrices[1]["block"])
@@ -112,7 +115,7 @@ def test_batched_prediction_preserves_initial_only_seed_member(
     for key, first in [("0", "Abdul"), ("1", "A"), ("2", "Ahmed")]:
         raw[key]["author_info"]["first"] = first
         raw[key]["author_info"]["middle"] = ""
-    runtime = build_runtime_context("bug_scan", backend="python")
+    runtime = build_runtime_context("bug_scan")
     dataset = ANDData(
         raw,
         "tests/dummy/papers.json",
@@ -128,9 +131,12 @@ def test_batched_prediction_preserves_initial_only_seed_member(
     if override == "dataset_disallow":
         dataset.cluster_seeds_disallow = {("0", "1")}
     partial: dict[tuple[str, str], int | float] = {("0", "1"): 10000.0} if override == "partial_disallow" else {}
+    arrow_backed = build_arrow_training_dataset(dataset, tmp_path / "anddata")
+    arrow_backed.cluster_seeds_require = dict(dataset.cluster_seeds_require)
+    arrow_backed.cluster_seeds_disallow = set(dataset.cluster_seeds_disallow)
     normal, _ = clusterer.predict(
         blocks,
-        dataset,
+        arrow_backed,
         runtime_context=runtime,
         incremental_dont_use_cluster_seeds=override == "ignore_seeds",
         partial_supervision=partial,
@@ -151,7 +157,7 @@ def test_batched_prediction_preserves_initial_only_seed_member(
             partial_supervision=partial,
         )
     if override == "partial_disallow":
-        distances = clusterer.make_distance_matrices(blocks, dataset, partial_supervision=partial)
+        distances = clusterer.make_distance_matrices(blocks, arrow_backed, partial_supervision=partial)
         assert distances["a sattar"][0] == 10000.0
     assert any({"0", "1"} <= set(members) for members in normal.values()) == (override == "none")
     assert any({"0", "1"} <= set(members) for members in batched.values()) == (override == "none")

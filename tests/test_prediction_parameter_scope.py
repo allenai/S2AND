@@ -47,16 +47,14 @@ def test_full_prediction_override_matches_configured_model(route: str, tmp_path:
     blocks = {"a": ["0", "1"], "b": ["2", "3"]}
     original_estimator = model.cluster_model
     original_estimator.labels_ = np.array([17])
-    arrow_training = None
-    if route in {"arrow", "prepared"}:
-        arrow_training = build_arrow_training_dataset(dataset, tmp_path / "arrow")
+    # Every route reads the same Arrow-backed dataset; JSON-built datasets no longer predict.
+    arrow_training = build_arrow_training_dataset(dataset, tmp_path / "arrow")
 
     def run(current: Clusterer, params: dict[str, Any] | None = None):
         if route == "python":
-            return current.predict(blocks, dataset, cluster_model_params=params)[0]
+            return current.predict(blocks, arrow_training, cluster_model_params=params)[0]
         if route == "helper":
-            return current.predict_helper(blocks, dataset, cluster_model_params=params)[0]
-        assert arrow_training is not None
+            return current.predict_helper(blocks, arrow_training, cluster_model_params=params)[0]
         assert arrow_training.arrow_dataset is not None
         if route == "arrow":
             return current.predict_from_arrow(
@@ -76,9 +74,8 @@ def test_full_prediction_override_matches_configured_model(route: str, tmp_path:
         assert original_estimator.eps == 0.5
         np.testing.assert_array_equal(original_estimator.labels_, [17])
     finally:
-        if arrow_training is not None:
-            assert arrow_training.arrow_dataset is not None
-            arrow_training.arrow_dataset.close()
+        assert arrow_training.arrow_dataset is not None
+        arrow_training.arrow_dataset.close()
 
 
 def test_request_cache_is_owned_by_original_and_separates_effective_params() -> None:
@@ -168,7 +165,7 @@ def test_arrow_incremental_presplit_uses_configured_params_and_reuses_cache(
 
     monkeypatch.setattr(Clusterer, "_predict_from_arrow", record_presplit)
     model = clusterer()
-    runtime_context = build_runtime_context("incremental_presplit_params", backend="rust")
+    runtime_context = build_runtime_context("incremental_presplit_params")
 
     def run(eps: float):
         model.cluster_model.set_params(eps=eps)
@@ -246,7 +243,7 @@ def test_each_block_fits_a_fresh_estimator(monkeypatch: pytest.MonkeyPatch) -> N
         dataset,
         dists={"a": np.array([0.6]), "b": np.array([0.6])},
         cluster_model_params={"eps": 0.8},
-        runtime_context=build_runtime_context("params_clone", backend="python"),
+        runtime_context=build_runtime_context("params_clone"),
     )
     assert len(fitted) == 2 and fitted[0] is not fitted[1]
     assert model.cluster_model.labels_ is None

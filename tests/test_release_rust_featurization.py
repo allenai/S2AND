@@ -1,4 +1,4 @@
-"""Release featurization on provenance-bound Arrow keeps Python-selected pairs, features and clusters."""
+"""Release featurization on provenance-bound Arrow keeps the selected pairs, features and clusters."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from lightgbm import LGBMClassifier
 
 from s2and.arrow_inputs import ArrowDataset
 from s2and.arrow_provenance import ArrowProvenanceError, verify_conversion_provenance
+from s2and.arrow_training import build_training_anddata_from_arrow
 from s2and.data import ANDData
 from s2and.feature_port import (
     build_rust_featurizer_from_arrow_dataset,
@@ -138,7 +139,22 @@ def _open(inputs: dict[str, Any]) -> ArrowDataset:
     return ArrowDataset.open(inputs["arrow_root"] / "qian", require_specter=True, require_name_counts_index=True)
 
 
-def _python_features(pairs: list[Any], dataset: ANDData, nan_value: float = np.nan) -> tuple[Any, ...]:
+def _arrow_reference(inputs: dict[str, Any], arrow_dataset: ArrowDataset) -> ANDData:
+    """The generic Arrow training dataset over the whole conversion, as ``featurize`` callers build it."""
+    return build_training_anddata_from_arrow(
+        arrow_dataset,
+        "qian_reference",
+        clusters=str(inputs["files"]["clusters"]),
+        train_pairs_size=24,
+        val_pairs_size=6,
+        random_seed=1111,
+        n_jobs=1,
+        name_tuples=inputs["name_tuples"],
+    )
+
+
+def _reference_features(pairs: list[Any], dataset: ANDData, nan_value: float = np.nan) -> tuple[Any, ...]:
+    """Features from ``many_pairs_featurize`` over the full Arrow featurizer."""
     return many_pairs_featurize(
         pairs,
         dataset,
@@ -161,19 +177,19 @@ def _rust_features(pairs: list[Any], featurizer: Any, nan_value: float = np.nan)
     )
 
 
-def _assert_features_match(python: tuple[Any, ...], rust: tuple[Any, ...]) -> None:
-    for expected, observed in ((python[0], rust[0]), (python[2], rust[2])):
+def _assert_features_match(reference: tuple[Any, ...], rust: tuple[Any, ...]) -> None:
+    for expected, observed in ((reference[0], rust[0]), (reference[2], rust[2])):
         assert observed.shape == expected.shape
         assert np.array_equal(np.isnan(observed), np.isnan(expected))
         np.testing.assert_allclose(observed, expected, rtol=0.0, atol=1e-12, equal_nan=True)
-    np.testing.assert_array_equal(rust[1], python[1])
+    np.testing.assert_array_equal(rust[1], reference[1])
 
 
 def _canonical_partition(clusters: dict[str, list[str]]) -> list[list[str]]:
     return sorted(sorted(str(member) for member in members) for members in clusters.values())
 
 
-def test_fixed_pair_datasets_featurize_like_python(release_inputs: dict[str, Any], tmp_path: Path) -> None:
+def test_fixed_pair_datasets_featurize_like_the_generic_route(release_inputs: dict[str, Any], tmp_path: Path) -> None:
     """Fixed train/val pair files (as for augmented) resolve to numpy records, not tuples."""
 
     signature_ids = sorted(json.loads(release_inputs["files"]["signatures"].read_text(encoding="utf-8")))
@@ -201,8 +217,9 @@ def test_fixed_pair_datasets_featurize_like_python(release_inputs: dict[str, Any
             nameless_featurizer_info=NAMELESS_INFO,
             total_ram_bytes=None,
         )
-    _assert_features_match(_python_features(train_pairs, reference), train)
-    _assert_features_match(_python_features(val_pairs, reference), val)
+        arrow_reference = _arrow_reference(release_inputs, arrow_dataset)
+        _assert_features_match(_reference_features(train_pairs, arrow_reference), train)
+        _assert_features_match(_reference_features(val_pairs, arrow_reference), val)
 
 
 def test_unknowns_leave_supervised_pairs_but_retain_dataset_and_features(
@@ -232,11 +249,12 @@ def test_unknowns_leave_supervised_pairs_but_retain_dataset_and_features(
             )
 
         observed = featurize(unknown)
-        empty = _python_features([], reference)
+        arrow_reference = _arrow_reference(release_inputs, arrow_dataset)
+        empty = _reference_features([], arrow_reference)
         for arrays in featurize(frozenset(dataset.signatures)):
             _assert_features_match(empty, arrays)
-    for pairs, arrays in zip(expected, observed, strict=True):
-        _assert_features_match(_python_features(pairs, reference), arrays)
+        for pairs, arrays in zip(expected, observed, strict=True):
+            _assert_features_match(_reference_features(pairs, arrow_reference), arrays)
     assert dataset.get_blocks() == original_blocks
     assert unknown <= set(dataset.signatures)
 
@@ -275,46 +293,49 @@ def test_unknown_signature_retains_its_effect_on_cluster_predictions(release_inp
     assert len(without_unknown) == 2
 
 
-def test_rust_training_features_and_cluster_partitions_match_python(release_inputs: dict[str, Any]) -> None:
-    """Release clustering (selection-only dataset, Rust distances) partitions like Python fused predict."""
+def test_rust_training_features_and_cluster_partitions_match_the_generic_route(
+    release_inputs: dict[str, Any],
+) -> None:
+    """Release clustering (selection-only dataset, subset featurizer) partitions like the generic Arrow route."""
 
     reference, dataset, train_pairs, val_pairs = _selections(release_inputs)
     assert len(train_pairs) == 24 and len(val_pairs) == 6
-    python_train = _python_features(train_pairs, reference)
-    features, labels, nameless_features = python_train
-    classifiers = [
-        LGBMClassifier(n_estimators=25, num_leaves=5, min_child_samples=2, random_state=0, n_jobs=1, verbose=-1).fit(
-            matrix, labels
-        )
-        for matrix in (features, nameless_features)
-    ]
-    clusterer = Clusterer(
-        MAIN_INFO,
-        classifiers[0],
-        cluster_model=FastCluster(linkage="average", eps=0.5),
-        n_jobs=1,
-        nameless_classifier=classifiers[1],
-        nameless_featurizer_info=NAMELESS_INFO,
-        use_default_constraints_as_supervision=True,
-        dont_merge_cluster_seeds=True,
-    )
-    clusterer.feature_contract = {
-        "name_counts_manifest_sha256": reference.name_counts_manifest_sha256,
-        "name_counts_last_first_initial_semantics": "initial_char",
-    }
-    blocks = clusterer.filter_blocks(dataset.get_blocks())
-    assert blocks == clusterer.filter_blocks(reference.get_blocks())
-    assert dataset.split_cluster_signatures() == reference.split_cluster_signatures()
-
-    python_distances = clusterer.make_distance_matrices(blocks, reference)
     with _open(release_inputs) as arrow_dataset:
+        arrow_reference = _arrow_reference(release_inputs, arrow_dataset)
+        reference_train = _reference_features(train_pairs, arrow_reference)
+        features, labels, nameless_features = reference_train
+        classifiers = [
+            LGBMClassifier(
+                n_estimators=25, num_leaves=5, min_child_samples=2, random_state=0, n_jobs=1, verbose=-1
+            ).fit(matrix, labels)
+            for matrix in (features, nameless_features)
+        ]
+        clusterer = Clusterer(
+            MAIN_INFO,
+            classifiers[0],
+            cluster_model=FastCluster(linkage="average", eps=0.5),
+            n_jobs=1,
+            nameless_classifier=classifiers[1],
+            nameless_featurizer_info=NAMELESS_INFO,
+            use_default_constraints_as_supervision=True,
+            dont_merge_cluster_seeds=True,
+        )
+        clusterer.feature_contract = {
+            "name_counts_manifest_sha256": reference.name_counts_manifest_sha256,
+            "name_counts_last_first_initial_semantics": "initial_char",
+        }
+        blocks = clusterer.filter_blocks(dataset.get_blocks())
+        assert blocks == clusterer.filter_blocks(reference.get_blocks())
+        assert dataset.split_cluster_signatures() == reference.split_cluster_signatures()
+
+        reference_distances = clusterer.make_distance_matrices(blocks, arrow_reference)
         featurizer = _featurizer(release_inputs, dataset, arrow_dataset, _pair_members(train_pairs, val_pairs))
         assert len(featurizer.signature_ids()) < len(dataset.signatures)
-        _assert_features_match(python_train, _rust_features(train_pairs, featurizer))
-        _assert_features_match(_python_features(val_pairs, reference), _rust_features(val_pairs, featurizer))
+        _assert_features_match(reference_train, _rust_features(train_pairs, featurizer))
+        _assert_features_match(_reference_features(val_pairs, arrow_reference), _rust_features(val_pairs, featurizer))
         # A non-NaN nan_value is applied after featurization, as many_pairs_featurize does.
         replaced = _rust_features(train_pairs, featurizer, nan_value=-1.0)
-        _assert_features_match(_python_features(train_pairs, reference, nan_value=-1.0), replaced)
+        _assert_features_match(_reference_features(train_pairs, arrow_reference, nan_value=-1.0), replaced)
         assert not np.isnan(replaced[0]).any()
 
         features, labels, nameless = _rust_features([], featurizer)
@@ -328,15 +349,17 @@ def test_rust_training_features_and_cluster_partitions_match_python(release_inpu
             dataset.cluster_seeds_require, dataset.cluster_seeds_disallow
         )
         rust_distances = clusterer.make_distance_matrices_from_rust_featurizer(blocks, seeded)
-    for block_key in blocks:
-        np.testing.assert_allclose(rust_distances[block_key], python_distances[block_key], rtol=0.0, atol=1e-12)
+        for block_key in blocks:
+            np.testing.assert_allclose(rust_distances[block_key], reference_distances[block_key], rtol=0.0, atol=1e-12)
 
-    for eps in EPS_GRID:
-        clusterer.cluster_model.eps = eps
-        fused, _ = clusterer.predict(blocks, reference)
-        from_python, _ = clusterer.predict(blocks, reference, dists=python_distances)
-        from_rust, _ = clusterer.predict(blocks, dataset, dists=rust_distances)
-        assert _canonical_partition(from_rust) == _canonical_partition(from_python) == _canonical_partition(fused), eps
+        for eps in EPS_GRID:
+            clusterer.cluster_model.eps = eps
+            fused, _ = clusterer.predict(blocks, arrow_reference)
+            from_reference, _ = clusterer.predict(blocks, arrow_reference, dists=reference_distances)
+            from_rust, _ = clusterer.predict(blocks, dataset, dists=rust_distances)
+            assert (
+                _canonical_partition(from_rust) == _canonical_partition(from_reference) == _canonical_partition(fused)
+            ), eps
 
 
 def test_subset_featurizer_matches_a_full_build_bit_for_bit(release_inputs: dict[str, Any]) -> None:
@@ -349,23 +372,23 @@ def test_subset_featurizer_matches_a_full_build_bit_for_bit(release_inputs: dict
     require = {inside[0]: 0, inside[1]: 0, outside[0]: 0, outside[1]: 1}
     disallow = {(inside[2], inside[3]), (inside[0], outside[2])}
     pairs = [(inside[0], inside[1], 1), (inside[0], inside[2], 0), (inside[2], inside[3], 0)]
-    clusterer = Clusterer(
-        MAIN_INFO,
-        LGBMClassifier(n_estimators=5, num_leaves=3, min_child_samples=1, random_state=0, verbose=-1).fit(
-            np.nan_to_num(_python_features(pairs, dataset)[0]), [1, 0, 0]
-        ),
-        cluster_model=FastCluster(linkage="average", eps=0.5),
-        n_jobs=1,
-        use_default_constraints_as_supervision=True,
-        dont_merge_cluster_seeds=True,
-    )
-    clusterer.feature_contract = {
-        "name_counts_manifest_sha256": dataset.name_counts_manifest_sha256,
-        "name_counts_last_first_initial_semantics": "initial_char",
-    }
 
     with _open(release_inputs) as arrow_dataset:
         full = build_rust_featurizer_from_arrow_dataset(arrow_dataset, name_tuples=dataset.name_tuples, num_threads=1)
+        clusterer = Clusterer(
+            MAIN_INFO,
+            LGBMClassifier(n_estimators=5, num_leaves=3, min_child_samples=1, random_state=0, verbose=-1).fit(
+                np.nan_to_num(_rust_features(pairs, full)[0]), [1, 0, 0]
+            ),
+            cluster_model=FastCluster(linkage="average", eps=0.5),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+            dont_merge_cluster_seeds=True,
+        )
+        clusterer.feature_contract = {
+            "name_counts_manifest_sha256": dataset.name_counts_manifest_sha256,
+            "name_counts_last_first_initial_semantics": "initial_char",
+        }
         subset = _featurizer(release_inputs, dataset, arrow_dataset, set(inside))
         assert len(subset.signature_ids()) == len(inside) < len(full.signature_ids())
         for expected, observed in zip(_rust_features(pairs, full), _rust_features(pairs, subset), strict=True):

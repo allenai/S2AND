@@ -1,30 +1,17 @@
-import random
 import unittest
 from collections import Counter
-from typing import Any, cast
+from typing import Any
 
-import numpy as np
 import pytest
-from sklearn.metrics.pairwise import cosine_similarity
 
-from s2and.consts import NUMPY_NAN
-from s2and.data import NameCounts
 from s2and.text import (
     canonicalize_name_parts,
     compute_block,
-    cosine_sim,
-    counter_jaccard,
     detect_language,
-    diff,
     email_prefix_suffix,
-    equal,
-    equal_middle,
     first_names_name_compatible,
     get_text_ngrams,
     get_text_ngrams_words,
-    jaccard,
-    name_counts,
-    name_text_features,
     normalize_orcid,
     normalize_orcid_compact,
     normalize_text,
@@ -80,21 +67,6 @@ class TestClusterer(unittest.TestCase):
             )
         for raw in ("Anne-Marie\u001c\u001d\u001e\u001fLouise", "Anne-Marie\u00a0Louise"):
             assert canonicalize_name_parts(raw, None, None)[:2] == ("anne marie", "louise")
-
-    def test_name_similarity_features(self):
-        assert [NUMPY_NAN] * 4 == name_text_features("", cast(Any, None))
-        assert [0.0, 0.0, 0.0, 1.0] == name_text_features("text", "text")
-        assert all([s >= 0.0 and s <= 1.0 for s in name_text_features("textual", "txt")])
-        assert all([s >= 0.0 and s <= 1.0 for s in name_text_features("a", "alice")])
-
-    def test_cosine_sim(self):
-        random_vec_1 = np.array([random.uniform(-1000, 1000) for i in range(1000)])
-        random_vec_2 = np.array([random.uniform(-1000, 1000) for i in range(1000)])
-        self.assertAlmostEqual(
-            cosine_sim(random_vec_1, random_vec_2),
-            cosine_similarity(random_vec_1.reshape(1, -1), random_vec_2.reshape(1, -1))[0][0],
-        )
-        assert cosine_sim(np.zeros(1000), random_vec_2) == 0
 
     def test_get_text_ngrams(self):
         assert Counter() == get_text_ngrams(None)
@@ -158,34 +130,6 @@ class TestClusterer(unittest.TestCase):
         ) == get_text_ngrams_words("the quick green fox jumped")
         assert get_text_ngrams_words("part 1", drop_short_tokens=False)["1"] == 1
 
-    def test_equal(self):
-        assert np.isnan(equal(None, None))
-        assert np.isnan(equal("", ""))
-        assert np.isnan(equal("-", "text"))
-        assert 1 == equal("text", "text")
-        assert 0 == equal("text", "hi")
-        # Whitespace-only inputs are empty after stripping -> default (NaN),
-        # not a spurious "" == "" match.
-        assert np.isnan(equal(" ", "  "))
-        assert np.isnan(equal(" ", "text"))
-
-    def test_equal_middle(self):
-        assert np.isnan(equal_middle(None, None))
-        assert np.isnan(equal_middle("", ""))
-        assert np.isnan(equal_middle("a", ""))
-        assert 0 == equal_middle("a", "b")
-        assert 1 == equal_middle("a", "a")
-        assert 1 == equal_middle("a", "as")
-        assert 0 == equal_middle("as", "af")
-        assert 1 == equal_middle("as", "as")
-        # Multi-token middle: a single initial matches ANY token's initial,
-        # not just the first token's.
-        assert 1 == equal_middle("l", "james lee")
-        assert 1 == equal_middle("james lee", "l")
-        assert 1 == equal_middle("j", "james lee")
-        assert 0 == equal_middle("k", "james lee")
-        assert 1 == equal_middle("a j", "j")
-
     def test_email_prefix_suffix(self):
         assert email_prefix_suffix("jsmith@mit.edu") == ("jsmith", "mit.edu")
         # Leading/trailing dots are stripped and case lowered; internal dots kept.
@@ -234,29 +178,10 @@ class TestClusterer(unittest.TestCase):
         assert not same_prefix_tokens("", "")
         assert first_names_name_compatible("", "alice", set()) is True
 
-    def test_counter_jaccard(self):
-        assert np.isnan(counter_jaccard(Counter(), Counter()))
-        self.assertAlmostEqual(4 / 6, counter_jaccard(Counter([1, 2, 3, 4, 5]), Counter([1, 2, 3, 4, 6])))
-        self.assertAlmostEqual(4 / 7, counter_jaccard(Counter([1, 2, 3, 4, 5, 5]), Counter([1, 2, 3, 4, 6])))
-
-    def test_jaccard(self):
-        assert np.isnan(jaccard(set(), set()))
-        self.assertAlmostEqual(4 / 6, jaccard({1, 2, 3, 4, 5}, {1, 2, 3, 4, 6}))
-
     def test_compute_block(self):
         assert "" == compute_block("")
         assert "text" == compute_block("text")
         assert "t text" == compute_block("tony text")
-
-    def test_diff(self):
-        assert np.isnan(diff(None, None))
-        assert 5 == diff(10, 5)
-        assert 5 == diff(5, 10)
-
-    def test_name_counts(self):
-        nc1 = NameCounts(first=5, first_last=100, last=10, last_first_initial=200)
-        nc2 = NameCounts(first=4, first_last=99, last=11, last_first_initial=201)
-        assert [4, 99, 10, 200, 5, 100] == name_counts(nc1, nc2)
 
     def test_detect_language_uses_cld2_reliable_confidence(self):
         import s2and.text as text_module

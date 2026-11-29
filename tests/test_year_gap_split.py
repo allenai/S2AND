@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -12,12 +13,13 @@ from scipy.spatial.distance import squareform
 import s2and.block_corrections as block_corrections
 from s2and import pair_codes, year_gap_split
 from s2and.consts import YEAR_DIFF_CAP
-from s2and.data import ANDData, NameCounts
+from s2and.data import ANDData
 from s2and.feature_port import build_rust_featurizer_from_arrow_dataset
 from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer
 from s2and.model_pairwise import FastCluster
 from s2and.pair_codes import quantize_distances
+from s2and.text import canonical_name_count_keys, canonicalize_name_parts
 from s2and.year_gap_split import split_year_gaps, split_years
 from tests.helpers import build_arrow_training_dataset
 from tests.incremental_test_helpers import _dataset
@@ -200,13 +202,20 @@ def _dated_dataset(extra_names: tuple[str, ...] = ()) -> ANDData:
     return dataset
 
 
-def test_both_routes_read_the_same_years_and_small_block_names(tmp_path: Path) -> None:
+def _arrow_backed(dataset: ANDData, tmp_path: Path, name_counts: Any = "empty") -> ANDData:
+    """Convert a hand-built dataset to Arrow; correction facts come from its Rust featurizer."""
+    arrow_backed = build_arrow_training_dataset(dataset, tmp_path / "arrow_backed", name_counts=name_counts)
+    arrow_backed.cluster_seeds_require = dict(dataset.cluster_seeds_require)
+    arrow_backed.cluster_seeds_disallow = set(dataset.cluster_seeds_disallow)
+    return arrow_backed
+
+
+def test_rust_facts_carry_years_and_small_block_names(tmp_path: Path) -> None:
     dataset = _dated_dataset(("Ada", "A.", "Jean-Pierre", "Ömer", "J. Robert", "Li"))
     smiths = [str(i) for i in range(13)]
     joneses = [str(i) for i in range(13, len(dataset.signatures))]
     blocks = {"smith": smiths, "jones": joneses}
     model = _model(8.0)
-    python_repair = block_corrections.corrections_from_dataset(model, blocks, dataset)
     arrow_dataset = build_arrow_training_dataset(dataset, tmp_path / "arrow").arrow_dataset
     assert arrow_dataset is not None
     featurizer = build_rust_featurizer_from_arrow_dataset(
@@ -214,14 +223,13 @@ def test_both_routes_read_the_same_years_and_small_block_names(tmp_path: Path) -
     )
     rust_repair = block_corrections.corrections_from_rust_featurizer(model, blocks, featurizer)
 
-    assert python_repair is not None and rust_repair is not None
+    assert rust_repair is not None
     years = _years()
     expected_years = {str(i): years[s] for i, s in enumerate(SIGNATURES)}
-    assert dict(python_repair.years) == dict(rust_repair.years) == expected_years | dict.fromkeys(joneses, 2000)
-    assert dict(python_repair.first_names) == dict(rust_repair.first_names)
-    assert python_repair.first_names["13"] == "ada"
-    assert "14" not in python_repair.first_names
-    assert set(python_repair.first_names).isdisjoint(smiths)
+    assert dict(rust_repair.years) == expected_years | dict.fromkeys(joneses, 2000)
+    assert rust_repair.first_names["13"] == "ada"
+    assert "14" not in rust_repair.first_names
+    assert set(rust_repair.first_names).isdisjoint(smiths)
 
     # Count the original surname block when a claimed profile includes only part of it.
     part = {"profile": smiths[:5], "jones": joneses}
@@ -230,17 +238,8 @@ def test_both_routes_read_the_same_years_and_small_block_names(tmp_path: Path) -
         assert block_corrections.arrow_small_block_signatures(lease, part) == frozenset(joneses)
 
 
-def test_python_route_reads_a_nan_year_as_undated() -> None:
-    dataset = _dated_dataset()
-    dataset.papers["100"] = dataset.papers["100"]._replace(year=float("nan"))
-    ids = [str(i) for i in range(13)]
-    repair = block_corrections.corrections_from_dataset(_model(8.0), {"b": ids}, dataset)
-    assert repair is not None
-    assert "0" not in repair.years
-
-
-def test_block_clustering_splits_year_gaps_after_the_repair() -> None:
-    dataset = _dated_dataset()
+def test_block_clustering_splits_year_gaps_after_the_repair(tmp_path: Path) -> None:
+    dataset = _arrow_backed(_dated_dataset(), tmp_path)
     ids = [str(i) for i in range(13)]
     square = _square(0.25)
     model = _model(8.0)
@@ -261,34 +260,35 @@ def _cluster(model: Clusterer, dataset: ANDData, square: np.ndarray, **kwargs: A
     return _partition(labels)
 
 
-def test_block_clustering_splits_a_block_without_an_impossible_pair() -> None:
+def test_block_clustering_splits_a_block_without_an_impossible_pair(tmp_path: Path) -> None:
     # No name conflict anywhere, so no repair applies; the split still runs.
     square = _square(0.25)
     square[0, X] = square[X, 0] = 0.9
-    assert _cluster(_model(8.0), _dated_dataset(), square) == SPLIT
+    assert _cluster(_model(8.0), _arrow_backed(_dated_dataset(), tmp_path), square) == SPLIT
 
 
-def test_block_clustering_splits_with_the_repair_off() -> None:
+def test_block_clustering_splits_with_the_repair_off(tmp_path: Path) -> None:
     # The two switches are independent; the split reads the cluster model's close-pair distance.
     model = _model(8.0)
     model.name_conflict_repair_max_distance = None
-    assert _cluster(model, _dated_dataset(), _square(0.25)) == SPLIT
+    assert _cluster(model, _arrow_backed(_dated_dataset(), tmp_path), _square(0.25)) == SPLIT
 
 
 @pytest.mark.parametrize(("seeds_off", "expected"), [(False, WHOLE), (True, SPLIT)])
-def test_block_clustering_ignores_seeds_the_caller_turned_off(seeds_off: bool, expected: Any) -> None:
+def test_block_clustering_ignores_seeds_the_caller_turned_off(seeds_off: bool, expected: Any, tmp_path: Path) -> None:
     # The altered-profile pre-split turns seeds off: a seed group o0 + n5 may then split.
     dataset = _dated_dataset()
     dataset.cluster_seeds_require = {"0": "P", "7": "P"}
-    labels = _cluster(_model(8.0), dataset, _square(0.25), incremental_dont_use_cluster_seeds=seeds_off)
+    arrow_backed = _arrow_backed(dataset, tmp_path)
+    labels = _cluster(_model(8.0), arrow_backed, _square(0.25), incremental_dont_use_cluster_seeds=seeds_off)
     assert labels == expected
 
 
-def test_block_clustering_splits_when_no_code_is_certainly_close() -> None:
+def test_block_clustering_splits_when_no_code_is_certainly_close(tmp_path: Path) -> None:
     # A close-pair distance under every code leaves the split on, with no pair to bridge a gap.
     model = _model(8.0)
     model.cluster_model.close_pair_distance = 0.001
-    assert _cluster(model, _dated_dataset(), _square(0.25)) == SPLIT
+    assert _cluster(model, _arrow_backed(_dated_dataset(), tmp_path), _square(0.25)) == SPLIT
 
 
 def test_mean_cross_code_reads_in_batches(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -301,7 +301,7 @@ def test_mean_cross_code_reads_in_batches(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def _small_block_labels(
-    old_first: str, years: list[int], other_smiths: int = 0, name_count: float | None = None
+    tmp_path: Path, old_first: str, years: list[int], other_smiths: int = 0, name_count: float | None = None
 ) -> list[int]:
     """Cluster five Smith mentions, two old ones named ``old_first`` and three "Ada", with ``years``.
 
@@ -310,13 +310,15 @@ def _small_block_labels(
     """
     names = [(old_first, "", "Smith")] * 2 + [("Ada", "", "Smith")] * 3 + [("Bo", "", "Smith")] * other_smiths
     dataset = _dataset(names, {})
-    if name_count is not None:
-        counts = NameCounts(first=None, last=None, first_last=None, last_first_initial=name_count)
-        for signature_id, signature in dataset.signatures.items():
-            dataset.signatures[signature_id] = signature._replace(author_info_name_counts=counts)
     for index, year in enumerate(years):
         paper_id = str(100 + index)
         dataset.papers[paper_id] = dataset.papers[paper_id]._replace(year=year)
+    name_counts: Any = "empty"
+    if name_count is not None and not math.isnan(name_count):
+        # A missing count is a NaN count; a present one applies to every mention's surname-and-initial key.
+        keys = {canonical_name_count_keys(canonicalize_name_parts(*name))["last_first_initial"] for name in names}
+        name_counts = ({}, {}, {}, dict.fromkeys(keys, int(name_count)))
+    dataset = _arrow_backed(dataset, tmp_path, name_counts=name_counts)
     ids = [str(i) for i in range(5)]
     model = _model(8.0)
     repair = block_corrections.corrections_from_dataset(model, {"b": ids}, dataset)
@@ -326,26 +328,27 @@ def _small_block_labels(
     return np.asarray(labels).tolist()
 
 
-def test_block_clustering_splits_a_block_under_the_repair_size() -> None:
+def test_block_clustering_splits_a_block_under_the_repair_size(tmp_path: Path) -> None:
     # Five mentions: too few for the repair, enough for the split.
-    labels = _small_block_labels("A.", [1928, 1930, 2001, 2010, 2020])
+    labels = _small_block_labels(tmp_path, "A.", [1928, 1930, 2001, 2010, 2020])
     assert labels[0] == labels[1] != labels[2] == labels[3] == labels[4]
 
 
 @pytest.mark.parametrize(("name_count", "parts"), [(2194.0, 2), (3.0, 1), (float("nan"), 1)])
-def test_a_common_name_count_rules_out_the_bridge(name_count: float, parts: int) -> None:
+def test_a_common_name_count_rules_out_the_bridge(name_count: float, parts: int, tmp_path: Path) -> None:
     # Scholar reclusters excluded mentions alone, so the request may hold only part of the block.
-    assert len(set(_small_block_labels("Ada", [1928, 1930, 2001, 2010, 2020], name_count=name_count))) == parts
+    labels = _small_block_labels(tmp_path, "Ada", [1928, 1930, 2001, 2010, 2020], name_count=name_count)
+    assert len(set(labels)) == parts
 
 
-def test_a_small_part_of_a_large_surname_block_splits_parts_that_share_a_first_name() -> None:
+def test_a_small_part_of_a_large_surname_block_splits_parts_that_share_a_first_name(tmp_path: Path) -> None:
     # A claimed profile, residual or subblock of five mentions from a block of eleven.
-    labels = _small_block_labels("Ada", [1928, 1930, 2001, 2010, 2020], other_smiths=6)
+    labels = _small_block_labels(tmp_path, "Ada", [1928, 1930, 2001, 2010, 2020], other_smiths=6)
     assert labels[0] == labels[1] != labels[2] == labels[3] == labels[4]
 
 
-def test_block_clustering_treats_placeholder_years_as_undated() -> None:
-    assert len(set(_small_block_labels("A.", [1601, 1800, 2001, 2010, 2020]))) == 1
+def test_block_clustering_treats_placeholder_years_as_undated(tmp_path: Path) -> None:
+    assert len(set(_small_block_labels(tmp_path, "A.", [1601, 1800, 2001, 2010, 2020]))) == 1
 
 
 def test_short_spans_skip_the_split() -> None:
@@ -369,12 +372,13 @@ def test_bulk_routes_bridge_only_in_a_small_surname_block(
 
     monkeypatch.setattr(Clusterer, "_cluster_one_block", spy)
     dataset = _dataset([("Ada", "", "Smith")] * 5 + [("Bo", "", "Smith")] * other_smiths, {})
-    arrow_dataset = build_arrow_training_dataset(dataset, tmp_path / "arrow").arrow_dataset
+    arrow_backed = build_arrow_training_dataset(dataset, tmp_path / "arrow")
+    arrow_dataset = arrow_backed.arrow_dataset
     assert arrow_dataset is not None
     blocks = {"profile": [str(i) for i in range(5)]}
     model = _model(8.0)
     model.predict_from_arrow(blocks, arrow_dataset, name_tuples=frozenset())
-    model.predict(blocks, dataset)
+    model.predict(blocks, arrow_backed)
     expected = {} if other_smiths else dict.fromkeys(blocks["profile"], "ada")
     assert seen == [expected, expected]
 

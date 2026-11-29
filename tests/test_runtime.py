@@ -8,27 +8,17 @@ import s2and
 import s2and.runtime as runtime
 
 
-def test_runtime_backend_routing_contract(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        runtime,
-        "load_s2and_rust_extension",
-        lambda: pytest.fail("default Python routing must not import Rust"),
-    )
+def test_runtime_context_checks_the_extension_and_names_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    loads: list[bool] = []
+    monkeypatch.setattr(runtime, "load_s2and_rust_extension", lambda: loads.append(True))
+
     context = runtime.build_runtime_context("unit_test")
-    assert context.backend == "python"
-    assert runtime.stage_uses_rust(context) is False
-
-    context = runtime.build_runtime_context("unit_test", backend="python")
-    assert context.backend == "python"
-
-    sentinel = object()
-    monkeypatch.setattr(runtime, "load_s2and_rust_extension", lambda: sentinel)
-    context = runtime.build_runtime_context("unit_test", backend="rust")
-    assert context.backend == "rust"
-    assert runtime.stage_uses_rust(context) is True
-
-    with pytest.raises(ValueError, match="expected 'python' or 'rust'"):
-        runtime.build_runtime_context("unit_test", backend="auto")  # type: ignore[arg-type]
+    assert loads == [True]
+    assert context.operation == "unit_test"
+    assert context.run_id.startswith("unit_test-")
+    assert runtime.build_runtime_context("unit_test", run_id="fixed").run_id == "fixed"
+    with pytest.raises(ValueError, match="non-empty"):
+        runtime.build_runtime_context("")
 
 
 def test_load_rust_extension_validates_package_and_version(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -61,21 +51,9 @@ def test_load_rust_extension_validates_package_and_version(monkeypatch: pytest.M
         runtime.load_s2and_rust_extension(import_module=lambda _name: other_beta)
 
 
-def test_dataset_stage_routing_requires_arrow_only_for_rust() -> None:
-    rust_context = runtime.RuntimeContext(
-        operation="unit_test",
-        backend="rust",
-        run_id="test-run",
-    )
-
-    assert runtime.dataset_stage_uses_rust(rust_context, SimpleNamespace(arrow_dataset=object())) is True
-    with pytest.raises(RuntimeError, match="dataset has no ArrowDataset"):
-        runtime.dataset_stage_uses_rust(rust_context, SimpleNamespace(arrow_dataset=None))
-
-    python_context = runtime.RuntimeContext(
-        operation="unit_test",
-        backend="python",
-        run_id="test-run",
-    )
-
-    assert runtime.dataset_stage_uses_rust(python_context, SimpleNamespace(arrow_dataset=None)) is False
+def test_json_built_datasets_are_rejected_at_featurization_boundaries() -> None:
+    runtime.require_arrow_backed_dataset(SimpleNamespace(arrow_dataset=object()), "unit_test")
+    with pytest.raises(ValueError, match="unit_test needs an Arrow-backed dataset"):
+        runtime.require_arrow_backed_dataset(SimpleNamespace(arrow_dataset=None), "unit_test")
+    with pytest.raises(ValueError, match="convert_to_arrow"):
+        runtime.require_arrow_backed_dataset(SimpleNamespace(), "unit_test")

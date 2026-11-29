@@ -332,30 +332,6 @@ def test_two_initials_are_not_a_full_first_name(first: str | None, full: bool) -
     assert has_full_first_name(first) is full
 
 
-def test_dataset_facts_parse_raw_first_names_as_the_name_rules_do() -> None:
-    # An Arrow-backed dataset leaves normalized names unset; "J. D." and "J.-P." are initials.
-    raw_first = {"0": "J. D.", "1": "J.-P.", "2": "Jean-Pierre", "3": "Ada"}
-    dataset = SimpleNamespace(
-        signatures={
-            signature_id: SimpleNamespace(
-                author_info_first_normalized=None,
-                author_info_first=first,
-                author_info_middle="",
-                author_info_last="Smith",
-                author_info_orcid=None,
-            )
-            for signature_id, first in raw_first.items()
-        }
-    )
-    model = _model()
-    model.name_conflict_repair_max_distance = 0.2
-
-    repair = _repair_from_dataset(model, {"b": list(raw_first) * 3}, cast(Any, dataset))
-
-    assert repair is not None
-    assert repair.full_first_names == {"2", "3"}
-
-
 def test_one_thread_quantization_matches_the_pooled_one() -> None:
     condensed = squareform(_square())
     serial = quantize_distances(condensed, num_threads=1)
@@ -649,9 +625,10 @@ def test_a_stand_in_dataset_reads_repair_facts_from_its_featurizer() -> None:
     assert dict(repair.orcids) == {"a0": "0000000218250097"}
 
 
-def test_predict_eps_grid_cuts_as_predict_does_and_repairs() -> None:
+def test_predict_eps_grid_cuts_as_predict_does_and_repairs(tmp_path: Path) -> None:
     # Signature 5 is the odd mention: its name conflicts with the others under the name rules.
-    dataset = _dataset([("Ada", "", "Smith")] * 5 + [("Alan", "", "Smith")] + [("Ada", "", "Smith")] * 10, {})
+    names = [("Ada", "", "Smith")] * 5 + [("Alan", "", "Smith")] + [("Ada", "", "Smith")] * 10
+    dataset = build_arrow_training_dataset(_dataset(names, {}), tmp_path / "arrow")
     blocks = {"a smith": [str(i) for i in range(16)]}
     dists = {"a smith": squareform(_square())}
     model = Clusterer(
@@ -745,19 +722,6 @@ def test_rust_route_repair_keeps_required_seeds_and_disallows_apart(tmp_path: Pa
     assert all(not ({"5", "6"} <= set(members)) for members in clusters.values())
 
 
-def test_python_route_repair_asks_the_dataset_about_name_rules() -> None:
-    # Signature 5 carries a conflicting name; signature 6 is kept from it by a seed disallow as well.
-    dataset = _dataset([("Ada", "", "Smith")] * 5 + [("Alan", "", "Smith")] + [("Ada", "", "Smith")] * 10, {})
-    repair = _repair_from_dataset(_model(), {"a smith": [str(i) for i in range(16)]}, dataset)
-    assert repair is not None and repair.name_rules_alone_forbid is not None
-    assert list(repair.name_rules_alone_forbid([("5", "6"), ("0", "6")])) == [True, False]
-    dataset.cluster_seeds_disallow = {("5", "6")}
-    assert list(repair.name_rules_alone_forbid([("5", "6"), ("5", "7")])) == [False, True]
-    # One required group never keeps its own signatures apart; two different groups do.
-    dataset.cluster_seeds_require = {"5": "P", "7": "P", "8": "Q"}
-    assert list(repair.name_rules_alone_forbid([("5", "7"), ("5", "8"), ("5", "9")])) == [True, False, True]
-
-
 def test_arrow_backed_dataset_reads_facts_from_its_rust_featurizer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -777,9 +741,8 @@ def test_arrow_backed_dataset_reads_facts_from_its_rust_featurizer(
     assert len(featurizers) == 1 and repair is not None and repair.name_rules_alone_forbid is not None
     # The featurizer carries the dataset's seeds: the disallowed pair is no name-rule conflict.
     assert list(repair.name_rules_alone_forbid([("5", "6"), ("5", "7"), ("0", "6")])) == [False, True, False]
-    classic = _repair_from_dataset(_model(), block, _dataset(names, {}))
-    assert classic is not None
-    assert repair.full_first_names & set(block["a smith"]) == classic.full_first_names
+    # Every "Ada" and "Alan" is a full first name.
+    assert repair.full_first_names & set(block["a smith"]) == set(block["a smith"])
 
 
 def test_rust_route_name_rule_test_reads_the_featurizer_seeds(tmp_path: Path) -> None:
@@ -874,8 +837,8 @@ def test_every_bulk_route_hands_the_same_facts_to_block_clustering(
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(Clusterer, "_cluster_one_block", spy)
-    dataset = build_dummy_dataset("name_conflict_repair_route")
-    arrow_dataset = build_arrow_training_dataset(dataset, tmp_path / "arrow").arrow_dataset
+    arrow_backed = build_arrow_training_dataset(build_dummy_dataset("name_conflict_repair_route"), tmp_path / "arrow")
+    arrow_dataset = arrow_backed.arrow_dataset
     assert arrow_dataset is not None
     blocks = {"a": ["0", "1", "2", "3"]}
 
@@ -887,16 +850,18 @@ def test_every_bulk_route_hands_the_same_facts_to_block_clustering(
     # The repair is on by default.
     model = _model()
     from_arrow, _ = model.predict_from_arrow(blocks, arrow_dataset, name_tuples=frozenset())
-    from_python, _ = model.predict(blocks, dataset)
+    from_anddata, _ = model.predict(blocks, arrow_backed)
     assert from_arrow == plain
-    assert sorted(map(sorted, from_python.values())) == sorted(map(sorted, plain.values()))
-    arrow_facts, python_facts = seen[1:]
-    assert arrow_facts is not None and python_facts is not None
-    assert arrow_facts.max_average_distance == python_facts.max_average_distance == 0.2
-    # The Rust featurizer also holds the signatures of the block's other papers' authors.
-    assert arrow_facts.full_first_names & set(blocks["a"]) == python_facts.full_first_names
-    assert python_facts.full_first_names
-    assert {k: v for k, v in arrow_facts.orcids.items() if k in blocks["a"]} == dict(python_facts.orcids)
+    assert sorted(map(sorted, from_anddata.values())) == sorted(map(sorted, plain.values()))
+    arrow_facts, anddata_facts = seen[1:]
+    assert arrow_facts is not None and anddata_facts is not None
+    assert arrow_facts.max_average_distance == anddata_facts.max_average_distance == 0.2
+    block = set(blocks["a"])
+    assert arrow_facts.full_first_names & block == anddata_facts.full_first_names & block
+    assert anddata_facts.full_first_names & block
+    assert {k: v for k, v in arrow_facts.orcids.items() if k in block} == {
+        k: v for k, v in anddata_facts.orcids.items() if k in block
+    }
 
 
 def test_incremental_prediction_repairs_when_it_clusters_new_mentions(
@@ -1117,9 +1082,10 @@ def test_reading_step_keeps_conflicts_the_own_cluster_speller_shares() -> None:
 
 
 @pytest.mark.parametrize("setting", ["name_conflict_repair_rounds", "name_conflict_repair_uses_close_pair_bonus"])
-def test_a_removed_repair_setting_is_refused(setting: str) -> None:
+def test_a_removed_repair_setting_is_refused(setting: str, tmp_path: Path) -> None:
     # Setting a removed attribute would silently change nothing, so prediction refuses it.
     model = _model()
     setattr(model, setting, 1)
+    dataset = build_arrow_training_dataset(build_dummy_dataset("name_conflict_repair"), tmp_path)
     with pytest.raises(ValueError, match=setting):
-        model.predict({"b": SIGNATURES}, build_dummy_dataset("name_conflict_repair"))
+        model.predict({"b": SIGNATURES}, dataset)

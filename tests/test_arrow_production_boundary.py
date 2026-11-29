@@ -49,11 +49,10 @@ def test_classic_predict_keeps_rust_and_incremental_routes_out() -> None:
     clusterer = _year_diff_clusterer()
     runtime_context = runtime.RuntimeContext(
         operation="cluster_predict",
-        backend="rust",
         run_id="test-explicit-routing",
     )
 
-    with pytest.raises(ValueError, match="predict_from_arrow"):
+    with pytest.raises(ValueError, match="Arrow-backed dataset"):
         clusterer.predict(
             {"block": ["s1"]},
             SimpleNamespace(name="json_dataset"),  # type: ignore[arg-type]

@@ -79,7 +79,7 @@ def _partition(clusters, names):
 
 
 # Set model distances below the cut to exercise the name rule.
-@pytest.mark.parametrize("route", ["arrow", "python"])
+@pytest.mark.parametrize("route", ["arrow"])
 def test_full_block_prediction_keeps_different_cjk_given_names_apart(tmp_path: Path, route: str) -> None:
     names = ["重喜", "重喜", "重郷", "重郷", "重憲", "민수", "민 수", "민"]
     dataset = _dataset([(first, "", "鈴木") for first in names[:5]] + [(first, "", "김") for first in names[5:]], {})
@@ -91,7 +91,7 @@ def test_full_block_prediction_keeps_different_cjk_given_names_apart(tmp_path: P
     )
 
 
-@pytest.mark.parametrize("route", ["arrow", "python"])
+@pytest.mark.parametrize("route", ["arrow"])
 def test_whole_given_name_orthography(tmp_path: Path, route: str) -> None:
     pairs = [
         (("拓海", ""), ("拓海", ""), True),

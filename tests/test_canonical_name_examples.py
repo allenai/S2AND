@@ -55,12 +55,8 @@ def _skeleton_signature(author_info_last: str | None) -> Signature:
         author_info_last=cast(str, author_info_last),
         author_info_suffix_normalized=None,
         author_info_suffix=None,
-        author_info_coauthors=None,
-        author_info_coauthor_blocks=None,
         author_info_full_name=None,
         author_info_affiliations=[],
-        author_info_affiliations_n_grams=None,
-        author_info_coauthor_n_grams=None,
         author_info_email=None,
         author_info_orcid=None,
         author_info_name_counts=None,
@@ -123,7 +119,7 @@ def _live_canonical_name_counts(index: NameCountsIndex):
     dataset.preprocess = True
     dataset.arrow_dataset = None
     dataset.name_counts_index = index
-    dataset.runtime_context = build_runtime_context("canonical-name-example-test", backend="python")
+    dataset.runtime_context = build_runtime_context("canonical-name-example-test")
     dataset.preprocess_signatures()
     return {case_id: signature.author_info_name_counts for case_id, signature in dataset.signatures.items()}
 

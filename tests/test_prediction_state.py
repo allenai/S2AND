@@ -10,14 +10,14 @@ from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer
 from s2and.prediction_state import PredictionState
 from s2and.runtime import build_runtime_context
-from tests.helpers import tiny_name_counts_index
+from tests.helpers import build_arrow_training_dataset, tiny_name_counts_index
 from tests.model_helpers import ConstantDistanceClassifier
 
 
 @pytest.fixture
-def shared_prediction_objects() -> tuple[Clusterer, ANDData]:
+def shared_prediction_objects(tmp_path) -> tuple[Clusterer, ANDData]:
     """Build real feature records with unrelated, preexisting seed state."""
-    dataset = ANDData(
+    source = ANDData(
         "tests/dummy/signatures.json",
         "tests/dummy/papers.json",
         clusters="tests/dummy/clusters.json",
@@ -25,6 +25,9 @@ def shared_prediction_objects() -> tuple[Clusterer, ANDData]:
         name="prediction_state_isolation",
         name_counts_index=tiny_name_counts_index(),
     )
+    dataset = build_arrow_training_dataset(source, tmp_path)
+    dataset.cluster_seeds_require = dict(source.cluster_seeds_require)
+    dataset.cluster_seeds_disallow = set(source.cluster_seeds_disallow)
     dataset.altered_cluster_signatures = ["0"]
     clusterer = Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
@@ -69,7 +72,7 @@ def test_predict_helper_replaces_source_groups_and_disallows_in_scoring(shared_p
             cluster_seeds_require={"3": "request", "4": "request"},
             cluster_seeds_disallow={("5", "6")},
         ),
-        runtime_context=build_runtime_context("request_disallow_test", backend="python"),
+        runtime_context=build_runtime_context("request_disallow_test"),
     )
     assert {frozenset(group) for group in clusters.values()} == {
         frozenset({"3", "4"}),
@@ -93,7 +96,7 @@ def test_predict_helper_uses_request_require_groups_with_precomputed_distances(
         dataset,
         dists={"block": np.array([1.0])},
         prediction_state=PredictionState(cluster_seeds_require={"3": "request", "4": "request"}),
-        runtime_context=build_runtime_context("request_require_test", backend="python"),
+        runtime_context=build_runtime_context("request_require_test"),
     )
     assert list(clusters.values()) == [["3", "4"]]
     check()

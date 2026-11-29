@@ -20,6 +20,7 @@ from typing import Any
 import numpy as np
 
 from s2and.arrow_inputs import ArrowDataset
+from s2and.arrow_training import build_training_anddata_from_arrow
 from s2and.data import ANDData
 from s2and.feature_port import (
     build_rust_featurizer_from_arrow_dataset,
@@ -135,8 +136,8 @@ def _write_large_author_dataset(data_dir: Path, name: str) -> dict[str, Path]:
     }
 
 
-def test_large_author_list_features_match_python(tmp_path: Path) -> None:
-    """Coauthor features equal Python's exactly on repeated names, shared blocks and same-paper pairs."""
+def test_large_author_list_subset_features_match_a_full_build(tmp_path: Path) -> None:
+    """A verified subset featurizer equals the full Arrow build exactly on repeated names and same-paper pairs."""
 
     name = "qian"
     files = _write_large_author_dataset(tmp_path / "data", name)
@@ -166,9 +167,18 @@ def test_large_author_list_features_match_python(tmp_path: Path) -> None:
     large = [signature_id for signature_id in signature_ids if signature_id.startswith("paper-large-0")]
     pairs += [(large[index], large[index + 1], 0) for index in range(len(large) - 1)]
     info = FeaturizationInfo()
-    python, _, _ = many_pairs_featurize(pairs, dataset, info, n_jobs=1, nan_value=np.nan)
 
     with ArrowDataset.open(tmp_path / "arrow" / name, require_specter=True, require_name_counts_index=True) as arrow:
+        reference = build_training_anddata_from_arrow(
+            arrow,
+            f"{name}_reference",
+            clusters=str(files["clusters"]),
+            train_pairs_size=10,
+            val_pairs_size=2,
+            random_seed=1111,
+            name_tuples=load_name_tuple_artifact(tuple_path).pairs,
+        )
+        python, _, _ = many_pairs_featurize(pairs, reference, info, n_jobs=1, nan_value=np.nan)
         featurizer = build_verified_rust_featurizer(
             dataset,
             arrow,

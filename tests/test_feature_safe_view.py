@@ -1,16 +1,13 @@
 from __future__ import annotations
 
-import math
 from typing import Any
 
-import s2and.model as model_module
-from s2and.consts import LARGE_DISTANCE, LARGE_INTEGER
+from s2and.consts import LARGE_DISTANCE
 from s2and.data import ANDData
 from s2and.feature_port import (
     _get_rust_featurizer,
     get_constraints_matrix_indexed_rust,
 )
-from s2and.runtime import build_runtime_context
 from tests.helpers import build_arrow_training_dataset
 
 _ORCID = "0000-0000-0000-0001"
@@ -101,27 +98,7 @@ def test_suppress_orcid_is_scoped_to_constraint_and_supervision_calls(tmp_path) 
     # Toggle back to prove suppression is scoped to a call on the cached handle.
     for suppress in (False, True, False):
         expected = [None, LARGE_DISTANCE, LARGE_DISTANCE, LARGE_DISTANCE] if suppress else [0, 0, 0, 0]
-        assert [source_dataset.get_constraint(*pair, suppress_orcid=suppress) for pair in pairs] == expected
         assert (
             get_constraints_matrix_indexed_rust(indexed_pairs, featurizer=rust_featurizer, suppress_orcid=suppress)
             == expected
         )
-
-    runtime_context = build_runtime_context("feature_safe_view_test", backend="python")
-    for suppress in (False, True):
-        backend = model_module._build_incremental_constraint_backend(
-            source_dataset,
-            use_default_constraints_as_supervision=True,
-            runtime_context=runtime_context,
-            suppress_orcid=suppress,
-        )
-        labels, _telemetry = model_module._resolve_constraint_labels_batch(
-            source_dataset,
-            [("same_a", "same_b")],
-            constraint_backend=backend,
-            partial_supervision={},
-            use_default_constraints_as_supervision=True,
-            constraint_policy=model_module._ConstraintPolicy(),
-            runtime_context=runtime_context,
-        )
-        assert math.isnan(labels[0]) if suppress else labels == [float(-LARGE_INTEGER)]

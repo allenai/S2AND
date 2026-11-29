@@ -131,7 +131,7 @@ def test_arrow_round_trip(tmp_path: Path) -> None:
     assert read_profile_exclusions_arrow(path) == (("p0", "x"), ("p0", "y"))
 
 
-@pytest.mark.parametrize("route", ["python", "arrow"])
+@pytest.mark.parametrize("route", ["arrow"])
 def test_predict_routes_evict_excluded_mention(route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Every pair is closer than eps, so the whole block merges unless the exclusion is honored.
     # The final pass is switched off, so only the block-level relink can produce the result.
@@ -146,28 +146,23 @@ def test_predict_routes_evict_excluded_mention(route: str, tmp_path: Path, monke
         use_default_constraints_as_supervision=False,
     )
     blocks = {"a": ["0", "1", "2", "3"]}
-    arrow_dataset = (
-        build_arrow_training_dataset(dataset, tmp_path / "arrow").arrow_dataset if route == "arrow" else None
-    )
+    arrow_dataset = build_arrow_training_dataset(dataset, tmp_path / "arrow").arrow_dataset
+    assert arrow_dataset is not None
 
     def run(profile_exclusions: list[tuple[str, str]] | None) -> set[frozenset[str]]:
-        if route == "python":
-            clusters, _ = model.predict(blocks, dataset, profile_exclusions=profile_exclusions)
-        else:
-            assert arrow_dataset is not None
-            clusters, _ = model.predict_from_arrow(
-                blocks, arrow_dataset, name_tuples=frozenset(), profile_exclusions=profile_exclusions
-            )
+        clusters, _ = model.predict_from_arrow(
+            blocks, arrow_dataset, name_tuples=frozenset(), profile_exclusions=profile_exclusions
+        )
         return {frozenset(members) for members in clusters.values()}
 
     assert run(None) == {frozenset({"0", "1", "2", "3"})}
     assert run([("0", "1")]) == {frozenset({"0", "2", "3"}), frozenset({"1"})}
 
 
-def test_excluded_mention_leaves_with_its_required_group() -> None:
+def test_excluded_mention_leaves_with_its_required_group(tmp_path: Path) -> None:
     # Mention 1 is excluded from the profile of 0 and is required together with 2.
     # The pair {1, 2} must leave together; a hard negative inside it would split it.
-    dataset = build_dummy_dataset("profile_exclusions_groups")
+    dataset = build_arrow_training_dataset(build_dummy_dataset("profile_exclusions_groups"), tmp_path)
     dataset.cluster_seeds_require = {"1": "other_profile", "2": "other_profile"}
     dataset.cluster_seeds_disallow = set()
     model = Clusterer(

@@ -7,7 +7,6 @@ from s2and.featurizer import (
     NAME_DEPENDENT_FEATURE_GROUPS,
     FeaturizationInfo,
 )
-from s2and.text import TEXT_FUNCTIONS
 
 # Captured from FeaturizationInfo before introducing the shared schema. Positions
 # and constraints are model semantics, so this fixture intentionally stays literal.
@@ -70,9 +69,6 @@ def test_schema_preserves_fitted_model_contract():
             for index, feature in enumerate(FEATURE_SCHEMA)
         )
         == GOLDEN_FEATURES
-    )
-    assert tuple(name for _function, name in TEXT_FUNCTIONS) == tuple(
-        row[1] for row in GOLDEN_FEATURES if row[2] == "advanced_name_similarity"
     )
     info = FeaturizationInfo()
     assert tuple(info.features_to_use) == GOLDEN_GROUPS

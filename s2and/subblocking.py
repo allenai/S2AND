@@ -1,3 +1,4 @@
+import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -115,12 +116,6 @@ def signature_name_parts_for_subblocking(signature) -> tuple[str, str]:
     return parts.first, parts.middle
 
 
-# A compound keys as its joined form only when the block shows that spelling much more often than the
-# split spelling, so that distinct names such as "qi an" and "qian" stay apart on weak evidence.
-# The rule lives in the extension (`subblocking.rs`); this value documents it.
-COMPOUND_JOIN_RATIO = 8
-
-
 def subblocking_name_parts(names: Sequence[tuple[str, str]], maximum_size: int) -> list[tuple[str, str]]:
     """Return the first and middle names that key each record of one subblocking request.
 
@@ -132,7 +127,7 @@ def subblocking_name_parts(names: Sequence[tuple[str, str]], maximum_size: int) 
       before the canonical middle: ``("j d", "t")`` keys as ``("j", "d t")``.
     - Else the compound keys as its joined form with the canonical middle when the request has at
       most ``maximum_size`` records with that canonical first (``n_join``) and
-      ``(n_join + 1) / (n_split + 1) > COMPOUND_JOIN_RATIO``. ``n_split`` counts records whose
+      ``(n_join + 1) / (n_split + 1) > 8`` (the extension's ``COMPOUND_JOIN_RATIO``). ``n_split`` counts records whose
       canonical first is the first token and whose middle starts with the second token.
     - Else the compound splits as initials do: ``("hui min", "")`` keys as ``("hui", "min")``.
 
@@ -150,7 +145,54 @@ def subblocking_name_parts(names: Sequence[tuple[str, str]], maximum_size: int) 
     from s2and.runtime import load_s2and_rust_extension
 
     native = load_s2and_rust_extension()
-    return native.subblocking_key_names([(first, middle) for first, middle in names], maximum_size)
+    pairs = [(first, middle) for first, middle in names]
+    # A None middle keeps its record's key as it was; it reads as empty for the rule.
+    none_middles = [index for index, (_first, middle) in enumerate(pairs) if middle is None]
+    pairs = [(first, "" if middle is None else middle) for first, middle in pairs]
+    pairs, restore = _swap_lone_surrogates(pairs)
+    keys = native.subblocking_key_names(pairs, _native_maximum_size(maximum_size))
+    keys = [restore(key) for key in keys]
+    for index in none_middles:
+        first, middle = keys[index]
+        if middle == "":
+            keys[index] = (first, None)
+    return keys
+
+
+_NATIVE_MAX_SIZE = 2**63 - 1
+
+
+def _native_maximum_size(maximum_size: Any) -> int:
+    """Map any real ``maximum_size`` to the same decisions as a comparison ``n_join <= maximum_size``."""
+
+    if isinstance(maximum_size, float) and math.isnan(maximum_size):
+        return 0  # no count is <= NaN; 0 joins nothing either (a join needs n_join >= 8)
+    if maximum_size == math.inf:
+        return _NATIVE_MAX_SIZE
+    return min(max(math.floor(maximum_size), 0), _NATIVE_MAX_SIZE)
+
+
+def _swap_lone_surrogates(
+    pairs: list[tuple[str, str]],
+) -> tuple[list[tuple[str, str]], Any]:
+    """Replace each distinct lone surrogate with a distinct unused private-use character.
+
+    Lone surrogates (from escaped JSON) cannot cross into Rust. A private-use character is one
+    non-space character, as a surrogate is, so counts, splits and joins are unchanged.
+    """
+
+    surrogates = sorted({ch for pair in pairs for text in pair for ch in text if "\ud800" <= ch <= "\udfff"})
+    if not surrogates:
+        return pairs, lambda key: key
+    used = {ch for pair in pairs for text in pair for ch in text}
+    candidates = (chr(code) for code in (*range(0xF0000, 0x10FFFE), *range(0xE000, 0xF900)))
+    stand_ins = [ch for ch in candidates if ch not in used][: len(surrogates)]
+    if len(stand_ins) < len(surrogates):
+        raise ValueError("too many distinct characters to stand in for lone surrogates")
+    forward = str.maketrans(dict(zip(surrogates, stand_ins, strict=True)))
+    backward = str.maketrans(dict(zip(stand_ins, surrogates, strict=True)))
+    swapped = [(first.translate(forward), middle.translate(forward)) for first, middle in pairs]
+    return swapped, lambda key: (key[0].translate(backward), key[1].translate(backward))
 
 
 def _require_unique_subblocking_signature_ids(signature_ids: Iterable[Any]) -> list[Any]:

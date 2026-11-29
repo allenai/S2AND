@@ -2655,7 +2655,7 @@ impl RustFeaturizer {
             signature_ids: Arc::new(signature_ids),
             papers: Arc::new(papers),
             name_grams: Arc::new(name_grams),
-            name_tuples: Arc::new(name_tuples),
+            name_tuples,
             cluster_seeds_disallow,
             cluster_seeds_require,
             cluster_seed_require_value,

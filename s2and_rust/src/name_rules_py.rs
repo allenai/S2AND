@@ -4,6 +4,7 @@
 //! Each wraps the crate logic that hard constraints, features and subblocking use.
 
 use pyo3::prelude::*;
+use std::sync::Arc;
 
 use crate::constraints::{
     constraint_middle_tokens, constraint_names_conflict, lasts_equivalent_for_constraint,
@@ -171,7 +172,7 @@ fn py_middle_names_conflict(middle_a: Vec<String>, middle_b: Vec<String>) -> boo
 /// large alias set per comparison is slow.
 #[pyclass(name = "NameRules", module = "s2and._s2and_rust", frozen)]
 pub(crate) struct NameRules {
-    aliases: HashMap<String, HashSet<String>>,
+    pub(crate) aliases: Arc<HashMap<String, HashSet<String>>>,
 }
 
 impl NameRules {
@@ -188,7 +189,7 @@ impl NameRules {
     #[new]
     fn new(name_tuples: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self {
-            aliases: extract_name_tuples_map(name_tuples)?,
+            aliases: Arc::new(extract_name_tuples_map(name_tuples)?),
         })
     }
 

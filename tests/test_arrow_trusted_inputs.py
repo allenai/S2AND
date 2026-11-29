@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from collections.abc import Iterator
 from pathlib import Path
 from typing import BinaryIO, NoReturn
 
@@ -471,6 +472,7 @@ def test_planner_featurizer_matches_an_arrow_build(tmp_path: Path) -> None:
         write_cluster_seed_disallows_arrow,
         write_cluster_seeds_arrow,
     )
+    from s2and.text.name_rules import ResolvedAliasSet, build_name_rules
 
     paths = _write_varied_arrow_bundle(tmp_path / "data")
     first_seeds = {"0": "a", "1": "a", "2": "b", "3": "b", "4": "c", "5": "c"}
@@ -481,7 +483,17 @@ def test_planner_featurizer_matches_an_arrow_build(tmp_path: Path) -> None:
         write_cluster_seeds_arrow(sidecars[name], seeds)
     disallows = tmp_path / "disallows.arrow"
     write_cluster_seed_disallows_arrow(disallows, [("q1", "4"), ("0", "q3")])
-    name_tuples = frozenset({("ada", "augusta"), ("ann", "annabella")})
+
+    class CountedAliases(ResolvedAliasSet):
+        reads = 0
+
+        def __iter__(self) -> Iterator[tuple[str, str]]:
+            self.reads += 1
+            return super().__iter__()
+
+    alias_pairs = {("ada", "augusta"), ("ann", "annabella")}
+    name_tuples = CountedAliases(alias_pairs)
+    rules = build_name_rules(name_tuples)
     planner_class = _require_rust_runtime().RawBlockQueryCandidatePlanner
     options = {"top_k": 3, "orcid_enabled": True, "num_threads": 2, "max_exemplars": 4}
 
@@ -496,14 +508,25 @@ def test_planner_featurizer_matches_an_arrow_build(tmp_path: Path) -> None:
         assert from_planner is not None
         count = len(dict.fromkeys(signature_ids))
         pairs = [(left, right) for left in range(count) for right in range(left + 1, count)]
-        np.testing.assert_array_equal(
-            np.asarray(from_planner.featurize_pairs_matrix_indexed(pairs, None, 1, np.nan)),
-            np.asarray(from_arrow.featurize_pairs_matrix_indexed(pairs, None, 1, np.nan)),
-        )
-        assert from_planner.get_constraints_matrix_indexed(
-            pairs, 0.0, 10000.0, False, False, 1, False
-        ) == from_arrow.get_constraints_matrix_indexed(pairs, 0.0, 10000.0, False, False, 1, False)
         assert from_planner.cluster_seeds_require() == from_arrow.cluster_seeds_require()
+        raw = _require_rust_runtime().RustFeaturizer.from_arrow_dataset(
+            dataset.native,
+            signature_ids,
+            alias_pairs,
+            num_threads=2,
+            cluster_seeds_path=str(seeds_path),
+            cluster_seed_disallows_path=str(disallows),
+        )
+        expected_features = raw.featurize_pairs_matrix_indexed(pairs, None, 1, np.nan)
+        expected_constraints = raw.get_constraints_matrix_indexed(pairs, 0.0, 10000.0, False, False, 1, False)
+        for featurizer in (from_arrow, from_planner):
+            np.testing.assert_array_equal(
+                featurizer.featurize_pairs_matrix_indexed(pairs, None, 1, np.nan), expected_features
+            )
+            assert (
+                featurizer.get_constraints_matrix_indexed(pairs, 0.0, 10000.0, False, False, 1, False)
+                == expected_constraints
+            )
 
     with ArrowDataset.open_trusted(paths, require_specter=True) as dataset:
         # Seed rows plus the latest plan's query rows, in any order, with repeats.
@@ -518,6 +541,10 @@ def test_planner_featurizer_matches_an_arrow_build(tmp_path: Path) -> None:
         assert_matches_arrow(planner, ["q2", "3", "q1", "0", "6", "5", "q3", "1", "2", "4", "q1"], sidecars["first"])
         # A signature outside the seeds and the latest queries is not held.
         assert build_rust_featurizer_from_planner(planner, signature_ids=["0", "7"], name_tuples=name_tuples) is None
+        # The Arrow fallback must still be able to read a caller's pairs after a planner miss.
+        alias_iterator = iter([("ada", "augusta")])
+        assert build_rust_featurizer_from_planner(planner, signature_ids=["7"], name_tuples=alias_iterator) is None
+        assert list(alias_iterator) == [("ada", "augusta")]
         planner.plan(["q2"])
         assert build_rust_featurizer_from_planner(planner, signature_ids=["q1"], name_tuples=name_tuples) is None
         # Without retained rows the planner holds no paper rows.
@@ -540,3 +567,32 @@ def test_planner_featurizer_matches_an_arrow_build(tmp_path: Path) -> None:
         assert prefetched.reload_seed_sidecars(str(sidecars["later"]), str(disallows)) is True
         prefetched.plan(["q2", "q3"])
         assert_matches_arrow(prefetched, ["q3", "q2", "q1", "6", "7", "5", "0"], sidecars["later"])
+        assert name_tuples.reads == 1
+        assert rules.first_names_compatible("ada", "augusta")
+
+
+def test_mutable_aliases_are_snapshots_and_survive_featurizer_release(tmp_path: Path) -> None:
+    from s2and.text.name_rules import ResolvedAliasSet, build_name_rules
+
+    paths = _write_varied_arrow_bundle(tmp_path / "data")
+    aliases: set[tuple[str, str]] = set()
+    with ArrowDataset.open_trusted(paths) as dataset:
+
+        def build(alias_pairs: set[tuple[str, str]] | frozenset[tuple[str, str]]):
+            return build_rust_featurizer_from_arrow_dataset(
+                dataset, signature_ids=["0", "2"], name_tuples=alias_pairs, num_threads=1
+            )
+
+        empty = build(aliases)
+        aliases.add(("ada", "augusta"))
+        updated = build(aliases)
+        resolved = ResolvedAliasSet(aliases)
+        rules = build_name_rules(resolved)
+        shared = build(resolved)
+        sibling = shared.with_legacy_paper_years()
+        shared.release(1)
+        assert rules.first_names_compatible("ada", "augusta")
+        for featurizer, expected in ((empty, 10000.0), (updated, None), (sibling, None)):
+            assert featurizer.get_constraints_matrix_indexed([(0, 1)], 0.0, 10000.0, False, False, 1, False) == [
+                expected
+            ]

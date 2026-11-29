@@ -417,13 +417,16 @@ pub(crate) fn preprocess_stage_signatures(
 
 pub(crate) fn extract_name_tuples_argument(
     name_tuples: Option<&Bound<'_, PyAny>>,
-) -> PyResult<HashMap<String, HashSet<String>>> {
+) -> PyResult<Arc<HashMap<String, HashSet<String>>>> {
     let obj = name_tuples.filter(|value| !value.is_none()).ok_or_else(|| {
         pyo3::exceptions::PyValueError::new_err(
             "RustFeaturizer.from_arrow_dataset requires explicit name-tuple pairs; load artifacts in Python",
         )
     })?;
-    extract_name_tuples_map(obj)
+    if let Ok(rules) = obj.downcast::<crate::name_rules_py::NameRules>() {
+        return Ok(Arc::clone(&rules.get().aliases));
+    }
+    extract_name_tuples_map(obj).map(Arc::new)
 }
 
 pub(crate) fn term_token_count(value: &str) -> u8 {

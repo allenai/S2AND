@@ -1,3 +1,4 @@
+import functools
 import json
 import logging
 import operator
@@ -166,20 +167,33 @@ def normalize_paper_year(year: int | None) -> int | None:
             # A non-integral real can never be a placeholder stamp; strings raise as before.
             return year if year > 0 else None
         integral = int(year)
-    # The extension takes 64-bit years; larger magnitudes decide like the nearest one.
-    decided = _native_years().normalize_paper_year(min(max(integral, -_I64_MAX), _I64_MAX))
-    return year if decided is not None else None
+    return year if _is_known_year(integral) else None
 
 
+@functools.lru_cache(maxsize=65536)
+def _is_known_year(integral: int) -> bool:
+    # The extension decides; papers carry few distinct years, so per-signature callers pay a
+    # dictionary lookup instead of a call into the extension. 64-bit years: larger magnitudes
+    # decide like the nearest one.
+    return _native_years().normalize_paper_year(min(max(integral, -_I64_MAX), _I64_MAX)) is not None
+
+
+@functools.cache
 def _native_years():  # noqa: ANN202 - the extension module has no stubs
+    # Cached: per-year callers (year-gap split, splits) must not re-check the extension each call.
     from s2and.runtime import load_s2and_rust_extension
 
     return load_s2and_rust_extension()
+
+
+@functools.cache
+def _placeholder_years() -> frozenset[int]:
+    return frozenset(_native_years().PLACEHOLDER_YEARS)
 
 
 def __getattr__(name: str):  # noqa: ANN202
     # The corpus placeholder years live in the extension; reading them loads it, so importing
     # this module alone does not.
     if name == "PLACEHOLDER_YEARS":
-        return frozenset(_native_years().PLACEHOLDER_YEARS)
+        return _placeholder_years()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -245,7 +245,8 @@ def split_year_gaps(
     next_label = max(clusters, default=-1) + 1
     # Read only this block's years: a multi-block request holds every block's years.
     years = {s: years[s] for s in block_signatures if s in years}
-    stamps = {signature_id: year for signature_id, year in years.items() if year in consts.PLACEHOLDER_YEARS}
+    placeholder_years = consts.PLACEHOLDER_YEARS  # read once; the module attribute is computed
+    stamps = {signature_id: year for signature_id, year in years.items() if year in placeholder_years}
     years = split_years(years)
     for members in clusters.values():
         if sum(block_signatures[m] in years for m in members) < 2:

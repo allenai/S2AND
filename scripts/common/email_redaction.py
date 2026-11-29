@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import os
+import pickle
 import re
 import tempfile
 from collections.abc import Collection, Iterator
@@ -26,11 +27,17 @@ from pathlib import Path
 from typing import Any, Literal
 
 import ijson
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from s2and._sha256 import sha256_file
 from s2and.arrow_schema import _contract_tables
+from s2and.arrow_tables import (
+    _ARROW_BATCH_LOOKUP_INDEX_MAGIC,
+    _NAME_COUNTS_INDEX_HEADER_STRUCT,
+    _NAME_COUNTS_INDEX_MAGIC,
+)
 from s2and.incremental_linking.feature_block_arrow import write_arrow_batch_lookup_index
 from s2and.text import email_prefix_suffix
 
@@ -57,7 +64,8 @@ _SPACED_TLDS = frozenset(
 )
 
 # Use token boundaries instead of Unicode letter classes so contextual IDNA characters survive matching.
-_TOKEN_DELIMITERS = r'\s@＠<>()\[\]{}"“”‘’,;:/\\，；：、。！？〈〉《》「」『』【】（）'
+# Control characters never occur in addresses; they end tokens in decoded binary files.
+_TOKEN_DELIMITERS = r'\s\x00-\x1f\x7f@＠<>()\[\]{}"“”‘’,;:/\\，；：、。！？〈〉《》「」『』【】（）'
 _LOCAL_CHAR = rf"[^{_TOKEN_DELIMITERS}]"
 _DOMAIN_CHAR = rf"[^{_TOKEN_DELIMITERS}.!?]"
 # "@", fullwidth at, or a bracketed "[at]" / "(at)" / "{at}" / "<at>"; plain "at" words are not addresses.
@@ -217,7 +225,9 @@ def find_plaintext_emails(text: str) -> list[str]:
 
 # Independent detector: tokenize around each at-sign instead of one regular expression, so a
 # form the scrubber's pattern misses is still caught by the final scan.
-_INDEPENDENT_STOP = frozenset(" \t\r\n\x0b\x0c,;:<>()[]{}\"'“”‘’，；：、。！？〈〉《》「」『』【】（）/\\|@")
+_INDEPENDENT_STOP = frozenset(" \t\r\n\x0b\x0c,;:<>()[]{}\"'“”‘’，；：、。！？〈〉《》「」『』【】（）/\\|@") | {
+    chr(code) for code in (*range(32), 127)
+}
 _INDEPENDENT_BRACKET_AT = re.compile(r"[\[({<]\s*(?i:at)\s*[\])}>]")
 _INDEPENDENT_BRACKET_DOT = re.compile(r"\s*[\[({<]\s*(?i:dot)\s*[\])}>]\s*")
 
@@ -752,14 +762,110 @@ def _read_chunks(stream: Any) -> Iterator[str]:
         yield chunk
 
 
-# Binary formats whose bytes still carry text as UTF-8 (name-count keys, model feature names,
-# pickled embedding keys): scan decoded bytes.
-_BINARY_TEXT_SUFFIXES = frozenset({".bin", ".lgb", ".pkl"})
+def _read_byte_chunks(handle: Any, size: int) -> Iterator[str]:
+    """Decode ``size`` bytes from ``handle`` in chunks; a split character only costs one window's overlap."""
+    remaining = size
+    while remaining > 0:
+        chunk = handle.read(min(remaining, _TEXT_SCAN_CHUNK_CHARS))
+        if not chunk:
+            return
+        remaining -= len(chunk)
+        yield chunk.decode("utf-8", errors="ignore")
+
+
+def _scan_binary_index(
+    path: Path, rel_path: str, findings: list[dict[str, str]], max_findings: int, *, strict: bool
+) -> None:
+    """Scan a binary index by its layout: lookup indexes hold no text; name-count indexes hold a name blob.
+
+    Decoding the whole file would turn packed integers and floats (0x40 is "@") into false matches.
+    """
+    with path.open("rb") as handle:
+        header = handle.read(_NAME_COUNTS_INDEX_HEADER_STRUCT.size)
+        magic = header[:8]
+        if magic == _ARROW_BATCH_LOOKUP_INDEX_MAGIC:
+            return  # Counts, key hashes and batch numbers only.
+        if magic == _NAME_COUNTS_INDEX_MAGIC and len(header) == _NAME_COUNTS_INDEX_HEADER_STRUCT.size:
+            _magic, _records, blob_offset, blob_size = _NAME_COUNTS_INDEX_HEADER_STRUCT.unpack(header)
+            handle.seek(blob_offset)
+            _scan_text_stream(
+                _read_byte_chunks(handle, blob_size),
+                rel_path=rel_path,
+                json_like=False,
+                findings=findings,
+                max_findings=max_findings,
+            )
+            return
+    if strict:
+        findings.append({"path": rel_path, "location": "unclassified binary index", "match_sha256": ""})
+
+
+# Globals a pickle of strings and NumPy arrays needs; anything else is not loaded.
+_PICKLE_ALLOWED_GLOBALS = frozenset(
+    {
+        ("numpy._core.multiarray", "_reconstruct"),
+        ("numpy.core.multiarray", "_reconstruct"),
+        ("numpy._core.multiarray", "scalar"),
+        ("numpy.core.multiarray", "scalar"),
+        ("numpy._core.numeric", "_frombuffer"),
+        ("numpy.core.numeric", "_frombuffer"),
+        ("numpy", "ndarray"),
+        ("numpy", "dtype"),
+        ("collections", "OrderedDict"),
+    }
+)
+
+
+class _ArrayOnlyUnpickler(pickle.Unpickler):
+    """Load only containers, strings and NumPy arrays, so scanning a pickle runs no other code."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if (module, name) not in _PICKLE_ALLOWED_GLOBALS:
+            raise pickle.UnpicklingError(f"global {module}.{name} is not allowed")
+        return super().find_class(module, name)
+
+
+def _pickle_text_values(value: Any) -> Iterator[Any]:
+    """Yield the strings, bytes and mapping keys inside a loaded pickle; numeric arrays yield nothing."""
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind in "USO":
+            for item in value.ravel().tolist():
+                yield from _pickle_text_values(item)
+    elif isinstance(value, str | bytes):
+        yield value
+    elif isinstance(value, dict):
+        for key, nested in value.items():
+            yield from _pickle_text_values(key)
+            yield from _pickle_text_values(nested)
+    elif isinstance(value, list | tuple | set | frozenset):
+        for item in value:
+            yield from _pickle_text_values(item)
+
+
+def _scan_pickle(path: Path, rel_path: str, findings: list[dict[str, str]], max_findings: int, *, strict: bool) -> None:
+    """Scan every string, key and text array element in a pickle of containers and NumPy arrays.
+
+    Numeric array payloads are skipped, so packed floats (0x40 is "@") cannot make false matches.
+    A pickle that needs any other global is not loaded and, in strict mode, is a finding.
+    """
+    try:
+        with path.open("rb") as handle:
+            loaded = _ArrayOnlyUnpickler(handle).load()
+    except pickle.UnpicklingError:
+        if strict:
+            findings.append({"path": rel_path, "location": "unreadable pickle", "match_sha256": ""})
+        return
+    for value in _pickle_text_values(loaded):
+        _scan_nested_python_value(
+            value, rel_path=rel_path, location="pickle value", findings=findings, max_findings=max_findings
+        )
+        if len(findings) >= max_findings:
+            return
 
 
 def _scan_kind(path: Path) -> str:
     suffix = path.suffix.lower()
-    if suffix in _TEXT_SCAN_SUFFIXES:
+    if suffix in _TEXT_SCAN_SUFFIXES or suffix == ".lgb":  # LightGBM models are text.
         return "text"
     if suffix == ".arrow":
         return "arrow"
@@ -767,8 +873,10 @@ def _scan_kind(path: Path) -> str:
         return "parquet"
     if suffix == ".gz":
         return "gzip"
-    if suffix in _BINARY_TEXT_SUFFIXES:
-        return "binary_text"
+    if suffix == ".bin":
+        return "binary_index"
+    if suffix == ".pkl":
+        return "pickle"
     return "unclassified"
 
 
@@ -783,11 +891,10 @@ def _scan_file(path: Path, rel_path: str, findings: list[dict[str, str]], max_fi
                 findings=findings,
                 max_findings=max_findings,
             )
-    elif kind == "binary_text":
-        with path.open("r", encoding="utf-8", errors="ignore") as stream:
-            _scan_text_stream(
-                _read_chunks(stream), rel_path=rel_path, json_like=False, findings=findings, max_findings=max_findings
-            )
+    elif kind == "binary_index":
+        _scan_binary_index(path, rel_path, findings, max_findings, strict=strict)
+    elif kind == "pickle":
+        _scan_pickle(path, rel_path, findings, max_findings, strict=strict)
     elif kind == "gzip":
         # Decompressed members are scanned as text; a compressed Arrow or Parquet file is rejected in strict mode.
         inner_suffix = Path(path.stem).suffix.lower()
@@ -825,9 +932,10 @@ def scan_tree_for_plaintext_emails(root: Path, *, max_findings: int = 20, strict
     """Scan every file under ``root`` for plaintext emails with both detectors.
 
     Covers file names, JSON and other text (including JSON-escaped at-signs), gzip members,
-    Arrow and Parquet columns of any nested string type, and their schema and field metadata;
-    binary indexes and model files are scanned as decoded bytes. With ``strict``, any file
-    type outside that inventory is itself a finding, so publication cannot ship unread files.
+    Arrow and Parquet columns of any nested string type, and their schema and field metadata,
+    LightGBM text models, the strings and text arrays stored in pickles, and the name blob of name-count
+    indexes (Arrow lookup indexes hold no text). With ``strict``, any file type outside that
+    inventory is itself a finding, so publication cannot ship unread files.
     Findings carry a short hash of the match, never the address.
     """
     root = root.resolve()

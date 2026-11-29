@@ -103,3 +103,50 @@ def test_strict_scan_reads_every_container_and_rejects_unknown_files(tmp_path: P
     assert ("me@example.org.txt", "file name") in locations
     assert ("blob.xyz", "unclassified file type") in locations
     assert not any(item["path"] == "blob.xyz" for item in scan_tree_for_plaintext_emails(tmp_path))
+
+
+def test_binary_files_are_scanned_by_layout(tmp_path: Path) -> None:
+    import pickle
+    import struct
+
+    import numpy as np
+
+    from s2and.arrow_tables import (
+        _ARROW_BATCH_LOOKUP_INDEX_MAGIC,
+        _NAME_COUNTS_INDEX_HEADER_STRUCT,
+        _NAME_COUNTS_INDEX_MAGIC,
+    )
+
+    # Packed numbers decode to address-like text (0x40 is "@"); a lookup index holds no text at all.
+    noise = b"ab\x17@cd\x00\x00ef.gh" * 50
+    (tmp_path / "t.t_batch_index.bin").write_bytes(
+        _ARROW_BATCH_LOOKUP_INDEX_MAGIC + struct.pack("<QQQ", 1, 2, 3) + noise
+    )
+    # Numeric arrays are skipped; strings, keys and text arrays are read.
+    vectors = {"p1": np.frombuffer(noise[:48], dtype=np.float32), "p2": np.zeros(4, dtype=np.float32)}
+    (tmp_path / "vectors.pkl").write_bytes(pickle.dumps(vectors, protocol=4))
+    assert scan_tree_for_plaintext_emails(tmp_path, strict=True) == []
+
+    (tmp_path / "keyed.pkl").write_bytes(pickle.dumps({"someone@example.org": vectors["p2"]}, protocol=4))
+    ids = np.array(["p1", "write to x.y@abc.ac.kr"])
+    (tmp_path / "ids.pkl").write_bytes(pickle.dumps((np.zeros((2, 4)), ids), protocol=5))
+    (tmp_path / "code.pkl").write_bytes(pickle.dumps(Path("x"), protocol=4))
+    # Canonical name keys cannot hold an at-sign; the scan still reads the name blob, not the packed records.
+    blob = b"john" + b"mail jsmith@uni.edu"
+    header = _NAME_COUNTS_INDEX_HEADER_STRUCT.pack(_NAME_COUNTS_INDEX_MAGIC, 1, 32 + len(noise), len(blob))
+    (tmp_path / "first.bin").write_bytes(header + noise + blob)
+    (tmp_path / "other.bin").write_bytes(b"\x00" * 64)
+    locations = {(item["path"], item["location"]) for item in scan_tree_for_plaintext_emails(tmp_path, strict=True)}
+    assert locations == {
+        ("keyed.pkl", "pickle value"),
+        ("ids.pkl", "pickle value"),
+        ("code.pkl", "unreadable pickle"),
+        ("first.bin", "chunk:0"),
+        ("other.bin", "unclassified binary index"),
+    }
+
+
+def test_control_characters_end_address_tokens() -> None:
+    text = "ab\x00\x00cd\x17@ef\x00gh.ijk"
+    assert find_plaintext_emails(text) == []
+    assert independent_email_findings(text) == []

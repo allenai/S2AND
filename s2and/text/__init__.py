@@ -5,6 +5,7 @@ import re as re
 import unicodedata as unicodedata
 from collections import Counter as Counter
 from collections.abc import Set as Set
+from functools import cache
 from functools import lru_cache as lru_cache
 from pathlib import Path as Path
 from typing import TYPE_CHECKING as TYPE_CHECKING
@@ -42,9 +43,7 @@ from .name_rules import spelled_middle_initials_for_constraint as spelled_middle
 from .name_rules import spelled_reading_forms as spelled_reading_forms
 from .normalize import AFFILIATIONS_STOP_WORDS as AFFILIATIONS_STOP_WORDS
 from .normalize import DASH_CHARS as DASH_CHARS
-from .normalize import DROPPED_AFFIXES as DROPPED_AFFIXES
 from .normalize import NAME_DASH_CHARS as NAME_DASH_CHARS
-from .normalize import NAME_PREFIXES as NAME_PREFIXES
 from .normalize import ORCID_DASH_CLASS as ORCID_DASH_CLASS
 from .normalize import ORCID_PATTERN as ORCID_PATTERN
 from .normalize import STOPWORDS as STOPWORDS
@@ -116,10 +115,23 @@ __all__ = [
 ]
 
 
+_WORD_TABLES = ("DROPPED_AFFIXES", "NAME_PREFIXES")
+
+
+@cache
+def _word_table(name: str) -> frozenset[str]:
+    from .canonical_names import _native
+
+    return frozenset(getattr(_native(), name))
+
+
 def __getattr__(name: str) -> Any:
-    # `NameRules` is the extension class; reading it loads the extension.
+    # `NameRules` and the name word tables live in the extension; reading one loads it, so
+    # `import s2and.text` alone does not.
     if name == "NameRules":
         from .canonical_names import _native
 
         return _native().NameRules
+    if name in _WORD_TABLES:
+        return _word_table(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -11,7 +11,7 @@ use crate::text_compat::{
 };
 use crate::HashSet;
 
-/// These title tokens match Python `s2and.text.NAME_PREFIXES`.
+/// Title tokens dropped from given names; `s2and.text.NAME_PREFIXES` reads this.
 pub const NAME_PREFIXES: [&str; 11] = [
     "dr",
     "prof",
@@ -177,20 +177,10 @@ mod tests {
     }
 
     #[test]
-    fn public_prefixes_match_python_source() {
-        let python_source = include_str!("../../s2and/text/normalize.py");
-        let prefix_literal = python_source
-            .split_once("NAME_PREFIXES = {")
-            .expect("Python prefix set")
-            .1
-            .split_once('}')
-            .expect("Python prefix set end")
-            .0;
-        let python_prefixes: HashSet<String> = prefix_literal
-            .split(',')
-            .map(|token| token.trim().trim_matches(['\'', '"']).to_string())
-            .collect();
-        assert_eq!(name_prefixes(), &python_prefixes);
+    fn public_prefixes_keep_md_out() {
+        // The exact members are pinned in tests/test_word_tables.py. "md" is a common South
+        // Asian given-name abbreviation, not a title.
+        assert_eq!(name_prefixes().len(), NAME_PREFIXES.len());
         assert!(!name_prefixes().contains("md"));
     }
 

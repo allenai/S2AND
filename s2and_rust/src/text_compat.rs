@@ -1072,27 +1072,6 @@ mod tests {
         assert_eq!(text_unidecode_char('\u{FDFD}'), "[?]");
     }
 
-    // Mirrors `NAME_PREFIXES` in s2and/text/normalize.py. Note "md" is deliberately NOT a
-    // prefix (D7): it is a common South Asian given-name abbreviation.
-    fn python_name_prefixes() -> HashSet<String> {
-        [
-            "dr",
-            "prof",
-            "professor",
-            "mr",
-            "miss",
-            "mrs",
-            "ms",
-            "mx",
-            "sir",
-            "phd",
-            "doctor",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect()
-    }
-
     fn fixture_string(value: &serde_json::Value) -> String {
         // Fixture inputs use null for missing fields; canonicalization treats
         // null and empty identically.
@@ -1113,7 +1092,7 @@ mod tests {
         let cases = fixture["cases"].as_array().expect("fixture cases array");
         assert!(!cases.is_empty(), "fixture has no cases");
 
-        let name_prefixes = python_name_prefixes();
+        let name_prefixes = crate::name_normalization::name_prefixes().clone();
         for case in cases {
             let case_id = case["id"].as_str().expect("case id");
             let input = &case["input"];
@@ -1164,7 +1143,7 @@ mod tests {
 
     #[test]
     fn canonical_first_splitting_matches_python_whitespace() {
-        let name_prefixes = python_name_prefixes();
+        let name_prefixes = crate::name_normalization::name_prefixes().clone();
         for separator in ['\u{001c}', '\u{001d}', '\u{001e}', '\u{001f}'] {
             let raw = format!("Anne-Marie{separator}Louise");
             let (first, middle, last) =

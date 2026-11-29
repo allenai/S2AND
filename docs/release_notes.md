@@ -192,6 +192,11 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
   newly assign as uppercase letters (for example U+1C89, U+A7CB, U+10D50, U+16EA0) are lowercased,
   as pair features already did; Python 3.13's Unicode 15.1 tables left them unchanged. An email
   holding one hashes differently in a newly written release.
+- `s2and.text.NAME_PREFIXES` and `s2and.text.DROPPED_AFFIXES` read the extension's constants, the
+  ones canonicalization and middle-name comparison use. They are now frozensets (they were mutable
+  sets, and changing them never reached the extension). Reading one loads the extension;
+  `import s2and.text` alone still does not. `STOPWORDS`, `VENUE_STOP_WORDS` and
+  `AFFILIATIONS_STOP_WORDS` stay defined in Python; the featurizer reads them at build.
 - `hyperopt` moved to the `train` extra, and `matplotlib`, `seaborn`, `shap` and `pillow`
   moved to the `plots` extra. Prediction needs neither. Install `s2and[train]` to train and
   `s2and[plots]` for the plots of `s2and.eval.pairwise_eval`. See [install](install.md#repo-checkout).

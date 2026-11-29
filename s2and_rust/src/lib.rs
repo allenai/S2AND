@@ -877,6 +877,8 @@ mod tests {
 #[pymodule]
 fn _s2and_rust(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    // Name affixes dropped from middle-name comparison; `s2and.text.DROPPED_AFFIXES` reads this.
+    m.add("DROPPED_AFFIXES", DROPPED_AFFIXES.to_vec())?;
     m.add(
         "DEFAULT_HYBRID_CENTROID_POLICY_NAME",
         DEFAULT_HYBRID_CENTROID_POLICY_NAME,

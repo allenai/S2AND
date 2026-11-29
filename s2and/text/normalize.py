@@ -28,58 +28,6 @@ ORCID_PATTERN = re.compile(
 )
 
 
-DROPPED_AFFIXES = {
-    "ab",
-    "am",
-    "ap",
-    "abu",
-    "al",
-    "auf",
-    "aus",
-    "bar",
-    "bath",
-    "bat",
-    "bet",
-    "bint",
-    "dall",
-    "dalla",
-    "das",
-    "de",
-    "degli",
-    "del",
-    "dell",
-    "della",
-    "dem",
-    "den",
-    "der",
-    "di",
-    "do",
-    "dos",
-    "ds",
-    "du",
-    "el",
-    "ibn",
-    "im",
-    "jr",
-    "la",
-    "las",
-    "le",
-    "los",
-    "mac",
-    "mc",
-    "mhic",
-    "mic",
-    "ter",
-    "und",
-    "van",
-    "vom",
-    "von",
-    "zu",
-    "zum",
-    "zur",
-}
-
-
 # Stop-words list must be updated for citations title/abstract related information
 STOPWORDS = set(
     [
@@ -245,9 +193,6 @@ VENUE_STOP_WORDS = STOPWORDS.union(
         "association",
     }
 )
-
-
-NAME_PREFIXES = {"dr", "prof", "professor", "mr", "miss", "mrs", "ms", "mx", "sir", "phd", "doctor"}
 
 
 class LanguageDetection(NamedTuple):

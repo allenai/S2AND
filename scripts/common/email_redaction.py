@@ -580,7 +580,8 @@ def redact_source_tree(source_root: Path, *, scrub_free_text: bool = True) -> di
     Hashes structured ``email`` / ``emails`` / ``author_email`` fields while preserving
     normalized pairwise equality, and optionally scrubs plaintext email mentions from
     JSON free text and classified Arrow text. Refreshes any sibling Arrow
-    manifests and the batch lookup index of each rewritten table.
+    manifests, the batch lookup index of each rewritten table, and the
+    ``corrected_sources/manifest.json`` inventory when ``source_root`` holds one.
     """
     _validate_arrow_email_policy()
     source_root = source_root.resolve()
@@ -592,22 +593,35 @@ def redact_source_tree(source_root: Path, *, scrub_free_text: bool = True) -> di
         "paper_author_arrow_values": 0,
     }
     arrow_dirs: dict[Path, set[str]] = {}
+    modified: list[Path] = []
     for path in sorted(source_root.rglob("*")):
         if not path.is_file():
             continue
         name = path.name
+        changed = 0
         if name == "signatures.json" or name.endswith("_signatures.json"):
-            counts["signature_json_fields"] += _hash_source_json(path, scrub_free_text=scrub_free_text)
+            changed = _hash_source_json(path, scrub_free_text=scrub_free_text)
+            counts["signature_json_fields"] += changed
         elif scrub_free_text and (name == "papers.json" or name.endswith("_papers.json")):
-            counts["paper_json_fields"] += _scrub_papers_json(path)
+            changed = _scrub_papers_json(path)
+            counts["paper_json_fields"] += changed
         elif path.suffix == ".arrow" and path.stem in _ARROW_EMAIL_POLICY:
             changed = _redact_arrow(path, scrub_free_text=scrub_free_text)
             if changed:
                 key = _ARROW_COUNT_FIELDS.get(path.stem, f"{path.stem}_arrow_values")
                 counts[key] = counts.get(key, 0) + changed
                 arrow_dirs.setdefault(path.parent, set()).add(path.stem)
+        if changed:
+            modified.append(path)
     for directory, tables in sorted(arrow_dirs.items()):
-        _refresh_arrow_dataset_manifest(directory, sorted(tables))
+        if _refresh_arrow_dataset_manifest(directory, sorted(tables)):
+            # The refresh rewrote the manifest and the rewritten tables' lookup indexes.
+            paths = json.loads((directory / "manifest.json").read_text(encoding="utf-8")).get("paths", {})
+            modified.append(directory / "manifest.json")
+            modified += [
+                directory / paths[f"{table}_batch_index"] for table in tables if f"{table}_batch_index" in paths
+            ]
+    _refresh_source_inventory(source_root, modified)
     return counts
 
 
@@ -738,8 +752,9 @@ def _read_chunks(stream: Any) -> Iterator[str]:
         yield chunk
 
 
-# Binary formats whose bytes still carry text (name-count keys, model feature names): scan decoded bytes.
-_BINARY_TEXT_SUFFIXES = frozenset({".bin", ".lgb"})
+# Binary formats whose bytes still carry text as UTF-8 (name-count keys, model feature names,
+# pickled embedding keys): scan decoded bytes.
+_BINARY_TEXT_SUFFIXES = frozenset({".bin", ".lgb", ".pkl"})
 
 
 def _scan_kind(path: Path) -> str:

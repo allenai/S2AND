@@ -279,9 +279,16 @@ def test_bundles_support_skip_source_and_plaintext_email_verification(snapshot: 
     assert set(summary["files"]) == {"inference", "dataset"}
     assert not (out_skip / "source").exists()
 
-    # The fixture writes plaintext fixture emails into benchmarks/qian, so verification catches them
-    # and removes the staged directory on failure.
+    # The intake already keyed the benchmark emails, so the release keeps them as they are.
+    with pa.memory_map(str(out_skip / "dataset/benchmarks/qian/signatures.arrow"), "r") as stream:
+        emails = [value for value in pa.ipc.open_file(stream).read_all()["author_email"].to_pylist() if value]
+    assert emails and all(value == hash_feature_email(value) for value in emails)
+    assert set(summary["email_redaction"]) == {"replay", "benchmarks", "pairwise"}
+
+    # A file outside the redaction policy still carries an address, so the scan fails and the
+    # staged directory is removed.
+    _write(snapshot / "datasets" / "placeholder.json", {"contact": "someone@example.org"})
     out_verify = tmp_path / "verify_fail"
     with pytest.raises(ValueError, match="Plaintext email scan found"):
-        write_release_bundles(snapshot, out_verify, skip_source_bundle=True, verify_no_plaintext_emails=True)
+        write_release_bundles(snapshot, out_verify, skip_source_bundle=True)
     assert not out_verify.exists()

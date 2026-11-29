@@ -95,11 +95,11 @@ def test_strict_scan_reads_every_container_and_rejects_unknown_files(tmp_path: P
     with pa.OSFile(str(tmp_path / "t.arrow"), "wb") as sink, pa.ipc.new_file(sink, schema) as writer:
         writer.write_table(pa.table({"x": [1]}, schema=schema))
     (tmp_path / "me@example.org.txt").write_text("nothing", encoding="utf-8")
-    (tmp_path / "blob.pkl").write_bytes(b"\x80\x04")
+    (tmp_path / "blob.xyz").write_bytes(b"\x80\x04")
     findings = scan_tree_for_plaintext_emails(tmp_path, strict=True)
     locations = sorted({(item["path"], item["location"]) for item in findings})
     assert ("notes.json.gz", "chunk:0") in locations
     assert ("t.arrow", "field_metadata:x") in locations
     assert ("me@example.org.txt", "file name") in locations
-    assert ("blob.pkl", "unclassified file type") in locations
-    assert not any(item["path"] == "blob.pkl" for item in scan_tree_for_plaintext_emails(tmp_path))
+    assert ("blob.xyz", "unclassified file type") in locations
+    assert not any(item["path"] == "blob.xyz" for item in scan_tree_for_plaintext_emails(tmp_path))

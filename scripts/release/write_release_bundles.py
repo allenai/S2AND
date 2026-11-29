@@ -34,7 +34,10 @@ from s2and.incremental_linking.policy import NAME_COUNTS_MANIFEST_SHA256_FIELD  
 from s2and.name_counts_index import NameCountsIndex  # noqa: E402
 from s2and.production_training_contract import load_model_plan  # noqa: E402
 from scripts.common.email_redaction import (  # noqa: E402
+    configure_email_hmac_key,
     hash_release_emails,
+    redact_source_tree,
+    require_email_hmac_key,
     scan_tree_for_plaintext_emails,
 )
 from scripts.common.plan_datasets import require_arrow_plan  # noqa: E402
@@ -210,8 +213,8 @@ def write_release_bundles(
     *,
     model: Path | None = None,
     skip_source_bundle: bool = False,
-    scrub_free_text_emails: bool = False,
-    verify_no_plaintext_emails: bool = False,
+    scrub_free_text_emails: bool = True,
+    verify_no_plaintext_emails: bool = True,
 ) -> dict[str, Any]:
     """Write ``inference``, ``dataset``, and optionally ``source`` under ``output_root``.
 
@@ -221,12 +224,12 @@ def write_release_bundles(
         model: Optional complete model directory for the inference bundle.
         skip_source_bundle: Omit the ``source`` bundle (recommended for 1.5+).
         scrub_free_text_emails: Scrub plaintext emails from free-text fields in addition
-            to hashing structured email columns.
-        verify_no_plaintext_emails: Scan staged bundles and fail if any plaintext email
-            remains.
+            to hashing structured email columns (default on).
+        verify_no_plaintext_emails: Scan every staged file with both email detectors, reject
+            file types the scan cannot read, and fail if any plaintext email remains (default on).
 
     Returns:
-        File counts, byte counts, and the dataset model-plan digest.
+        File counts, byte counts, the dataset model-plan digest, and email redaction counts per tree.
 
     Raises:
         FileExistsError: If ``output_root`` exists.
@@ -239,6 +242,7 @@ def write_release_bundles(
     output_root = output_root.resolve()
     if output_root.exists():
         raise FileExistsError(output_root)
+    require_email_hmac_key()
     old_plan = _read_json(snapshot / "pairwise" / "model_plan.json")
     inputs, files = _resolve_inputs(snapshot)
     inference, dataset, source = (output_root / name for name in ("inference", "dataset", "source"))
@@ -301,6 +305,15 @@ def write_release_bundles(
                 dataset=dataset,
                 source=None if skip_source_bundle else source,
             )
+    # Redact every published tree before any hash below is computed: replay datasets, then benchmarks,
+    # pairwise data and source JSON. Each rewrite refreshes the manifests and indexes that pin the file.
+    # Rewrites replace files, so the snapshot files placed by link stay unchanged.
+    email_redaction: dict[str, Any] = {
+        "replay": hash_release_emails(output_root, scrub_free_text=scrub_free_text_emails)
+    }
+    for tree in (dataset / "benchmarks", pairwise, source):
+        if tree.is_dir():
+            email_redaction[tree.name] = redact_source_tree(tree, scrub_free_text=scrub_free_text_emails)
     plan = {
         "release_version": old_plan["release_version"],
         "datasets": {
@@ -315,9 +328,8 @@ def write_release_bundles(
     plan_path = pairwise / "model_plan.json"
     _write_json(plan_path, plan)
     require_arrow_plan(load_model_plan(plan_path).datasets)
-    hash_release_emails(output_root, scrub_free_text=scrub_free_text_emails)
     if verify_no_plaintext_emails:
-        findings = scan_tree_for_plaintext_emails(output_root)
+        findings = scan_tree_for_plaintext_emails(output_root, strict=True)
         if findings:
             sample = ", ".join(f"{item['path']} ({item['location']})" for item in findings[:5])
             shutil.rmtree(output_root)
@@ -329,6 +341,7 @@ def write_release_bundles(
         "files": {name: len(paths) for name, paths in bundle_files.items()},
         "bytes": {name: sum(path.stat().st_size for path in paths) for name, paths in bundle_files.items()},
         "model_plan_sha256": sha256_file(plan_path),
+        "email_redaction": email_redaction,
     }
 
 
@@ -339,9 +352,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--model", type=Path, help="Complete model directory for the inference bundle.")
     parser.add_argument("--skip-source-bundle", action="store_true", help="Omit the redundant source bundle.")
     parser.add_argument(
-        "--scrub-free-text-emails",
-        action="store_true",
-        help="Also scrub plaintext email mentions from affiliations, titles, and abstracts.",
+        "--no-scrub-free-text-emails",
+        dest="scrub_free_text_emails",
+        action="store_false",
+        default=True,
+        help="Only hash email fields; leave free-text email mentions (not for public releases).",
+    )
+    parser.add_argument(
+        "--email-hmac-key-file",
+        type=Path,
+        default=None,
+        help="File holding the release email HMAC key (default: the S2AND_EMAIL_HMAC_KEY environment variable).",
     )
     parser.add_argument(
         "--no-verify-no-plaintext-emails",
@@ -351,6 +372,7 @@ def main(argv: list[str] | None = None) -> None:
         help="Skip the default plaintext-email scan on staged bundles (not recommended for public releases).",
     )
     args = parser.parse_args(argv)
+    configure_email_hmac_key(args.email_hmac_key_file)
     print(
         json.dumps(
             write_release_bundles(

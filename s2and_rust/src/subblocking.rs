@@ -52,62 +52,95 @@ pub(crate) fn normalize_subblocking_signature_rows(
 // the split spelling, so that distinct names such as "qi an" and "qian" stay apart on weak evidence.
 pub(crate) const COMPOUND_JOIN_RATIO: usize = 8;
 
-/// Replace canonical first/middle names with the names that key subblocks.
+/// The subblock key names of one request's canonical `(first, middle)` names, in order; `None`
+/// keeps a name as it is.
 ///
-/// Mirrors `s2and.subblocking.subblocking_name_parts`: a canonical first with two or more tokens
-/// keys as one token. All-initial compounds and compounds without strong joined-form evidence
-/// split ("j d" -> "j" + "d", "hui min" -> "hui" + "min"). A compound joins ("huimin") when the
-/// joined canonical first has at most `maximum_size` records and more than `COMPOUND_JOIN_RATIO`
-/// times the split-form records, with one added to each count. The counts use canonical names of
-/// all rows, so call this once on the whole request.
+/// A canonical first with two or more tokens keys as one token. All-initial compounds and
+/// compounds without strong joined-form evidence split ("j d" -> "j" + "d", "hui min" -> "hui" +
+/// "min"). A compound joins ("huimin") when the joined canonical first has at most `maximum_size`
+/// records and more than `COMPOUND_JOIN_RATIO` times the split-form records, with one added to each
+/// count. The counts use the names of the whole request, so call this once per request.
+fn subblocking_key_name_rewrites(
+    names: &[(&str, &str)],
+    maximum_size: usize,
+) -> Vec<Option<(String, String)>> {
+    let mut first_counts: HashMap<&str, usize> = HashMap::default();
+    let mut split_counts: HashMap<(&str, &str), usize> = HashMap::default();
+    for &(first, middle) in names {
+        *first_counts.entry(first).or_insert(0) += 1;
+        if !first.contains(' ') {
+            if let Some(middle_head) = middle.split_whitespace().next() {
+                *split_counts.entry((first, middle_head)).or_insert(0) += 1;
+            }
+        }
+    }
+    names
+        .iter()
+        .map(|&(first, middle)| {
+            let tokens: Vec<&str> = first.split_whitespace().collect();
+            if tokens.len() < 2 {
+                return None;
+            }
+            let joined = tokens.concat();
+            let n_join = first_counts.get(joined.as_str()).copied().unwrap_or(0);
+            let n_split = split_counts
+                .get(&(tokens[0], tokens[1]))
+                .copied()
+                .unwrap_or(0);
+            if tokens.iter().any(|token| py_len(token) > 1)
+                && n_join <= maximum_size
+                && n_join + 1 > COMPOUND_JOIN_RATIO * (n_split + 1)
+            {
+                return Some((joined, middle.to_string()));
+            }
+            let mut middle_tokens = tokens[1..].to_vec();
+            if !middle.is_empty() {
+                middle_tokens.push(middle);
+            }
+            Some((tokens[0].to_string(), middle_tokens.join(" ")))
+        })
+        .collect()
+}
+
+/// Replace canonical first/middle names with the names that key subblocks
+/// (`subblocking_key_name_rewrites` over all rows of the request).
 pub(crate) fn apply_subblocking_key_names(
     rows: &mut [SubblockingSignatureRow],
     maximum_size: usize,
 ) {
-    let rewrites: Vec<(usize, String, String)> = {
-        let mut first_counts: HashMap<&str, usize> = HashMap::default();
-        let mut split_counts: HashMap<(&str, &str), usize> = HashMap::default();
-        for row in rows.iter() {
-            *first_counts.entry(row.first.as_str()).or_insert(0) += 1;
-            if !row.first.contains(' ') {
-                if let Some(middle_head) = row.middle.split_whitespace().next() {
-                    *split_counts
-                        .entry((row.first.as_str(), middle_head))
-                        .or_insert(0) += 1;
-                }
-            }
-        }
-        rows.iter()
-            .enumerate()
-            .filter_map(|(index, row)| {
-                let tokens: Vec<&str> = row.first.split_whitespace().collect();
-                if tokens.len() < 2 {
-                    return None;
-                }
-                let joined = tokens.concat();
-                let n_join = first_counts.get(joined.as_str()).copied().unwrap_or(0);
-                let n_split = split_counts
-                    .get(&(tokens[0], tokens[1]))
-                    .copied()
-                    .unwrap_or(0);
-                if tokens.iter().any(|token| py_len(token) > 1)
-                    && n_join <= maximum_size
-                    && n_join + 1 > COMPOUND_JOIN_RATIO * (n_split + 1)
-                {
-                    return Some((index, joined, row.middle.clone()));
-                }
-                let mut middle_tokens = tokens[1..].to_vec();
-                if !row.middle.is_empty() {
-                    middle_tokens.push(row.middle.as_str());
-                }
-                Some((index, tokens[0].to_string(), middle_tokens.join(" ")))
-            })
-            .collect()
+    let rewrites = {
+        let names: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|row| (row.first.as_str(), row.middle.as_str()))
+            .collect();
+        subblocking_key_name_rewrites(&names, maximum_size)
     };
-    for (index, first, middle) in rewrites {
-        rows[index].first = first;
-        rows[index].middle = middle;
+    for (row, rewrite) in rows.iter_mut().zip(rewrites) {
+        if let Some((first, middle)) = rewrite {
+            row.first = first;
+            row.middle = middle;
+        }
     }
+}
+
+/// Python entry point: the subblock key `(first, middle)` of every canonical name of one request,
+/// in order (`s2and.subblocking.subblocking_name_parts` forwards here).
+#[pyfunction]
+#[pyo3(signature = (names, maximum_size))]
+pub(crate) fn subblocking_key_names(
+    names: Vec<(String, String)>,
+    maximum_size: usize,
+) -> Vec<(String, String)> {
+    let borrowed: Vec<(&str, &str)> = names
+        .iter()
+        .map(|(first, middle)| (first.as_str(), middle.as_str()))
+        .collect();
+    let rewrites = subblocking_key_name_rewrites(&borrowed, maximum_size);
+    names
+        .into_iter()
+        .zip(rewrites)
+        .map(|(name, rewrite)| rewrite.unwrap_or(name))
+        .collect()
 }
 
 pub(crate) fn read_subblocking_signature_rows(

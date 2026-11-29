@@ -1,4 +1,3 @@
-from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -118,6 +117,7 @@ def signature_name_parts_for_subblocking(signature) -> tuple[str, str]:
 
 # A compound keys as its joined form only when the block shows that spelling much more often than the
 # split spelling, so that distinct names such as "qi an" and "qian" stay apart on weak evidence.
+# The rule lives in the extension (`subblocking.rs`); this value documents it.
 COMPOUND_JOIN_RATIO = 8
 
 
@@ -143,27 +143,14 @@ def subblocking_name_parts(names: Sequence[tuple[str, str]], maximum_size: int) 
 
     Returns:
         Key (first, middle) for each record, in the order of ``names``.
+
+    The rule is the extension's (``subblocking_key_names``), the one native subblocking uses.
     """
 
-    first_counts = Counter(first for first, _middle in names)
-    split_counts = Counter((first, middle.split()[0]) for first, middle in names if " " not in first and middle)
-    key_names = []
-    for first, middle in names:
-        tokens = first.split()
-        if len(tokens) < 2:
-            key_names.append((first, middle))
-            continue
-        joined = "".join(tokens)
-        n_join = first_counts[joined]
-        if (
-            any(len(token) > 1 for token in tokens)
-            and n_join <= maximum_size
-            and n_join + 1 > COMPOUND_JOIN_RATIO * (split_counts[(tokens[0], tokens[1])] + 1)
-        ):
-            key_names.append((joined, middle))
-        else:
-            key_names.append((tokens[0], " ".join([*tokens[1:], middle] if middle else tokens[1:])))
-    return key_names
+    from s2and.runtime import load_s2and_rust_extension
+
+    native = load_s2and_rust_extension()
+    return native.subblocking_key_names([(first, middle) for first, middle in names], maximum_size)
 
 
 def _require_unique_subblocking_signature_ids(signature_ids: Iterable[Any]) -> list[Any]:

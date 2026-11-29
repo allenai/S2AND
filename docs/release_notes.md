@@ -197,6 +197,12 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
   sets, and changing them never reached the extension). Reading one loads the extension;
   `import s2and.text` alone still does not. `STOPWORDS`, `VENUE_STOP_WORDS` and
   `AFFILIATIONS_STOP_WORDS` stay defined in Python; the featurizer reads them at build.
+- The compound first-name subblock key rule has one implementation, in the extension.
+  `s2and.subblocking.subblocking_name_parts` (also exported from `s2and.model`) forwards to the
+  native `subblocking_key_names`, which shares its core with native subblocking. It matches the
+  removed Python code on 21,459 real and synthetic blocks at eight subblock sizes. On direct
+  non-canonical input it follows the native rule: U+001C..U+001F inside a first name are not token
+  separators, and a whitespace-only middle no longer raises `IndexError`.
 - `hyperopt` moved to the `train` extra, and `matplotlib`, `seaborn`, `shap` and `pillow`
   moved to the `plots` extra. Prediction needs neither. Install `s2and[train]` to train and
   `s2and[plots]` for the plots of `s2and.eval.pairwise_eval`. See [install](install.md#repo-checkout).

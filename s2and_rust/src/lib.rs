@@ -929,6 +929,7 @@ fn _s2and_rust(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         make_subblocks_with_telemetry_arrow_native_graph,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(subblocking_key_names, m)?)?;
     m.add_class::<RustFeaturizer>()?;
     m.add_class::<ArrowDataset>()?;
     m.add_class::<NameCountsIndex>()?;

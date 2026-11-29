@@ -137,7 +137,7 @@ apostrophe variants of `O'Connor` become `oconnor`; and `Ou-Yang` and
 ### D10. Georgian and Armenian romanization
 
 Before transliteration, D10 applies the tables planned for Scholar's block keys
-(`BlockKeyNormalizers`). See [`s2and/text/canonical_names.py`](../s2and/text/canonical_names.py) for the full tables.
+(`BlockKeyNormalizers`). See [`s2and_rust/src/text_compat.rs`](../s2and_rust/src/text_compat.rs) for the full tables.
 
 | Script | Rule | Examples |
 | --- | --- | --- |
@@ -153,10 +153,10 @@ Pre-D10 indexes retain the older keys. Until a rebuild, lookups use counts for t
 
 | Branch | Pattern in the raw first name | Exclusions |
 | --- | --- | --- |
-| Joined capitals | Two or three ASCII capitals after removing whitespace and periods. | `_JOINED_INITIALS_GIVEN_NAMES` (`ED`, `MD`), `NAME_PREFIXES`, and a two-capital entry in `_DOTTED_GIVEN_NAME_ABBREVIATIONS` with a final period, such as `PH.` |
-| Mixed case | One ASCII capital and one or two ASCII lowercase letters after removing whitespace. A period prevents a match. | Any `a`, `e`, `i`, `o`, `u`, or `y`, plus `NAME_PREFIXES` and `_MIXED_CASE_NON_INITIALS`, such as `Md`, `Kh`, and `Jr` |
+| Joined capitals | Two or three ASCII capitals after removing whitespace and periods. | `JOINED_INITIALS_GIVEN_NAMES` (`ED`, `MD`), `NAME_PREFIXES`, and a two-capital entry in `DOTTED_GIVEN_NAME_ABBREVIATIONS` with a final period, such as `PH.` |
+| Mixed case | One ASCII capital and one or two ASCII lowercase letters after removing whitespace. A period prevents a match. | Any `a`, `e`, `i`, `o`, `u`, or `y`, plus `NAME_PREFIXES` and `MIXED_CASE_NON_INITIALS`, such as `Md`, `Kh`, and `Jr` |
 
-See [`s2and/text/canonical_names.py`](../s2and/text/canonical_names.py) for the full exclusion lists.
+See [`s2and_rust/src/text_compat.rs`](../s2and_rust/src/text_compat.rs) for the full exclusion lists (`JOINED_INITIALS_GIVEN_NAMES`, `DOTTED_GIVEN_NAME_ABBREVIATIONS`, `MIXED_CASE_NON_INITIALS`).
 Both branches require `last_name_allows_joined_initials` to pass. The canonical
 transliteration of the raw last name must contain at least one ASCII lowercase
 letter and at least as many lowercase letters as capitals. For example, `á`
@@ -224,8 +224,8 @@ script tags (`민수` and `敏洙`), and incomplete transliteration (such as
 
 With an empty raw middle name, `joined_initials_for_constraint` reads a
 title-case first name of two or three ASCII letters as initials (`Ka` → `Jka`).
-It excludes `_MIXED_CASE_NON_INITIALS`, `NAME_PREFIXES`, and
-`_JOINED_INITIALS_GIVEN_NAMES` (`Ed`, `Md`). An ASCII capital followed by a
+It excludes `MIXED_CASE_NON_INITIALS`, `NAME_PREFIXES`, and
+`JOINED_INITIALS_GIVEN_NAMES` (`Ed`, `Md`). An ASCII capital followed by a
 capitalized word of at least three letters gives an initial and a word
 (`MArfan` → `Wm arfan`).
 

@@ -131,6 +131,22 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
   sink: `S2AND_MEMORY_TELEMETRY_JSONL`, `memory_budget.emit_memory_telemetry`,
   `memory_telemetry_jsonl_path`, `summarize_prediction_accuracy`, `PredictionAccuracySummary` and
   `MEMORY_TELEMETRY_JSONL_ENV`.
+- The name rules have one implementation, in the Rust extension. The public `s2and.text` name
+  functions (`canonicalize_name_parts`, `canonicalize_name_text`, `canonical_name_count_keys`,
+  `given_name_for_constraint`, `canonical_names_conflict`, `first_names_name_compatible`,
+  `spelled_reading_forms`, `joined_initials_match`, `canonical_lasts_equivalent`,
+  `canonical_surname_family`, `surname_variant_map` and the others in `s2and.text.__all__`) keep
+  their signatures and results and forward to the same code that hard constraints, features and
+  subblocking use. Their outputs match the removed Python code exactly on 187,862 production,
+  benchmark and giant-block names and 1,465,223 name pairs. New `s2and.text.NameRules` holds one
+  alias set; build it once with `name_rules(aliases)` and pass it to the comparison functions, which
+  also accept a plain alias set at a per-call cost. Removed: `NAME_APOSTROPHE_LIKE_CHARS` and the
+  private tables and helpers that `s2and.text` re-exported (`_GEORGIAN_ROMANIZATION`,
+  `_ARMENIAN_ROMANIZATION`, `_MIXED_CASE_NON_INITIALS`, the CJK range tables, `_joined_initials`,
+  `_canonical_name_tokens`, `_ordinary_names_conflict` and the like). The surname variant table is
+  checked when the extension first uses it. The count-run resume fingerprint (`normalizer_sha256`)
+  now hashes the loaded extension's source digest and surname table, so any Rust edit starts a new
+  count run instead of resuming an old one.
 - `hyperopt` moved to the `train` extra, and `matplotlib`, `seaborn`, `shap` and `pillow`
   moved to the `plots` extra. Prediction needs neither. Install `s2and[train]` to train and
   `s2and[plots]` for the plots of `s2and.eval.pairwise_eval`. See [install](install.md#repo-checkout).

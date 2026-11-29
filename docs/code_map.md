@@ -43,7 +43,7 @@
 | Native pairwise feature calculations | [`features.rs`](../s2and_rust/src/features.rs) |
 | Native LightGBM scoring | [`lightgbm_booster.rs`](../s2and_rust/src/lightgbm_booster.rs) |
 | Pair constraints | [`constraints.rs`](../s2and_rust/src/constraints.rs) |
-| Canonical name and surname rules | [`text/canonical_names.py`](../s2and/text/canonical_names.py) |
+| Canonical name and surname rules | [`text_compat.rs`](../s2and_rust/src/text_compat.rs) and [`constraints.rs`](../s2and_rust/src/constraints.rs), exposed as `s2and.text` |
 | Name-count index and producers | [`name_counts_index.py`](../s2and/name_counts_index.py), [intake count commands](../scripts/intake/counts/README.md) |
 | Name-conflict repair | [`corrections/name_conflict_repair.py`](../s2and/corrections/name_conflict_repair.py) |
 | Retained seed memberships | [`corrections/seed_merging.py`](../s2and/corrections/seed_merging.py) |

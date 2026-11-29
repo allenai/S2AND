@@ -5,6 +5,7 @@
 
 use pyo3::prelude::*;
 
+use crate::features::email_parts;
 use crate::language_detection::detect_language_compat;
 use crate::orcid::{normalize_orcid_compact_owned, normalize_orcid_owned};
 use crate::text_compat::{normalize_text_compat_native, normalize_title_compat_native};
@@ -56,7 +57,15 @@ fn py_normalize_orcid_compact(text: &str) -> Option<String> {
     normalize_orcid_compact_owned(text)
 }
 
+/// Normalized `(local part, domain)` of one email, or None when malformed (`features::email_parts`,
+/// the rule pair email features use).
+#[pyfunction(name = "email_parts", signature = (email))]
+fn py_email_parts(email: &str) -> Option<(String, String)> {
+    email_parts(email)
+}
+
 pub(crate) fn add_to_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(py_email_parts, module)?)?;
     module.add_function(wrap_pyfunction!(py_normalize_text, module)?)?;
     module.add_function(wrap_pyfunction!(py_normalize_title, module)?)?;
     module.add_function(wrap_pyfunction!(py_detect_language, module)?)?;

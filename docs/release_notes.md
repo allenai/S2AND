@@ -183,7 +183,15 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
   code on every ORCID value in the benchmark sources and production requests (6,102) and 25,144
   synthetic strings and values, and conversions stay byte-identical. `ORCID_PATTERN` stays as the
   span finder that redaction and validation scripts need; a test keeps its first match equal to
-  `normalize_orcid`.
+  `normalize_orcid`. The ORCID prefix-count builder calls `normalize_orcid` instead of its own
+  regex fast path.
+- Email parsing has one implementation, in the Rust extension. `s2and.text.email_prefix_suffix`
+  (release email hashing) forwards to `email_parts`, the rule pair email features use, and keeps
+  its signature, results, lone-surrogate handling and errors (it matches the removed Python code
+  on 9,309 real and synthetic emails). One difference: the 55 code points that Unicode 16 and 17
+  newly assign as uppercase letters (for example U+1C89, U+A7CB, U+10D50, U+16EA0) are lowercased,
+  as pair features already did; Python 3.13's Unicode 15.1 tables left them unchanged. An email
+  holding one hashes differently in a newly written release.
 - `hyperopt` moved to the `train` extra, and `matplotlib`, `seaborn`, `shap` and `pillow`
   moved to the `plots` extra. Prediction needs neither. Install `s2and[train]` to train and
   `s2and[plots]` for the plots of `s2and.eval.pairwise_eval`. See [install](install.md#repo-checkout).

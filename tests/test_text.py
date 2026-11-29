@@ -228,3 +228,14 @@ def test_native_unexpected_error_propagates(monkeypatch):
 
     with pytest.raises(TypeError, match="bad detector state"):
         detect_language("hello world")
+
+
+def test_email_prefix_suffix_keeps_lone_surrogates_and_errors():
+    # Lone surrogates (from escaped JSON) cannot cross into Rust; the forward keeps them in the parts.
+    assert email_prefix_suffix("\ud800@X") == ("\ud800", "x")
+    assert email_prefix_suffix("Jo\ud800hn.\udfff@Ex.org") == ("jo\ud800hn.\udfff", "ex.org")
+    assert email_prefix_suffix("\ud800 @x.org") == (None, None)
+    # A stand-in already present in the email does not collide with the surrogate's stand-in.
+    assert email_prefix_suffix("\U000f0000\ud800@x.org") == ("\U000f0000\ud800", "x.org")
+    with pytest.raises(AttributeError):
+        email_prefix_suffix(None)  # type: ignore[arg-type]

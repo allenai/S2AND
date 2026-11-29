@@ -42,6 +42,27 @@ class TestClusterer(unittest.TestCase):
         # is_ascii_digit() behavior; only [0-9] count as ORCID digits.
         assert normalize_orcid("٠٠٠٠-٠٠٠٢-1825-009X") is None
         assert normalize_orcid("００００-0002-1825-0097") is None
+        assert normalize_orcid(1234567890123456) == "1234-5678-9012-3456"
+        assert normalize_orcid("\ud800" + "0000-0002-1825-0097") == "0000-0002-1825-0097"
+        assert normalize_orcid(None) is None and normalize_orcid_compact(None) is None
+
+    def test_orcid_pattern_finds_what_normalize_orcid_reads(self):
+        # The regex is the span form of the native rule; its first match must normalize to the
+        # same ORCID, and text without a match must have none.
+        import random
+
+        from s2and.text import ORCID_PATTERN
+
+        rng = random.Random(7)
+        alphabet = "0123456789xX-‐−  /:.ab٠"
+        samples = ["".join(rng.choice(alphabet) for _ in range(rng.randint(12, 28))) for _ in range(20000)]
+        for text in samples:
+            match = ORCID_PATTERN.search(text.strip())
+            expected = None
+            if match is not None:
+                compact = "".join(c for c in match.group(0) if c.isascii() and c.isalnum()).upper()
+                expected = f"{compact[0:4]}-{compact[4:8]}-{compact[8:12]}-{compact[12:16]}"
+            assert normalize_orcid(text) == expected, text
 
     def test_canonical_first_cleans_punctuation_and_preserves_dashes(self):
         assert canonicalize_name_parts("!!!", None, None).first == ""

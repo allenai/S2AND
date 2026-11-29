@@ -6,6 +6,7 @@
 use pyo3::prelude::*;
 
 use crate::language_detection::detect_language_compat;
+use crate::orcid::{normalize_orcid_compact_owned, normalize_orcid_owned};
 use crate::text_compat::{normalize_text_compat_native, normalize_title_compat_native};
 
 /// Detection on titles at least this long releases the GIL. Normalization does not: it takes
@@ -43,9 +44,23 @@ fn py_detect_language(py: Python<'_>, text: Option<&str>) -> (bool, String, f64)
     )
 }
 
+/// The first valid ORCID in `text`, hyphenated, or None (`orcid::normalize_orcid_owned`).
+#[pyfunction(name = "normalize_orcid", signature = (text))]
+fn py_normalize_orcid(text: &str) -> Option<String> {
+    normalize_orcid_owned(text)
+}
+
+/// The first valid ORCID in `text` as 16 characters without dashes, or None.
+#[pyfunction(name = "normalize_orcid_compact", signature = (text))]
+fn py_normalize_orcid_compact(text: &str) -> Option<String> {
+    normalize_orcid_compact_owned(text)
+}
+
 pub(crate) fn add_to_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_normalize_text, module)?)?;
     module.add_function(wrap_pyfunction!(py_normalize_title, module)?)?;
     module.add_function(wrap_pyfunction!(py_detect_language, module)?)?;
+    module.add_function(wrap_pyfunction!(py_normalize_orcid, module)?)?;
+    module.add_function(wrap_pyfunction!(py_normalize_orcid_compact, module)?)?;
     Ok(())
 }

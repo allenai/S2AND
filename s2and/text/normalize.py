@@ -15,9 +15,10 @@ NAME_DASH_CHARS = frozenset(DASH_CHARS)
 ORCID_DASH_CLASS = re.escape(DASH_CHARS)
 
 
-# Digit groups are matched with the explicit ASCII class [0-9] (not \d) so that
-# Unicode digit code points (Arabic-Indic, etc.) are rejected, matching the Rust
-# is_ascii_digit() behavior in s2and_rust/src/orcid.rs.
+# Finds ORCID tokens in free text (spans for redaction, full matches for validation). It is the
+# span form of the Rust rule behind `normalize_orcid` (s2and_rust/src/orcid.rs): ASCII digits only
+# ([0-9], not \d), optional dashes from DASH_CHARS, no digit or "x" on either side.
+# tests/test_text.py keeps the first match equal to `normalize_orcid`.
 ORCID_PATTERN = re.compile(
     rf"(?i)(?<![0-9x])"
     rf"[0-9]{{4}}[{ORCID_DASH_CLASS}]?"
@@ -343,23 +344,30 @@ def normalize_title(text: str | None) -> str:
         return _native().normalize_title(_LONE_SURROGATE.sub(" ", text or ""))
 
 
+def _orcid_text(value: Any) -> str:
+    # Lone surrogates cannot cross into Rust; U+E000 is neither a digit nor "x", so the ORCID
+    # boundaries around it are unchanged.
+    return _LONE_SURROGATE.sub("", str(value))
+
+
 def normalize_orcid(value: Any) -> str | None:
-    """Return a canonical hyphenated ORCID, or None when no valid ORCID is present."""
+    """Return the first valid ORCID in ``str(value)``, hyphenated, or None.
+
+    The rule lives in the Rust extension (``s2and_rust/src/orcid.rs``), the same code that reads
+    Arrow ORCIDs. ``ORCID_PATTERN`` finds the same tokens in free text; tests keep the two equal.
+    """
 
     if value is None:
         return None
-    match = ORCID_PATTERN.search(str(value).strip())
-    if match is None:
-        return None
-    compact = "".join(character for character in match.group(0) if character not in NAME_DASH_CHARS).upper()
-    return f"{compact[0:4]}-{compact[4:8]}-{compact[8:12]}-{compact[12:16]}"
+    return _native().normalize_orcid(_orcid_text(value))
 
 
 def normalize_orcid_compact(value: Any) -> str | None:
-    """Return a compact legacy ORCID key, or None when no valid ORCID is present."""
+    """Return the first valid ORCID in ``str(value)`` as 16 characters without dashes, or None."""
 
-    normalized = normalize_orcid(value)
-    return None if normalized is None else normalized.replace("-", "")
+    if value is None:
+        return None
+    return _native().normalize_orcid_compact(_orcid_text(value))
 
 
 def email_prefix_suffix(email: str) -> tuple[str | None, str | None]:

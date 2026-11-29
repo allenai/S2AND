@@ -183,10 +183,14 @@ Keep them distinct from untouched final test data.
 See [giant-block EPS review](eps_calibration.md) for the commands and the `1.3` and `1.3.1` EPS decisions.
 
 Runtime records and vectors use Arrow IPC.
-Public giant-block email fields contain separate hashes of the normalized local part and domain.
-This preserves pairwise email equality and incremental email features.
+Public email fields contain separate hashes of the normalized local part and domain, joined by `@`.
+From the `1.5` data release, these are keyed hashes (HMAC-SHA256 with one secret key for the whole release).
+Equal addresses keep equal hashes, so pairwise email equality and incremental email features survive.
 Malformed emails remain missing feature evidence after hashing.
-This applies to dedicated email fields; contact strings embedded in other metadata remain unchanged.
+From `1.5`, email addresses in free text (titles, abstracts, venues, author names, and affiliations)
+are replaced with the letterless marker `[***]`. Text normalization removes the marker, so it adds no text features.
+Releases up to `1.4` used unkeyed hashes for giant-block email fields and left contact strings
+in other metadata unchanged.
 Incremental support uses Parquet, JSON, and CSV where those formats form the current contract.
 Cluster labels remain JSON; fixed pairs and some split assignments remain CSV.
 The snapshot is not an all-IPC dataset.
@@ -201,14 +205,20 @@ Do not edit an open Arrow root.
 Publish changed records at a new path.
 Build Arrow tables and their batch indexes together.
 
-JSON intake (`scripts/intake/convert_to_arrow.py`) writes normalized paper titles, venues, journal
-names, paper-author names, and affiliations, plus the detected title language.
-Production requests arrive with raw text, and the extension normalizes every one of these fields
-again when it builds a featurizer. The result is the same either way, because normalization is idempotent.
-Writing raw text at intake instead is deferred (owner decision, 2026-11-29):
-published bundles would then carry raw titles and affiliations, which can contain email addresses,
-and manual-label attachment, judging packets, and the release email scan would read different text.
-Revisit it only together with those consumers and the published-bundle contents.
+From the `1.5` data release, intake stores source text as is.
+JSON intake (`scripts/intake/convert_to_arrow.py`) and request intake (`requests_to_datasets.py`)
+keep raw paper titles, venues, journal names, paper-author names, and affiliations, and store no
+title-language column. The extension normalizes these fields and detects the title language when
+it builds a featurizer, as it does for production requests.
+The only change to source text is email obfuscation:
+free-text addresses become `[***]`, and dedicated email fields become keyed hashes of the local part and domain.
+The detector catches plain addresses, spaces around the at-sign, dots lost before a known
+top-level domain, the fullwidth at-sign, and bracketed spellings such as `[at]`, `(at)`, `{dot}`.
+It leaves plain words "at" and "dot" alone.
+Intake writes into a staging folder, redacts, and scans with two independent detectors.
+Only then does it build indexes and manifests and rename the folder into place.
+A remaining address fails the conversion and leaves nothing at the output path.
+Datasets built before `1.5` store normalized text and a stored title language.
 
 ## Update rules
 

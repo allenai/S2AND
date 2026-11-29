@@ -120,7 +120,21 @@ Freeze them again after any change to the benchmark Arrow data or the count inde
 
 Write the published bundles with `write_release_bundles.py`.
 The command proves that the benchmark Arrow data rebuilds the snapshot's prepared populations.
-It then writes the dataset model plan.
+It hashes and scrubs emails in every bundle tree, then writes the dataset model plan.
+Last, it scans every staged file, including file names, gzip members, and Arrow and Parquet metadata.
+It fails on any remaining address and on any file type the scan cannot read.
+
+### Email key
+
+Intake, request conversion, and `write_release_bundles.py` hash email fields with a release key.
+They fail without it.
+
+- Set `S2AND_EMAIL_HMAC_KEY`, or pass `--email-hmac-key-file <path>` to a file holding the key.
+- Use at least 32 characters, for example `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
+- Use one key for every dataset in a release, so equal addresses hash equally across datasets.
+- Keep the key outside the repository, logs, and bundles, for example in a password manager.
+- Generate a new key for each data release; a leaked key lets anyone test guessed addresses.
+  Hashes from different keys do not match, so rebuild every published dataset of a release with its one key.
 See [release bundles](../scripts/release/README.md#release-bundles).
 
 The model plan declares the fit population rather than a fixed seven-source list.

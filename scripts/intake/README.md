@@ -141,6 +141,8 @@ Follow [Stage 5](../../docs/release.md#stage-5-fit-evaluate-and-approve) for lin
 ## Arrow projections and publication
 
 Use `scripts/intake/convert_to_arrow.py` for changed record/vector projections.
+It stores raw source text and obfuscates only emails, so it needs the release email key;
+see [the email key](../../docs/release.md#email-key).
 Build tables and batch indexes together.
 Carry current cluster labels and uncertainty masks into the prepared projections.
 `package_pairwise_inputs.py` packages the exact fit/evaluation populations before the combined snapshot step.

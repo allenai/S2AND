@@ -1,5 +1,26 @@
 # Release Notes
 
+## Unreleased (data release 1.5)
+
+- Intake stores raw source text. `convert_to_arrow.py` and `requests_to_datasets.py` keep raw
+  titles, venues, journal names, author names, and affiliations and store no title-language column;
+  the extension normalizes the text and detects the language when it builds a featurizer.
+- Emails are the only change to source text. Free-text addresses become `[***]`. Dedicated email
+  fields hold HMAC-SHA256 hashes of the normalized local part and domain, keyed with one secret per
+  release. Set `S2AND_EMAIL_HMAC_KEY` or pass `--email-hmac-key-file`; publishing commands fail without
+  a key of at least 32 characters. See [the email key](release.md#email-key).
+- The email detector also catches spaces around the at-sign, dots lost before a known top-level
+  domain, closing brackets and parenthesized local parts before the at-sign, the fullwidth at-sign,
+  and bracketed spellings (`[at]`, `(dot)`). It still skips plain "at" and "dot" and chemical formulas.
+  A glued numeric affiliation ID after an address is kept.
+- Intake publishes atomically: it stages, redacts, scans, then writes indexes, manifest, and
+  provenance and renames the folder. A remaining address leaves nothing at the output path.
+- `write_release_bundles.py` scrubs free text and verifies by default; `--scrub-free-text-emails`
+  and `--verify-no-plaintext-emails` became `--no-scrub-free-text-emails` and
+  `--no-verify-no-plaintext-emails`. It now redacts benchmark, pairwise, and source trees too, and its
+  strict scan reads gzip members, Arrow and Parquet schema metadata, pickles, and file names, and
+  rejects other file types.
+
 ## 1.0.0b14 and model 1.4 (2026-11-23)
 
 - Model and data release `1.4` is published under `s3://ai2-s2-research-public/s2and/1.4/`

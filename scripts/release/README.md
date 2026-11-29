@@ -26,9 +26,12 @@ Write the three published bundles from the snapshot:
 uv run --no-sync python scripts/release/write_release_bundles.py `
   --snapshot <combined-snapshot> `
   --output-root <new-bundle-root> `
-  --model <complete-model-dir>
+  --model <complete-model-dir> `
+  --email-hmac-key-file <release-key-file>
 ```
 
+The command needs the release email key from `--email-hmac-key-file` or `S2AND_EMAIL_HMAC_KEY`; see [the email key](../../docs/release.md#email-key).
+It hashes and scrubs emails in every bundle, then scans every staged file and fails on any remaining address.
 The command writes `inference`, `dataset`, and `source` under the output root.
 Each bundle mirrors one S3 prefix.
 `--model` is optional, because the dataset bundle exists before the final model.

@@ -144,6 +144,9 @@ HARD_LINKAGE_DISTANCE = 1e12
 # (`MAX_LOCKSTEP_LEAVES` in s2and_rust/src/lightgbm_booster/fast.rs). Larger trees
 # fall back to slow traversal, so no trained LightGBM model may use them.
 MAX_FAST_PLAN_LEAVES = 256
+# QuickScorer (`MAX_QUICKSCORER_LEAVES` in s2and_rust/src/lightgbm_booster/fast.rs)
+# handles trees up to this many leaves at ~2x lower per-tree cost than lockstep.
+MAX_QUICKSCORER_LEAVES = 32
 
 
 def normalize_paper_year(year: int | None) -> int | None:

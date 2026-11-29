@@ -391,6 +391,8 @@ def test_incumbent_parameters_compete_with_the_search_winner(
 
     [incumbent] = built
     [search] = searches
+    assert search.init["max_leaves"] == train_pairwise.DEFAULT_SEARCH_MAX_LEAVES
+    assert search.init["auc_tie_break_tolerance"] == train_pairwise.DEFAULT_AUC_TIE_BREAK_TOLERANCE
     assert incumbent.params == {"num_leaves": 99, "n_jobs": 5, "random_state": 42, "monotone_constraints": "1,0"}
     # Both candidates name their features, so the saved booster matches the released 1.3 files.
     assert search.fit_kwargs == {"feature_names": ["left", "right"]}

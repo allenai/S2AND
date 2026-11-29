@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 from collections.abc import Callable, Iterator, Sequence
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
@@ -226,6 +227,62 @@ def native_pairwise_scorers(classifier: Any, nameless_classifier: Any | None) ->
     return classifier._rust_scorer, nameless_classifier._rust_scorer
 
 
+_NUM_LEAVES_RE = re.compile(r"^num_leaves=(\d+)$", re.MULTILINE)
+
+
+def _fitted_forest_size(estimator: Any) -> tuple[int | None, int | None]:
+    """Return ``(num_trees, total_leaves)`` for a fitted LightGBM estimator, or ``(None, None)``."""
+    try:
+        booster = lightgbm_booster(estimator)
+    except TypeError:
+        return None, None
+    num_trees = int(booster.num_trees())
+    leaf_counts = [int(match) for match in _NUM_LEAVES_RE.findall(booster.model_to_string())]
+    total_leaves = sum(leaf_counts) if len(leaf_counts) == num_trees else None
+    return num_trees, total_leaves
+
+
+def _select_best_hyperopt_trial(
+    trials: Any,
+    *,
+    auc_tie_break_tolerance: float,
+) -> tuple[dict[str, Any], float]:
+    """Select the winning hyperopt trial, preferring smaller forests within ``auc_tie_break_tolerance``."""
+    from hyperopt import STATUS_OK
+
+    ok_trials = [
+        trial
+        for trial in trials.trials
+        if trial.get("result", {}).get("status") == STATUS_OK
+        and trial["result"].get("loss") is not None
+        and np.isfinite(float(trial["result"]["loss"]))
+    ]
+    if not ok_trials:
+        raise RuntimeError("Hyperopt finished with no successful trials")
+    best_loss = min(float(trial["result"]["loss"]) for trial in ok_trials)
+    best_raw_auc = -best_loss
+    if auc_tie_break_tolerance <= 0.0:
+        winner = min(ok_trials, key=lambda trial: (float(trial["result"]["loss"]), int(trial["tid"])))
+        return winner, best_raw_auc
+    cutoff = best_loss + auc_tie_break_tolerance
+    near_best = [trial for trial in ok_trials if float(trial["result"]["loss"]) <= cutoff]
+
+    def _rank(trial: dict[str, Any]) -> tuple[int, int, int, float, int]:
+        result = trial["result"]
+        total_leaves = result.get("total_leaves")
+        num_trees = result.get("num_trees")
+        has_size = 0 if (total_leaves is not None and num_trees is not None) else 1
+        return (
+            has_size,
+            int(total_leaves) if total_leaves is not None else 0,
+            int(num_trees) if num_trees is not None else 0,
+            float(result["loss"]),
+            int(trial["tid"]),
+        )
+
+    return min(near_best, key=_rank), best_raw_auc
+
+
 class PairwiseModeler:
     """
     Wrapper to learn the pairwise model + hyperparameter optimization
@@ -248,6 +305,13 @@ class PairwiseModeler:
         Note: the hyperopt is serial, but can be made semi-parallel with batch search.
     random_state: int
         Random state for classifier and hyperopt.
+    max_leaves: int
+        Upper bound on ``num_leaves`` in the default hyperopt search space.
+        Defaults to ``MAX_FAST_PLAN_LEAVES``; pass ``MAX_QUICKSCORER_LEAVES`` to
+        keep every fitted tree inside the QuickScorer kernel.
+    auc_tie_break_tolerance: float
+        When positive, prefer the trial with the fewest fitted leaves (then trees)
+        among all hyperopt trials within this validation ROC-AUC of the best trial.
     """
 
     def __init__(
@@ -258,11 +322,32 @@ class PairwiseModeler:
         n_iter: int = 50,
         n_jobs: int = 16,  # for the model, not the hyperopt
         random_state: int = 42,
+        *,
+        max_leaves: int = MAX_FAST_PLAN_LEAVES,
+        auc_tie_break_tolerance: float = 0.0,
     ):
         from hyperopt import hp
         from hyperopt.pyll import scope
         from lightgbm import LGBMClassifier
         from sklearn.base import clone
+
+        if (
+            isinstance(max_leaves, bool)
+            or not isinstance(max_leaves, int)
+            or not 2 <= max_leaves <= MAX_FAST_PLAN_LEAVES
+        ):
+            raise ValueError(f"max_leaves must be an int in [2, {MAX_FAST_PLAN_LEAVES}], got {max_leaves!r}")
+        if (
+            isinstance(auc_tie_break_tolerance, bool)
+            or not isinstance(auc_tie_break_tolerance, (int, float))
+            or not np.isfinite(float(auc_tie_break_tolerance))
+            or float(auc_tie_break_tolerance) < 0.0
+        ):
+            raise ValueError(
+                f"auc_tie_break_tolerance must be a finite non-negative float, got {auc_tie_break_tolerance!r}"
+            )
+        self.max_leaves = max_leaves
+        self.auc_tie_break_tolerance = float(auc_tie_break_tolerance)
 
         if estimator is None:
             self.estimator = LGBMClassifier(
@@ -277,9 +362,11 @@ class PairwiseModeler:
             self.estimator = clone(estimator)
 
         if search_space is None:
+            log_upper = float(np.log(max_leaves))
+            log_lower = min(2.0, log_upper)
             self.search_space = {
                 "learning_rate": hp.loguniform("learning_rate", -7, 0),
-                "num_leaves": scope.int(hp.qloguniform("num_leaves", 2, np.log(MAX_FAST_PLAN_LEAVES), 1)),
+                "num_leaves": scope.int(hp.qloguniform("num_leaves", log_lower, log_upper, 1)),
                 "colsample_bytree": hp.uniform("colsample_bytree", 0.5, 1),
                 "subsample": hp.uniform("subsample", 0.5, 1),
                 "min_child_samples": scope.int(hp.qloguniform("min_child_samples", 3, 9, 1)),
@@ -303,6 +390,9 @@ class PairwiseModeler:
         self.n_jobs = n_jobs
         self.random_state = random_state
         self.best_params: dict | None = None
+        self.best_raw_validation_roc_auc: float | None = None
+        self.fitted_num_trees: int | None = None
+        self.fitted_total_leaves: int | None = None
         self.hyperopt_trials_store: Trials | dict[Any, Any] | None = None
         self.classifier: Any | None = None
 
@@ -338,7 +428,7 @@ class PairwiseModeler:
         Trials: the Trials object from hyperparameter optimization
         """
         if len(self.search_space) > 0:
-            from hyperopt import Trials, fmin, space_eval, tpe
+            from hyperopt import STATUS_OK, Trials, fmin, space_eval, tpe
             from sklearn.metrics import roc_auc_score
 
             def obj(params):
@@ -346,7 +436,13 @@ class PairwiseModeler:
                 self.estimator.set_params(**params)
                 self.estimator.fit(X_train, y_train)
                 y_pred_proba = np.asarray(self.estimator.predict_proba(X_val), dtype=np.float64)[:, 1]
-                return -roc_auc_score(y_val, y_pred_proba)
+                num_trees, total_leaves = _fitted_forest_size(self.estimator)
+                return {
+                    "loss": -float(roc_auc_score(y_val, y_pred_proba)),
+                    "status": STATUS_OK,
+                    "num_trees": num_trees,
+                    "total_leaves": total_leaves,
+                }
 
             self.hyperopt_trials_store = Trials()
             _ = fmin(
@@ -358,11 +454,20 @@ class PairwiseModeler:
                 rstate=np.random.default_rng(self.random_state),
             )
             assert isinstance(self.hyperopt_trials_store, Trials)
-            best_params = space_eval(self.search_space, self.hyperopt_trials_store.argmin)
+            winner, self.best_raw_validation_roc_auc = _select_best_hyperopt_trial(
+                self.hyperopt_trials_store,
+                auc_tie_break_tolerance=self.auc_tie_break_tolerance,
+            )
+            if self.auc_tie_break_tolerance == 0.0:
+                chosen_vals = self.hyperopt_trials_store.argmin
+            else:
+                chosen_vals = {key: vals[0] for key, vals in winner["misc"]["vals"].items() if vals}
+            best_params = space_eval(self.search_space, chosen_vals)
             self.best_params = {k: intify(v) for k, v in best_params.items()}
             self.estimator.set_params(**self.best_params)
         else:
             self.best_params = {}
+            self.best_raw_validation_roc_auc = None
             self.hyperopt_trials_store = {}
 
         # refitting but only on training data so as not to leak anything
@@ -371,6 +476,7 @@ class PairwiseModeler:
             self.classifier = self.estimator.fit(X_train, y_train)
         else:
             self.classifier = self.estimator.fit(X_train, y_train, feature_name=[str(name) for name in feature_names])
+        self.fitted_num_trees, self.fitted_total_leaves = _fitted_forest_size(self.classifier)
 
         assert self.hyperopt_trials_store is not None
         return self.hyperopt_trials_store

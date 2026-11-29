@@ -33,6 +33,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.arrow_inputs import ArrowDataset  # noqa: E402
+from s2and.consts import MAX_FAST_PLAN_LEAVES, MAX_QUICKSCORER_LEAVES  # noqa: E402
 from s2and.data import ANDData, _map_fixed_pair_labels  # noqa: E402
 from s2and.feature_port import (  # noqa: E402
     build_rust_featurizer_from_arrow_dataset,
@@ -47,7 +48,7 @@ from s2and.featurizer import (  # noqa: E402
     resolve_selection_pairs,
 )
 from s2and.model import Clusterer, FastCluster, PairwiseModeler  # noqa: E402
-from s2and.model_pairwise import MAX_FAST_PLAN_LEAVES, _validated_classifier_features  # noqa: E402
+from s2and.model_pairwise import _validated_classifier_features  # noqa: E402
 from s2and.production_bundle import write_pairwise_production_bundle  # noqa: E402
 from s2and.production_bundle_contract import PENDING_EPS_CALIBRATION, PENDING_PAIRWISE_EPS  # noqa: E402
 from s2and.production_training_contract import (  # noqa: E402
@@ -91,6 +92,10 @@ DEFAULT_TRAIN_PAIRS_SIZE = 100_000
 DEFAULT_VALIDATION_PAIRS_SIZE = 10_000
 DEFAULT_N_ITER = 50
 DEFAULT_RANDOM_SEED = 1111
+# Keep fresh production searches inside the QuickScorer kernel (<= 32 leaves) and
+# prefer compact forests within 2e-4 validation AUC so smaller leaves don't inflate tree count.
+DEFAULT_SEARCH_MAX_LEAVES = MAX_QUICKSCORER_LEAVES
+DEFAULT_AUC_TIE_BREAK_TOLERANCE = 0.0002
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +237,8 @@ def _training_config(
         "model_plan_content_sha256": plan.model_plan_content_sha256,
         "data_random_seed": int(args.random_seed),
         "model_random_seed": 42,
+        "search_max_leaves": DEFAULT_SEARCH_MAX_LEAVES,
+        "search_auc_tie_break_tolerance": DEFAULT_AUC_TIE_BREAK_TOLERANCE,
         "source_dataset_names": list(plan.dataset_names),
         "train_pairs_size": int(args.train_pairs_size),
         "uses_monotone_constraints": True,
@@ -458,6 +465,8 @@ def _fit_pairwise_model(
         n_iter=int(args.n_iter),
         n_jobs=int(args.n_jobs),
         monotone_constraints=monotone_constraints,
+        max_leaves=DEFAULT_SEARCH_MAX_LEAVES,
+        auc_tie_break_tolerance=DEFAULT_AUC_TIE_BREAK_TOLERANCE,
     )
     X_train = _load_staged_array(arrays[f"{feature_prefix}X_train"])
     y_train = _load_staged_array(arrays["y_train"])
@@ -481,7 +490,19 @@ def _fit_pairwise_model(
     # Named fits write feature names into the saved boosters, as in the released 1.3 model.
     model.fit(X_train, y_train, X_val, y_val, feature_names=feature_names)
     validation_roc_auc = _finite_validation_roc_auc(roc_auc_score(y_val, model.predict_proba(X_val)[:, 1]))
-    selection: dict[str, Any] = {"selected_source": "search", "search_validation_roc_auc": validation_roc_auc}
+    selection: dict[str, Any] = {
+        "selected_source": "search",
+        "search_validation_roc_auc": validation_roc_auc,
+    }
+    best_raw_auc = getattr(model, "best_raw_validation_roc_auc", None)
+    if best_raw_auc is not None:
+        selection["search_best_raw_validation_roc_auc"] = best_raw_auc
+    fitted_num_trees = getattr(model, "fitted_num_trees", None)
+    if fitted_num_trees is not None:
+        selection["search_num_trees"] = fitted_num_trees
+    fitted_total_leaves = getattr(model, "fitted_total_leaves", None)
+    if fitted_total_leaves is not None:
+        selection["search_total_leaves"] = fitted_total_leaves
     if incumbent is not None:
         # A known configuration competes on the same train and validation rows; it wins ties,
         # so the search must improve on it to replace it.

@@ -11,9 +11,10 @@ import numpy as np
 import pytest
 from hyperopt.pyll import stochastic
 
+from s2and.consts import MAX_FAST_PLAN_LEAVES, MAX_QUICKSCORER_LEAVES
 from s2and.incremental_linking_training.classic import _build_classic_classifier
 from s2and.model import PairwiseModeler
-from s2and.model_pairwise import MAX_FAST_PLAN_LEAVES
+from s2and.model_pairwise import _select_best_hyperopt_trial
 from scripts.pairwise import train_pairwise
 from tests.helpers import pairwise_training_args
 
@@ -126,3 +127,90 @@ def test_fixed_parameters_exclude_incumbents_before_data_loads(tmp_path: Path) -
     args = pairwise_training_args(tmp_path, fixed_parameters=fixed, incumbent_parameters=fixed)
     with pytest.raises(SystemExit, match="do not combine"):
         train_pairwise._preflight_pairwise(args)
+
+
+def test_quickscorer_leaf_cap_matches_native_limit() -> None:
+    source = (REPO_ROOT / "s2and_rust/src/lightgbm_booster/fast.rs").read_text(encoding="utf-8")
+    match = re.search(r"const MAX_QUICKSCORER_LEAVES: usize = (\d+);", source)
+    assert match is not None
+    assert int(match.group(1)) == MAX_QUICKSCORER_LEAVES
+    space = PairwiseModeler(n_iter=1, max_leaves=MAX_QUICKSCORER_LEAVES).search_space
+    rng = np.random.default_rng(0)
+    samples = [int(stochastic.sample(space["num_leaves"], rng=rng)) for _ in range(128)]
+    assert max(samples) <= MAX_QUICKSCORER_LEAVES
+    assert min(samples) >= 7
+    assert max(samples) > MAX_QUICKSCORER_LEAVES // 2
+
+
+@pytest.mark.parametrize("max_leaves", [1, 0, -4, True, MAX_FAST_PLAN_LEAVES + 1])
+def test_pairwise_modeler_rejects_invalid_max_leaves(max_leaves: object) -> None:
+    with pytest.raises(ValueError, match="max_leaves"):
+        PairwiseModeler(n_iter=1, max_leaves=max_leaves)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("tolerance", [-1e-4, float("nan"), float("inf"), True])
+def test_pairwise_modeler_rejects_invalid_auc_tie_break_tolerance(tolerance: object) -> None:
+    with pytest.raises(ValueError, match="auc_tie_break_tolerance"):
+        PairwiseModeler(n_iter=1, auc_tie_break_tolerance=tolerance)  # type: ignore[arg-type]
+
+
+def test_auc_tie_break_prefers_smaller_forest_within_tolerance() -> None:
+    class _FakeTrials:
+        def __init__(self, trials: list[dict[str, object]]) -> None:
+            self.trials = trials
+
+    trials = _FakeTrials(
+        [
+            {
+                "tid": 0,
+                "result": {"status": "ok", "loss": -0.97360, "num_trees": 1700, "total_leaves": 47600},
+                "misc": {"vals": {"num_leaves": [28.0]}},
+            },
+            {
+                "tid": 1,
+                "result": {"status": "ok", "loss": -0.97345, "num_trees": 300, "total_leaves": 6300},
+                "misc": {"vals": {"num_leaves": [21.0]}},
+            },
+            {
+                "tid": 2,
+                "result": {"status": "ok", "loss": -0.97300, "num_trees": 50, "total_leaves": 500},
+                "misc": {"vals": {"num_leaves": [10.0]}},
+            },
+        ]
+    )
+
+    winner_tol, best_raw_auc = _select_best_hyperopt_trial(trials, auc_tie_break_tolerance=0.0002)
+    assert winner_tol["tid"] == 1
+    assert best_raw_auc == pytest.approx(0.97360)
+
+    winner_strict, best_raw_auc_strict = _select_best_hyperopt_trial(trials, auc_tie_break_tolerance=0.0)
+    assert winner_strict["tid"] == 0
+    assert best_raw_auc_strict == pytest.approx(0.97360)
+
+
+def test_train_pairwise_search_uses_quickscorer_leaf_cap_and_records_forest_size(tmp_path: Path) -> None:
+    rng = np.random.default_rng(7)
+    arrays: dict[str, Path] = {}
+    for role, rows in (("X_train", 200), ("X_val", 80)):
+        features = rng.normal(size=(rows, 3))
+        arrays[role] = tmp_path / f"{role}.npy"
+        np.save(arrays[role], features)
+        labels = (features[:, 0] + 0.2 * rng.normal(size=rows) > 0).astype(np.int8)
+        arrays["y_" + role.split("_")[1]] = tmp_path / f"y_{role}.npy"
+        np.save(arrays["y_" + role.split("_")[1]], labels)
+
+    args = argparse.Namespace(n_iter=2, n_jobs=1)
+    model, auc, selection = train_pairwise._fit_pairwise_model(
+        args, arrays, feature_prefix="", monotone_constraints="1,0,0", feature_names=["a", "b", "c"]
+    )
+
+    assert model.max_leaves == MAX_QUICKSCORER_LEAVES
+    assert model.auc_tie_break_tolerance == train_pairwise.DEFAULT_AUC_TIE_BREAK_TOLERANCE
+    assert model.best_params["num_leaves"] <= MAX_QUICKSCORER_LEAVES
+    assert selection["selected_source"] == "search"
+    assert selection["search_validation_roc_auc"] == auc
+    assert isinstance(selection["search_best_raw_validation_roc_auc"], float)
+    assert isinstance(selection["search_num_trees"], int)
+    assert selection["search_num_trees"] > 0
+    assert isinstance(selection["search_total_leaves"], int)
+    assert selection["search_total_leaves"] >= selection["search_num_trees"]

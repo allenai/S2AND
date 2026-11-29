@@ -126,7 +126,6 @@ NAME_COUNTS_INDEX_PATH = _LazyDataPath("name_counts_index")
 PUBLIC_DATA_FORMAT_VERSION = 1
 
 NUMPY_NAN = np.nan
-DEFAULT_CHUNK_SIZE = 100
 LARGE_DISTANCE = 1e4
 # The pair model sees at most this many years between two papers (Rust features.rs year_diff too).
 YEAR_DIFF_CAP = 50

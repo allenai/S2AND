@@ -1,17 +1,13 @@
 import unittest
-from collections import Counter
 from typing import Any
 
 import pytest
 
 from s2and.text import (
     canonicalize_name_parts,
-    compute_block,
     detect_language,
     email_prefix_suffix,
     first_names_name_compatible,
-    get_text_ngrams,
-    get_text_ngrams_words,
     normalize_orcid,
     normalize_orcid_compact,
     normalize_text,
@@ -68,68 +64,6 @@ class TestClusterer(unittest.TestCase):
         for raw in ("Anne-Marie\u001c\u001d\u001e\u001fLouise", "Anne-Marie\u00a0Louise"):
             assert canonicalize_name_parts(raw, None, None)[:2] == ("anne marie", "louise")
 
-    def test_get_text_ngrams(self):
-        assert Counter() == get_text_ngrams(None)
-        assert Counter() == get_text_ngrams("the")
-        assert Counter(
-            [
-                "hell",
-                "ello",
-                "hel",
-                "ell",
-                "llo",
-                "he",
-                "el",
-                "ll",
-                "lo",
-                "wor",
-                "wo",
-                "or",
-            ]
-        ) == get_text_ngrams("hello wor")
-        assert Counter(
-            [
-                "hell",
-                "ello",
-                "hel",
-                "ell",
-                "llo",
-                "he",
-                "el",
-                "ll",
-                "lo",
-                "wor",
-                "wo",
-                "or",
-                "h",
-                "e",
-                "l",
-                "l",
-                "o",
-                "w",
-                "o",
-                "r",
-            ]
-        ) == get_text_ngrams("hello wor", use_unigrams=True)
-
-    def test_get_text_ngrams_words(self):
-        assert Counter() == get_text_ngrams_words(None)
-        assert Counter() == get_text_ngrams_words("the")
-        assert Counter(
-            [
-                "quick green fox",
-                "green fox jumped",
-                "quick green",
-                "green fox",
-                "fox jumped",
-                "quick",
-                "green",
-                "fox",
-                "jumped",
-            ]
-        ) == get_text_ngrams_words("the quick green fox jumped")
-        assert get_text_ngrams_words("part 1", drop_short_tokens=False)["1"] == 1
-
     def test_email_prefix_suffix(self):
         assert email_prefix_suffix("jsmith@mit.edu") == ("jsmith", "mit.edu")
         # Leading/trailing dots are stripped and case lowered; internal dots kept.
@@ -157,31 +91,10 @@ class TestClusterer(unittest.TestCase):
         assert first_names_name_compatible("qi xin", "qadir", directed_aliases)
         assert first_names_name_compatible("qadir", "qi xin", directed_aliases)
 
-    def test_get_text_ngrams_short_token_filter_decoupled_from_stopwords(self):
-        # Reference-author ngrams pass stopwords=None but still drop short tokens.
-        with_none = get_text_ngrams("li wu abcd", stopwords=None)
-        assert "li" not in with_none
-        assert "ab" in with_none
-        # With stopwords None vs an (empty) set the result is now identical:
-        # the two filters are independent.
-        assert with_none == get_text_ngrams("li wu abcd", stopwords=set())
-        # Coauthor ngrams opt out so short romanized names still contribute.
-        coauthor_style = get_text_ngrams("li wu abcd", stopwords=None, drop_short_tokens=False)
-        assert "li" in coauthor_style
-        assert "wu" in coauthor_style
-        assert "ab" in coauthor_style
-        # Providing real stopwords still removes those words too.
-        assert "ab" not in get_text_ngrams("abcd efgh", stopwords={"abcd"})
-
     def test_same_prefix_tokens_empty_is_not_positive_evidence(self):
         assert not same_prefix_tokens("", "alice")
         assert not same_prefix_tokens("", "")
         assert first_names_name_compatible("", "alice", set()) is True
-
-    def test_compute_block(self):
-        assert "" == compute_block("")
-        assert "text" == compute_block("text")
-        assert "t text" == compute_block("tony text")
 
     def test_detect_language_uses_cld2_reliable_confidence(self):
         import s2and.text as text_module

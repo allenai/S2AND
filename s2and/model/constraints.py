@@ -5,15 +5,12 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from s2and.consts import LARGE_DISTANCE
 from s2and.incremental_linking.feature_block import normalize_cluster_seed_disallow_pairs
 from s2and.incremental_linking.policy import request_cluster_seed_disallow_parts
 from s2and.prediction_state import PredictionState
-
-if TYPE_CHECKING:
-    pass
 
 
 def _normalize_cluster_seeds_require(cluster_seeds_require: Mapping[Any, Any]) -> dict[str, int | str]:

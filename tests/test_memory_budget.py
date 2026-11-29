@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import builtins
-import json
 import logging
 import os
 from functools import partial
@@ -30,27 +29,6 @@ _rust_batch_plan = partial(
     detect_cgroup_fn=lambda: (None, "unavailable"),
     detect_total_fn=lambda: (None, "unavailable"),
 )
-
-
-def test_emit_memory_telemetry_writes_jsonl(monkeypatch, tmp_path):
-    monkeypatch.setenv(memory_budget.MEMORY_TELEMETRY_JSONL_ENV, " ")
-    assert memory_budget.memory_telemetry_jsonl_path() is None
-    with monkeypatch.context() as no_output:
-
-        def reject_open(*args, **kwargs):
-            pytest.fail("blank telemetry destination must not open a file")
-
-        no_output.setattr(type(tmp_path), "open", reject_open)
-        memory_budget.emit_memory_telemetry({"stage": "disabled"})
-
-    output_path = tmp_path / "memory_telemetry.jsonl"
-    monkeypatch.setenv(memory_budget.MEMORY_TELEMETRY_JSONL_ENV, str(output_path))
-    memory_budget.emit_memory_telemetry({"stage": "test_stage", "value": 7})
-
-    record = json.loads(output_path.read_text(encoding="utf-8"))
-    assert record["event"] == "memory_telemetry"
-    assert record["stage"] == "test_stage"
-    assert record["value"] == 7
 
 
 def test_resolve_total_ram_precedence_and_safety_factor(monkeypatch):
@@ -399,21 +377,6 @@ def test_promoted_phase_a_budget_rejects_work_and_allows_an_empty_batch():
     empty = plan(query_count=0)
     assert empty.query_batch_size == 0
     assert empty.predicted_peak_delta_bytes >= 20_000_000
-
-
-def test_summarize_prediction_accuracy_flags_underprediction():
-    summary = memory_budget.summarize_prediction_accuracy(
-        stage_name="test_stage",
-        predicted_peak_delta_bytes=100,
-        rss_before_bytes=1000,
-        rss_peak_bytes=1200,
-        rss_after_bytes=1100,
-    )
-    assert int(summary.predicted_peak_delta_bytes) == 100
-    assert int(summary.predicted_peak_rss_bytes) == 1100
-    assert int(summary.observed_peak_delta_bytes) == 200
-    assert bool(summary.underpredicted) is True
-    assert float(summary.prediction_error_ratio) == 2.0
 
 
 def test_compute_rust_batch_chunk_plan_adds_persistent_row_overhead():

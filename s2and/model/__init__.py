@@ -48,7 +48,6 @@ from s2and.block_corrections import corrections_from_dataset as corrections_from
 from s2and.block_corrections import corrections_from_rust_featurizer as corrections_from_rust_featurizer
 from s2and.block_corrections import orcid_join_enabled as orcid_join_enabled
 from s2and.block_corrections import year_gap_split_enabled as year_gap_split_enabled
-from s2and.consts import DEFAULT_CHUNK_SIZE as DEFAULT_CHUNK_SIZE
 from s2and.consts import LARGE_DISTANCE as LARGE_DISTANCE
 from s2and.consts import LARGE_INTEGER as LARGE_INTEGER
 from s2and.data import ANDData as ANDData
@@ -238,7 +237,6 @@ __all__ = [
     "Clusterer",
     "Collection",
     "ContextVar",
-    "DEFAULT_CHUNK_SIZE",
     "DEFAULT_MAX_AVERAGE_DISTANCE",
     "DEFAULT_ORCID_NAME_WAIVER",
     "DEFAULT_ORCID_PREFIX_COUNTS_DATA_SHA256",

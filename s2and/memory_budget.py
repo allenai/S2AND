@@ -1,21 +1,15 @@
 from __future__ import annotations
 
-import json
 import logging
 import math
 import os
-import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import cache
-from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 
 logger = logging.getLogger("s2and")
-
-MEMORY_TELEMETRY_JSONL_ENV = "S2AND_MEMORY_TELEMETRY_JSONL"
-_MEMORY_TELEMETRY_LOCK = threading.Lock()
 
 AUTODETECT_RAM_SAFETY_FACTOR = 0.8
 DEFAULT_SAFETY_MARGIN_FRACTION = 0.10
@@ -148,59 +142,6 @@ class PromotedComponentSizeSummary:
 
         count = min(max(0, int(retrieval_top_k)), self.component_count)
         return count, int(sum(self.sizes_descending[:count]))
-
-
-@dataclass(frozen=True)
-class PredictionAccuracySummary:
-    stage_name: str
-    predicted_peak_delta_bytes: int
-    predicted_peak_rss_bytes: int
-    rss_before_bytes: int
-    rss_peak_bytes: int
-    rss_after_bytes: int
-    observed_peak_delta_bytes: int
-    observed_end_delta_bytes: int
-    prediction_error_ratio: float
-    underpredicted: bool
-
-
-def _json_safe_value(value: Any) -> Any:
-    if value is None or isinstance(value, str | int | float | bool):
-        return value
-    item = getattr(value, "item", None)
-    if callable(item):
-        converted = item()
-        if converted is None or isinstance(converted, str | int | float | bool):
-            return converted
-    return str(value)
-
-
-def memory_telemetry_jsonl_path() -> Path | None:
-    """Return the environment-configured structured memory telemetry sink."""
-
-    env_path = os.environ.get(MEMORY_TELEMETRY_JSONL_ENV)
-    if env_path is None or not env_path.strip():
-        return None
-    return Path(env_path)
-
-
-def emit_memory_telemetry(record: Mapping[str, Any]) -> None:
-    """Append one structured memory telemetry record when a sink is configured."""
-
-    output_path = memory_telemetry_jsonl_path()
-    if output_path is None:
-        return
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    payload: dict[str, Any] = {
-        "event": "memory_telemetry",
-    }
-    for key, value in record.items():
-        payload[str(key)] = _json_safe_value(value)
-
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
-    with _MEMORY_TELEMETRY_LOCK:
-        with output_path.open("a", encoding="utf-8") as telemetry_file:
-            telemetry_file.write(encoded)
 
 
 def compute_stage_budget_bytes(available_bytes: int, stage_fraction: float) -> int:
@@ -973,34 +914,4 @@ def compute_promoted_phase_a_limits(
         query_batch_size=int(query_batch_size),
         predicted_peak_delta_bytes=predicted_peak_delta_bytes,
         predicted_peak_rss_bytes=predicted_peak_rss_bytes,
-    )
-
-
-def summarize_prediction_accuracy(
-    *,
-    stage_name: str,
-    predicted_peak_delta_bytes: int,
-    rss_before_bytes: int,
-    rss_peak_bytes: int,
-    rss_after_bytes: int,
-) -> PredictionAccuracySummary:
-    bounded_predicted_delta = max(1, predicted_peak_delta_bytes)
-    bounded_before = max(0, rss_before_bytes)
-    bounded_peak = max(bounded_before, rss_peak_bytes)
-    bounded_after = max(0, rss_after_bytes)
-    observed_peak_delta_bytes = max(0, bounded_peak - bounded_before)
-    observed_end_delta_bytes = max(0, bounded_after - bounded_before)
-    predicted_peak_rss_bytes = bounded_before + bounded_predicted_delta
-    prediction_error_ratio = float(observed_peak_delta_bytes) / float(bounded_predicted_delta)
-    return PredictionAccuracySummary(
-        stage_name=stage_name,
-        predicted_peak_delta_bytes=bounded_predicted_delta,
-        predicted_peak_rss_bytes=predicted_peak_rss_bytes,
-        rss_before_bytes=bounded_before,
-        rss_peak_bytes=bounded_peak,
-        rss_after_bytes=bounded_after,
-        observed_peak_delta_bytes=observed_peak_delta_bytes,
-        observed_end_delta_bytes=observed_end_delta_bytes,
-        prediction_error_ratio=prediction_error_ratio,
-        underpredicted=bool(observed_peak_delta_bytes > bounded_predicted_delta),
     )

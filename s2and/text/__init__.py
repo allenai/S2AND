@@ -91,11 +91,8 @@ from .normalize import STOPWORDS as STOPWORDS
 from .normalize import VENUE_STOP_WORDS as VENUE_STOP_WORDS
 from .normalize import LanguageDetection as LanguageDetection
 from .normalize import _unknown_language_detection as _unknown_language_detection
-from .normalize import compute_block as compute_block
 from .normalize import detect_language as detect_language
 from .normalize import email_prefix_suffix as email_prefix_suffix
-from .normalize import get_text_ngrams as get_text_ngrams
-from .normalize import get_text_ngrams_words as get_text_ngrams_words
 from .normalize import logger as logger
 from .normalize import normalize_orcid as normalize_orcid
 from .normalize import normalize_orcid_compact as normalize_orcid_compact
@@ -134,13 +131,10 @@ __all__ = [
     "canonicalize_name_text",
     "cjk_given_name_for_constraint",
     "cld2",
-    "compute_block",
     "constraint_middle_tokens",
     "detect_language",
     "email_prefix_suffix",
     "first_names_name_compatible",
-    "get_text_ngrams",
-    "get_text_ngrams_words",
     "given_name_for_constraint",
     "is_cjk_given_name",
     "is_joined_reading",

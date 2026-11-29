@@ -22,11 +22,9 @@ from s2and.text import email_prefix_suffix
 from scripts.common.email_redaction import (
     EMAIL_REDACTED_TOKEN,
     EmailHmacKeyError,
-    classify_email_field_value,
     email_key_id,
     find_plaintext_emails,
     hash_feature_email,
-    hash_release_emails,
     redact_source_tree,
     scan_tree_for_plaintext_emails,
     scrub_text_emails,
@@ -62,11 +60,10 @@ def test_hashing_preserves_normalized_email_components(value: str | None) -> Non
 def test_legacy_unkeyed_hashes_are_rekeyed_to_the_plaintext_value() -> None:
     local, domain = "j.smith", "mit.edu"
     legacy_pair = "@".join(hashlib.sha256(part.encode()).hexdigest() for part in (local, domain))
-    assert classify_email_field_value(legacy_pair) == "legacy"
     rekeyed = hash_feature_email(legacy_pair)
     # Re-keying keeps equality with the same address arriving as plaintext.
     assert rekeyed == hash_feature_email("J.Smith@MIT.edu")
-    assert classify_email_field_value(rekeyed) == "current"
+    assert rekeyed.startswith(f"s2e1:{email_key_id()}:")
     malformed = "a@b@c"
     legacy_whole = "sha256:" + hashlib.sha256(malformed.encode()).hexdigest()
     assert hash_feature_email(legacy_whole) == hash_feature_email(malformed)
@@ -77,12 +74,11 @@ def test_values_keyed_with_another_key_are_rejected() -> None:
     other = "s2e1:" + "0" * 8 + ":" + "c" * 64 + "@" + "d" * 64
     if email_key_id() == "0" * 8:
         pytest.skip("test key id collides with the planted id")
-    assert classify_email_field_value(other) == "other_key"
     with pytest.raises(EmailHmacKeyError, match="another release key"):
         hash_feature_email(other)
 
 
-def test_release_hashing_refreshes_indexes_and_manifests_without_mutating_inputs(tmp_path: Path) -> None:
+def test_redaction_refreshes_indexes_and_manifests_without_mutating_inputs(tmp_path: Path) -> None:
     original = tmp_path / "original.arrow"
     table = pa.table({"signature_id": ["s1", "s2"], "author_email": ["J.Smith@MIT.edu.", "a@b@c"]})
     with pa.OSFile(str(original), "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
@@ -99,8 +95,6 @@ def test_release_hashing_refreshes_indexes_and_manifests_without_mutating_inputs
     original_arrow_sha, original_index_sha = sha256_file(original), sha256_file(original_index)
     manifest = {"paths": {"signatures": arrow.name, "signatures_batch_index": index.name}, "files": {}}
     (giant / "manifest.json").write_text(json.dumps(manifest))
-    (dataset / "replay_manifest.json").write_text(json.dumps({"dataset_manifests": {"a_khan": {"sha256": "old"}}}))
-    (dataset / "manifest.json").write_text(json.dumps({"replay_bundles": {"incremental": {"sha256": "old"}}}))
     source = tmp_path / "source/corrected_replay/raw/a_khan/signatures.json"
     source.parent.mkdir(parents=True)
     records = {
@@ -115,7 +109,8 @@ def test_release_hashing_refreshes_indexes_and_manifests_without_mutating_inputs
     }
     source.write_text(json.dumps(records))
 
-    assert hash_release_emails(tmp_path) == {"a_khan": {"arrow_values": 2, "source_fields": 2}}
+    counts = redact_source_tree(tmp_path, scrub_free_text=False)
+    assert (counts["signature_arrow_values"], counts["signature_json_fields"]) == (2, 2)
     assert sha256_file(original) == original_arrow_sha
     assert sha256_file(original_index) == original_index_sha
     with pa.memory_map(str(arrow), "r") as stream:
@@ -125,18 +120,12 @@ def test_release_hashing_refreshes_indexes_and_manifests_without_mutating_inputs
     manifest = json.loads((giant / "manifest.json").read_text())
     for role, path in (("signatures", arrow), ("signatures_batch_index", index)):
         assert manifest["files"][role] == {"sha256": sha256_file(path), "byte_count": path.stat().st_size}
-    assert json.loads((dataset / "replay_manifest.json").read_text())["dataset_manifests"]["a_khan"][
-        "sha256"
-    ] == sha256_file(giant / "manifest.json")
-    assert json.loads((dataset / "manifest.json").read_text())["replay_bundles"]["incremental"][
-        "sha256"
-    ] == sha256_file(dataset / "replay_manifest.json")
     _, metrics = write_arrow_batch_lookup_index(arrow, index, key_column="signature_id", overwrite=False)
     assert metrics["reused"]
     assert json.loads(source.read_text())["s1"]["author_info"]["first"] == "J"
     assert json.loads(source.read_text())["s1"]["author_info"]["affiliations"] == ["Lab contact: office@example.org"]
     settled_hashes = {path: sha256_file(path) for path in tmp_path.rglob("*") if path.is_file()}
-    assert hash_release_emails(tmp_path) == {"a_khan": {"arrow_values": 0, "source_fields": 0}}
+    assert not any(redact_source_tree(tmp_path, scrub_free_text=False).values())
     assert all(sha256_file(path) == digest for path, digest in settled_hashes.items())
 
 
@@ -319,9 +308,8 @@ def test_redact_source_tree_scrubs_classified_arrow_text(tmp_path: Path) -> None
         redact_source_tree(unknown)
 
 
-def test_dynamic_dataset_discovery_redact_source_tree_and_plaintext_scan(tmp_path: Path) -> None:
-    # Non-hardcoded dataset name (not in legacy 7-giant list) is discovered and redacted,
-    # including rebuilding papers_batch_index and refreshing source inventory!
+def test_redact_source_tree_rebuilds_indexes_refreshes_inventory_and_scans_clean(tmp_path: Path) -> None:
+    # Redaction rebuilds papers_batch_index and refreshes the source inventory.
     dataset_dir = tmp_path / "dataset" / "datasets" / "b_chen"
     dataset_dir.mkdir(parents=True)
     sig_table = pa.table(
@@ -362,12 +350,6 @@ def test_dynamic_dataset_discovery_redact_source_tree_and_plaintext_scan(tmp_pat
         ),
         encoding="utf-8",
     )
-    (tmp_path / "dataset" / "replay_manifest.json").write_text(
-        json.dumps({"dataset_manifests": {"b_chen": {"sha256": "old"}}}), encoding="utf-8"
-    )
-    (tmp_path / "dataset" / "manifest.json").write_text(
-        json.dumps({"replay_bundles": {"incremental": {"sha256": "old"}}}), encoding="utf-8"
-    )
     raw_dir = tmp_path / "source" / "corrected_replay" / "raw" / "b_chen"
     raw_dir.mkdir(parents=True)
     raw_sigs = raw_dir / "signatures.json"
@@ -399,8 +381,10 @@ def test_dynamic_dataset_discovery_redact_source_tree_and_plaintext_scan(tmp_pat
     assert len(findings_before) >= 4
     assert "b.chen@example.org" not in json.dumps(findings_before)
 
-    report = hash_release_emails(tmp_path, scrub_free_text=True)
-    assert report == {"b_chen": {"arrow_values": 3, "source_fields": 3}}
+    arrow_counts = redact_source_tree(tmp_path / "dataset", scrub_free_text=True)
+    source_counts = redact_source_tree(tmp_path / "source", scrub_free_text=True)
+    assert sum(value for key, value in arrow_counts.items() if "arrow" in key) == 3
+    assert source_counts["signature_json_fields"] + source_counts["paper_json_fields"] == 3
     assert scan_tree_for_plaintext_emails(tmp_path) == []
 
     # Verify papers_batch_index was rebuilt and is NOT stale!

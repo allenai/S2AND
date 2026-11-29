@@ -17,6 +17,7 @@ import argparse
 import errno
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -29,7 +30,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from s2and._sha256 import sha256_file  # noqa: E402
-from s2and.arrow_inputs import ArrowDataset  # noqa: E402
+from s2and.arrow_inputs import ArrowDataset, read_arrow_collection_root  # noqa: E402
+from s2and.arrow_provenance import PROVENANCE_FILENAME, verify_conversion_provenance  # noqa: E402
 from s2and.arrow_training import load_signatures_from_arrow  # noqa: E402
 from s2and.incremental_linking.policy import NAME_COUNTS_MANIFEST_SHA256_FIELD  # noqa: E402
 from s2and.name_counts_index import NameCountsIndex  # noqa: E402
@@ -37,12 +39,12 @@ from s2and.production_training_contract import load_model_plan  # noqa: E402
 from scripts.common.email_redaction import (  # noqa: E402
     EMAIL_HMAC_KEY_ENV,
     configure_email_hmac_key,
-    hash_release_emails,
     redact_source_tree,
     require_email_hmac_key,
     scan_tree_for_plaintext_emails,
 )
 from scripts.common.plan_datasets import require_arrow_plan  # noqa: E402
+from scripts.common.release_root_checks import validate_release_root  # noqa: E402
 from scripts.common.unknown_signatures import load_unknown_signatures  # noqa: E402
 
 # The giant-block ORCID B3 sweep reads the ORCID-error list from the data root.
@@ -61,6 +63,9 @@ SOURCE_DIRS = ("corrected_sources",)
 SOURCE_OPTIONAL_DIRS = ("corrected_replay",)
 # Windows reports a cross-volume hardlink as ERROR_NOT_SAME_DEVICE.
 _WINDOWS_NOT_SAME_DEVICE = 17
+# Folders an interrupted conversion leaves behind (".<dataset>.staging-*", ".<dataset>.previous-*").
+# A staging leftover can hold unredacted tables, so a release refuses to copy either kind.
+_STAGING_LEFTOVER = re.compile(r"\..+\.(?:staging|previous)-")
 
 
 def _read_json(path: Path) -> Any:
@@ -87,6 +92,12 @@ def _place(source: Path, target: Path) -> None:
 def _place_tree(source: Path, target: Path) -> int:
     count = 0
     for path in sorted(source.rglob("*")):
+        relative = path.relative_to(source)
+        if any(_STAGING_LEFTOVER.match(part) for part in relative.parts):
+            raise ValueError(
+                f"{source.name}/{relative.as_posix()} is left over from an interrupted conversion; delete it, "
+                "then write the release again"
+            )
         if path.is_file() and path.suffix != ".lock":
             _place(path, target / path.relative_to(source))
             count += 1
@@ -229,9 +240,11 @@ def write_release_bundles(
         scrub_free_text_emails: Scrub plaintext emails from free-text fields in addition
             to hashing structured email columns (default on).
         verify_no_plaintext_emails: Scan every staged file with both email detectors, reject
-            file types the scan cannot read, and fail if any plaintext email remains (default on).
+            file types, text encodings and Arrow column types the scan cannot read, and fail if any
+            plaintext email, unkeyed (1.4) hash or hash keyed with another key remains (default on).
         email_hmac_key_file: The key file the caller loaded, if any; it must lie outside every
-            copied input tree. Any staged file containing the key fails the release.
+            copied input tree. Any staged file containing the key, in raw bytes or in decoded
+            content such as a gzip member, fails the release.
 
     Returns:
         File counts, byte counts, the dataset model-plan digest, and email redaction counts per tree.
@@ -239,8 +252,10 @@ def write_release_bundles(
     Raises:
         FileExistsError: If ``output_root`` exists.
         ValueError: If the model is bound to another name-count index, the Arrow data
-            does not rebuild the prepared populations, or plaintext emails remain when
-            ``verify_no_plaintext_emails`` is enabled.
+            does not rebuild the prepared populations, a replay, benchmark or pairwise dataset
+            still needs redaction, an input holds a leftover conversion folder, the staged
+            dataset root fails the normal release-root reader or its conversion provenance, or
+            plaintext emails remain when ``verify_no_plaintext_emails`` is enabled.
     """
 
     snapshot = snapshot.resolve()
@@ -270,7 +285,8 @@ def write_release_bundles(
             scrub_free_text_emails=scrub_free_text_emails,
             verify_no_plaintext_emails=verify_no_plaintext_emails,
         )
-        _reject_published_key(output_root)
+        _reject_published_key(output_root, decoded=not verify_no_plaintext_emails)
+        _verify_user_root(output_root)
         if final_root.exists():
             raise FileExistsError(final_root)
         output_root.replace(final_root)
@@ -280,11 +296,24 @@ def write_release_bundles(
     return {**result, "output_root": str(final_root)}
 
 
-def _reject_published_key(root: Path) -> None:
-    """Fail when any staged file contains the release email key (the key itself is never printed)."""
-    key = os.environ.get(EMAIL_HMAC_KEY_ENV, "").strip().encode("utf-8")
-    if not key:
+def _release_key() -> str:
+    return os.environ.get(EMAIL_HMAC_KEY_ENV, "").strip()
+
+
+def _reject_published_key(root: Path, *, decoded: bool) -> None:
+    """Fail when any staged file contains the release email key (the key itself is never printed).
+
+    Raw bytes cover every file. With ``decoded``, the key is also looked for in decoded content
+    (gzip members, UTF-16 text, Arrow and Parquet values); the strict email scan does this itself.
+    """
+    text = _release_key()
+    if not text:
         return
+    if decoded:
+        findings = scan_tree_for_plaintext_emails(root, max_findings=1, secret=text, detect_emails=False)
+        if findings:
+            raise ValueError(f"A staged release file contains the email key: {findings[0]['path']}")
+    key = text.encode("utf-8")
     overlap = len(key) - 1
     for path in sorted(root.rglob("*")):
         if not path.is_file():
@@ -296,6 +325,28 @@ def _reject_published_key(root: Path) -> None:
                 if key in window:
                     raise ValueError(f"A staged release file contains the email key: {path.relative_to(root)}")
                 tail = window[-overlap:] if overlap else b""
+
+
+def _verify_user_root(output_root: Path) -> None:
+    """Open the staged bundles as a user does after syncing ``inference`` and ``dataset`` into one root.
+
+    Every dataset that the root and replay manifests bind must pass the normal release-root reader,
+    every conversion provenance record must still describe its tables, and every benchmark must
+    carry one. So a release cannot publish a bundle that the normal reader rejects.
+    """
+    view = Path(tempfile.mkdtemp(dir=output_root.parent, prefix=f"{output_root.name}.verify-"))
+    try:
+        # Links, not copies: the view costs no disk space and is removed afterwards.
+        _place_tree(output_root / "dataset", view)
+        _place_tree(output_root / "inference" / "name_counts_index", view / "name_counts_index")
+        validate_release_root(view)
+        for record in sorted(view.rglob(PROVENANCE_FILENAME)):
+            verify_conversion_provenance(record.parent, expected_source_sha256={})
+        benchmarks, _, _ = read_arrow_collection_root(view / "manifest.json")
+        missing = sorted(name for name, path in benchmarks.items() if not (path.parent / PROVENANCE_FILENAME).is_file())
+        _require(not missing, f"Benchmark datasets have no conversion provenance: {missing}")
+    finally:
+        shutil.rmtree(view, ignore_errors=True)
 
 
 def _assemble_release(
@@ -369,15 +420,12 @@ def _assemble_release(
                 dataset=dataset,
                 source=None if skip_source_bundle else source,
             )
-    # Redact the replay datasets and source JSON before any hash below is computed; each rewrite
-    # refreshes the manifests and indexes that pin the file, and rewrites replace files, so the
-    # snapshot files placed by link stay unchanged. Benchmarks and pairwise data were redacted at
-    # intake and are pinned by root manifests and conversion provenance, so here they are only
-    # verified: a value redaction would still change means intake must be re-run.
-    email_redaction: dict[str, Any] = {
-        "replay": hash_release_emails(output_root, scrub_free_text=scrub_free_text_emails)
-    }
-    for tree in (dataset / "benchmarks", pairwise):
+    # Replay datasets, benchmarks and pairwise data were redacted at intake and are pinned by root
+    # manifests and conversion provenance, so here they are only verified: a value redaction would
+    # still change means intake must be re-run. The source JSON is redacted before any hash below is
+    # computed; rewrites replace files, so the snapshot files placed by link stay unchanged.
+    email_redaction: dict[str, Any] = {}
+    for tree in (dataset / "datasets", dataset / "benchmarks", pairwise):
         if not tree.is_dir():
             continue
         pending = redact_source_tree(tree, scrub_free_text=scrub_free_text_emails, check_only=True)
@@ -404,7 +452,7 @@ def _assemble_release(
     _write_json(plan_path, plan)
     require_arrow_plan(load_model_plan(plan_path).datasets)
     if verify_no_plaintext_emails:
-        findings = scan_tree_for_plaintext_emails(output_root, strict=True)
+        findings = scan_tree_for_plaintext_emails(output_root, strict=True, secret=_release_key())
         if findings:
             # Paths and locations are masked by the scanner; the matched text is never printed.
             sample = ", ".join(f"{item['path']} ({item['location']})" for item in findings[:5])

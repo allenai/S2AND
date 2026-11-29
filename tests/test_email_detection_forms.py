@@ -181,14 +181,15 @@ def test_scrubber_keeps_a_state_code_after_an_address() -> None:
     assert scrub_text_emails("Lab, user@uni.edu MA 02139") == f"Lab, {EMAIL_REDACTED_TOKEN} MA 02139"
 
 
-def test_independent_detector_is_linear_on_adversarial_text() -> None:
-    import time
+def test_independent_detector_tokens_end_at_every_at_sign() -> None:
+    from scripts.common.email_redaction import _INDEPENDENT_STOP
 
-    # A quadratic scan would take minutes on this input.
-    text = ("a@" * 50_000) + ("b." * 50_000)
-    start = time.perf_counter()
-    independent_email_findings(text)
-    assert time.perf_counter() - start < 10
+    # Every at-sign form ends the tokens beside it, so each character is read a bounded number of
+    # times and the scan stays linear. (A wall-clock bound would fail under load.)
+    assert {"@", "＠"} <= _INDEPENDENT_STOP
+    assert set("[](){}<>") <= _INDEPENDENT_STOP  # the edges of "[at]" and its kin
+    for at in ("@", "＠", " [at] "):
+        assert independent_email_findings(f"a{at}" * 3 + "uni.edu") == ["a@uni.edu"]
 
 
 def _nested_schema_table() -> pa.Table:
@@ -223,3 +224,94 @@ def test_scan_reads_binary_columns_and_nested_schema_without_printing_addresses(
     assert "field metadata" in locations
     assert any("raw" in location for location in locations)
     assert "example.org" not in repr(findings)
+
+
+def _write_arrow(path: Path, table: pa.Table) -> None:
+    with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table)
+
+
+def test_key_file_ignores_a_byte_order_mark_and_whitespace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    key = "k" * 40
+    monkeypatch.setenv(EMAIL_HMAC_KEY_ENV, key)
+    from scripts.common.email_redaction import email_key_id
+
+    expected = email_key_id()
+    key_file = tmp_path / "email.key"
+    key_file.write_bytes(b"\xef\xbb\xbf" + key.encode() + b"\r\n")
+    monkeypatch.delenv(EMAIL_HMAC_KEY_ENV)
+    configure_email_hmac_key(key_file)
+    assert email_key_id() == expected
+    key_file.write_bytes(key.encode("utf-16"))
+    with pytest.raises(EmailHmacKeyError, match="UTF-8"):
+        configure_email_hmac_key(key_file)
+
+
+def test_scan_finds_the_key_in_decoded_content_and_file_names(tmp_path: Path) -> None:
+    secret = "s" * 40
+    (tmp_path / "model.json.gz").write_bytes(gzip.compress(f'{{"note": "{secret}"}}'.encode()))
+    (tmp_path / "notes.txt").write_text(f"key {secret}", encoding="utf-16")
+    _write_arrow(tmp_path / "t.arrow", pa.table({"note": [secret]}))
+    (tmp_path / f"{secret}.json").write_text("{}", encoding="utf-8")
+
+    findings = scan_tree_for_plaintext_emails(tmp_path, secret=secret, detect_emails=False)
+
+    assert {item["path"] for item in findings} == {"model.json.gz", "notes.txt", "t.arrow", "[key].json"}
+    assert all("release key" in item["location"] and item["match_sha256"] == "" for item in findings)
+    assert secret not in repr(findings)
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le"])
+def test_scan_decodes_wide_text(tmp_path: Path, encoding: str) -> None:
+    (tmp_path / "notes.txt").write_text("contact jsmith@uni.edu for data", encoding=encoding)
+    findings = scan_tree_for_plaintext_emails(tmp_path, strict=True)
+    assert len(findings) == 1 and findings[0]["location"].startswith("chunk:")
+
+
+def test_strict_scan_rejects_undecodable_text(tmp_path: Path) -> None:
+    (tmp_path / "notes.txt").write_bytes(b"caf\xe9 at the lab \xff\xfe\xfd")
+    findings = scan_tree_for_plaintext_emails(tmp_path, strict=True)
+    assert [item["location"] for item in findings] == ["undecodable utf-8 text"]
+    # Outside strict mode the scan reads what it can instead of failing.
+    assert scan_tree_for_plaintext_emails(tmp_path) == []
+
+
+def test_strict_scan_flags_unkeyed_and_other_key_hashes_anywhere(tmp_path: Path, email_hmac_key: str) -> None:
+    import hashlib
+
+    import pyarrow.parquet as pq
+
+    pair = "@".join(hashlib.sha256(part.encode()).hexdigest() for part in ("j.smith", "mit.edu"))
+    whole = "sha256:" + hashlib.sha256(b"a@b@c").hexdigest()
+    other = "s2e1:" + "0" * 8 + ":" + "c" * 64 + "@" + "d" * 64
+    (tmp_path / "rows.jsonl").write_text(f'{{"contact": "{pair}"}}\n', encoding="utf-8")
+    (tmp_path / "rows.csv").write_text(f"id,contact\n1,{whole}\n", encoding="utf-8")
+    pq.write_table(pa.table({"contact": [other]}), tmp_path / "rows.parquet")
+    current = hash_feature_email("J.Smith@MIT.edu")
+    (tmp_path / "current.json").write_text(f'{{"email": "{current}"}}', encoding="utf-8")
+
+    findings = scan_tree_for_plaintext_emails(tmp_path, strict=True)
+
+    from scripts.common.email_redaction import email_key_id
+
+    if email_key_id() == "0" * 8:
+        pytest.skip("test key id collides with the planted id")
+    kinds = {item["path"]: item["location"] for item in findings}
+    assert set(kinds) == {"rows.jsonl", "rows.csv", "rows.parquet"}
+    assert "legacy email hash" in kinds["rows.jsonl"] and "legacy email hash" in kinds["rows.csv"]
+    assert "another key" in kinds["rows.parquet"]
+    # Outside strict mode hashes are not findings.
+    assert scan_tree_for_plaintext_emails(tmp_path) == []
+
+
+@pytest.mark.parametrize("kind", ["union", "run_end", "list_view"])
+def test_strict_scan_rejects_column_types_it_cannot_read(tmp_path: Path, kind: str) -> None:
+    if kind == "union":
+        column = pa.UnionArray.from_sparse(pa.array([0], type=pa.int8()), [pa.array(["x@uni.edu"])])
+    elif kind == "run_end":
+        column = pa.RunEndEncodedArray.from_arrays(pa.array([1], type=pa.int32()), pa.array(["x@uni.edu"]))
+    else:
+        column = pa.ListViewArray.from_arrays(pa.array([0]), pa.array([1]), pa.array(["x@uni.edu"]))
+    _write_arrow(tmp_path / "t.arrow", pa.table({"col": column}))
+    findings = scan_tree_for_plaintext_emails(tmp_path, strict=True)
+    assert [item["location"] for item in findings] == ["unreadable column type:col"]

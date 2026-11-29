@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import copy
+import gzip
 import hashlib
 import json
 import os
 import shutil
 import zlib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +18,13 @@ import pytest
 
 from s2and._sha256 import sha256_file
 from s2and.production_training_contract import load_model_plan, load_packaged_artifact_authority
-from scripts.common.email_redaction import EMAIL_HMAC_KEY_ENV, hash_feature_email, redact_source_tree
+from scripts.common.arrow_roots import write_root_manifest
+from scripts.common.email_redaction import (
+    EMAIL_HMAC_KEY_ENV,
+    EmailHmacKeyError,
+    hash_feature_email,
+    redact_source_tree,
+)
 from scripts.common.plan_datasets import (
     load_development_dataset,
     open_plan_arrow,
@@ -44,6 +52,19 @@ def _subset(clusters: dict[str, Any], keep: set[str]) -> dict[str, Any]:
         if members:
             selected[cluster_id] = {**cluster, "signature_ids": members}
     return selected
+
+
+def _write_roots(snapshot: Path, replay: Iterable[str]) -> None:
+    """Write the public and replay root manifests the way packaging does."""
+
+    write_root_manifest(snapshot, dataset_manifests={name: f"datasets/{name}/manifest.json" for name in replay})
+    (snapshot / "manifest.json").replace(snapshot / "replay_manifest.json")
+    write_root_manifest(
+        snapshot,
+        dataset_manifests={"qian": "benchmarks/qian/manifest.json"},
+        replay_bundles={"incremental": "replay_manifest.json"},
+        release_version="1.3",
+    )
 
 
 def _write_snapshot(tmp_path: Path) -> Path:
@@ -136,11 +157,13 @@ def _write_snapshot(tmp_path: Path) -> Path:
             "eps": {"grid": [0.5, 0.6], "minimum_dataset_f1": 0.0, "minimum_signature_weighted_f1": 0.0},
         },
     )
-    for name in ("LICENSE.txt", "manifest.json", "replay_manifest.json", "bundle.json"):
+    for name in ("LICENSE.txt", "bundle.json"):
         _write(snapshot / name, {"file": name})
     _write(snapshot / "orcid_error_query_signatures.json", [["a_khan", "error0"]])
     for name in ("datasets", "labels", "components", "splits", "corrected_sources", "corrected_replay"):
         _write(snapshot / name / "placeholder.json", {"folder": name})
+    shutil.copytree(benchmark, snapshot / "datasets" / "qian")
+    _write_roots(snapshot, ["qian"])
     return snapshot
 
 
@@ -179,8 +202,7 @@ def test_bundles_rebuild_the_prepared_training_population(snapshot: Path, tmp_pa
 
     giant = snapshot / "datasets/a_khan"
     shutil.copytree(snapshot / "benchmarks/qian", giant)
-    _write(snapshot / "replay_manifest.json", {"dataset_manifests": {"a_khan": {"sha256": "old"}}})
-    _write(snapshot / "manifest.json", {"replay_bundles": {"incremental": {"sha256": "old"}}})
+    _write_roots(snapshot, ["qian", "a_khan"])
     source = snapshot / "corrected_replay/raw/a_khan/signatures.json"
     _write(source, {"s1": {"author_info": {"email": "J.Smith@MIT.edu."}}})
     original_sha = sha256_file(giant / "signatures.arrow")
@@ -232,10 +254,10 @@ def test_bundles_rebuild_the_prepared_training_population(snapshot: Path, tmp_pa
     excluded = plan.datasets["qian"].files["excluded_signatures"]
     assert json.loads(excluded.read_text(encoding="utf-8")) == [reserved]
 
-    assert sha256_file(giant / "signatures.arrow") == original_sha
-    with pa.memory_map(str(output / "dataset/datasets/a_khan/signatures.arrow"), "r") as stream:
-        emails = pa.ipc.open_file(stream).read_all()["author_email"].to_pylist()
-    assert emails == [hash_feature_email(value) for value in original_emails]
+    # Intake keyed the replay emails; the release only verifies them and publishes the same file.
+    assert sha256_file(output / "dataset/datasets/a_khan/signatures.arrow") == original_sha
+    assert any(original_emails) and all(value == hash_feature_email(value) for value in original_emails)
+    assert not any(summary["email_redaction"]["datasets"].values())
     public_source = json.loads((output / "source/corrected_replay/raw/a_khan/signatures.json").read_text())
     assert public_source["s1"]["author_info"]["email"] == hash_feature_email("J.Smith@MIT.edu.")
     assert json.loads(source.read_text())["s1"]["author_info"]["email"] == "J.Smith@MIT.edu."
@@ -281,10 +303,13 @@ def _assert_nothing_published(output: Path) -> None:
     assert not list(output.parent.glob(f".{output.name}.staging-*"))
 
 
-@pytest.mark.parametrize("form", ["plaintext", "legacy"])
-def test_bundles_only_verify_benchmark_redaction(snapshot: Path, tmp_path: Path, form: str) -> None:
-    # Reconvert the benchmark without intake redaction, so its real root manifest and provenance
-    # pin emails that the release may not rewrite.
+@pytest.mark.parametrize("tree", ["benchmarks", "datasets"])
+@pytest.mark.parametrize("form", ["plaintext", "legacy", "other_key"])
+def test_bundles_only_verify_intake_redaction(
+    snapshot: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, form: str, tree: str
+) -> None:
+    # Reconvert a benchmark or replay dataset as intake would not for this release, so its real
+    # root manifest and provenance pin emails that the release may not rewrite.
     sources = snapshot.parent / "sources"
     if form == "legacy":
         path = sources / "qian" / "qian_signatures.json"
@@ -294,13 +319,48 @@ def test_bundles_only_verify_benchmark_redaction(snapshot: Path, tmp_path: Path,
             legacy = "@".join(hashlib.sha256(part.encode()).hexdigest() for part in (local, domain))
             signature["author_info"]["email"] = legacy
         _write(path, signatures)
-    convert_release_arrow(sources, "qian", snapshot / "benchmarks", snapshot / "name_counts_index")
+    with monkeypatch.context() as patch:
+        if form == "other_key":
+            patch.setenv(EMAIL_HMAC_KEY_ENV, "another-release-key-0123456789abcdef")
+        convert_release_arrow(
+            sources, "qian", snapshot / tree, snapshot / "name_counts_index", redact_emails=form == "other_key"
+        )
     output = tmp_path / "bundles"
 
-    with pytest.raises(ValueError, match="re-run intake") as caught:
+    with pytest.raises((ValueError, EmailHmacKeyError), match="re-run intake|another release key") as caught:
         write_release_bundles(snapshot, output)
 
     assert "example.org" not in str(caught.value)
+    _assert_nothing_published(output)
+
+
+def test_bundles_refuse_a_leftover_conversion_folder(snapshot: Path, tmp_path: Path) -> None:
+    shutil.copytree(snapshot / "benchmarks/qian", snapshot / "benchmarks/.qian.staging-abc123")
+    output = tmp_path / "bundles"
+
+    with pytest.raises(ValueError, match="interrupted conversion"):
+        write_release_bundles(snapshot, output, skip_source_bundle=True)
+    _assert_nothing_published(output)
+
+
+@pytest.mark.parametrize("change", ["provenance", "replay_binding", "missing_provenance"])
+def test_bundles_refuse_a_dataset_root_the_reader_rejects(snapshot: Path, tmp_path: Path, change: str) -> None:
+    if change == "provenance":
+        record_path = snapshot / "benchmarks/qian/conversion_provenance.json"
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record["arrow_files"]["signatures"] = "0" * 64
+        _write(record_path, record)
+        message = "differ from the conversion"
+    elif change == "replay_binding":
+        _write(snapshot / "datasets/qian/manifest.json", {"tampered": True})
+        message = "sha256 mismatch"
+    else:
+        (snapshot / "benchmarks/qian/conversion_provenance.json").unlink()
+        message = "no conversion provenance"
+    output = tmp_path / "bundles"
+
+    with pytest.raises(ValueError, match=message):
+        write_release_bundles(snapshot, output, skip_source_bundle=True)
     _assert_nothing_published(output)
 
 
@@ -321,8 +381,22 @@ def test_bundles_fail_when_a_copied_file_holds_the_key(snapshot: Path, tmp_path:
     _write(snapshot / "datasets" / "placeholder.json", {"note": TEST_EMAIL_HMAC_KEY})
     output = tmp_path / "bundles"
 
-    with pytest.raises(ValueError, match="contains the email key") as caught:
+    with pytest.raises(ValueError, match="release key") as caught:
         write_release_bundles(snapshot, output, skip_source_bundle=True, email_hmac_key_file=key_file)
+
+    assert TEST_EMAIL_HMAC_KEY not in str(caught.value)
+    _assert_nothing_published(output)
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_bundles_fail_when_a_gzip_member_holds_the_key(snapshot: Path, tmp_path: Path, verify: bool) -> None:
+    model = tmp_path / "production_model"
+    _write(model / "clusterer.json", {"feature_contract": {}})
+    (model / "notes.json.gz").write_bytes(gzip.compress(json.dumps({"note": TEST_EMAIL_HMAC_KEY}).encode()))
+    output = tmp_path / "bundles"
+
+    with pytest.raises(ValueError, match="release key|contains the email key") as caught:
+        write_release_bundles(snapshot, output, model=model, skip_source_bundle=True, verify_no_plaintext_emails=verify)
 
     assert TEST_EMAIL_HMAC_KEY not in str(caught.value)
     _assert_nothing_published(output)
@@ -357,7 +431,7 @@ def test_bundles_support_skip_source_and_plaintext_email_verification(snapshot: 
     with pa.memory_map(str(out_skip / "dataset/benchmarks/qian/signatures.arrow"), "r") as stream:
         emails = [value for value in pa.ipc.open_file(stream).read_all()["author_email"].to_pylist() if value]
     assert emails and all(value == hash_feature_email(value) for value in emails)
-    assert set(summary["email_redaction"]) == {"replay", "benchmarks", "pairwise"}
+    assert set(summary["email_redaction"]) == {"datasets", "benchmarks", "pairwise"}
 
     # A file outside the redaction policy still carries an address, so the scan fails and the
     # staged directory is removed.

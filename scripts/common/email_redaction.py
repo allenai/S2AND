@@ -14,9 +14,12 @@ expression and an independent token scanner. The final scan fails on a finding f
 
 from __future__ import annotations
 
+import codecs
+import contextvars
 import gzip
 import hashlib
 import hmac
+import io
 import json
 import os
 import pickle
@@ -43,7 +46,6 @@ from s2and.text import email_prefix_suffix
 
 # Legacy 1.4 giant dataset names kept for backwards compatibility; release hashing
 # discovers datasets dynamically from replay_manifest.json and dataset directories.
-GIANT_DATASETS = ("a_khan", "a_silva", "h_wang", "j_smith", "s_gupta", "s_lee", "s_park")
 # No letters or digits: text normalization removes it, so it adds no shared tokens or n-grams.
 EMAIL_REDACTED_TOKEN = "[***]"
 EMAIL_HMAC_KEY_ENV = "S2AND_EMAIL_HMAC_KEY"
@@ -112,7 +114,11 @@ def configure_email_hmac_key(key_file: Path | None) -> None:
     """
     if key_file is None:
         return
-    value = Path(key_file).read_text(encoding="utf-8").strip()
+    try:
+        # utf-8-sig: a byte-order mark (Notepad, PowerShell) must not become part of the key.
+        value = Path(key_file).read_text(encoding="utf-8-sig").strip()
+    except UnicodeDecodeError as error:
+        raise EmailHmacKeyError("Email HMAC key file must be UTF-8 text") from error
     if len(value) < _MIN_EMAIL_HMAC_KEY_CHARS:
         raise EmailHmacKeyError(f"Email HMAC key file holds fewer than {_MIN_EMAIL_HMAC_KEY_CHARS} characters")
     os.environ[EMAIL_HMAC_KEY_ENV] = value
@@ -153,18 +159,6 @@ def email_key_id() -> str:
 _KEYED_EMAIL = re.compile(r"s2e1:([0-9a-f]{8}):[0-9a-f]{64}(?:@[0-9a-f]{64})?")
 _LEGACY_PAIR_EMAIL = re.compile(r"([0-9a-f]{64})@([0-9a-f]{64})")
 _LEGACY_WHOLE_EMAIL = re.compile(r"sha256:([0-9a-f]{64})")
-
-
-def classify_email_field_value(value: str | None) -> str:
-    """Return ``missing``, ``current``, ``other_key``, ``legacy`` or ``plaintext`` for an email field."""
-    if not value:
-        return "missing"
-    keyed = _KEYED_EMAIL.fullmatch(value)
-    if keyed is not None:
-        return "current" if keyed.group(1) == email_key_id() else "other_key"
-    if _LEGACY_PAIR_EMAIL.fullmatch(value) or _LEGACY_WHOLE_EMAIL.fullmatch(value):
-        return "legacy"
-    return "plaintext"
 
 
 def hash_feature_email(value: str | None) -> str | None:
@@ -286,7 +280,7 @@ def find_plaintext_emails(text: str) -> list[str]:
 
 # Independent detector: tokenize around each at-sign instead of one regular expression, so a
 # form the scrubber's pattern misses is still caught by the final scan.
-_INDEPENDENT_STOP = frozenset(" \t\r\n\x0b\x0c,;:<>()[]{}\"'“”‘’，；：、。！？〈〉《》「」『』【】（）/\\|@") | {
+_INDEPENDENT_STOP = frozenset(" \t\r\n\x0b\x0c,;:<>()[]{}\"'“”‘’，；：、。！？〈〉《》「」『』【】（）/\\|@＠") | {
     chr(code) for code in (*range(32), 127)
 }
 _INDEPENDENT_AT = re.compile(r"[@＠]|[\[({<]\s*(?i:at)\s*[\])}>]")
@@ -637,29 +631,6 @@ def _refresh_source_inventory(source_root: Path, modified_paths: list[Path]) -> 
         _write_json(inventory_path, payload)
 
 
-def _discover_release_datasets(output_root: Path) -> tuple[str, ...]:
-    """Discover dataset names dynamically from manifests and staged directories."""
-    names: set[str] = set()
-    dataset_root = output_root / "dataset"
-    replay_path = dataset_root / "replay_manifest.json"
-    if replay_path.is_file():
-        replay = json.loads(replay_path.read_text(encoding="utf-8"))
-        manifests = replay.get("dataset_manifests")
-        if isinstance(manifests, dict):
-            names.update(str(name) for name in manifests)
-    datasets_dir = dataset_root / "datasets"
-    if datasets_dir.is_dir():
-        for child in datasets_dir.iterdir():
-            if child.is_dir() and (child / "signatures.arrow").is_file():
-                names.add(child.name)
-    raw_dir = output_root / "source" / "corrected_replay" / "raw"
-    if raw_dir.is_dir():
-        for child in raw_dir.iterdir():
-            if child.is_dir() and (child / "signatures.json").is_file():
-                names.add(child.name)
-    return tuple(sorted(names))
-
-
 def redact_source_tree(source_root: Path, *, scrub_free_text: bool = True, check_only: bool = False) -> dict[str, int]:
     """Redact emails once at intake across JSON and Arrow files under ``source_root``.
 
@@ -748,22 +719,83 @@ def _type_contains_text(ftype: pa.DataType) -> bool:
     return False
 
 
+# Set for the duration of one tree scan: the release key to look for (decoded content and file
+# names), whether strict hash checks run, and the configured key id they compare against.
+_SCAN_SECRET: contextvars.ContextVar[str | None] = contextvars.ContextVar("scan_secret", default=None)
+_SCAN_EMAILS: contextvars.ContextVar[bool] = contextvars.ContextVar("scan_emails", default=True)
+_SCAN_STRICT: contextvars.ContextVar[bool] = contextvars.ContextVar("scan_strict", default=False)
+_SCAN_KEY_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar("scan_key_id", default=None)
+# Unkeyed hashes as 1.4 published them, and keyed values: found anywhere, not only in email fields.
+_LEGACY_PAIR_ANYWHERE = re.compile(r"(?<![0-9a-f:])[0-9a-f]{64}@[0-9a-f]{64}(?![0-9a-f])")
+_LEGACY_WHOLE_ANYWHERE = re.compile(r"(?<![0-9A-Za-z_])sha256:[0-9a-f]{64}(?![0-9a-f])")
+_KEYED_ANYWHERE = re.compile(r"(?<![0-9A-Za-z_])s2e1:([0-9a-f]{8}):")
+_RELEASE_KEY = "release key"
+
+
+def _scan_tokens(text: str) -> list[tuple[str, str]]:
+    """Return ``(kind, token)`` for every problem in ``text`` under the current scan settings."""
+    tokens: list[tuple[str, str]] = []
+    if _SCAN_EMAILS.get():
+        tokens += [("email", token) for token in text_email_findings(text)]
+        if _SCAN_STRICT.get():
+            tokens += [("legacy email hash", match.group(0)) for match in _LEGACY_PAIR_ANYWHERE.finditer(text)]
+            tokens += [("legacy email hash", match.group(0)) for match in _LEGACY_WHOLE_ANYWHERE.finditer(text)]
+            key_id = _SCAN_KEY_ID.get()
+            if key_id is not None:
+                tokens += [
+                    ("email hash with another key", match.group(0))
+                    for match in _KEYED_ANYWHERE.finditer(text)
+                    if match.group(1) != key_id
+                ]
+    secret = _SCAN_SECRET.get()
+    if secret and secret in text:
+        tokens.append((_RELEASE_KEY, ""))
+    return tokens
+
+
+def _unreadable_arrow_type(ftype: pa.DataType) -> bool:
+    """Whether a column type (or a nested child) is one the value walk does not read."""
+    for predicate in ("is_union", "is_run_end_encoded", "is_list_view", "is_large_list_view"):
+        check = getattr(pa.types, predicate, None)
+        if check is not None and check(ftype):
+            return True
+    if pa.types.is_dictionary(ftype):
+        return _unreadable_arrow_type(ftype.value_type)
+    if pa.types.is_list(ftype) or pa.types.is_large_list(ftype) or pa.types.is_fixed_size_list(ftype):
+        return _unreadable_arrow_type(ftype.value_type)
+    if pa.types.is_struct(ftype):
+        return any(_unreadable_arrow_type(field.type) for field in ftype)
+    if pa.types.is_map(ftype):
+        return _unreadable_arrow_type(ftype.key_type) or _unreadable_arrow_type(ftype.item_type)
+    return False
+
+
 def _masked(text: str) -> str:
-    """Return ``text`` (a path or location) with any address in it replaced, for safe reporting."""
+    """Return ``text`` (a path or location) with any address or the release key replaced, for safe reporting."""
+    secret = _SCAN_SECRET.get()
+    if secret:
+        text = text.replace(secret, "[key]")
     return scrub_text_emails(text) or text
 
 
 def _add_findings(
-    findings: list[dict[str, str]], tokens: list[str], *, rel_path: str, location: str, max_findings: int
+    findings: list[dict[str, str]],
+    tokens: list[tuple[str, str]],
+    *,
+    rel_path: str,
+    location: str,
+    max_findings: int,
 ) -> None:
-    for token in tokens:
+    for kind, token in tokens:
         if len(findings) >= max_findings:
             return
+        masked_location = _masked(location)
         findings.append(
             {
                 "path": _masked(rel_path),
-                "location": _masked(location),
-                "match_sha256": hashlib.sha256(token.encode("utf-8")).hexdigest()[:12],
+                "location": masked_location if kind == "email" else f"{masked_location} ({kind})",
+                # Never a digest of the key; a short digest of an address or hash identifies the match.
+                "match_sha256": "" if kind == _RELEASE_KEY else hashlib.sha256(token.encode("utf-8")).hexdigest()[:12],
             }
         )
 
@@ -779,9 +811,7 @@ def _scan_nested_python_value(
     if value is None or len(findings) >= max_findings:
         return
     if isinstance(value, str):
-        _add_findings(
-            findings, text_email_findings(value), rel_path=rel_path, location=location, max_findings=max_findings
-        )
+        _add_findings(findings, _scan_tokens(value), rel_path=rel_path, location=location, max_findings=max_findings)
     elif isinstance(value, bytes):
         _scan_nested_python_value(
             value.decode("utf-8", errors="ignore"),
@@ -846,10 +876,21 @@ def _scan_schema_metadata(schema: pa.Schema, rel_path: str, findings: list[dict[
                 )
 
 
-def _scan_arrow_batch(batch: pa.RecordBatch, rel_path: str, findings: list[dict[str, str]], max_findings: int) -> None:
+def _scan_arrow_batch(
+    batch: pa.RecordBatch, rel_path: str, findings: list[dict[str, str]], max_findings: int, *, strict: bool
+) -> None:
     for col_idx, field in enumerate(batch.schema):
         if len(findings) >= max_findings:
             return
+        if strict and _unreadable_arrow_type(field.type):
+            findings.append(
+                {
+                    "path": _masked(rel_path),
+                    "location": _masked(f"unreadable column type:{field.name}"),
+                    "match_sha256": "",
+                }
+            )
+            continue
         if not _type_contains_text(field.type):
             continue
         col = batch.column(col_idx)
@@ -872,26 +913,73 @@ def _scan_text_stream(
 ) -> None:
     """Scan text in overlapping windows with both detectors."""
     tail = ""
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
+    overlap = max(_TEXT_SCAN_OVERLAP_CHARS, len(_SCAN_SECRET.get() or ""))
     for chunk_index, chunk in enumerate(chunks):
         if len(findings) >= max_findings:
             return
         window = tail + chunk
         scan_window = _JSON_ESCAPED_AT_RE.sub("@", window) if json_like else window
-        for token in text_email_findings(scan_window):
-            # Overlapping windows can see one address twice; report it once.
-            if token in seen:
+        for item in _scan_tokens(scan_window):
+            # Overlapping windows can see one match twice; report it once.
+            if item in seen:
                 continue
-            seen.add(token)
+            seen.add(item)
             _add_findings(
-                findings, [token], rel_path=rel_path, location=f"chunk:{chunk_index}", max_findings=max_findings
+                findings, [item], rel_path=rel_path, location=f"chunk:{chunk_index}", max_findings=max_findings
             )
-        tail = window[-_TEXT_SCAN_OVERLAP_CHARS:]
+        tail = window[-overlap:]
 
 
 def _read_chunks(stream: Any) -> Iterator[str]:
     while chunk := stream.read(_TEXT_SCAN_CHUNK_CHARS):
         yield chunk
+
+
+_TEXT_BOMS = (
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+
+
+def _text_encoding(head: bytes) -> str:
+    """Pick the encoding of a text file from its first bytes: a byte-order mark, else NUL layout."""
+    for bom, encoding in _TEXT_BOMS:
+        if head.startswith(bom):
+            return encoding
+    if len(head) >= 4 and head.count(0) * 4 >= len(head):
+        # Mostly-ASCII UTF-16/32 without a byte-order mark: NUL bytes sit at fixed offsets.
+        def nul_share(offset: int, step: int) -> float:
+            sample = head[offset::step]
+            return sample.count(0) / max(len(sample), 1)
+
+        if min(nul_share(1, 4), nul_share(2, 4), nul_share(3, 4)) > 0.9:
+            return "utf-32-le"
+        if min(nul_share(0, 4), nul_share(1, 4), nul_share(2, 4)) > 0.9:
+            return "utf-32-be"
+        return "utf-16-le" if nul_share(1, 2) >= nul_share(0, 2) else "utf-16-be"
+    return "utf-8"
+
+
+def _scan_text_handle(
+    handle: Any, *, rel_path: str, json_like: bool, findings: list[dict[str, str]], max_findings: int, strict: bool
+) -> None:
+    """Decode a binary text handle as its encoding and scan it; undecodable text is a strict finding."""
+    head = handle.read(4096)
+    handle.seek(0)
+    encoding = _text_encoding(head)
+    stream = io.TextIOWrapper(handle, encoding=encoding, errors="strict" if strict else "replace", newline="")
+    try:
+        _scan_text_stream(
+            _read_chunks(stream), rel_path=rel_path, json_like=json_like, findings=findings, max_findings=max_findings
+        )
+    except UnicodeDecodeError:
+        findings.append({"path": _masked(rel_path), "location": f"undecodable {encoding} text", "match_sha256": ""})
+    finally:
+        stream.detach()
 
 
 def _read_byte_chunks(handle: Any, size: int) -> Iterator[str]:
@@ -1015,13 +1103,14 @@ def _scan_kind(path: Path) -> str:
 def _scan_file(path: Path, rel_path: str, findings: list[dict[str, str]], max_findings: int, *, strict: bool) -> None:
     kind = _scan_kind(path)
     if kind == "text":
-        with path.open("r", encoding="utf-8", errors="ignore") as stream:
-            _scan_text_stream(
-                _read_chunks(stream),
+        with path.open("rb") as handle:
+            _scan_text_handle(
+                handle,
                 rel_path=rel_path,
                 json_like=path.suffix.lower() in {".json", ".jsonl"},
                 findings=findings,
                 max_findings=max_findings,
+                strict=strict,
             )
     elif kind == "binary_index":
         _scan_binary_index(path, rel_path, findings, max_findings, strict=strict)
@@ -1035,120 +1124,78 @@ def _scan_file(path: Path, rel_path: str, findings: list[dict[str, str]], max_fi
                 {"path": _masked(rel_path), "location": "unclassified compressed member", "match_sha256": ""}
             )
             return
-        with gzip.open(path, "rt", encoding="utf-8", errors="ignore") as stream:
-            _scan_text_stream(
-                _read_chunks(stream),
+        with gzip.open(path, "rb") as handle:
+            _scan_text_handle(
+                handle,
                 rel_path=rel_path,
                 json_like=inner_suffix in {".json", ".jsonl"},
                 findings=findings,
                 max_findings=max_findings,
+                strict=strict,
             )
     elif kind == "arrow":
         with pa.memory_map(str(path), "r") as source:
             reader = pa.ipc.open_file(source)
             _scan_schema_metadata(reader.schema, rel_path, findings, max_findings)
             for batch_index in range(reader.num_record_batches):
-                _scan_arrow_batch(reader.get_batch(batch_index), rel_path, findings, max_findings)
+                _scan_arrow_batch(reader.get_batch(batch_index), rel_path, findings, max_findings, strict=strict)
                 if len(findings) >= max_findings:
                     return
     elif kind == "parquet":
         parquet = pq.ParquetFile(path)
         _scan_schema_metadata(parquet.schema_arrow, rel_path, findings, max_findings)
         for batch in parquet.iter_batches():
-            _scan_arrow_batch(batch, rel_path, findings, max_findings)
+            _scan_arrow_batch(batch, rel_path, findings, max_findings, strict=strict)
             if len(findings) >= max_findings:
                 return
     elif strict:
         findings.append({"path": _masked(rel_path), "location": "unclassified file type", "match_sha256": ""})
 
 
-def scan_tree_for_plaintext_emails(root: Path, *, max_findings: int = 20, strict: bool = False) -> list[dict[str, str]]:
+def scan_tree_for_plaintext_emails(
+    root: Path,
+    *,
+    max_findings: int = 20,
+    strict: bool = False,
+    secret: str | None = None,
+    detect_emails: bool = True,
+) -> list[dict[str, str]]:
     """Scan every file under ``root`` for plaintext emails with both detectors.
 
     Covers file names, JSON and other text (including JSON-escaped at-signs), gzip members,
     Arrow and Parquet columns of any nested string type, and their schema and field metadata,
     LightGBM text models, the strings and text arrays stored in pickles, and the name blob of name-count
     indexes (Arrow lookup indexes hold no text). With ``strict``, any file type outside that
-    inventory is itself a finding, so publication cannot ship unread files.
-    Findings carry a short hash of the match, never the address.
+    inventory, undecodable text, and Arrow column types the walk cannot read are findings, so
+    publication cannot ship unread content; strict mode also reports unkeyed (1.4) email hashes and
+    hashes keyed with another release key anywhere in the tree. ``secret`` (the release key) is
+    looked for in file names and all decoded content. ``detect_emails=False`` checks only the secret.
+    Findings carry a short hash of the match, never the address or the key.
     """
     root = root.resolve()
     findings: list[dict[str, str]] = []
-    for path in sorted(root.rglob("*")):
-        if len(findings) >= max_findings:
-            break
-        rel_path = path.relative_to(root).as_posix()
-        _add_findings(
-            findings, text_email_findings(rel_path), rel_path=rel_path, location="file name", max_findings=max_findings
-        )
-        if path.is_file():
-            _scan_file(path, rel_path, findings, max_findings, strict=strict)
+    key_id: str | None = None
+    if strict and detect_emails:
+        try:
+            key_id = email_key_id()
+        except EmailHmacKeyError:
+            key_id = None
+
+    def scan() -> None:
+        # Runs in a copied context, so the settings vanish when the scan ends, even on error.
+        _SCAN_SECRET.set(secret or None)
+        _SCAN_EMAILS.set(detect_emails)
+        _SCAN_STRICT.set(strict)
+        _SCAN_KEY_ID.set(key_id)
+        for path in sorted(root.rglob("*")):
+            if len(findings) >= max_findings:
+                break
+            rel_path = path.relative_to(root).as_posix()
+            _add_findings(
+                findings, _scan_tokens(rel_path), rel_path=rel_path, location="file name", max_findings=max_findings
+            )
+            if path.is_file():
+                _scan_file(path, rel_path, findings, max_findings, strict=strict)
+
+    contextvars.copy_context().run(scan)
     return findings
-
-
-def hash_release_emails(output_root: Path, *, scrub_free_text: bool = False) -> dict[str, dict[str, int]]:
-    """Hash replay email columns and source fields, then refresh checksum references.
-
-    Discovers datasets dynamically from ``replay_manifest.json`` and staged directories
-    rather than relying on a fixed giant list.
-
-    Args:
-        output_root: Staged root containing the dataset and source bundles.
-        scrub_free_text: When True, also scrub plaintext emails from free-text
-            ``affiliations``, ``title``, ``abstract`` and author-name fields.
-
-    Returns:
-        Changed Arrow values and source fields for each discovered dataset.
-    """
-    _validate_arrow_email_policy()
-    report: dict[str, dict[str, int]] = {}
-    dataset = output_root / "dataset"
-    source_root = output_root / "source"
-    replay_path = dataset / "replay_manifest.json"
-    replay: dict[str, Any] | None = None
-    replay_dirty = False
-    modified_sources: list[Path] = []
-    for name in _discover_release_datasets(output_root):
-        directory = dataset / "datasets" / name
-        if not directory.exists():
-            continue
-        table_counts = {
-            table: _redact_arrow(path, scrub_free_text=scrub_free_text)
-            for table in _ARROW_COUNT_FIELDS
-            if (path := directory / f"{table}.arrow").is_file() or table == "signatures"
-        }
-        changed = sum(table_counts.values())
-
-        source_dir = source_root / "corrected_replay" / "raw" / name
-        source = source_dir / "signatures.json"
-        source_sig_changed = _hash_source_json(source, scrub_free_text=scrub_free_text) if source.exists() else 0
-        if source_sig_changed:
-            modified_sources.append(source)
-        source_papers = source_dir / "papers.json"
-        source_papers_changed = _scrub_papers_json(source_papers) if scrub_free_text and source_papers.is_file() else 0
-        if source_papers_changed:
-            modified_sources.append(source_papers)
-        source_changed = source_sig_changed + source_papers_changed
-
-        report[name] = {"arrow_values": changed, "source_fields": source_changed}
-        if not changed:
-            continue
-        changed_tables = [table for table, count in table_counts.items() if count]
-        _refresh_arrow_dataset_manifest(directory, changed_tables)
-        if replay_path.is_file():
-            if replay is None:
-                replay = json.loads(replay_path.read_text(encoding="utf-8"))
-            if isinstance(replay.get("dataset_manifests"), dict) and name in replay["dataset_manifests"]:
-                replay["dataset_manifests"][name]["sha256"] = sha256_file(directory / "manifest.json")
-                replay_dirty = True
-    if modified_sources:
-        _refresh_source_inventory(source_root, modified_sources)
-    if replay is not None and replay_dirty:
-        _write_json(replay_path, replay)
-        public_path = dataset / "manifest.json"
-        if public_path.is_file():
-            public = json.loads(public_path.read_text(encoding="utf-8"))
-            if isinstance(public.get("replay_bundles"), dict) and "incremental" in public["replay_bundles"]:
-                public["replay_bundles"]["incremental"]["sha256"] = sha256_file(replay_path)
-                _write_json(public_path, public)
-    return report

@@ -33,7 +33,7 @@ def _tolerant(function: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
     The removed Python rules read a lone surrogate (from an escaped JSON string) as a non-letter
     separator that Armenian romanization skips (category Cs). U+E000 (private use, category Co)
     behaves the same in the Rust rules: equal outputs at a11efe26 on 32,000 fuzzed surrogate
-    strings, Armenian contexts included (scratch/py_rust_checks_20261128/surrogate_fuzz.py).
+    strings, Armenian contexts included (2026-11-29 fuzz check).
     A symbol such as U+25A1 breaks the Armenian word context; U+FFFD is deleted, joining the
     tokens around it. Valid text pays nothing.
     """

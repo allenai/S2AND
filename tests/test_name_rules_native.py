@@ -160,3 +160,36 @@ def test_name_rules_submodule_is_not_shadowed() -> None:
 def test_surname_variant_map_is_sorted() -> None:
     variants = list(surname_variant_map())
     assert variants == sorted(variants)
+
+
+def test_resolved_alias_sets_pickle_before_and_after_a_name_check() -> None:
+    import copy
+    import pickle
+
+    from s2and.text.name_rules import ResolvedAliasSet, build_name_rules
+
+    aliases = ResolvedAliasSet({("bill", "william")})
+    for _ in range(2):
+        restored = pickle.loads(pickle.dumps(aliases))
+        assert isinstance(restored, ResolvedAliasSet) and restored == aliases
+        assert copy.deepcopy(aliases) == aliases
+        build_name_rules(aliases)  # the second round pickles a set that carries native rules
+    assert build_name_rules(restored).first_names_compatible("bill", "william")
+
+
+def test_custom_alias_sets_never_load_the_packaged_table(monkeypatch) -> None:
+    from s2and import name_tuple_artifact
+    from s2and.incremental_linking.completion_metadata import name_tuples_for_incremental_rules
+    from s2and.text.name_rules import build_name_rules
+
+    name_tuple_artifact.load_packaged_name_tuple_artifact.cache_clear()
+
+    def refuse() -> None:
+        raise AssertionError("a custom alias set must not load the packaged table")
+
+    # The packaged loader reads the file through this function; any read fails the test.
+    monkeypatch.setattr(name_tuple_artifact, "load_name_tuple_artifact", lambda *_a, **_k: refuse())
+    for custom in ({("bill", "william")}, frozenset({("bill", "william")})):
+        resolved = name_tuples_for_incremental_rules(custom)
+        assert build_name_rules(resolved).first_names_compatible("bill", "william")
+    name_tuple_artifact.load_packaged_name_tuple_artifact.cache_clear()

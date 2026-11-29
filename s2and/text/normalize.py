@@ -347,7 +347,7 @@ def normalize_title(text: str | None) -> str:
 def _orcid_text(value: Any) -> str:
     # Lone surrogates cannot cross into Rust; U+E000 is neither a digit nor "x", so the ORCID
     # boundaries around it are unchanged.
-    return _LONE_SURROGATE.sub("", str(value))
+    return _LONE_SURROGATE.sub("\ue000", str(value))
 
 
 def normalize_orcid(value: Any) -> str | None:

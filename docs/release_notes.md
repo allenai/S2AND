@@ -144,9 +144,13 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
   `s2and.text.NameRules` holds one alias set, and `s2and.text.build_name_rules(aliases)` returns
   one. The packaged aliases map to rules built once per process. `name_tuples_for_incremental_rules`
   resolves a caller's set or frozenset to a `ResolvedAliasSet` (a frozenset) that builds its rules
-  at most once and releases them with the request; the comparison functions also accept a plain
-  set at a per-call cost (about 1.7 ms for the packaged table). `s2and.text.name_rules` is the
-  module, as before. Behavior that differs from the removed Python code:
+  on first use and keeps them as long as the object lives; copies (`.copy()`, `|`, `frozenset(...)`,
+  `ANDData`'s alias handling) are plain frozensets without rules, a pickled `ResolvedAliasSet`
+  carries only its pairs, and two threads can each build the rules once on first use. Resolving
+  a caller's aliases never reads the packaged alias file. The comparison functions also accept
+  any other set or frozenset at a per-call cost (about 1.7 ms for the packaged table's size).
+  `s2and.text.name_rules` is the module, as before. Behavior that differs from the removed Python
+  code:
   - Code points that Unicode 15.1 leaves unassigned but Unicode 17 assigns (for example U+1C89)
     follow the extension's Unicode 17 tables. The hard constraints already used those tables, so
     this removes a Python/Rust disagreement on such names; a regenerated count index can key them

@@ -56,13 +56,31 @@ class TestClusterer(unittest.TestCase):
         rng = random.Random(7)
         alphabet = "0123456789xX-‐−  /:.ab٠"
         samples = ["".join(rng.choice(alphabet) for _ in range(rng.randint(12, 28))) for _ in range(20000)]
+
+        from s2and.text.normalize import DASH_CHARS
+
+        def orcid_like() -> str:
+            # Valid-shaped ids with mixed dashes or spaces, x/X check characters and junk around.
+            digits = "".join(rng.choice("0123456789") for _ in range(15)) + rng.choice("0123456789xX")
+            dashes = [rng.choice(DASH_CHARS + " ") for _ in range(3)]
+            return f"{digits[0:4]}{dashes[0]}{digits[4:8]}{dashes[1]}{digits[8:12]}{dashes[2]}{digits[12:16]}"
+
+        def junk() -> str:
+            return "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 4)))
+
+        for _ in range(20000):
+            second = orcid_like() if rng.random() < 0.3 else ""
+            samples.append(f"{junk()}{orcid_like()}{junk()} {second}")
+        matches = 0
         for text in samples:
             match = ORCID_PATTERN.search(text.strip())
             expected = None
             if match is not None:
+                matches += 1
                 compact = "".join(c for c in match.group(0) if c.isascii() and c.isalnum()).upper()
                 expected = f"{compact[0:4]}-{compact[4:8]}-{compact[8:12]}-{compact[12:16]}"
             assert normalize_orcid(text) == expected, text
+        assert matches > 5000, "the fuzz must exercise real matches, not only misses"
 
     def test_canonical_first_cleans_punctuation_and_preserves_dashes(self):
         assert canonicalize_name_parts("!!!", None, None).first == ""

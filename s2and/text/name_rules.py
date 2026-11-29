@@ -38,6 +38,10 @@ class ResolvedAliasSet(frozenset):
 
     __slots__ = ("_rules",)
 
+    def __reduce__(self) -> tuple[type[ResolvedAliasSet], tuple[frozenset[tuple[str, str]]]]:
+        # Pickle only the pairs; the native rules are rebuilt on first use after loading.
+        return (type(self), (frozenset(self),))
+
 
 def _new_rules(name_tuples: AliasSet) -> NameRules:
     """Build native rules from alias pairs (about 1.7 ms for the packaged table)."""
@@ -53,9 +57,9 @@ def _packaged_rules() -> NameRules:
 
 
 def _is_packaged(name_tuples: AliasSet) -> bool:
-    from s2and.name_tuple_artifact import load_packaged_name_tuple_artifact
+    from s2and.name_tuple_artifact import is_packaged_name_tuple_pairs
 
-    return name_tuples is load_packaged_name_tuple_artifact().pairs
+    return is_packaged_name_tuple_pairs(name_tuples)
 
 
 def build_name_rules(name_tuples: NameRules | AliasSet) -> NameRules:

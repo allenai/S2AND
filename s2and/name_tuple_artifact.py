@@ -74,3 +74,15 @@ def load_packaged_name_tuple_artifact() -> NameTupleArtifact:
     """Validate and retain the immutable packaged canonical artifact once."""
 
     return load_name_tuple_artifact(Path(_PACKAGE_DATA_DIR) / "s2and_name_tuples_canonical.txt")
+
+
+def is_packaged_name_tuple_pairs(pairs: object) -> bool:
+    """Return whether ``pairs`` is the packaged artifact's alias set, without loading the artifact.
+
+    An object can only be the packaged set after the artifact was loaded, so a caller's own
+    alias set never depends on the packaged file.
+    """
+
+    if load_packaged_name_tuple_artifact.cache_info().currsize == 0:
+        return False
+    return pairs is load_packaged_name_tuple_artifact().pairs

@@ -4,7 +4,7 @@ import logging
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Protocol
 
-from s2and.name_tuple_artifact import load_packaged_name_tuple_artifact
+from s2and.name_tuple_artifact import is_packaged_name_tuple_pairs, load_packaged_name_tuple_artifact
 from s2and.text import (
     canonical_name_tuple_pair,
     canonicalize_name_parts,
@@ -107,7 +107,7 @@ def name_tuples_for_incremental_rules(
     if name_tuples is None:
         return load_packaged_name_tuple_artifact().pairs
     if isinstance(name_tuples, frozenset):
-        if name_tuples is load_packaged_name_tuple_artifact().pairs:
+        if is_packaged_name_tuple_pairs(name_tuples):
             return name_tuples
         return ResolvedAliasSet(name_tuples)
     if isinstance(name_tuples, set):

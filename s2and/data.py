@@ -8,7 +8,7 @@ import pickle
 import platform
 import time
 from bisect import bisect_right
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypedDict, cast
@@ -18,8 +18,6 @@ from tqdm import tqdm
 
 from s2and.arrow_inputs import ArrowDataset
 from s2and.consts import (
-    CLUSTER_SEEDS_LOOKUP,
-    LARGE_DISTANCE,
     NAME_COUNTS_INDEX_PATH,
     NUMPY_NAN,
     normalize_paper_year,
@@ -27,26 +25,15 @@ from s2and.consts import (
 from s2and.mp import UniversalPool
 from s2and.name_counts_index import NameCountsIndex
 from s2and.name_tuple_artifact import load_packaged_name_tuple_artifact
-from s2and.runtime import (
-    RuntimeContext,
-    build_runtime_context,
-    stage_uses_rust,
-)
+from s2and.runtime import build_runtime_context
 from s2and.sampling import random_sampling, sampling
 from s2and.text import (
-    AFFILIATIONS_STOP_WORDS,
-    VENUE_STOP_WORDS,
     CanonicalNameParts,
     canonical_name_count_keys,
     canonical_name_tuple_pair,
-    canonical_names_conflict,
     canonicalize_name_parts,
-    canonicalize_name_text,
     compute_block,
     detect_language,
-    get_text_ngrams,
-    get_text_ngrams_words,
-    given_name_for_constraint,
     normalize_orcid_compact,
     normalize_text,
     normalize_title,
@@ -361,73 +348,8 @@ def _sample_within_block_random_pairs(
     return sampled_pairs
 
 
-def _signature_preprocess_backend_decision(runtime_context: RuntimeContext) -> bool:
-    use_rust_backend = stage_uses_rust(runtime_context)
-    if not use_rust_backend:
-        return False
-    from s2and import feature_port
-
-    feature_port._require_rust_runtime()  # noqa: SLF001
-    return True
-
-
-def _ordered_coauthors_for_signature(signature: Signature, papers: dict[str, Paper]) -> list[str]:
-    if signature.author_info_position is None:
-        raise ValueError(
-            "Signature is missing author_info_position for coauthor ngram materialization "
-            f"(signature_id={signature.signature_id} paper_id={signature.paper_id})"
-        )
-    paper = papers.get(str(signature.paper_id))
-    if paper is None:
-        logger.warning(
-            "Missing paper for signature ngram materialization; treating coauthors as empty "
-            "(signature_id=%s paper_id=%s)",
-            signature.signature_id,
-            signature.paper_id,
-        )
-        return []
-    # Rust deferred paper preprocessing can leave `paper.authors` as raw names here.
-    return [
-        normalize_text(author.author_name)
-        for author in paper.authors
-        if author.position != signature.author_info_position
-    ]
-
-
-def _python_signature_ngrams_batch(
-    coauthor_texts: list[str], affiliation_texts: list[str]
-) -> tuple[list[Counter], list[Counter]]:
-    coauthor_counters = [
-        get_text_ngrams(text, stopwords=None, use_bigrams=True, drop_short_tokens=False) if text else Counter()
-        for text in coauthor_texts
-    ]
-    affiliation_counters = [
-        get_text_ngrams_words(text, stopwords=AFFILIATIONS_STOP_WORDS) if text else Counter()
-        for text in affiliation_texts
-    ]
-    return coauthor_counters, affiliation_counters
-
-
 def _assemble_full_name(parts: list[str | None]) -> str:
     return " ".join([part.strip() for part in parts if part is not None and len(part) != 0]).strip()
-
-
-def _build_signature_ngram_texts(
-    *,
-    coauthors: list[str],
-    affiliations: list[str],
-    normalize_coauthors: bool,
-    normalize_affiliations: bool,
-) -> tuple[str, str]:
-    coauthor_values = [normalize_text(coauthor) for coauthor in coauthors] if normalize_coauthors else coauthors
-    affiliation_values = (
-        [normalize_text(affiliation) for affiliation in affiliations] if normalize_affiliations else affiliations
-    )
-    coauthor_values = [value for value in coauthor_values if value]
-    affiliation_values = [value for value in affiliation_values if value]
-    coauthor_text = " ".join(coauthor_values) if len(coauthor_values) > 0 else ""
-    affiliation_text = " ".join(affiliation_values)
-    return coauthor_text, affiliation_text
 
 
 class NameCounts(NamedTuple):
@@ -446,12 +368,8 @@ class Signature(NamedTuple):
     author_info_last: str
     author_info_suffix_normalized: str | None
     author_info_suffix: str | None
-    author_info_coauthors: set[str] | None
-    author_info_coauthor_blocks: set[str] | None
     author_info_full_name: str | None
     author_info_affiliations: list[str]
-    author_info_affiliations_n_grams: Counter | None
-    author_info_coauthor_n_grams: Counter | None
     author_info_email: str | None
     author_info_orcid: str | None
     author_info_name_counts: NameCounts | None
@@ -479,13 +397,9 @@ class Paper(NamedTuple):
     is_reliable: bool | None
     language_reliability: float | None
     predicted_language: str | None
-    title_ngrams_words: Counter | None
     authors: list[Author]
     venue: str | None
     journal_name: str | None
-    title_ngrams_chars: Counter | None
-    venue_ngrams: Counter | None
-    journal_ngrams: Counter | None
     year: int | None
     paper_id: str | int
 
@@ -499,14 +413,10 @@ class _SignaturePreprocessRow(TypedDict):
     middle_normalized: str | None
     last_normalized: str | None
     suffix_normalized: str | None
-    coauthor_set: set[str] | None
-    coauthor_blocks: set[str] | None
     affiliations: list[str]
     full_name: str | None
     count_keys: tuple[str | None, str | None, str | None, str | None] | None
     normalized_orcid: str | None
-    coauthor_text: str
-    affiliation_text: str
 
 
 class ANDData:
@@ -651,15 +561,11 @@ class ANDData:
                 raise ValueError("Arrow training requires mode='train' and preprocess=True")
             if specter_embeddings is not None or name_counts_index is not None:
                 raise ValueError("Arrow training reads SPECTER and name counts from its ArrowDataset")
-        self.runtime_context = build_runtime_context(
-            "dataset_build",
-            backend="rust" if _arrow_dataset is not None else "python",
-        )
+        self.runtime_context = build_runtime_context("dataset_build")
         self.original_signatures_path = signatures if isinstance(signatures, str) else None
         self.original_papers_path = papers if isinstance(papers, str) else None
         self.signatures_path = self.original_signatures_path
         self.papers_path = self.original_papers_path
-        self._s2and_python_pair_ngrams_ready: bool = False
         self.clusters_path = clusters if isinstance(clusters, str) else None
         self.cluster_seeds_path = cluster_seeds if isinstance(cluster_seeds, str) else None
         self.specter_embeddings_path = specter_embeddings if isinstance(specter_embeddings, str) else None
@@ -705,12 +611,8 @@ class ANDData:
                     author_info_last=signature["author_info"]["last"],
                     author_info_suffix_normalized=None,
                     author_info_suffix=signature["author_info"]["suffix"],
-                    author_info_coauthors=None,
-                    author_info_coauthor_blocks=None,
                     author_info_full_name=None,
                     author_info_affiliations=signature["author_info"]["affiliations"],
-                    author_info_affiliations_n_grams=None,
-                    author_info_coauthor_n_grams=None,
                     author_info_email=signature["author_info"]["email"],
                     # Ingest-time stripping is stronger than scoring-time
                     # `Clusterer.suppress_orcid`: it also affects subblocking.
@@ -758,7 +660,6 @@ class ANDData:
                     is_reliable=None,
                     language_reliability=None,
                     predicted_language=None,
-                    title_ngrams_words=None,
                     authors=[
                         Author(
                             author_name=author["author_name"],
@@ -768,9 +669,6 @@ class ANDData:
                     ],
                     venue=paper["venue"],
                     journal_name=paper["journal_name"],
-                    title_ngrams_chars=None,
-                    venue_ngrams=None,
-                    journal_ngrams=None,
                     year=paper["year"],
                     paper_id=paper["paper_id"],
                 )
@@ -1008,31 +906,14 @@ class ANDData:
         -------
         nothing, modifies self.signatures
         """
-        runtime_context = self.runtime_context
-        use_rust_backend = _signature_preprocess_backend_decision(runtime_context)
-        use_rust_featurizer = use_rust_backend
-        rust_module_available = use_rust_backend
-        defer_signature_ngrams_to_rust = self.arrow_dataset is not None
+        # Arrow-backed datasets leave name normalization to Rust.
         defer_signature_fields_to_rust = self.arrow_dataset is not None
-        logger.info(
-            "Signature preprocessing backend decision: backend=%s use_rust_featurizer=%s rust_module_available=%s "
-            "defer_signature_ngrams_to_rust=%s defer_signature_fields_to_rust=%s "
-            "run_id=%s",
-            "rust" if use_rust_backend else "python",
-            use_rust_featurizer,
-            rust_module_available,
-            defer_signature_ngrams_to_rust,
-            defer_signature_fields_to_rust,
-            runtime_context.run_id,
-        )
 
         signature_ids = list(self.signatures.keys())
         with tqdm(total=len(signature_ids), desc="Preprocessing signatures") as progress_bar:
             for batch_start in range(0, len(signature_ids), SIGNATURE_PREPROCESS_BATCH_SIZE):
                 batch_signature_ids = signature_ids[batch_start : batch_start + SIGNATURE_PREPROCESS_BATCH_SIZE]
                 batch_rows: list[_SignaturePreprocessRow] = []
-                batch_coauthor_texts: list[str] = []
-                batch_affiliation_texts: list[str] = []
 
                 for signature_id in batch_signature_ids:
                     signature = self.signatures[signature_id]
@@ -1044,23 +925,10 @@ class ANDData:
                     stored_last_normalized: str | None = signature.author_info_last_normalized
                     stored_suffix_normalized: str | None = signature.author_info_suffix_normalized
 
-                    # Coauthor lists feed only preprocessed featurization. Each costs one entry per
-                    # paper author, which is quadratic on papers with thousands of authors.
-                    coauthors: list[str] | None = None
-                    if self.preprocess and len(self.papers) != 0 and not defer_signature_fields_to_rust:
-                        coauthors = _ordered_coauthors_for_signature(signature, self.papers)
-
-                    coauthor_set = set(coauthors) if coauthors is not None else None
-                    coauthor_blocks = (
-                        set(self.compute_block_fn(author) for author in coauthors) if coauthors is not None else None
-                    )
-
                     affiliations: list[str] = signature.author_info_affiliations
                     full_name = signature.author_info_full_name
                     normalized_orcid = signature.author_info_orcid
                     count_keys: tuple[str | None, str | None, str | None, str | None] | None = None
-                    coauthor_text = ""
-                    affiliation_text = ""
 
                     if self.preprocess:
                         if defer_signature_fields_to_rust:
@@ -1068,8 +936,6 @@ class ANDData:
                             stored_middle_normalized = None
                             stored_last_normalized = None
                             stored_suffix_normalized = None
-                            coauthor_set = None
-                            coauthor_blocks = None
                             # Rust derives the canonical query-author facet from
                             # the Arrow name fields. Do not retain or synthesize
                             # a raw-text full name on the Python object.
@@ -1094,13 +960,6 @@ class ANDData:
                                 for affiliation in signature.author_info_affiliations
                                 if (normalized_affiliation := normalize_text(affiliation))
                             ]
-                            if not defer_signature_ngrams_to_rust:
-                                coauthor_text, affiliation_text = _build_signature_ngram_texts(
-                                    coauthors=coauthors or [],
-                                    affiliations=affiliations,
-                                    normalize_coauthors=False,
-                                    normalize_affiliations=False,
-                                )
 
                         count_keys = None
                         if self.name_counts_index is not None:
@@ -1133,27 +992,11 @@ class ANDData:
                             "middle_normalized": stored_middle_normalized,
                             "last_normalized": stored_last_normalized,
                             "suffix_normalized": stored_suffix_normalized,
-                            "coauthor_set": coauthor_set,
-                            "coauthor_blocks": coauthor_blocks,
                             "affiliations": affiliations,
                             "full_name": full_name,
                             "count_keys": count_keys,
                             "normalized_orcid": normalized_orcid,
-                            "coauthor_text": coauthor_text,
-                            "affiliation_text": affiliation_text,
                         }
-                    )
-
-                    if self.preprocess and not defer_signature_ngrams_to_rust:
-                        batch_coauthor_texts.append(coauthor_text)
-                        batch_affiliation_texts.append(affiliation_text)
-
-                batch_coauthor_ngrams: list[Counter] = []
-                batch_affiliation_ngrams: list[Counter] = []
-                if self.preprocess and not defer_signature_ngrams_to_rust:
-                    batch_coauthor_ngrams, batch_affiliation_ngrams = _python_signature_ngrams_batch(
-                        batch_coauthor_texts,
-                        batch_affiliation_texts,
                     )
 
                 batch_name_counts: list[NameCounts] = []
@@ -1191,81 +1034,17 @@ class ANDData:
                         "author_info_middle_normalized": row["middle_normalized"],
                         "author_info_last_normalized": row["last_normalized"],
                         "author_info_suffix_normalized": row["suffix_normalized"],
-                        "author_info_coauthors": row["coauthor_set"],
-                        "author_info_coauthor_blocks": row["coauthor_blocks"],
                     }
                     if self.preprocess:
                         replace_kwargs.update(
                             {
                                 "author_info_full_name": row["full_name"],
                                 "author_info_affiliations": row["affiliations"],
-                                "author_info_affiliations_n_grams": (
-                                    None if defer_signature_ngrams_to_rust else batch_affiliation_ngrams[idx]
-                                ),
-                                "author_info_coauthor_n_grams": (
-                                    None if defer_signature_ngrams_to_rust else batch_coauthor_ngrams[idx]
-                                ),
                                 "author_info_name_counts": batch_name_counts[idx],
                                 "author_info_orcid": row["normalized_orcid"],
                             }
                         )
                     self.signatures[row["signature_id"]] = row["signature"]._replace(**replace_kwargs)
-
-                progress_bar.update(len(batch_signature_ids))
-
-    def materialize_signature_ngrams_python(self, batch_size: int = SIGNATURE_PREPROCESS_BATCH_SIZE) -> None:
-        """
-        Materialize signature n-gram Counters in Python for signatures that are missing them.
-
-        This is primarily intended for fallback/debug paths when Rust-owned signature n-grams
-        are deferred during preprocessing.
-        """
-        if batch_size <= 0:
-            raise ValueError(f"batch_size must be positive, got {batch_size}")
-
-        signature_ids = list(self.signatures.keys())
-        logger.info("Materializing missing signature ngrams in Python for %d signatures", len(signature_ids))
-        with tqdm(total=len(signature_ids), desc="Materializing signature ngrams") as progress_bar:
-            for batch_start in range(0, len(signature_ids), batch_size):
-                batch_signature_ids = signature_ids[batch_start : batch_start + batch_size]
-                pending_signature_ids: list[str] = []
-                batch_coauthor_texts: list[str] = []
-                batch_affiliation_texts: list[str] = []
-
-                for signature_id in batch_signature_ids:
-                    signature = self.signatures[signature_id]
-                    if (
-                        signature.author_info_affiliations_n_grams is not None
-                        and signature.author_info_coauthor_n_grams is not None
-                    ):
-                        continue
-
-                    coauthors = _ordered_coauthors_for_signature(signature, self.papers)
-                    normalized_affiliations = list(signature.author_info_affiliations or [])
-                    # `get_text_ngrams_words` performs stopword and single-character filtering.
-                    # Keep this normalization path idempotent as a safe fallback for deferred Rust paths.
-                    coauthor_text, affiliation_text = _build_signature_ngram_texts(
-                        coauthors=coauthors,
-                        affiliations=normalized_affiliations,
-                        normalize_coauthors=True,
-                        normalize_affiliations=True,
-                    )
-
-                    pending_signature_ids.append(signature_id)
-                    batch_coauthor_texts.append(coauthor_text)
-                    batch_affiliation_texts.append(affiliation_text)
-
-                if pending_signature_ids:
-                    batch_coauthor_ngrams, batch_affiliation_ngrams = _python_signature_ngrams_batch(
-                        batch_coauthor_texts,
-                        batch_affiliation_texts,
-                    )
-                    for idx, signature_id in enumerate(pending_signature_ids):
-                        signature = self.signatures[signature_id]
-                        self.signatures[signature_id] = signature._replace(
-                            author_info_affiliations_n_grams=batch_affiliation_ngrams[idx],
-                            author_info_coauthor_n_grams=batch_coauthor_ngrams[idx],
-                        )
 
                 progress_bar.update(len(batch_signature_ids))
 
@@ -1390,152 +1169,6 @@ class ANDData:
         for signature_id, signature in self.signatures.items():
             blocks[signature.author_info_block].append(signature_id)
         return dict(blocks)
-
-    def get_constraint(
-        self,
-        signature_id_1: str,
-        signature_id_2: str,
-        low_value: float | int = 0,
-        high_value: float | int = LARGE_DISTANCE,
-        dont_merge_cluster_seeds: bool = True,
-        incremental_dont_use_cluster_seeds: bool = False,
-        suppress_orcid: bool = False,
-    ) -> float | None:
-        """Apply pairwise hard constraints for a signature pair.
-
-        Precedence:
-        1) Apply passed-in cluster seed constraints first (`disallow`/`require`).
-        2) Optionally disallow merging signatures that belong to different
-           required-seed groups when `dont_merge_cluster_seeds` is enabled.
-        3) If both ORCIDs are present and equal and `suppress_orcid` is false, return `low_value`.
-        4) Return `high_value` for deterministic conflicts:
-           - normalized last names disagree (hyphen/space-insensitive)
-           - for two given names written in Han, kana or hangul only,
-             their complete transliterations differ
-           - for other pairs, the first initials disagree, the first names
-             are neither compatible prefixes nor known aliases from
-             `self.name_tuples`, or the effective middle names conflict
-
-        If no hard rule applies, return `None`.
-
-        Parameters
-        ----------
-        signature_id_1: string
-            one signature id in the pair
-        signature_id_2: string
-            the other signature id in the pair
-        low_value: float
-            value to assign to same person override
-        high_value: float
-            value to assign to different person overrid
-        dont_merge_cluster_seeds: bool
-            this flag controls whether to use cluster seeds to enforce "dont merge"
-            as well as "must merge" constraints
-        incremental_dont_use_cluster_seeds: bool
-            If true, ignore cluster-seed require groups, including the derived
-            cross-group disallow rule. Explicit `cluster_seeds_disallow` pairs
-            still apply as hard negatives.
-        suppress_orcid: bool
-            If true, do not use same-ORCID equality as a must-link constraint.
-
-        Returns
-        -------
-        float: the constraint value
-        """
-        return self._get_constraint(
-            signature_id_1,
-            signature_id_2,
-            cluster_seeds_require=self.cluster_seeds_require,
-            cluster_seeds_disallow=self.cluster_seeds_disallow,
-            low_value=low_value,
-            high_value=high_value,
-            dont_merge_cluster_seeds=dont_merge_cluster_seeds,
-            incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-            suppress_orcid=suppress_orcid,
-        )
-
-    def _get_constraint(
-        self,
-        signature_id_1: str,
-        signature_id_2: str,
-        *,
-        cluster_seeds_require: Mapping[str, int | str],
-        cluster_seeds_disallow: set[tuple[str, str]],
-        low_value: float | int = 0,
-        high_value: float | int = LARGE_DISTANCE,
-        dont_merge_cluster_seeds: bool = True,
-        incremental_dont_use_cluster_seeds: bool = False,
-        suppress_orcid: bool = False,
-    ) -> float | None:
-        """Apply hard constraints using explicitly supplied seed state."""
-        signature_1 = self.signatures[signature_id_1]
-        signature_2 = self.signatures[signature_id_2]
-
-        def _materialize_constraint_name_parts(signature: Signature) -> tuple[str, str]:
-            first = signature.author_info_first_normalized
-            middle = signature.author_info_middle_normalized
-            if first is None or middle is None:
-                computed = canonicalize_name_parts(
-                    signature.author_info_first,
-                    signature.author_info_middle,
-                    signature.author_info_last,
-                )
-                if first is None:
-                    first = computed.first
-                if middle is None:
-                    middle = computed.middle
-            return first or "", middle or ""
-
-        def _materialize_constraint_last_normalized(signature: Signature) -> str:
-            if signature.author_info_last_normalized is not None:
-                return signature.author_info_last_normalized
-            return canonicalize_name_text(signature.author_info_last)
-
-        first_1, middle_1_text = _materialize_constraint_name_parts(signature_1)
-        first_2, middle_2_text = _materialize_constraint_name_parts(signature_2)
-
-        orcid_1 = normalize_orcid_compact(signature_1.author_info_orcid)
-        orcid_2 = normalize_orcid_compact(signature_2.author_info_orcid)
-
-        # Explicit disallow pairs are hard negatives; the incremental flag only
-        # suppresses seed-cluster require groups and derived cross-group disallows.
-        if (signature_id_1, signature_id_2) in cluster_seeds_disallow or (
-            signature_id_2,
-            signature_id_1,
-        ) in cluster_seeds_disallow:
-            return CLUSTER_SEEDS_LOOKUP["disallow"]
-        elif (
-            not incremental_dont_use_cluster_seeds
-            and signature_id_1 in cluster_seeds_require
-            and signature_id_2 in cluster_seeds_require
-            and cluster_seeds_require[signature_id_1] == cluster_seeds_require[signature_id_2]
-        ):
-            # Membership, not sentinel defaults: any seed ID, including -1 or -2, is valid.
-            return CLUSTER_SEEDS_LOOKUP["require"]
-        elif (
-            dont_merge_cluster_seeds
-            and (not incremental_dont_use_cluster_seeds)
-            and (signature_id_1 in cluster_seeds_require and signature_id_2 in cluster_seeds_require)
-            and (cluster_seeds_require[signature_id_1] != cluster_seeds_require[signature_id_2])
-        ):
-            return CLUSTER_SEEDS_LOOKUP["disallow"]
-        # orcid is a very reliable indicator: if 2 orcids are present and equal, then they are the same person
-        # but if they are not equal, we can't say much
-        elif not suppress_orcid and orcid_1 is not None and orcid_2 is not None and orcid_1 == orcid_2:
-            return low_value
-        # The name rule compares canonical last names, first initials, first
-        # names and effective middle names (see canonical_names_conflict).
-        elif canonical_names_conflict(
-            CanonicalNameParts(first_1, middle_1_text, _materialize_constraint_last_normalized(signature_1)),
-            CanonicalNameParts(first_2, middle_2_text, _materialize_constraint_last_normalized(signature_2)),
-            self.name_tuples,
-            cjk_given_names=(
-                given_name_for_constraint(signature_1.author_info_first, signature_1.author_info_middle),
-                given_name_for_constraint(signature_2.author_info_first, signature_2.author_info_middle),
-            ),
-        ):
-            return high_value
-        return None
 
     def get_signatures_to_block(self) -> dict[str, str]:
         """
@@ -2161,7 +1794,6 @@ def preprocess_paper_1(item: tuple[str, Paper], *, preprocess: bool = True) -> t
             language_reliability=language_detection.language_reliability,
         )
     title = normalize_title(paper.title)
-    title_ngrams_words = get_text_ngrams_words(title, drop_short_tokens=False)
     authors = [
         Author(
             position=author.position,
@@ -2169,21 +1801,12 @@ def preprocess_paper_1(item: tuple[str, Paper], *, preprocess: bool = True) -> t
         )
         for author in paper.authors
     ]
-    paper = paper._replace(title=title, title_ngrams_words=title_ngrams_words, authors=authors)
+    paper = paper._replace(title=title, authors=authors)
 
     if preprocess:
         venue = normalize_text(paper.venue)
         journal_name = normalize_text(paper.journal_name)
         paper = paper._replace(venue=venue, journal_name=journal_name)
-        if paper.in_signatures:
-            title_ngrams_chars = get_text_ngrams(paper.title, use_bigrams=True)
-            venue_ngrams = get_text_ngrams(paper.venue, stopwords=VENUE_STOP_WORDS, use_bigrams=True)
-            journal_ngrams = get_text_ngrams(paper.journal_name, stopwords=VENUE_STOP_WORDS, use_bigrams=True)
-            paper = paper._replace(
-                title_ngrams_chars=title_ngrams_chars,
-                venue_ngrams=venue_ngrams,
-                journal_ngrams=journal_ngrams,
-            )
 
     return (key, paper)
 

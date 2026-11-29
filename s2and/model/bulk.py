@@ -60,7 +60,7 @@ from s2and.orcid_prefix_counts import (
     load_packaged_orcid_prefix_counts,
 )
 from s2and.prediction_state import PredictionState
-from s2and.runtime import RuntimeContext, build_runtime_context, stage_uses_rust
+from s2and.runtime import RuntimeContext, build_runtime_context
 from s2and.subblocking import (
     GraphSubblockingConfig,
     _make_subblocks_with_telemetry_arrow_rust,
@@ -1214,9 +1214,7 @@ def _predict_from_arrow_request(
         prediction_state = PredictionState()
 
     if runtime_context is None:
-        runtime_context = build_runtime_context("cluster_predict_from_arrow", backend="rust")
-    elif not stage_uses_rust(runtime_context):
-        raise ValueError("Clusterer.predict_from_arrow requires a Rust runtime context")
+        runtime_context = build_runtime_context("cluster_predict_from_arrow")
     if batching_threshold is not None and batching_threshold <= 0:
         raise ValueError("batching_threshold must be positive")
     if batching_threshold is not None and dists is not None:

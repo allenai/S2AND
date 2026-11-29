@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from s2and.corrections.block_corrections import average_linkage_cut, corrections_copy_codes, corrections_from_dataset
+from s2and.corrections.block_corrections import average_linkage_cut, corrections_from_dataset
 from s2and.corrections.profile_exclusions import (
     evict_profile_exclusion_violations,
     normalize_profile_exclusions,
@@ -27,7 +27,7 @@ from s2and.incremental_linking.policy import (
 from s2and.metrics import b3_precision_recall_fscore
 from s2and.model_pairwise import FastCluster, clone_cluster_model, intify
 from s2and.prediction_state import PredictionState
-from s2and.runtime import RuntimeContext, build_runtime_context, dataset_stage_uses_rust, stage_uses_rust
+from s2and.runtime import RuntimeContext, build_runtime_context, require_arrow_backed_dataset
 from s2and.supervision import normalize_partial_supervision, validate_seed_group_separations
 from s2and.thread_config import resolve_n_jobs
 
@@ -40,7 +40,6 @@ from .constraints import (
 )
 from .distances import (
     _ensure_lightgbm_fitted,
-    _guard_predict_block_matrix_allocation,
     _predict_pair_chunk_plan,
     _request_rust_featurizer,
 )
@@ -57,9 +56,9 @@ def _validate_python_seed_separations(
     partial_supervision: Mapping[tuple[str, str], int | float],
     incremental_dont_use_cluster_seeds: bool,
 ) -> None:
-    """Reject caller distances that would join two seed groups the Python route keeps apart.
+    """Reject caller distances that would join two seed groups the hard constraints keep apart.
 
-    The Python constraint separates seed groups only with default constraints on.
+    The constraints separate seed groups only with default constraints on.
     """
     if (
         partial_supervision
@@ -323,10 +322,10 @@ def predict(
     partial_supervision = normalize_partial_supervision(partial_supervision)
     if not use_s2_clusters and any(len(signatures) > 1 for signatures in block_dict.values()):
         self = _clusterer_with_prediction_params(self, cluster_model_params)
+    if dists is None and not use_s2_clusters:
+        require_arrow_backed_dataset(dataset, "Clusterer.predict without precomputed dists")
     if runtime_context is None:
-        runtime_context = build_runtime_context("cluster_predict", backend="python")
-    elif stage_uses_rust(runtime_context):
-        raise ValueError("Clusterer.predict operates on ANDData through Python; use predict_from_arrow for Rust")
+        runtime_context = build_runtime_context("cluster_predict")
 
     prediction_state = _prediction_state_from_dataset(dataset)
     _validate_python_seed_separations(
@@ -618,7 +617,7 @@ def _predict_with_normalized_supervision(
         self = _clusterer_with_prediction_params(self, cluster_model_params)
     cluster_model_params = _prediction_cluster_model_params(self, cluster_model_params)
     if runtime_context is None:
-        runtime_context = build_runtime_context("cluster_predict", backend="python")
+        runtime_context = build_runtime_context("cluster_predict")
 
     if dists is not None and partial_supervision:
         raise ValueError(
@@ -651,15 +650,12 @@ def _predict_with_normalized_supervision(
     corrections = None if dists is not None else corrections_from_dataset(self, block_dict, dataset)
 
     effective_cluster_model_params = cluster_model_params
-    fastcluster_fused_dtype = np.float16
     if isinstance(self.cluster_model, FastCluster):
         fastcluster_params: dict[str, Any] = dict(cluster_model_params or {})
         # Reused matrices should stay immutable by default; single-use fused path favors lower peak memory.
         if "preserve_input" not in fastcluster_params:
             fastcluster_params["preserve_input"] = bool(dists is not None)
         effective_cluster_model_params = fastcluster_params
-        if dists is None:
-            fastcluster_fused_dtype = np.float64
 
     if dists is not None:
         # precomputed dists (hyperopt path) — cluster from existing matrices
@@ -686,7 +682,6 @@ def _predict_with_normalized_supervision(
     _ensure_lightgbm_fitted(self.classifier)
     _ensure_lightgbm_fitted(self.nameless_classifier)
 
-    pairwise_proba: np.ndarray | None = None
     seen_block_keys: set[str] = set()
     num_pairs = sum(len(sigs) * (len(sigs) - 1) // 2 for sigs in block_dict.values())
     logger.info("Predict helper: total_pairs=%d", num_pairs)
@@ -708,109 +703,41 @@ def _predict_with_normalized_supervision(
             float(batch_chunk_plan.effective_available_fraction),
             int(batch_chunk_plan.stage_budget_bytes),
         )
-    if dataset_stage_uses_rust(runtime_context, dataset):
-        # Rust blocks use the path that builds inference matrices; it returns each block's
-        # finished matrix, already symmetric when square, so blocks cluster without a flush.
-        rust_featurizer = _request_rust_featurizer(self, dataset, prediction_state)
-        signature_index_by_id = _build_signature_index_by_id(rust_featurizer)
-        for block_key, block_signatures in block_dict.items():
-            if len(block_signatures) <= 1:
-                continue
-            seen_block_keys.add(block_key)
-            matrix_start = time.perf_counter()
-            block_matrix = self._make_distance_matrices_from_verified_rust_featurizer(
-                {block_key: block_signatures},
-                rust_featurizer,
-                partial_supervision=partial_supervision,
-                incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-                runtime_context=runtime_context,
-                pair_chunk_size=pair_chunk_size,
-                total_ram_bytes=total_ram_bytes,
-                signature_index_by_id=signature_index_by_id,
-            )[block_key]
-            model_predict_seconds += time.perf_counter() - matrix_start
-            labels = self._cluster_one_block_with_logging(
-                block_signatures,
-                block_matrix,
-                effective_cluster_model_params,
-                dataset,
-                disallow_adjacency,
-                block_key=block_key,
-                incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-                prediction_state=prediction_state,
-                corrections=corrections,
-                **_profile_exclusion_kwargs(prediction_state),
-            )
-            del block_matrix
-            for signature, label in zip(block_signatures, labels, strict=True):
-                pred_clusters[block_key + "_" + str(label)].append(signature)
-    else:
-        block_pair_index = 0
-
-        def _on_block_start(block_key: str) -> None:
-            nonlocal pairwise_proba, block_pair_index
-            pairwise_proba = None
-            seen_block_keys.add(block_key)
-            block_size = len(block_dict[block_key])
-            _guard_predict_block_matrix_allocation(
-                block_key=block_key,
-                block_size=block_size,
-                uses_fastcluster=isinstance(self.cluster_model, FastCluster),
-                fastcluster_fused_dtype=fastcluster_fused_dtype,
-                total_ram_bytes=total_ram_bytes,
-                copies_codes=corrections_copy_codes(self),
-            )
-            if isinstance(self.cluster_model, FastCluster):
-                pairwise_proba = np.zeros(
-                    block_size * (block_size - 1) // 2,
-                    dtype=fastcluster_fused_dtype,
-                )
-            else:
-                pairwise_proba = np.zeros((block_size, block_size), dtype=np.float16)
-            block_pair_index = 0
-
-        def _write_prediction(
-            _block_key: str,
-            index_pair: tuple[int, int],
-            prediction: float,
-        ) -> None:
-            nonlocal block_pair_index
-            assert pairwise_proba is not None
-            if isinstance(self.cluster_model, FastCluster):
-                pairwise_proba[block_pair_index] = prediction
-            else:
-                i, j = index_pair
-                pairwise_proba[i, j] = prediction
-            block_pair_index += 1
-
-        def _post_block_callback(block_key: str) -> None:
-            self._flush_completed_block(
-                block_key=block_key,
-                pairwise_proba=pairwise_proba,
-                block_dict=block_dict,
-                effective_cluster_model_params=effective_cluster_model_params,
-                dataset=dataset,
-                disallow_adjacency=disallow_adjacency,
-                pred_clusters=pred_clusters,
-                incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-                prediction_state=prediction_state,
-                corrections=corrections,
-            )
-
-        model_predict_seconds += self._featurize_predict_write_batches(
-            block_dict,
-            dataset,
-            partial_supervision,
+    # Rust blocks use the path that builds inference matrices; it returns each block's
+    # finished matrix, already symmetric when square, so blocks cluster without a flush.
+    rust_featurizer = _request_rust_featurizer(self, dataset, prediction_state)
+    signature_index_by_id = _build_signature_index_by_id(rust_featurizer)
+    for block_key, block_signatures in block_dict.items():
+        if len(block_signatures) <= 1:
+            continue
+        seen_block_keys.add(block_key)
+        matrix_start = time.perf_counter()
+        block_matrix = self._make_distance_matrices_from_verified_rust_featurizer(
+            {block_key: block_signatures},
+            rust_featurizer,
+            partial_supervision=partial_supervision,
             incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
             runtime_context=runtime_context,
-            num_pairs=num_pairs,
-            write_prediction=_write_prediction,
-            on_block_start=_on_block_start,
-            post_block_callback=_post_block_callback,
             pair_chunk_size=pair_chunk_size,
             total_ram_bytes=total_ram_bytes,
+            signature_index_by_id=signature_index_by_id,
+        )[block_key]
+        model_predict_seconds += time.perf_counter() - matrix_start
+        labels = self._cluster_one_block_with_logging(
+            block_signatures,
+            block_matrix,
+            effective_cluster_model_params,
+            dataset,
+            disallow_adjacency,
+            block_key=block_key,
+            incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
             prediction_state=prediction_state,
+            corrections=corrections,
+            **_profile_exclusion_kwargs(prediction_state),
         )
+        del block_matrix
+        for signature, label in zip(block_signatures, labels, strict=True):
+            pred_clusters[block_key + "_" + str(label)].append(signature)
 
     # handle singleton blocks (0 or 1 signature — never appeared in generator)
     for block_key in block_dict.keys():

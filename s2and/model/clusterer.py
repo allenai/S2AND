@@ -27,7 +27,7 @@ from s2and.subblocking import GraphSubblockingConfig
 from s2and.supervision import normalize_partial_supervision, validate_seed_group_separations
 from s2and.thread_config import resolve_n_jobs
 
-from . import bulk, classic, constraints, distances, incremental
+from . import bulk, classic, distances, incremental
 from ._shared import _clusterer_with_prediction_params, _gc_paused, logger
 from .constraints import (
     DEFAULT_ORCID_NAME_WAIVER,
@@ -252,16 +252,6 @@ class Clusterer:
                     return out_dict
         return out_dict
 
-    _resolve_constraint_batch = constraints._resolve_constraint_batch
-
-    _flush_completed_block = distances._flush_completed_block
-
-    distance_matrix_helper = distances.distance_matrix_helper
-
-    _iter_python_predicted_distance_matrix_batches = distances._iter_python_predicted_distance_matrix_batches
-
-    _featurize_predict_write_batches = distances._featurize_predict_write_batches
-
     make_distance_matrices = distances.make_distance_matrices
 
     make_distance_matrices_from_rust_featurizer = distances.make_distance_matrices_from_rust_featurizer
@@ -340,7 +330,7 @@ class Clusterer:
             prediction_state = PredictionState()
 
         if runtime_context is None:
-            runtime_context = build_runtime_context("cluster_predict_rust_featurizer", backend="rust")
+            runtime_context = build_runtime_context("cluster_predict_rust_featurizer")
         if partial_supervision is None:
             partial_supervision = {}
         resolved_cluster_seeds_require: dict[str, int | str]

@@ -32,7 +32,7 @@ from s2and.incremental_linking.production import (
     start_background_seed_planner,
 )
 from s2and.prediction_state import PredictionState
-from s2and.runtime import RuntimeContext, build_runtime_context, stage_uses_rust
+from s2and.runtime import RuntimeContext, build_runtime_context
 from s2and.supervision import (
     effective_dataset_disallows,
     normalize_partial_supervision,
@@ -571,11 +571,17 @@ def _build_incremental_seed_setup(
     dataset: ANDData,
     partial_supervision: dict[tuple[str, str], int | float],
     runtime_context: RuntimeContext,
-    total_ram_bytes: int | None = None,
+    *,
     arrow_dataset: ArrowDataset | None = None,
+    total_ram_bytes: int | None = None,
     cluster_seed_disallows: set[tuple[str, str]] | None = None,
     prediction_state: PredictionState | None = None,
 ) -> _IncrementalSeedSetup:
+    """Resolve required seed assignments, splitting altered claimed profiles through Arrow prediction.
+
+    ``arrow_dataset`` is the request's Arrow data; only an altered profile with two or more
+    members needs it.
+    """
     seed_setup_start = time.perf_counter()
     altered_presplit_predict_seconds = 0.0
     altered_presplit_block_count = 0
@@ -682,29 +688,25 @@ def _build_incremental_seed_setup(
                 partial_supervision,
                 cluster_seed_disallows=request_cluster_seed_disallows,
             )
-            if arrow_dataset is not None:
-                if name_tuples_key is None:
-                    name_tuples_key = _cacheable_value(name_tuples)
-                cache_key = _altered_presplit_cache_key(
-                    mode="arrow",
-                    altered_cluster_num=altered_cluster_num,
-                    signature_ids=signature_ids_for_cluster_num,
-                    effective_partial_supervision=effective_partial_supervision,
-                    arrow_generation_id=arrow_dataset.generation_id,
-                    name_tuples_key=name_tuples_key,
-                    model_fingerprint=model_cache_fingerprint,
-                )
-            else:
-                cache_key = None
-            if cache_key is not None:
-                cached_clusters = _get_altered_presplit_cache_entry(self, cache_key)
-                if cached_clusters is not None:
-                    altered_presplit_cache_hit_count += 1
-                    reclustered_by_cluster_num[altered_cluster_num].extend(
-                        [list(cluster) for cluster in cached_clusters]
-                    )
-                    continue
-                altered_presplit_cache_miss_count += 1
+            if arrow_dataset is None:
+                raise ValueError("Splitting an altered claimed profile needs the request's ArrowDataset")
+            if name_tuples_key is None:
+                name_tuples_key = _cacheable_value(name_tuples)
+            cache_key = _altered_presplit_cache_key(
+                mode="arrow",
+                altered_cluster_num=altered_cluster_num,
+                signature_ids=signature_ids_for_cluster_num,
+                effective_partial_supervision=effective_partial_supervision,
+                arrow_generation_id=arrow_dataset.generation_id,
+                name_tuples_key=name_tuples_key,
+                model_fingerprint=model_cache_fingerprint,
+            )
+            cached_clusters = _get_altered_presplit_cache_entry(self, cache_key)
+            if cached_clusters is not None:
+                altered_presplit_cache_hit_count += 1
+                reclustered_by_cluster_num[altered_cluster_num].extend([list(cluster) for cluster in cached_clusters])
+                continue
+            altered_presplit_cache_miss_count += 1
             presplit_jobs.append(
                 _AlteredPresplitJob(
                     block_key=f"altered_profile_{altered_index}",
@@ -715,6 +717,7 @@ def _build_incremental_seed_setup(
                 )
             )
 
+        # Every job needed the ArrowDataset above, so this only narrows its type.
         if presplit_jobs and arrow_dataset is not None:
             presplit_block_dict = {job.block_key: job.signature_ids for job in presplit_jobs}
             signature_to_cluster_num = {
@@ -759,22 +762,6 @@ def _build_incremental_seed_setup(
                         job.cache_key,
                         reclustered_by_cluster_num.get(job.altered_cluster_num, []),
                     )
-        elif presplit_jobs:
-            for job in presplit_jobs:
-                presplit_start = time.perf_counter()
-                reclustered_output, _ = self.predict_helper(
-                    {"block": job.signature_ids},
-                    dataset,
-                    incremental_dont_use_cluster_seeds=True,
-                    partial_supervision=job.partial_supervision,
-                    runtime_context=runtime_context,
-                    total_ram_bytes=total_ram_bytes,
-                    prediction_state=prediction_state,
-                )
-                altered_presplit_predict_seconds += time.perf_counter() - presplit_start
-                reclustered_by_cluster_num[job.altered_cluster_num].extend(
-                    [list(new_cluster) for new_cluster in reclustered_output.values()]
-                )
 
         # Split IDs must not reuse an existing profile ID such as "p_0".
         used_component_ids = set(cluster_seeds_require_inverse)
@@ -827,7 +814,7 @@ def _make_residual_clusterer(
     partial_supervision: dict[tuple[str, str], int | float],
     runtime_context: RuntimeContext,
     total_ram_bytes: int | None,
-    arrow_dataset: ArrowDataset | None = None,
+    arrow_dataset: ArrowDataset,
     cluster_seed_disallows: set[tuple[str, str]] | None = None,
     prediction_state: PredictionState | None = None,
 ) -> ResidualClusterer:
@@ -843,33 +830,23 @@ def _make_residual_clusterer(
     )
 
     def cluster_residuals(signature_ids: list[str]) -> dict[str, list[str]]:
-        if arrow_dataset is None:
-            clusters, _ = self.predict_helper(
-                {"block": signature_ids},
-                dataset,
-                partial_supervision=partial_supervision,
-                runtime_context=runtime_context,
-                total_ram_bytes=total_ram_bytes,
-                prediction_state=prediction_state,
-            )
-        else:
-            residual_supervision = _partial_supervision_with_cluster_seed_disallows(
-                signature_ids, dataset, partial_supervision, cluster_seed_disallows=request_disallows
-            )
-            logger.info(
-                "Running incremental residual Phase B through Arrow/Rust: residual_signatures=%d",
-                len(signature_ids),
-            )
-            clusters, _ = self.predict_from_arrow(
-                {"block": signature_ids},
-                arrow_dataset,
-                partial_supervision=residual_supervision,
-                runtime_context=runtime_context,
-                total_ram_bytes=total_ram_bytes,
-                load_name_counts=clusterer_uses_name_count_features(self),
-                name_tuples=getattr(dataset, "name_tuples", None),
-                cluster_seeds_disallow=request_disallows,
-            )
+        residual_supervision = _partial_supervision_with_cluster_seed_disallows(
+            signature_ids, dataset, partial_supervision, cluster_seed_disallows=request_disallows
+        )
+        logger.info(
+            "Running incremental residual Phase B through Arrow/Rust: residual_signatures=%d",
+            len(signature_ids),
+        )
+        clusters, _ = self.predict_from_arrow(
+            {"block": signature_ids},
+            arrow_dataset,
+            partial_supervision=residual_supervision,
+            runtime_context=runtime_context,
+            total_ram_bytes=total_ram_bytes,
+            load_name_counts=clusterer_uses_name_count_features(self),
+            name_tuples=getattr(dataset, "name_tuples", None),
+            cluster_seeds_disallow=request_disallows,
+        )
         return clusters
 
     return cluster_residuals
@@ -903,10 +880,7 @@ def predict_incremental_from_arrow(
     if runtime_context is None:
         runtime_context = build_runtime_context(
             "cluster_predict_incremental_from_arrow",
-            backend="rust",
         )
-    elif not stage_uses_rust(runtime_context):
-        raise ValueError("Clusterer.predict_incremental_from_arrow requires a Rust runtime context")
     if not isinstance(arrow_dataset, ArrowDataset):
         raise TypeError("Clusterer.predict_incremental_from_arrow requires an open ArrowDataset")
     seed_signature_to_cluster = _normalize_cluster_seeds_require(cluster_seeds_require or {})

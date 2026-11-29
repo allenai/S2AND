@@ -5,19 +5,19 @@ import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from s2and import __version__
 
-Backend = Literal["python", "rust"]
+if TYPE_CHECKING:
+    from s2and.arrow_inputs import ArrowDataset
 
 
 @dataclass(frozen=True)
 class RuntimeContext:
-    """Backend choice and trace identifier shared by one operation."""
+    """Operation name and trace identifier shared by one operation."""
 
     operation: str
-    backend: Backend
     run_id: str
 
 
@@ -55,62 +55,41 @@ def load_s2and_rust_extension(*, import_module: Callable[[str], Any] | None = No
     return module
 
 
-def _normalize_backend_value(value: str, *, label: str) -> Backend:
-    normalized = value.strip().lower()
-    if normalized not in {"python", "rust"}:
-        raise ValueError(f"Invalid {label}={value!r}; expected 'python' or 'rust'")
-    return normalized  # type: ignore[return-value]
-
-
-def _resolve_backend(backend: Backend | None) -> Backend:
-    requested: Backend = "python" if backend is None else _normalize_backend_value(backend, label="backend")
-    if requested == "rust":
-        load_s2and_rust_extension()
-    return requested
-
-
 def build_runtime_context(
     operation: str,
     *,
-    backend: Backend | None = None,
     run_id: str | None = None,
 ) -> RuntimeContext:
-    """Build a runtime context for one explicitly routed operation.
+    """Build a runtime context for one operation and check the native extension.
 
     Args:
         operation: Non-empty operation name used in the trace identifier.
-        backend: ``"python"`` or ``"rust"``; ``None`` selects Python. Rust requires
-            the exactly pinned ``s2and-rust`` extension.
         run_id: Optional trace identifier; one is generated when omitted.
 
     Returns:
-        The resolved runtime context.
+        The runtime context.
     """
 
     if not operation:
         raise ValueError("operation must be a non-empty string")
-    resolved_backend = _resolve_backend(backend)
+    load_s2and_rust_extension()
     return RuntimeContext(
         operation=operation,
-        backend=resolved_backend,
         run_id=run_id or f"{operation}-{uuid.uuid4().hex[:12]}",
     )
 
 
-def stage_uses_rust(runtime_context: RuntimeContext) -> bool:
-    """Return whether this explicitly resolved context uses Rust."""
+def require_arrow_backed_dataset(dataset: Any, operation: str) -> ArrowDataset:
+    """Return the dataset's ArrowDataset, rejecting a JSON-built ``ANDData`` at a public entry point.
 
-    return runtime_context.backend == "rust"
+    Pair features and constraints are computed only in Rust, from Arrow inputs.
+    """
 
-
-def dataset_stage_uses_rust(runtime_context: RuntimeContext, dataset: Any) -> bool:
-    """Require an Arrow dataset whenever a dataset operation uses Rust."""
-
-    if not stage_uses_rust(runtime_context):
-        return False
-    if getattr(dataset, "arrow_dataset", None) is not None:
-        return True
-    raise RuntimeError(
-        f"Rust was requested for {runtime_context.operation!r}, but the dataset has no ArrowDataset. "
-        "Build it with the Rust-training Arrow constructor or use backend='python'."
-    )
+    arrow_dataset = getattr(dataset, "arrow_dataset", None)
+    if arrow_dataset is None:
+        raise ValueError(
+            f"{operation} needs an Arrow-backed dataset; a JSON-built ANDData no longer featurizes or predicts. "
+            "Convert the data with scripts/intake/convert_to_arrow.py, then use "
+            "build_training_anddata_from_arrow or the Arrow predict APIs."
+        )
+    return arrow_dataset

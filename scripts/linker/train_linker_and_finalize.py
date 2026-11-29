@@ -569,7 +569,6 @@ def _build_arrow_rust_dataset_context(
         pairwise_component_scope="block-local",
         runtime_context=build_runtime_context(
             "joint_safe_link_arrow_rust_featureization",
-            backend="rust",
         ),
         arrow_dataset=arrow_dataset,
         component_members=component_members,
@@ -2084,7 +2083,7 @@ def _materialize_frozen_linker_tasks(
                 dataset_name=str(block),
                 row_component_scope="block-local",
                 pairwise_component_scope="block-local",
-                runtime_context=build_runtime_context("joint_safe_link_arrow_rust_featureization", backend="rust"),
+                runtime_context=build_runtime_context("joint_safe_link_arrow_rust_featureization"),
                 arrow_dataset=arrow,
                 component_members=members,
                 cluster_seeds_require=seeds,

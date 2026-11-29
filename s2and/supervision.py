@@ -155,7 +155,7 @@ def validate_seed_group_separations(
             continue
         left_group = required_assignments.get(left)
         right_group = required_assignments.get(right)
-        # Compare as the Python constraint does: raw group values.
+        # Compare as the hard constraints do: raw group values.
         if left_group is None or right_group is None or left_group == right_group:
             continue
         pair = (left, right) if left <= right else (right, left)

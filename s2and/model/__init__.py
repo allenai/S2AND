@@ -107,8 +107,6 @@ from s2and.profile_exclusions import normalize_profile_exclusions as normalize_p
 from s2and.profile_exclusions import validate_profile_exclusions as validate_profile_exclusions
 from s2and.runtime import RuntimeContext as RuntimeContext
 from s2and.runtime import build_runtime_context as build_runtime_context
-from s2and.runtime import dataset_stage_uses_rust as dataset_stage_uses_rust
-from s2and.runtime import stage_uses_rust as stage_uses_rust
 from s2and.rust_calls import (
     _get_constraint_labels_block_upper_triangle_indexed_rust,  # noqa: F401
 )
@@ -159,16 +157,9 @@ from .classic import _validate_python_seed_separations as _validate_python_seed_
 from .clusterer import Clusterer as Clusterer
 from .clusterer import _propagate_n_jobs as _propagate_n_jobs
 from .constraints import DEFAULT_ORCID_NAME_WAIVER as DEFAULT_ORCID_NAME_WAIVER
-from .constraints import _accumulate_constraint_telemetry as _accumulate_constraint_telemetry
-from .constraints import _build_incremental_constraint_backend as _build_incremental_constraint_backend
 from .constraints import _build_signature_index_by_id as _build_signature_index_by_id
 from .constraints import _cluster_seed_disallows_for_request as _cluster_seed_disallows_for_request
 from .constraints import _cluster_seeds_require_from_rust_featurizer as _cluster_seeds_require_from_rust_featurizer
-from .constraints import _ConstraintBatchTelemetry as _ConstraintBatchTelemetry
-from .constraints import _ConstraintPolicy as _ConstraintPolicy
-from .constraints import _ConstraintTelemetryAccumulator as _ConstraintTelemetryAccumulator
-from .constraints import _IncrementalConstraintBackend as _IncrementalConstraintBackend
-from .constraints import _initialize_incremental_constraint_backend as _initialize_incremental_constraint_backend
 from .constraints import _normalize_cluster_seeds_require as _normalize_cluster_seeds_require
 from .constraints import _orcid_name_waiver_setting as _orcid_name_waiver_setting
 from .constraints import (
@@ -178,13 +169,10 @@ from .constraints import (
     _partial_supervision_with_cluster_seed_overrides as _partial_supervision_with_cluster_seed_overrides,
 )
 from .constraints import _profile_exclusion_kwargs as _profile_exclusion_kwargs
-from .constraints import _resolve_constraint_api_mode as _resolve_constraint_api_mode
-from .constraints import _resolve_constraint_labels_batch as _resolve_constraint_labels_batch
 from .constraints import _RustFeaturizerPredictDataset as _RustFeaturizerPredictDataset
 from .constraints import (
     _set_partial_supervision_if_absent_bidirectional as _set_partial_supervision_if_absent_bidirectional,
 )
-from .constraints import _use_rust_constraints as _use_rust_constraints
 from .distances import _CONCURRENT_DISTANCE_BLOCK_MAX_SIZE as _CONCURRENT_DISTANCE_BLOCK_MAX_SIZE
 from .distances import _CONCURRENT_DISTANCE_BLOCKS as _CONCURRENT_DISTANCE_BLOCKS
 from .distances import _FUSED_BLOCK_SCORING as _FUSED_BLOCK_SCORING
@@ -205,7 +193,6 @@ from .distances import _partial_supervision_label_overrides_for_block as _partia
 from .distances import _predict_and_combine as _predict_and_combine
 from .distances import _predict_class0_with_runtime as _predict_class0_with_runtime
 from .distances import _predict_distance_matrix_bytes as _predict_distance_matrix_bytes
-from .distances import _PredictedDistanceMatrixBatch as _PredictedDistanceMatrixBatch
 from .distances import _selected_feature_indices as _selected_feature_indices
 from .distances import _upper_triangle_indices_for_range as _upper_triangle_indices_for_range
 from .incremental import _ALTERED_PRESPLIT_CACHE_INIT_LOCK as _ALTERED_PRESPLIT_CACHE_INIT_LOCK
@@ -297,7 +284,6 @@ __all__ = [
     "corrections_from_dataset",
     "corrections_from_rust_featurizer",
     "dataclass",
-    "dataset_stage_uses_rust",
     "defaultdict",
     "effective_dataset_disallows",
     "enforce_profile_exclusions_in_block",
@@ -339,7 +325,6 @@ __all__ = [
     "resolve_n_jobs",
     "restore_seed_membership",
     "seed_disallow_adjacency",
-    "stage_uses_rust",
     "start_background_seed_planner",
     "subblocking_name_parts",
     "sys",

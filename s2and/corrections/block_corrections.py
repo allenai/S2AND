@@ -12,9 +12,10 @@ Every route that clusters a block from a distance matrix runs the same sequence:
 
 The corrections read the same evidence, a one-byte copy of the block's model distances
 (``s2and.pair_codes``) taken before linkage overwrites the matrix, and the same facts per
-signature (``BlockCorrections``), gathered once per request from a Rust featurizer or an
-``ANDData``. ``Clusterer.name_conflict_repair_max_distance`` turns the repair on and sets its
-limit. ``Clusterer.orcid_join`` turns on the join across subblocks.
+signature (``BlockCorrections``), gathered once per request from a Rust featurizer (an
+Arrow-backed ``ANDData`` reads its cached one).
+``Clusterer.name_conflict_repair_max_distance`` turns the repair on and sets its limit.
+``Clusterer.orcid_join`` turns on the join across subblocks.
 ``Clusterer.year_gap_split`` turns the split on.
 """
 
@@ -37,7 +38,6 @@ from s2and.corrections.name_conflict_repair import (
     MIN_BLOCK_SIZE,
     REPAIR_ROUNDS,
     NameConflictRepair,
-    has_full_first_name,
     repair_name_conflicts_in_block,
 )
 from s2and.corrections.year_gap_split import SMALL_SURNAME_BLOCK, split_year_gaps, split_years
@@ -45,13 +45,6 @@ from s2and.feature_port import _get_rust_featurizer
 from s2and.model_pairwise import FastCluster
 from s2and.pair_codes import HARD_CODE, certain_close_code, quantize_distances
 from s2and.rust_calls import get_constraints_matrix_indexed_rust
-from s2and.text import (
-    canonicalize_name_parts,
-    given_name_for_constraint,
-    is_joined_reading,
-    normalize_orcid,
-    spelled_reading_forms,
-)
 
 # A name-rule conflict gets this value in the repair's own constraint calls. An explicit seed
 # disallow keeps its own value and takes precedence, so this value marks a conflict of the name
@@ -314,27 +307,6 @@ def _rust_name_rules_alone_forbid(rust_featurizer: object) -> Callable[[Sequence
     return forbid
 
 
-def _dataset_name_rules_alone_forbid(dataset: Any) -> Callable[[Sequence[tuple[str, str]]], list[bool]]:
-    """Return the same test, answered by ``ANDData`` and its cluster seeds."""
-
-    def forbid(pairs: Sequence[tuple[str, str]]) -> list[bool]:
-        return [
-            dataset.get_constraint(
-                left,
-                right,
-                high_value=_NAME_RULE_CONFLICT,
-                dont_merge_cluster_seeds=True,
-                incremental_dont_use_cluster_seeds=True,
-                suppress_orcid=True,
-            )
-            == _NAME_RULE_CONFLICT
-            and not _in_two_required_groups(dataset.cluster_seeds_require, left, right)
-            for left, right in pairs
-        ]
-
-    return forbid
-
-
 def _common_surname(count: float | None) -> bool:
     """Return whether a last-name-and-first-initial name count marks the name as not rare.
 
@@ -517,11 +489,10 @@ def corrections_from_dataset(
     *,
     small_block_signatures: frozenset[str] | None = None,
 ) -> BlockCorrections | None:
-    """Gather the same facts from a dataset's Rust featurizer, or from classic ``ANDData`` signatures.
+    """Gather the correction facts from a dataset's Rust featurizer.
 
     A stand-in dataset carries its featurizer. An Arrow-backed ``ANDData`` reads its cached
-    featurizer, with the dataset's seeds, so it gets the facts production gets. Only an
-    ``ANDData`` built without Arrow, which has no Rust featurizer, reads its signatures here.
+    featurizer, with the dataset's seeds, so it gets the facts production gets.
     ``small_block_signatures`` overrides the small-surname set, for callers that pass subblocks
     of a larger block; otherwise the dataset or the request blocks decide it.
     """
@@ -529,79 +500,13 @@ def corrections_from_dataset(
     if wanted is None:
         return None
     rust_featurizer = getattr(dataset, "rust_featurizer", None)
-    if rust_featurizer is None and getattr(dataset, "arrow_dataset", None) is not None:
+    if rust_featurizer is None:
         # Prediction that built its own distances has already built and cached this featurizer.
         rust_featurizer = _get_rust_featurizer(dataset)
-    repair_settings, split_close_code = wanted
+    _, split_close_code = wanted
     if small_block_signatures is None and split_close_code is not None:
         small_block_signatures = dataset_small_block_signatures(block_dict, dataset)
-    if rust_featurizer is not None:
-        return corrections_from_rust_featurizer(clusterer, block_dict, rust_featurizer, small_block_signatures)
-    small = small_block_signatures
-    if small is None and split_close_code is not None:
-        small = _request_small_block_signatures(block_dict)
-    use_orcid = not getattr(clusterer, "suppress_orcid", False)
-    full_first_names: set[str] = set()
-    orcids: dict[str, str] = {}
-    values: dict[str, str | None] = {}
-    years: dict[str, int] = {}
-    first_names: dict[str, str] = {}
-    for members in block_dict.values():
-        for signature_id in members:
-            signature = dataset.signatures[signature_id]
-            if repair_settings is not None:
-                values[signature_id] = given_name_for_constraint(
-                    signature.author_info_first, signature.author_info_middle
-                )
-            first = signature.author_info_first_normalized
-            if first is None:
-                # A dataset built without preprocessing can lack normalized names; parse as the name
-                # rules do, so "J. D." is the initial "j" here as it is in production.
-                first = canonicalize_name_parts(
-                    signature.author_info_first, signature.author_info_middle, signature.author_info_last
-                ).first
-            if repair_settings is not None and has_full_first_name(first):
-                full_first_names.add(signature_id)
-            orcid = normalize_orcid(signature.author_info_orcid) if use_orcid and signature.author_info_orcid else None
-            if orcid is not None:
-                orcids[signature_id] = orcid
-            if split_close_code is None:
-                continue
-            first_word = (first or "").split(maxsplit=1)[:1]
-            counts = getattr(signature, "author_info_name_counts", None)
-            common = _common_surname(counts.last_first_initial if counts is not None else None)
-            if small and signature_id in small and not common and first_word and len(first_word[0]) > 1:
-                first_names[signature_id] = first_word[0]
-            paper = dataset.papers.get(str(signature.paper_id))
-            # A NaN year fails the comparison, so it stays undated.
-            if paper is not None and paper.year is not None and paper.year > 0:
-                years[signature_id] = int(paper.year)
-    name_conflicts = _dataset_name_rules_alone_forbid(dataset) if repair_settings is not None else None
-    repair = None
-    if repair_settings is not None:
-        # The same facts as the Rust featurizer's joined_reading_facts, for the block's signatures.
-        readings = [(s, value) for s, value in values.items() if value is not None and is_joined_reading(value)]
-        reading_values = {value for _, value in readings}
-        spellers: list[tuple[str, str]] = []
-        if reading_values:
-            for signature_id, value in values.items():
-                if is_joined_reading(value):
-                    continue
-                signature = dataset.signatures[signature_id]
-                parts = canonicalize_name_parts(
-                    signature.author_info_first, signature.author_info_middle, signature.author_info_last
-                )
-                spellers.extend(
-                    (signature_id, form) for form in spelled_reading_forms(parts, value) if form in reading_values
-                )
-        repair = NameConflictRepair(
-            full_first_names=frozenset(full_first_names),
-            orcids=orcids,
-            name_rules_alone_forbid=name_conflicts,
-            **_reading_fields(readings, spellers),
-            **repair_settings,
-        )
-    return BlockCorrections(repair, split_close_code, orcids, years, first_names)
+    return corrections_from_rust_featurizer(clusterer, block_dict, rust_featurizer, small_block_signatures)
 
 
 def _reading_fields(readings: Sequence[tuple[str, str]], spellers: Sequence[tuple[str, str]]) -> dict[str, Any]:

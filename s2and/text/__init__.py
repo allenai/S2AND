@@ -11,12 +11,8 @@ from typing import TYPE_CHECKING as TYPE_CHECKING
 from typing import Any as Any
 from typing import NamedTuple as NamedTuple
 
-import jellyfish as jellyfish
 import numpy as np
 import pycld2 as cld2
-from numpy import inner as inner
-from numpy.linalg import norm as norm
-from strsimpy.metric_lcs import MetricLCS as MetricLCS
 from text_unidecode import unidecode as unidecode
 
 from s2and.consts import NUMPY_NAN as NUMPY_NAN
@@ -105,17 +101,6 @@ from .normalize import normalize_orcid as normalize_orcid
 from .normalize import normalize_orcid_compact as normalize_orcid_compact
 from .normalize import normalize_text as normalize_text
 from .normalize import normalize_title as normalize_title
-from .similarity import TEXT_FUNCTIONS as TEXT_FUNCTIONS
-from .similarity import cosine_sim as cosine_sim
-from .similarity import counter_jaccard as counter_jaccard
-from .similarity import diff as diff
-from .similarity import equal as equal
-from .similarity import equal_middle as equal_middle
-from .similarity import jaccard as jaccard
-from .similarity import metric_lcs as metric_lcs
-from .similarity import name_counts as name_counts
-from .similarity import name_text_features as name_text_features
-from .similarity import prefix_dist as prefix_dist
 
 __all__ = [
     "AFFILIATIONS_STOP_WORDS",
@@ -125,7 +110,6 @@ __all__ = [
     "DASH_CHARS",
     "DROPPED_AFFIXES",
     "LanguageDetection",
-    "MetricLCS",
     "NAME_APOSTROPHE_LIKE_CHARS",
     "NAME_DASH_CHARS",
     "NAME_PREFIXES",
@@ -139,7 +123,6 @@ __all__ = [
     "STOPWORDS",
     "SURNAME_VARIANTS_FILENAME",
     "Set",
-    "TEXT_FUNCTIONS",
     "TYPE_CHECKING",
     "VENUE_STOP_WORDS",
     "canonical_lasts_equivalent",
@@ -153,39 +136,26 @@ __all__ = [
     "cld2",
     "compute_block",
     "constraint_middle_tokens",
-    "cosine_sim",
-    "counter_jaccard",
     "detect_language",
-    "diff",
     "email_prefix_suffix",
-    "equal",
-    "equal_middle",
     "first_names_name_compatible",
     "get_text_ngrams",
     "get_text_ngrams_words",
     "given_name_for_constraint",
-    "inner",
     "is_cjk_given_name",
     "is_joined_reading",
-    "jaccard",
-    "jellyfish",
     "joined_initials_for_constraint",
     "joined_initials_match",
     "last_name_allows_joined_initials",
     "logger",
     "logging",
     "lru_cache",
-    "metric_lcs",
     "middle_names_conflict",
-    "name_counts",
-    "name_text_features",
-    "norm",
     "normalize_orcid",
     "normalize_orcid_compact",
     "normalize_text",
     "normalize_title",
     "np",
-    "prefix_dist",
     "re",
     "same_prefix_tokens",
     "spell_middle_initials",

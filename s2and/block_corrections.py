@@ -25,7 +25,6 @@ from s2and.corrections.block_corrections import BlockCorrections as BlockCorrect
 from s2and.corrections.block_corrections import _close_pair_settings as _close_pair_settings
 from s2and.corrections.block_corrections import _common_surname as _common_surname
 from s2and.corrections.block_corrections import _count_small_blocks as _count_small_blocks
-from s2and.corrections.block_corrections import _dataset_name_rules_alone_forbid as _dataset_name_rules_alone_forbid
 from s2and.corrections.block_corrections import _in_two_required_groups as _in_two_required_groups
 from s2and.corrections.block_corrections import _reading_fields as _reading_fields
 from s2and.corrections.block_corrections import _repair_settings as _repair_settings

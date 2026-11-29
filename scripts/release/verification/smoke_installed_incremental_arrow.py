@@ -189,7 +189,7 @@ def run_smoke(root: Path) -> dict[str, Any]:
             arrow_dataset,
             prevent_new_incompatibilities=False,
             batching_threshold=1,
-            runtime_context=build_runtime_context("installed_incremental_arrow_smoke", backend="rust"),
+            runtime_context=build_runtime_context("installed_incremental_arrow_smoke"),
             total_ram_bytes=SMOKE_TOTAL_RAM_BYTES,
             name_tuples=set(),
             cluster_seeds_require={"s1": "c_match", "s2": "c_other"},
@@ -208,7 +208,7 @@ def _bulk_smoke_summary(
     clusters, _ = clusterer._predict_from_arrow_request(
         {"smoke": signature_ids},
         arrow_dataset,
-        runtime_context=build_runtime_context(label, backend="rust"),
+        runtime_context=build_runtime_context(label),
         total_ram_bytes=SMOKE_TOTAL_RAM_BYTES,
         prediction_state=prediction_state,
     )
@@ -300,7 +300,7 @@ def run_release_candidate_smoke(
             arrow_dataset,
             prevent_new_incompatibilities=False,
             batching_threshold=1,
-            runtime_context=build_runtime_context("installed_release_candidate_smoke", backend="rust"),
+            runtime_context=build_runtime_context("installed_release_candidate_smoke"),
             total_ram_bytes=SMOKE_TOTAL_RAM_BYTES,
             cluster_seeds_require={
                 selected_signature_ids[0]: "smoke-seed-1",

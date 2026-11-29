@@ -1742,7 +1742,6 @@ def _predict_incremental_link_or_abstain_production_from_retrieval_private(
         )
     resolved_runtime_context = runtime_context or build_runtime_context(
         "incremental_link_or_abstain_from_retrieval_private",
-        backend="rust",
     )
     partial_supervision_dict = _string_keyed_supervision(partial_supervision)
     n_jobs_resolved = resolve_n_jobs(getattr(clusterer, "n_jobs", 1) if n_jobs is None else n_jobs)
@@ -2023,7 +2022,6 @@ def _predict_incremental_link_or_abstain_from_preplanned_raw_arrow(
 
     resolved_runtime_context = runtime_context or build_runtime_context(
         "incremental_link_or_abstain_raw_arrow",
-        backend="rust",
     )
     n_jobs_resolved = resolve_n_jobs(getattr(clusterer, "n_jobs", 1) if n_jobs is None else n_jobs)
     top_k_resolved = int(artifact.retrieval_top_k if top_k is None else top_k)

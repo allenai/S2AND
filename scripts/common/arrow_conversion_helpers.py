@@ -159,10 +159,12 @@ def raw_planner_arrow_tables_from_anddata(
             raise ValueError(f"paper_id must be non-empty for signature {signature_id!r}")
         signature_columns["signature_id"].append(signature_id)
         signature_columns["paper_id"].append(paper_id)
-        signature_columns["author_first"].append(_optional_str(getattr(signature, "author_info_first", None)))
-        signature_columns["author_middle"].append(_optional_str(getattr(signature, "author_info_middle", None)))
-        signature_columns["author_last"].append(_optional_str(getattr(signature, "author_info_last", None)))
-        signature_columns["author_suffix"].append(_optional_str(getattr(signature, "author_info_suffix", None)))
+        # Raw mode keeps source names as written, empty strings included.
+        name_text = _raw_text if raw_mode else _optional_str
+        signature_columns["author_first"].append(name_text(getattr(signature, "author_info_first", None)))
+        signature_columns["author_middle"].append(name_text(getattr(signature, "author_info_middle", None)))
+        signature_columns["author_last"].append(name_text(getattr(signature, "author_info_last", None)))
+        signature_columns["author_suffix"].append(name_text(getattr(signature, "author_info_suffix", None)))
         signature_columns["author_affiliations"].append(
             list(
                 _strict_string_tuple(

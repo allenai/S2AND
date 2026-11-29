@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import pickle
+import re
 import shutil
 import sys
 import tempfile
@@ -108,27 +109,37 @@ def _validate_existing_root_manifest(root_manifest_path: Path) -> None:
         _read_generic_root_manifest(root_manifest_path)
 
 
-def _upsert_root_manifest(output_root: Path, *, dataset_name: str, dataset_dir: Path) -> None:
+def _root_manifest_lock(output_root: Path) -> Any:
     root_manifest_path = output_root / "manifest.json"
     lock_path = root_manifest_path.with_suffix(root_manifest_path.suffix + ".lock")
-    with exclusive_file_lock(lock_path, timeout_seconds=_ROOT_MANIFEST_LOCK_TIMEOUT_SECONDS):
-        dataset_manifests: dict[str, str] = {}
-        if root_manifest_path.exists():
-            existing_datasets = _read_generic_root_manifest(
-                root_manifest_path,
-                ignore_dataset=dataset_name,
-            )
-            dataset_manifests = {
-                name: _manifest_relative_path(path, output_root) for name, path in existing_datasets.items()
-            }
-        dataset_manifests[dataset_name] = _manifest_relative_path(
-            dataset_dir / "manifest.json",
-            output_root,
+    return exclusive_file_lock(lock_path, timeout_seconds=_ROOT_MANIFEST_LOCK_TIMEOUT_SECONDS)
+
+
+def _write_root_manifest_entry(output_root: Path, *, dataset_name: str, dataset_dir: Path) -> None:
+    """Add or update one dataset in the root manifest; the caller holds the root lock."""
+    root_manifest_path = output_root / "manifest.json"
+    dataset_manifests: dict[str, str] = {}
+    if root_manifest_path.exists():
+        existing_datasets = _read_generic_root_manifest(
+            root_manifest_path,
+            ignore_dataset=dataset_name,
         )
-        write_root_manifest(
-            output_root,
-            dataset_manifests=dataset_manifests,
-        )
+        dataset_manifests = {
+            name: _manifest_relative_path(path, output_root) for name, path in existing_datasets.items()
+        }
+    dataset_manifests[dataset_name] = _manifest_relative_path(
+        dataset_dir / "manifest.json",
+        output_root,
+    )
+    write_root_manifest(
+        output_root,
+        dataset_manifests=dataset_manifests,
+    )
+
+
+def _upsert_root_manifest(output_root: Path, *, dataset_name: str, dataset_dir: Path) -> None:
+    with _root_manifest_lock(output_root):
+        _write_root_manifest_entry(output_root, dataset_name=dataset_name, dataset_dir=dataset_dir)
 
 
 def _mapping_by_id(rows: Any, *, id_key: str, label: str) -> dict[str, Mapping[str, Any]]:
@@ -731,14 +742,20 @@ _GENERATED_TABLE_STEMS = frozenset(
 )
 
 
+# A table's lookup index: "<stem>.<key>_batch_index.bin", e.g. "specter2.specter_batch_index.bin".
+_GENERATED_INDEX_SUFFIX = re.compile(r"[a-z_]+_batch_index\.bin")
+# Leftovers of an interrupted conversion: ".<dataset>.staging-*" and ".<dataset>.previous-*".
+STAGING_LEFTOVER = re.compile(r"\..+\.(?:staging|previous)-")
+
+
 def _is_generated_dataset_file(name: str, dataset_name: str) -> bool:
-    """Whether a conversion writes ``name`` itself (so an old copy must not survive an overwrite)."""
+    """Whether a conversion writes exactly ``name`` (so an old copy must not survive an overwrite)."""
     if name in {"manifest.json", PROVENANCE_FILENAME, f"{dataset_name}_clusters.json"}:
         return True
     if name in {"train_pairs.csv", "val_pairs.csv", "test_pairs.csv"}:
         return True
-    stem = name.split(".", 1)[0]
-    return stem in _GENERATED_TABLE_STEMS and (name.endswith(".arrow") or name.endswith(".bin"))
+    stem, _, rest = name.partition(".")
+    return stem in _GENERATED_TABLE_STEMS and (rest == "arrow" or _GENERATED_INDEX_SUFFIX.fullmatch(rest) is not None)
 
 
 def _copy_retained_files(old_dir: Path, staging: Path, dataset_name: str) -> None:
@@ -748,7 +765,7 @@ def _copy_retained_files(old_dir: Path, staging: Path, dataset_name: str) -> Non
     rather than moved, so the old output stays whole until the final swap.
     """
     for entry in old_dir.iterdir():
-        if entry.name.startswith(".") or _is_generated_dataset_file(entry.name, dataset_name):
+        if STAGING_LEFTOVER.match(entry.name) or _is_generated_dataset_file(entry.name, dataset_name):
             continue
         target = staging / entry.name
         if target.exists():
@@ -759,11 +776,15 @@ def _copy_retained_files(old_dir: Path, staging: Path, dataset_name: str) -> Non
             shutil.copy2(entry, target)
 
 
-def _swap_into_place(staging: Path, output_dir: Path) -> None:
-    """Replace ``output_dir`` with ``staging`` so that a failure never loses both."""
+def _swap_into_place(staging: Path, output_dir: Path) -> Path | None:
+    """Replace ``output_dir`` with ``staging`` so that a failure never loses both.
+
+    Returns the previous output, moved aside, for the caller to delete once the root manifest
+    points at the new output (or to put back with ``_restore_previous_output``); None if there was none.
+    """
     if not output_dir.exists():
         staging.replace(output_dir)
-        return
+        return None
     backup = Path(tempfile.mkdtemp(dir=output_dir.parent, prefix=f".{output_dir.name}.previous-"))
     backup.rmdir()
     output_dir.replace(backup)
@@ -772,7 +793,29 @@ def _swap_into_place(staging: Path, output_dir: Path) -> None:
     except BaseException:
         backup.replace(output_dir)
         raise
-    shutil.rmtree(backup, ignore_errors=True)
+    return backup
+
+
+def _restore_previous_output(backup: Path | None, output_dir: Path) -> None:
+    """Put the previous output back after a failed publication; the new output is discarded."""
+    discard = Path(tempfile.mkdtemp(dir=output_dir.parent, prefix=f".{output_dir.name}.staging-"))
+    discard.rmdir()
+    if output_dir.exists():
+        output_dir.replace(discard)
+    if backup is not None:
+        backup.replace(output_dir)
+    shutil.rmtree(discard, ignore_errors=True)
+
+
+def _discard_previous_output(backup: Path | None) -> None:
+    if backup is None:
+        return
+    try:
+        shutil.rmtree(backup)
+    except OSError:
+        # The new output is published; a reader holding an old file keeps the folder alive. The
+        # release writer refuses such leftovers, so report it instead of ignoring it.
+        logger.warning("Could not remove the previous conversion output %s; delete it by hand", backup.name)
 
 
 def convert_runtime_dataset_to_arrow(
@@ -918,11 +961,8 @@ def convert_runtime_dataset_to_arrow(
 
         email_counts: dict[str, int] = {}
         if redact_emails:
+            # The strict scan of the finished output, below, checks the redaction.
             email_counts = redact_source_tree(staging, scrub_free_text=True)
-            findings = scan_tree_for_plaintext_emails(staging, max_findings=5)
-            if findings:
-                sample = ", ".join(f"{item['path']} ({item['location']})" for item in findings)
-                raise ValueError(f"Plaintext email remains after redaction in {dataset_name!r}: {sample}")
 
         start = time.perf_counter()
         paths, _raw_planner_index_metrics = write_raw_arrow_batch_lookup_indexes(paths, staging, overwrite=True)
@@ -950,11 +990,27 @@ def convert_runtime_dataset_to_arrow(
         recorded_sources = _load_json(provenance_path)["sources"]
         if any(recorded_sources[role]["sha256"] != digest for role, digest in source_hashes.items()):
             raise ValueError("Source files changed while writing conversion provenance; rerun from stable inputs")
-        _swap_into_place(staging, output_dir)
+        if redact_emails:
+            # Everything that will be published (tables, provenance with its source paths, retained
+            # files) is scanned strictly as it will appear at the final path.
+            findings = scan_tree_for_plaintext_emails(staging, max_findings=5, strict=True)
+            if findings:
+                sample = ", ".join(f"{item['path']} ({item['location']})" for item in findings)
+                raise ValueError(f"Publication scan failed for {dataset_name!r}: {sample}")
+        with _root_manifest_lock(root_manifest_dir):
+            # Recheck under the lock, so two conversions cannot both publish without --overwrite.
+            if output_dir.exists() and any(output_dir.iterdir()) and not overwrite:
+                raise FileExistsError(f"output directory was filled by another conversion: {output_dir}")
+            backup = _swap_into_place(staging, output_dir)
+            try:
+                _write_root_manifest_entry(root_manifest_dir, dataset_name=dataset_name, dataset_dir=output_dir)
+            except BaseException:
+                _restore_previous_output(backup, output_dir)
+                raise
+        _discard_previous_output(backup)
     finally:
         if staging.exists():
             shutil.rmtree(staging)
-    _upsert_root_manifest(root_manifest_dir, dataset_name=dataset_name, dataset_dir=output_dir)
     return {
         **manifest,
         "signature_count": len(dataset.signatures),

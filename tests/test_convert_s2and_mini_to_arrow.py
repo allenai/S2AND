@@ -723,7 +723,7 @@ def test_overwrite_scans_retained_files_and_keeps_the_old_output_on_failure(tmp_
     # Redaction rewrites only known tables, so a retained note with an address must fail the scan.
     (output_dir / "operator-notes.json").write_text('{"contact": "someone@example.org"}', encoding="utf-8")
 
-    with pytest.raises(ValueError, match="Plaintext email remains") as caught:
+    with pytest.raises(ValueError, match="Publication scan failed") as caught:
         _convert_pair_only_benchmark(tmp_path, overwrite=True)
 
     assert "someone" not in str(caught.value)
@@ -874,7 +874,7 @@ def test_runtime_conversion_leaves_nothing_when_the_scan_fails(tmp_path: Path, m
 
     finding = [{"path": "papers.arrow", "location": "column:title", "match_sha256": "0"}]
     monkeypatch.setattr(redaction, "scan_tree_for_plaintext_emails", lambda *_a, **_k: finding)
-    with pytest.raises(ValueError, match="Plaintext email remains"):
+    with pytest.raises(ValueError, match="Publication scan failed"):
         _convert_raw(tmp_path, _raw_text_sources(tmp_path))
     assert not (tmp_path / "out" / "dummy").exists()
     assert not list((tmp_path / "out").glob(".*staging*"))
@@ -887,3 +887,83 @@ def test_runtime_conversion_requires_the_email_key(tmp_path: Path, monkeypatch: 
     with pytest.raises(EmailHmacKeyError):
         _convert_raw(tmp_path, _raw_text_sources(tmp_path))
     assert not (tmp_path / "out" / "dummy").exists()
+
+
+def test_overwrite_keeps_operator_files_and_drops_leftovers(tmp_path: Path) -> None:
+    _write_pair_only_benchmark(
+        tmp_path / "source", {"train_pairs": [("0", "1", "YES")], "test_pairs": [("5", "6", "NO")]}
+    )
+    _convert_pair_only_benchmark(tmp_path)
+    output_dir = tmp_path / "out" / "pairsonly"
+    (output_dir / ".operator-notes.txt").write_text("keep", encoding="utf-8")
+    sidecar = pa.table({"paper_id": ["p1"], "note": ["checked by hand"]})
+    with pa.OSFile(str(output_dir / "papers.audit.arrow"), "wb") as sink, pa.ipc.new_file(sink, sidecar.schema) as w:
+        w.write_table(sidecar)
+    leftover = output_dir / ".pairsonly.previous-abc"
+    leftover.mkdir()
+    (leftover / "signatures.arrow").write_bytes(b"stale")
+
+    _convert_pair_only_benchmark(tmp_path, overwrite=True)
+
+    assert (output_dir / ".operator-notes.txt").read_text(encoding="utf-8") == "keep"
+    assert pa.ipc.open_file(str(output_dir / "papers.audit.arrow")).read_all() == sidecar
+    assert not leftover.exists()
+    assert not list((tmp_path / "out").glob(".pairsonly.*"))
+
+
+def test_root_manifest_failure_restores_the_previous_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_pair_only_benchmark(
+        tmp_path / "source", {"train_pairs": [("0", "1", "YES")], "test_pairs": [("5", "6", "NO")]}
+    )
+    _convert_pair_only_benchmark(tmp_path)
+    output_dir = tmp_path / "out" / "pairsonly"
+    before = {path.name: path.read_bytes() for path in output_dir.iterdir() if path.is_file()}
+    root_before = (tmp_path / "out" / "manifest.json").read_bytes()
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("simulated root manifest failure")
+
+    monkeypatch.setattr(convert_to_arrow, "_write_root_manifest_entry", fail)
+    with pytest.raises(OSError, match="simulated"):
+        _convert_pair_only_benchmark(tmp_path, overwrite=True)
+
+    assert {path.name: path.read_bytes() for path in output_dir.iterdir() if path.is_file()} == before
+    assert (tmp_path / "out" / "manifest.json").read_bytes() == root_before
+    assert not list((tmp_path / "out").glob(".pairsonly.*"))
+
+
+def test_publication_rechecks_the_output_under_the_root_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+
+    _write_pair_only_benchmark(
+        tmp_path / "source", {"train_pairs": [("0", "1", "YES")], "test_pairs": [("5", "6", "NO")]}
+    )
+    output_dir = tmp_path / "out" / "pairsonly"
+    real_lock = convert_to_arrow._root_manifest_lock
+
+    @contextlib.contextmanager
+    def lock_after_another_conversion(output_root: Path) -> Any:
+        # Another conversion publishes while this one waits for the lock.
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "other.txt").write_text("other", encoding="utf-8")
+        with real_lock(output_root):
+            yield
+
+    monkeypatch.setattr(convert_to_arrow, "_root_manifest_lock", lock_after_another_conversion)
+    with pytest.raises(FileExistsError, match="another conversion"):
+        _convert_pair_only_benchmark(tmp_path)
+
+    assert [path.name for path in output_dir.iterdir()] == ["other.txt"]
+    assert not list((tmp_path / "out").glob(".pairsonly.*"))
+
+
+def test_raw_conversion_keeps_empty_name_strings(tmp_path: Path) -> None:
+    sources = _raw_text_sources(tmp_path)
+    signatures = json.loads(sources.signatures_path.read_text(encoding="utf-8"))
+    signatures["s1"]["author_info"].update({"middle": "", "suffix": ""})
+    sources.signatures_path.write_text(json.dumps(signatures), encoding="utf-8")
+
+    _convert_raw(tmp_path, sources)
+
+    row = pa.ipc.open_file(str(tmp_path / "out" / "dummy" / "signatures.arrow")).read_all().to_pylist()[0]
+    assert (row["author_middle"], row["author_suffix"]) == ("", "")

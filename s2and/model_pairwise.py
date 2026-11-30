@@ -91,22 +91,26 @@ def cut_linkage(tree: np.ndarray, eps: float) -> np.ndarray:
 def euclidean_condensed(observations: np.ndarray) -> np.ndarray:
     """Return condensed Euclidean distances between observation rows.
 
-    Squares are summed one feature at a time, as SciPy's ``pdist`` sums them,
-    so the distances match it exactly.
+    The extension sums squares one feature at a time, as SciPy's ``pdist`` does on
+    x86-64. It never fuses a multiply and an add, so every platform gets the same values.
 
     Args:
-        observations: Two-dimensional array with one row per observation.
+        observations: Two-dimensional array of real numbers with one row per observation.
 
     Returns:
         The condensed float64 distance matrix.
+
+    Raises:
+        ValueError: If the observations are not real numbers.
     """
-    rows = np.asarray(observations, dtype=np.float64)
-    left, right = np.triu_indices(len(rows), 1)
-    sums = np.zeros(len(left), dtype=np.float64)
-    for column in rows.T:
-        difference = column[left] - column[right]
-        sums += difference * difference
-    return np.sqrt(sums, out=sums)
+    from s2and.runtime import load_s2and_rust_extension
+
+    rows = np.asarray(observations)
+    # SciPy rejected complex, text, object, and time values; casting them would hide that.
+    if rows.dtype.kind not in "biuf":
+        raise ValueError(f"Observations must be real numbers, not {rows.dtype}")
+    rows = np.ascontiguousarray(rows, dtype=np.float64)
+    return load_s2and_rust_extension().euclidean_condensed_distances(rows)
 
 
 def constrained_linkage(

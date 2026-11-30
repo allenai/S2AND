@@ -183,16 +183,13 @@ Keep them distinct from untouched final test data.
 See [giant-block EPS review](eps_calibration.md) for the commands and the `1.3` and `1.3.1` EPS decisions.
 
 Runtime records and vectors use Arrow IPC.
-Public email fields contain separate hashes of the normalized local part and domain, joined by `@`.
-From the `1.5` data release, these are keyed hashes (HMAC-SHA256 with one secret key for the whole release),
-written as `s2e1:<key id>:<local hash>@<domain hash>`. The key id is a short, non-secret key fingerprint.
-Unkeyed hashes from earlier releases are re-keyed to the same value as the plaintext address.
+Public email fields contain plain SHA-256 hashes of the normalized local part and domain, joined by `@`,
+as in `1.4`. A malformed value becomes `sha256:<hash of the whole value>`.
 Equal addresses keep equal hashes, so pairwise email equality and incremental email features survive.
 Malformed emails remain missing feature evidence after hashing.
 From `1.5`, email addresses in free text (titles, abstracts, venues, author names, and affiliations)
 are replaced with the letterless marker `[***]`. Text normalization removes the marker, so it adds no text features.
-Releases up to `1.4` used unkeyed hashes for giant-block email fields and left contact strings
-in other metadata unchanged.
+Releases up to `1.4` left contact strings in metadata other than email fields unchanged.
 Incremental support uses Parquet, JSON, and CSV where those formats form the current contract.
 Cluster labels remain JSON; fixed pairs and some split assignments remain CSV.
 The snapshot is not an all-IPC dataset.
@@ -216,7 +213,7 @@ Both converters also store the title language (`predicted_language`, `is_reliabl
 Request intake keeps languages a request already carries and fills only missing ones.
 Stored languages keep featurizer builds in training and EPS sweeps from detecting them again.
 The only change to source text is email obfuscation:
-free-text addresses become `[***]`, and dedicated email fields become keyed hashes of the local part and domain.
+free-text addresses become `[***]`, and dedicated email fields become SHA-256 hashes of the local part and domain.
 The detector catches plain addresses, spaces around the at-sign, dots lost before a known
 top-level domain, the fullwidth at-sign, and bracketed spellings such as `[at]`, `(at)`, `{dot}`.
 It leaves plain words "at" and "dot" alone.

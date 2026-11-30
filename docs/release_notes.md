@@ -7,18 +7,12 @@
   when it builds a featurizer. Both store the title language detected on the raw title; request
   intake fills only languages a request lacks.
 - Emails are the only change to source text. Free-text addresses become `[***]`. Dedicated email
-  fields hold `s2e1:<key id>:<local>@<domain>`: HMAC-SHA256 hashes of the normalized local part and
-  domain, keyed with one secret per release. The key id is a short, non-secret fingerprint of the key.
-  Set `S2AND_EMAIL_HMAC_KEY` or pass `--email-hmac-key-file`; publishing commands fail without a key of
-  at least 32 characters, even for data without emails. See [the email key](release.md#email-key).
-- Unkeyed hashes from earlier releases (`<64 hex>@<64 hex>` and `sha256:<64 hex>`) are re-keyed to
-  the value the plaintext address gets, so old and new data still match. Values keyed with the
-  current key pass through unchanged; values keyed with another key fail publication.
+  fields keep the `1.4` format: plain SHA-256 of the normalized local part and of the domain,
+  `<64 hex>@<64 hex>`, or `sha256:<64 hex>` of the whole value when malformed. No key is needed, and
+  `1.4` hashes pass through unchanged.
 - `convert_runtime_dataset_to_arrow` takes a required `redact_emails` keyword. Publication intake
-  passes `True`; the tutorial `--json-dir` route passes `False` and needs no key. Service JSON
-  conversion uses a separate function that never redacts. `requests_to_datasets.py` records the key
-  id and refuses to extend a snapshot keyed with another key or made before keyed redaction, so
-  rebuild existing 1.5 request snapshots.
+  passes `True`; the tutorial `--json-dir` route passes `False`. Service JSON conversion uses a
+  separate function that never redacts.
 - The email detector also catches spaces around the at-sign, dots lost before a known top-level
   domain, closing brackets and parenthesized local parts before the at-sign, the fullwidth at-sign,
   and bracketed spellings (`[at]`, `(dot)`). It still skips plain "at" and "dot" and chemical formulas.
@@ -38,13 +32,11 @@
 - `write_release_bundles.py` assembles the release in a sibling staging folder and renames it only
   after every check passes; any failure, including a corrupt gzip, leaves nothing at the output path.
   It redacts the source tree, and only verifies the replay, benchmark and pairwise trees: those
-  were redacted at intake and are pinned by manifests, so an unredacted, legacy or other-key value
-  there fails with a request to re-run intake. It refuses leftover conversion folders, rejects a key
-  file inside the snapshot or model, and fails if any output file contains the key, in raw bytes or
-  in decoded content such as a gzip member. Its strict scan reads gzip members, UTF-8, UTF-16 and
+  were redacted at intake and are pinned by manifests, so an unredacted value there fails with a
+  request to re-run intake. It refuses leftover conversion folders. Its strict scan reads gzip members, UTF-8, UTF-16 and
   UTF-32 text, Arrow and Parquet text and binary columns, schema and nested field names and metadata,
-  pickles, and file names. It fails on undecodable text, other file types, Arrow column types it
-  cannot read, and unkeyed or other-key email hashes anywhere, and never prints a matched address.
+  pickles, and file names. It fails on undecodable text, other file types, and Arrow column types it
+  cannot read, and never prints a matched address.
   Before the rename it opens the dataset bundle, merged with the count index as users sync it, with
   the normal release-root reader, and checks every conversion provenance record.
 

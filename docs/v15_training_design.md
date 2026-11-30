@@ -56,6 +56,9 @@ Rebuild evidence and freeze after an ORCID exclusion policy change.
 Check sealed overlap against the deployed 1.4 linker source and its Gold ORCID training labels. Add known
 training mentions with `--private-labels`. The audit requires comparable corpus positions and training ORCIDs.
 Benchmark overlap is unobservable because benchmark IDs are dataset-local.
+Use the generic linker source bundle for `--linker-source-root`. When reconstructing it from a
+merged 1.4 release, stage `replay_manifest.json` as `manifest.json` alongside the original `bundle.json`,
+`datasets`, `labels`, `components`, `splits`, `incremental_patent_tasks`, and `name_counts_index`.
 
 ~~~sh
 uv run --offline --no-sync python -m scripts.intake.build_v14_training_inventory \

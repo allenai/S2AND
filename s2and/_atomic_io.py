@@ -7,12 +7,12 @@ import json
 import logging
 import math
 import os
-import tempfile
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Never
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -162,12 +162,17 @@ def _raise_lock_timeout(
     raise TimeoutError(message) from cause
 
 
-def write_fresh_json(path: str | Path, payload: Mapping[str, Any]) -> None:
+def write_fresh_json(path: str | Path, payload: Mapping[str, Any], *, private: bool = False) -> None:
     """Publish one new JSON report; refuse an existing output and leave no staging file behind.
 
     The staging file is linked into place, so the output appears whole or not
     at all, and a concurrent writer of the same path fails instead of
     replacing it.
+
+    Args:
+        path: Destination for the published report.
+        payload: Report data to serialize.
+        private: Use mode 0600 instead of 0666 before applying the umask.
 
     Raises:
         FileExistsError: The output path already exists.
@@ -178,8 +183,9 @@ def write_fresh_json(path: str | Path, payload: Mapping[str, Any]) -> None:
         raise FileExistsError(f"Report output already exists: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     contents = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    descriptor, staging_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    staging = Path(staging_name)
+    staging = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    descriptor = os.open(staging, flags, 0o600 if private else 0o666)
     try:
         with os.fdopen(descriptor, "wb") as output:
             output.write(contents)

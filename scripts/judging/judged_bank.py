@@ -718,7 +718,7 @@ def build_package(
     with TemporaryDirectory(prefix=".package-", dir=output_dir.parent) as temporary:
         staging = Path(temporary)
         (staging / "package.md").write_bytes(body.encode())
-        write_fresh_json(key_path, key)
+        write_fresh_json(key_path, key, private=True)
         try:
             staging.rename(output_dir)
         except OSError:

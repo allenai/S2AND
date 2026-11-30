@@ -642,7 +642,7 @@ def evaluate_heldout(args: argparse.Namespace) -> dict[str, Any]:
         "cluster": {"datasets": cluster_reports, **_aggregate_b3(b3_metrics)},
     }
     _reject_nonfinite_json(report, label="heldout metrics")
-    write_fresh_json(output_path, report)
+    write_fresh_json(output_path, report, private=True)
     return report
 
 
@@ -857,7 +857,7 @@ def calibrate_eps(args: argparse.Namespace) -> dict[str, Any]:
     else:
         report = _compute_eps_calibration_report(args, source_bundle, plan, config, artifacts)
         if plan.eps.precision_f1_tolerance == 0 and report["selected_close_pair_bonus"] > 0 and not allow_bonus:
-            write_fresh_json(pending_path, {"inputs": inputs, "report": report})
+            write_fresh_json(pending_path, {"inputs": inputs, "report": report}, private=True)
             raise ValueError(approval_message)
 
     finalize_pairwise_eps(
@@ -869,7 +869,7 @@ def calibrate_eps(args: argparse.Namespace) -> dict[str, Any]:
         close_pair_distance=report["selected_close_pair_distance"],
         expected_artifact_hashes=artifacts.hashes,
     )
-    write_fresh_json(output_report, report)
+    write_fresh_json(output_report, report, private=True)
     if resuming:
         pending_path.unlink(missing_ok=True)
     return report

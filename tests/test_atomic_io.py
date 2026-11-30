@@ -6,6 +6,7 @@ import errno
 import importlib
 import multiprocessing
 import os
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,22 @@ def test_write_fresh_json_publishes_lf_and_refuses_replacement(tmp_path: Path) -
         write_fresh_json(target, {})
     assert target.read_bytes() == expected
     assert list(target.parent.iterdir()) == [target]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="file modes depend on POSIX umask")
+@pytest.mark.parametrize("mask, report_mode", [(0o022, 0o644), (0o027, 0o640)])
+def test_write_fresh_json_applies_umask(tmp_path: Path, mask: int, report_mode: int) -> None:
+    report = tmp_path / "report.json"
+    private = tmp_path / "private.json"
+    previous = os.umask(mask)
+    try:
+        write_fresh_json(report, {})
+        write_fresh_json(private, {}, private=True)
+    finally:
+        os.umask(previous)
+
+    assert stat.S_IMODE(report.stat().st_mode) == report_mode
+    assert stat.S_IMODE(private.stat().st_mode) == 0o600
 
 
 def test_write_fresh_json_cleans_up_after_concurrent_create(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

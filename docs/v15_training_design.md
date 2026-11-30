@@ -108,7 +108,7 @@ uv run --offline --no-sync python -m scripts.linker.train_linker_and_finalize \
 
 Read `T_FULL` and `T_INIT` from `gate_config.training_summary` in the released
 `incremental_linker/metadata.json`. Apply the released EPS from `clusterer.json` to
-`refit-linker/pairwise-model` with `apply_reviewed_eps`. If you use freshly calibrated heads, rebuild the
+`refit-linker/refit-heads` with `apply_reviewed_eps`. If you use freshly calibrated heads, rebuild the
 linker seeds and task windows first. The mining inputs support a separate `mine_pairwise_pairs` replay.
 
 ### 1. Seed and fit the pairwise heads

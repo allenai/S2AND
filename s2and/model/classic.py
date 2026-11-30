@@ -524,6 +524,10 @@ def _predict_with_normalized_supervision(
     native_state = replace(
         prediction_state,
         cluster_seeds_require=_normalize_required_seed_groups(prediction_state.cluster_seeds_require),
+        # ANDData accepts self-disallows, which never affect a distinct signature pair.
+        cluster_seeds_disallow={
+            (left, right) for left, right in prediction_state.cluster_seeds_disallow if left != right
+        },
     )
     rust_featurizer = _request_rust_featurizer(self, dataset, native_state)
     return self._predict_from_rust_featurizer(
@@ -535,7 +539,7 @@ def _predict_with_normalized_supervision(
         runtime_context=runtime_context,
         total_ram_bytes=total_ram_bytes,
         cluster_seeds_disallow=(
-            prediction_state.cluster_seeds_disallow if self.use_default_constraints_as_supervision else None
+            native_state.cluster_seeds_disallow if self.use_default_constraints_as_supervision else None
         ),
         prediction_state=prediction_state,
     )

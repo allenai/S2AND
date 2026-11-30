@@ -348,6 +348,18 @@ def test_classic_prediction_rejects_invalid_seed_group_ids(tmp_path, group_id, m
         _clusterer(0.1).predict({"smith": ["0", "1"]}, dataset)
 
 
+def test_classic_prediction_ignores_a_self_disallow(tmp_path):
+    source = _dataset([("Ada", "", "Smith")] * 2, {})
+    source.cluster_seeds_path = {"0": {"0": "disallow"}}
+    dataset = build_arrow_training_dataset(source, tmp_path)
+    assert dataset.cluster_seeds_disallow == {("0", "0")}
+
+    clusters, _ = _clusterer(0.1).predict({"smith": ["0", "1"]}, dataset)
+
+    assert list(clusters.values()) == [["0", "1"]]
+    assert dataset.cluster_seeds_disallow == {("0", "0")}
+
+
 def test_predict_helper_limits_seed_validation_to_the_requested_block(tmp_path):
     source = _dataset([("Ada", "", "Smith")] * 4, {"0": "profileA", "1": "profileB"})
     dataset = build_arrow_training_dataset(source, tmp_path)

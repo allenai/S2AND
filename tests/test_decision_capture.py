@@ -119,7 +119,7 @@ def test_capture_final_decisions_and_build_package(
         first = [1, 5, 6, 7, 8, 9, 10, 13]
         for number in first:
             score_window(number, initial_seeds, "full" if number == 10 else "initial_only")
-        windows[10] = (("b", 0.30),)
+        windows[10] = (("b", 0.30), ("b", 0.29), ("c", 0.20), ("a", 0.20))
         score_window(10, initial_seeds, "full")
         assign(initial_seeds, first, restore=True)
         grown = {**initial_seeds, _sid(1): "a", _sid(5): "b", _sid(6): "residual"}
@@ -159,6 +159,7 @@ def test_capture_final_decisions_and_build_package(
     assert by_id[_sid(10)]["query_view"] == "full"
     assert by_id[_sid(10)]["final_action"] == "abstain"
     assert by_id[_sid(10)]["exclusion_reason"] is None
+    assert (by_id[_sid(10)]["runner_up_component"], by_id[_sid(10)]["runner_up_score"]) == ("c", 0.20)
     later_link = by_id[_sid(11)]
     assert later_link["pass_index"] == 1
     assert later_link["target_signature_ids"] == [_sid(1), _sid(2)]

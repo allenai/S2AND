@@ -19,6 +19,7 @@ import pyarrow.parquet as pq
 
 from s2and.incremental_linking import production, runtime
 from s2and.incremental_linking.gate_buckets import QueryView
+from s2and.incremental_linking.logistic_gate import LinkerCandidateRanking, LinkerDecisionStatus
 from s2and.incremental_linking.retrieval import RawArrowPlanBundle
 from s2and.incremental_linking.seed_assignment import SeedLinkAssignment
 
@@ -59,34 +60,27 @@ class _Choice:
     exclusion: Exclusion | None = None
 
 
-def _choice(decision: runtime.LinkOrAbstainDecision, allowed_rows: np.ndarray, options: Mapping[str, Any]) -> _Choice:
-    if not len(allowed_rows):
+def _choice(
+    status: int, best: int, alternative: int, probabilities: np.ndarray, keys: tuple[object, ...] | None
+) -> _Choice:
+    if status == LinkerDecisionStatus.NO_CANDIDATE:
         return _Choice(exclusion="no_candidate")
-    vetoes = options["constraint_vetoes"]
-    eligible = allowed_rows if vetoes is None else allowed_rows[~vetoes[allowed_rows]]
-    if not decision.forced and not len(eligible):
+    if status == LinkerDecisionStatus.ALL_VETOED:
         return _Choice(exclusion="all_vetoed")
+    if keys is None:
+        raise ValueError("Decision capture requires candidate component keys")
 
-    # Compact decisions hide the winning row on abstention.
-    best = decision.row_index
-    if best is None:
-        best = (options["subset_gate"] or options["fast_path"])[0]
-    probabilities = options["probabilities"]
-    keys = options["component_keys"]
-    component = keys[best]
-    runner = max((row for row in eligible if keys[row] != component), key=probabilities.__getitem__, default=None)
-    conflicts = options["name_conflict_rows"]
     exclusion: Exclusion | None = None
-    if decision.forced:
+    if status in (LinkerDecisionStatus.REQUIRED, LinkerDecisionStatus.ORCID):
         exclusion = "forced_link"
-    elif conflicts is not None and conflicts[best]:
-        # A hard name conflict also excludes a candidate whose gate abstained.
+    elif status == LinkerDecisionStatus.GATE_NAME_CONFLICT:
+        # Exclude a name-conflicting candidate even when the gate abstained.
         exclusion = "name_conflict"
     return _Choice(
-        str(component),
+        str(keys[best]),
         float(probabilities[best]),
-        None if runner is None else str(keys[runner]),
-        None if runner is None else float(probabilities[runner]),
+        None if alternative < 0 else str(keys[alternative]),
+        None if alternative < 0 else float(probabilities[alternative]),
         exclusion,
     )
 
@@ -122,7 +116,6 @@ class DecisionCapture:
     @contextmanager
     def patched(self) -> Iterator[None]:
         """Observe scoring and seed assignment in a sequential, single-process replay."""
-        original_decide = runtime._decide_query_rows
         original_compact = runtime._predict_incremental_link_or_abstain_compact
         original_score = runtime._predict_incremental_link_or_abstain_from_preplanned_raw_arrow
         original_reject = production.reject_conflicting_new_links
@@ -132,14 +125,23 @@ class DecisionCapture:
             # Featurizer indices may repeat in the next window. Resolve them here.
             choices: dict[int, _Choice] = {}
 
-            def decide(rows: np.ndarray, **options: Any) -> runtime.LinkOrAbstainDecision:
-                decision = original_decide(rows, **options)
-                choices[decision.query_signature_index] = _choice(decision, rows, options)
-                return decision
+            def capture_choices(
+                query_ids: np.ndarray,
+                probabilities: np.ndarray,
+                keys: tuple[object, ...] | None,
+                ranking: LinkerCandidateRanking,
+            ) -> None:
+                for query, status, best, alternative in zip(
+                    query_ids.tolist(),
+                    ranking.statuses.tolist(),
+                    ranking.best_rows.tolist(),
+                    ranking.distinct_alternative_rows.tolist(),
+                    strict=True,
+                ):
+                    choices[query] = _choice(status, best, alternative, probabilities, keys)
 
             def compact(*args: Any, **kwargs: Any) -> runtime.LinkOrAbstainCompactResult:
-                with patch.object(runtime, "_decide_query_rows", decide):
-                    return original_compact(*args, **kwargs)
+                return original_compact(*args, **kwargs, capture_choices=capture_choices)
 
             with patch.object(runtime, "_predict_incremental_link_or_abstain_compact", compact):
                 result = original_score(*args, **kwargs)

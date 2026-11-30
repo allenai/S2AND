@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -29,9 +29,12 @@ from s2and.incremental_linking.linker_pairwise import (
     resolve_linker_pairwise_featurizer,
 )
 from s2and.incremental_linking.logistic_gate import (
-    NumpyLogisticGate,
-    build_runtime_logistic_gate_matrix,
-    row_rank_key,
+    LinkerCandidateRanking,
+    LinkerDecisionStatus,
+    _build_logistic_gate_matrix,
+    _validate_selected_feature_sources,
+    feature_values_from_runtime,
+    rank_linker_candidates,
 )
 from s2and.incremental_linking.policy import (
     PROMOTED_LINKER_MODEL_SUPPRESS_ORCID,
@@ -114,37 +117,6 @@ class LinkOrAbstainProductionResult(LinkOrAbstainRetrievedCandidatesResult):
     pairwise_model_result: CandidateBatchPairwiseModelResult
     linked_signature_clusters: dict[str, Any]
     decision_row_signals: dict[str, Any] = field(default_factory=dict)
-
-
-def _best_row_for_group(
-    group: np.ndarray,
-    *,
-    probabilities: np.ndarray,
-    retrieval_ranks: np.ndarray | None,
-    component_keys: tuple[object, ...] | None,
-) -> int:
-    sort_key = row_rank_key(probabilities=probabilities, retrieval_ranks=retrieval_ranks, component_keys=component_keys)
-    return min((int(row_index) for row_index in group), key=sort_key)
-
-
-def _forced_runner_up_score(
-    forced_rows: np.ndarray,
-    *,
-    best_row: int,
-    probabilities: np.ndarray,
-    retrieval_ranks: np.ndarray | None,
-    component_keys: tuple[object, ...] | None,
-) -> float:
-    eligible = np.asarray([int(row) for row in forced_rows if int(row) != best_row], dtype=np.int64)
-    if len(eligible) == 0:
-        return float("nan")
-    runner_up = _best_row_for_group(
-        eligible,
-        probabilities=probabilities,
-        retrieval_ranks=retrieval_ranks,
-        component_keys=component_keys,
-    )
-    return float(probabilities[runner_up])
 
 
 def _orcid_match_signal(row_signals: Mapping[str, Any] | None, row_count: int) -> np.ndarray | None:
@@ -296,158 +268,6 @@ def _constraint_row_signals(
     return signals
 
 
-def _subset_row_signals(
-    row_signals: Mapping[str, Any] | None,
-    row_indices: np.ndarray,
-    row_count: int,
-) -> dict[str, Any] | None:
-    if row_signals is None:
-        return None
-    subset: dict[str, Any] = {}
-    for name, values in row_signals.items():
-        array = np.asarray(values)
-        if array.ndim != 1 or len(array) != row_count:
-            raise ValueError(f"row signal {name!r} must be 1D with row_count={row_count}, got {array.shape}")
-        subset[name] = array[row_indices]
-    return subset
-
-
-def _subset_feature_matrix_for_rows(
-    feature_matrix: LinkerFeatureMatrix,
-    row_indices: np.ndarray,
-) -> LinkerFeatureMatrix:
-    candidate_batch = feature_matrix.candidate_batch
-    row_indices = np.asarray(row_indices, dtype=np.int64)
-    row_component_keys = (
-        None
-        if candidate_batch.row_component_keys is None
-        else tuple(candidate_batch.row_component_keys[int(row_index)] for row_index in row_indices)
-    )
-    retrieval_scores = (
-        None if candidate_batch.retrieval_scores is None else np.asarray(candidate_batch.retrieval_scores)[row_indices]
-    )
-    retrieval_ranks = (
-        None if candidate_batch.retrieval_ranks is None else np.asarray(candidate_batch.retrieval_ranks)[row_indices]
-    )
-    row_query_signature_indices = np.asarray(candidate_batch.row_query_signature_indices, dtype=np.uint32)[row_indices]
-    subset_batch = LinkerCandidateBatch(
-        row_count=len(row_indices),
-        left_signature_indices=np.zeros(0, dtype=np.uint32),
-        right_signature_indices=np.zeros(0, dtype=np.uint32),
-        pair_row_indices=np.zeros(0, dtype=np.uint32),
-        row_query_signature_indices=row_query_signature_indices,
-        row_component_keys=row_component_keys,
-        retrieval_scores=retrieval_scores,
-        retrieval_ranks=retrieval_ranks,
-    )
-    return LinkerFeatureMatrix(
-        matrix=np.asarray(feature_matrix.matrix)[row_indices],
-        feature_columns=feature_matrix.feature_columns,
-        candidate_batch=subset_batch,
-        # Pairwise aggregate columns are already materialized in matrix; keeping
-        # pairwise_stats would only overlay the same feature values during gating.
-        pairwise_stats=None,
-    )
-
-
-def _gate_decision_for_rows(
-    rows: np.ndarray,
-    *,
-    gate: NumpyLogisticGate,
-    feature_matrix: LinkerFeatureMatrix,
-    probabilities: np.ndarray,
-    row_signals: Mapping[str, Any] | None,
-) -> tuple[int, float, bool]:
-    """Re-run the logistic gate over one query's row subset.
-
-    Returns the best row in original row-index space, the runner-up score, and
-    the gate's link decision for the best row.
-    """
-
-    candidate_batch = feature_matrix.candidate_batch
-    subset_matrix = _subset_feature_matrix_for_rows(feature_matrix, rows)
-    subset_row_signals = _subset_row_signals(row_signals, rows, candidate_batch.row_count)
-    subset_gate_matrix, subset_gate_rows = build_runtime_logistic_gate_matrix(
-        gate,
-        subset_matrix,
-        np.asarray(probabilities[rows], dtype=np.float64),
-        row_signals=subset_row_signals,
-    )
-    subset_gate_links = gate.predict_link(subset_gate_matrix)
-    subset_ranked = subset_gate_rows.ranked_groups[0]
-    best_row = int(rows[int(subset_gate_rows.best_rows[0])])
-    runner_up_score = float(probabilities[int(rows[int(subset_ranked[1])])]) if len(subset_ranked) > 1 else float("nan")
-    return best_row, runner_up_score, bool(subset_gate_links[0])
-
-
-def _gate_subset_rows(
-    allowed_rows: np.ndarray,
-    *,
-    fast_path_available: bool,
-    orcid_matches: np.ndarray | None,
-    constraint_requires: np.ndarray | None,
-    constraint_vetoes: np.ndarray | None,
-) -> np.ndarray | None:
-    """Rows ``_decide_query_rows`` re-runs the gate over, or None when it does not.
-
-    Mirrors its branches: forced require and ORCID rows skip the gate, vetoes
-    narrow the rows to the eligible ones, and a complete group with a fast path
-    reuses the full-batch gate.
-    """
-    if len(allowed_rows) == 0:
-        return None
-    if constraint_requires is not None and bool(np.any(constraint_requires[allowed_rows])):
-        return None
-    if orcid_matches is not None and bool(np.any(orcid_matches[allowed_rows])):
-        return None
-    if constraint_vetoes is not None:
-        eligible_mask = ~constraint_vetoes[allowed_rows]
-        if not bool(np.all(eligible_mask)):
-            eligible_rows = allowed_rows[eligible_mask]
-            return eligible_rows if len(eligible_rows) else None
-    return None if fast_path_available else allowed_rows
-
-
-def _gate_decisions_for_row_sets(
-    row_sets: Sequence[np.ndarray],
-    *,
-    gate: NumpyLogisticGate,
-    feature_matrix: LinkerFeatureMatrix,
-    probabilities: np.ndarray,
-    row_signals: Mapping[str, Any] | None,
-) -> list[tuple[int, float, bool]]:
-    """``_gate_decision_for_rows`` for many queries' row sets in one gate build.
-
-    Each set holds one query's rows. Gate features depend only on a query's own
-    rows, so each gate row equals its per-query build. Links are predicted one
-    row at a time, as the per-query path does, so the logits keep their
-    one-row rounding.
-    """
-    if not row_sets:
-        return []
-    candidate_batch = feature_matrix.candidate_batch
-    rows = np.concatenate([np.asarray(row_set, dtype=np.int64) for row_set in row_sets])
-    subset_matrix = _subset_feature_matrix_for_rows(feature_matrix, rows)
-    subset_row_signals = _subset_row_signals(row_signals, rows, candidate_batch.row_count)
-    subset_gate_matrix, subset_gate_rows = build_runtime_logistic_gate_matrix(
-        gate,
-        subset_matrix,
-        np.asarray(probabilities[rows], dtype=np.float64),
-        row_signals=subset_row_signals,
-    )
-    if len(subset_gate_rows.groups) != len(row_sets):
-        raise RuntimeError("batched gate must form one group per query row set")
-    gate_links = gate.predict_link_rowwise(subset_gate_matrix)
-    decisions: list[tuple[int, float, bool]] = []
-    for position, subset_ranked in enumerate(subset_gate_rows.ranked_groups):
-        best_row = int(rows[int(subset_gate_rows.best_rows[position])])
-        runner_up_score = (
-            float(probabilities[int(rows[int(subset_ranked[1])])]) if len(subset_ranked) > 1 else float("nan")
-        )
-        decisions.append((best_row, runner_up_score, bool(gate_links[position])))
-    return decisions
-
-
 def _raise_if_require_rows_excluded(
     *,
     excluded_rows: np.ndarray,
@@ -473,183 +293,6 @@ def _raise_if_require_rows_excluded(
     )
 
 
-def _decide_query_rows(
-    allowed_rows: np.ndarray,
-    *,
-    query_signature_index: int,
-    fast_path: tuple[int, float, float, bool] | None,
-    gate: NumpyLogisticGate,
-    feature_matrix: LinkerFeatureMatrix,
-    probabilities: np.ndarray,
-    row_signals: Mapping[str, Any] | None,
-    orcid_matches: np.ndarray | None,
-    constraint_requires: np.ndarray | None,
-    constraint_vetoes: np.ndarray | None,
-    component_keys: tuple[object, ...] | None,
-    candidate_batch: LinkerCandidateBatch,
-    name_conflict_rows: np.ndarray | None = None,
-    subset_gate: tuple[int, float, bool] | None = None,
-) -> LinkOrAbstainDecision:
-    """Decide link-or-abstain for one query over an explicit allowed row set.
-
-    ``fast_path`` carries the precomputed full-group gate outputs
-    ``(best_row, runner_up_score, score_margin, gate_link)`` and must only be
-    provided when ``allowed_rows`` is the query's complete retrieved group;
-    subset callers (such as disallow exclusions) pass ``None`` and the gate is
-    re-run over the subset.
-
-    ``name_conflict_rows`` marks rows whose component has a checked member
-    that violates the hard name constraint with the query. A link to such a
-    row becomes an abstain unless require or ORCID evidence chose the row.
-
-    ``subset_gate``, when given, is ``_gate_decision_for_rows`` over the rows
-    ``_gate_subset_rows`` names for this query, computed in a batch.
-    """
-
-    if len(allowed_rows) == 0:
-        return LinkOrAbstainDecision(
-            query_signature_index=query_signature_index,
-            action="abstain",
-            row_index=None,
-            component_key=None,
-            score=None,
-            runner_up_score=None,
-            score_margin=None,
-        )
-    forced_orcid_rows = np.asarray([], dtype=np.int64)
-    if orcid_matches is not None:
-        forced_orcid_rows = allowed_rows[orcid_matches[allowed_rows]]
-    forced_constraint_rows = np.asarray([], dtype=np.int64)
-    if constraint_requires is not None:
-        forced_constraint_rows = allowed_rows[constraint_requires[allowed_rows]]
-    # Runner-up score for forced (require/ORCID) branches is reported against the
-    # eligible (non-vetoed) subset of the query group, so a constraint-disallowed
-    # competitor cannot inflate or deflate the reported margin.
-    eligible_rows = allowed_rows
-    if constraint_vetoes is not None:
-        eligible_mask = ~constraint_vetoes[allowed_rows]
-        if not bool(np.all(eligible_mask)):
-            eligible_rows = allowed_rows[eligible_mask]
-    if len(forced_constraint_rows):
-        # An explicit require constraint is the user's hard contract; it takes
-        # precedence over the ORCID heuristic and over the disallow veto branch.
-        _validate_single_constraint_require_target(
-            forced_constraint_rows=forced_constraint_rows,
-            component_keys=component_keys,
-            query_signature_index=query_signature_index,
-        )
-        best_row = _best_row_for_group(
-            forced_constraint_rows,
-            probabilities=probabilities,
-            retrieval_ranks=candidate_batch.retrieval_ranks,
-            component_keys=component_keys,
-        )
-        runner_up_score = _forced_runner_up_score(
-            eligible_rows,
-            best_row=best_row,
-            probabilities=probabilities,
-            retrieval_ranks=candidate_batch.retrieval_ranks,
-            component_keys=component_keys,
-        )
-        margin = None if np.isnan(runner_up_score) else float(probabilities[best_row] - runner_up_score)
-        action: LinkAction = "link"
-        forced = True
-    elif len(forced_orcid_rows):
-        best_row = _best_row_for_group(
-            forced_orcid_rows,
-            probabilities=probabilities,
-            retrieval_ranks=candidate_batch.retrieval_ranks,
-            component_keys=component_keys,
-        )
-        runner_up_score = _forced_runner_up_score(
-            eligible_rows,
-            best_row=best_row,
-            probabilities=probabilities,
-            retrieval_ranks=candidate_batch.retrieval_ranks,
-            component_keys=component_keys,
-        )
-        margin = None if np.isnan(runner_up_score) else float(probabilities[best_row] - runner_up_score)
-        action = "link"
-        forced = True
-    elif len(eligible_rows) < len(allowed_rows):
-        forced = False
-        if len(eligible_rows) == 0:
-            if fast_path is not None:
-                best_row, runner_up_score, fast_margin, _fast_link = fast_path
-                margin = None if np.isnan(runner_up_score) else float(fast_margin)
-            else:
-                best_row = _best_row_for_group(
-                    allowed_rows,
-                    probabilities=probabilities,
-                    retrieval_ranks=candidate_batch.retrieval_ranks,
-                    component_keys=component_keys,
-                )
-                runner_up_score = _forced_runner_up_score(
-                    allowed_rows,
-                    best_row=best_row,
-                    probabilities=probabilities,
-                    retrieval_ranks=candidate_batch.retrieval_ranks,
-                    component_keys=component_keys,
-                )
-                margin = None if np.isnan(runner_up_score) else float(probabilities[best_row] - runner_up_score)
-            action = "abstain"
-        else:
-            best_row, runner_up_score, gate_link = (
-                subset_gate
-                if subset_gate is not None
-                else _gate_decision_for_rows(
-                    eligible_rows,
-                    gate=gate,
-                    feature_matrix=feature_matrix,
-                    probabilities=probabilities,
-                    row_signals=row_signals,
-                )
-            )
-            margin = None if np.isnan(runner_up_score) else float(probabilities[best_row] - runner_up_score)
-            action = "link" if gate_link else "abstain"
-    else:
-        if fast_path is not None:
-            best_row, runner_up_score, fast_margin, gate_link = fast_path
-            margin = None if np.isnan(runner_up_score) else float(fast_margin)
-        else:
-            best_row, runner_up_score, gate_link = (
-                subset_gate
-                if subset_gate is not None
-                else _gate_decision_for_rows(
-                    allowed_rows,
-                    gate=gate,
-                    feature_matrix=feature_matrix,
-                    probabilities=probabilities,
-                    row_signals=row_signals,
-                )
-            )
-            margin = None if np.isnan(runner_up_score) else float(probabilities[best_row] - runner_up_score)
-        action = "link" if gate_link else "abstain"
-        forced = False
-    # The disallow veto above looks only at the share of conflicting members.
-    # This check keeps a query out of any component with one conflicting
-    # checked member, so an attachment cannot add a name-rule violation.
-    name_conflict = (
-        action == "link" and not forced and name_conflict_rows is not None and bool(name_conflict_rows[best_row])
-    )
-    if name_conflict:
-        action = "abstain"
-    component_key = None
-    if action == "link" and component_keys is not None:
-        component_key = str(component_keys[best_row])
-    return LinkOrAbstainDecision(
-        query_signature_index=query_signature_index,
-        action=action,
-        row_index=best_row if action == "link" else None,
-        component_key=component_key,
-        score=float(probabilities[best_row]),
-        runner_up_score=None if np.isnan(runner_up_score) else float(runner_up_score),
-        score_margin=margin,
-        forced=forced and action == "link",
-        name_conflict=name_conflict,
-    )
-
-
 def _predict_incremental_link_or_abstain_compact(
     artifact: IncrementalLinkingArtifact,
     feature_matrix: LinkerFeatureMatrix,
@@ -658,6 +301,8 @@ def _predict_incremental_link_or_abstain_compact(
     num_threads: int | None = None,
     hard_excluded_rows: np.ndarray | None = None,
     scorer_max_rows_per_chunk: int | None = None,
+    capture_choices: Callable[[np.ndarray, np.ndarray, tuple[object, ...] | None, LinkerCandidateRanking], None]
+    | None = None,
 ) -> LinkOrAbstainCompactResult:
     """Score artifact-ordered rows and apply the artifact's logistic gate.
 
@@ -666,7 +311,7 @@ def _predict_incremental_link_or_abstain_compact(
     cluster-seed-disallow exclusions against components that a mutually
     disallowed query linked to in an earlier batch. When ``row_signals``
     holds ``constraint_name_check_disallow_count``, a link to a row with a
-    checked name conflict becomes an abstain (see ``_decide_query_rows``).
+    checked name conflict becomes an abstain unless forced by require or ORCID.
     """
 
     candidate_batch = feature_matrix.candidate_batch
@@ -685,13 +330,8 @@ def _predict_incremental_link_or_abstain_compact(
     query_indices = np.asarray(candidate_batch.row_query_signature_indices, dtype=np.uint32)
     component_keys = candidate_batch.row_component_keys
     gate = artifact.gate_model
-    gate_matrix, gate_query_rows = build_runtime_logistic_gate_matrix(
-        gate,
-        feature_matrix,
-        np.asarray(probabilities, dtype=np.float64),
-        row_signals=row_signals,
-    )
-    gate_links = gate.predict_link(gate_matrix)
+    feature_values = feature_values_from_runtime(feature_matrix, row_signals)
+    _validate_selected_feature_sources(gate.feature_names, feature_values)
     orcid_matches = _orcid_match_signal(row_signals, candidate_batch.row_count)
     constraint_requires = _constraint_require_signal(row_signals, candidate_batch.row_count)
     constraint_vetoes = _constraint_disallow_veto_signal(row_signals, candidate_batch.row_count)
@@ -707,90 +347,94 @@ def _predict_incremental_link_or_abstain_compact(
                 "hard_excluded_rows must be 1D with "
                 f"row_count={candidate_batch.row_count}, got {excluded_rows_mask.shape}"
             )
-    decision_telemetry: dict[str, int] = {
-        "cluster_seed_disallow_excluded_row_count": (
-            0 if excluded_rows_mask is None else int(excluded_rows_mask.sum())
-        ),
-        "cluster_seed_disallow_excluded_query_count": 0,
-    }
-    if name_conflict_rows is not None:
-        decision_telemetry["name_check_abstain_count"] = 0
-    decide_kwargs: dict[str, Any] = {
-        "gate": gate,
-        "feature_matrix": feature_matrix,
-        "probabilities": probabilities,
-        "row_signals": row_signals,
-        "orcid_matches": orcid_matches,
-        "constraint_requires": constraint_requires,
-        "constraint_vetoes": constraint_vetoes,
-        "component_keys": component_keys,
-        "candidate_batch": candidate_batch,
-        "name_conflict_rows": name_conflict_rows,
-    }
-    groups = [np.asarray(group, dtype=np.int64) for group in gate_query_rows.groups]
-    # Queries that re-run the gate over a row subset get their gate rows from one
-    # batched build; per query, that build costs far more than the decision.
-    subset_rows_by_position: dict[int, np.ndarray] = {}
-    for query_pos, group in enumerate(groups):
-        excluded = excluded_rows_mask is not None and bool(np.any(excluded_rows_mask[group]))
-        subset_rows = _gate_subset_rows(
-            group[~excluded_rows_mask[group]] if excluded and excluded_rows_mask is not None else group,
-            fast_path_available=not excluded,
-            orcid_matches=orcid_matches,
-            constraint_requires=constraint_requires,
-            constraint_vetoes=constraint_vetoes,
-        )
-        if subset_rows is not None:
-            subset_rows_by_position[query_pos] = subset_rows
-    subset_gates = dict(
-        zip(
-            subset_rows_by_position,
-            _gate_decisions_for_row_sets(
-                list(subset_rows_by_position.values()),
-                gate=gate,
-                feature_matrix=feature_matrix,
-                probabilities=probabilities,
-                row_signals=row_signals,
-            ),
-            strict=True,
-        )
+    probabilities = np.asarray(probabilities, dtype=np.float64)
+    retrieval_ranks = candidate_batch.retrieval_ranks
+    if retrieval_ranks is None and "retrieval_rank" in feature_values:
+        retrieval_ranks = np.asarray(feature_values["retrieval_rank"])
+    ranking = rank_linker_candidates(
+        query_indices,
+        probabilities,
+        retrieval_ranks=retrieval_ranks,
+        component_keys=component_keys,
+        required=constraint_requires,
+        orcid=orcid_matches,
+        vetoed=constraint_vetoes,
+        name_conflict=name_conflict_rows,
+        excluded=excluded_rows_mask,
     )
-    decisions: list[LinkOrAbstainDecision] = []
-    for query_pos, group in enumerate(groups):
-        query_signature_index = int(query_indices[int(group[0])])
-        allowed_rows = group
-        fast_path: tuple[int, float, float, bool] | None = (
-            int(gate_query_rows.best_rows[query_pos]),
-            float(gate_query_rows.runner_up_scores[query_pos]),
-            float(gate_query_rows.score_margins[query_pos]),
-            bool(gate_links[query_pos]),
-        )
-        if excluded_rows_mask is not None and bool(np.any(excluded_rows_mask[group])):
-            decision_telemetry["cluster_seed_disallow_excluded_query_count"] += 1
-            excluded_group_rows = group[excluded_rows_mask[group]]
+    all_rows = ranking.all_rows
+    query_ids = query_indices[all_rows.rows[all_rows.offsets[:-1]]]
+    for pos in np.flatnonzero((ranking.required_counts > 1) | (ranking.excluded_counts > 0)):
+        group = all_rows.rows[all_rows.offsets[pos] : all_rows.offsets[pos + 1]]
+        if excluded_rows_mask is not None and ranking.excluded_counts[pos]:
             _raise_if_require_rows_excluded(
-                excluded_rows=excluded_group_rows,
+                excluded_rows=group[excluded_rows_mask[group]],
                 constraint_requires=constraint_requires,
                 component_keys=component_keys,
-                query_signature_index=query_signature_index,
+                query_signature_index=int(query_ids[pos]),
             )
-            allowed_rows = group[~excluded_rows_mask[group]]
-            fast_path = None
-        decision = _decide_query_rows(
-            allowed_rows,
-            query_signature_index=query_signature_index,
-            fast_path=fast_path,
-            subset_gate=subset_gates.get(query_pos),
-            **decide_kwargs,
-        )
-        if decision.name_conflict:
-            decision_telemetry["name_check_abstain_count"] += 1
-        decisions.append(decision)
-    return LinkOrAbstainCompactResult(
-        probabilities=np.asarray(probabilities, dtype=np.float64),
-        decisions=tuple(decisions),
-        decision_telemetry=decision_telemetry,
+        if constraint_requires is not None and ranking.required_counts[pos] > 1:
+            _validate_single_constraint_require_target(
+                forced_constraint_rows=group[constraint_requires[group]],
+                component_keys=component_keys,
+                query_signature_index=int(query_ids[pos]),
+            )
+
+    statuses = ranking.statuses
+    gate_mask = (statuses == LinkerDecisionStatus.GATE) | (statuses == LinkerDecisionStatus.GATE_NAME_CONFLICT)
+    if row_signals is not None and ranking.eligible_rows is not all_rows:
+        if np.any(gate_mask & (ranking.eligible_rows.lengths != all_rows.lengths)):
+            for name, values in row_signals.items():
+                shape = np.shape(values)
+                if shape != (candidate_batch.row_count,):
+                    raise ValueError(
+                        f"row signal {name!r} must be 1D with row_count={candidate_batch.row_count}, got {shape}"
+                    )
+    gate_matrix = _build_logistic_gate_matrix(
+        gate.feature_names, probabilities, feature_values, ranking.gate_rows(probabilities, gate_mask)
     )
+    gate_links = np.zeros(len(query_ids), dtype=bool)
+    gate_links[gate_mask] = gate.predict_link(gate_matrix)
+    forced = (statuses == LinkerDecisionStatus.REQUIRED) | (statuses == LinkerDecisionStatus.ORCID)
+    name_abstain = gate_links & (statuses == LinkerDecisionStatus.GATE_NAME_CONFLICT)
+    links = forced | (gate_links & ~name_abstain)
+    decision_telemetry = {
+        "cluster_seed_disallow_excluded_row_count": int(ranking.excluded_counts.sum()),
+        "cluster_seed_disallow_excluded_query_count": int(np.count_nonzero(ranking.excluded_counts)),
+    }
+    if name_conflict_rows is not None:
+        decision_telemetry["name_check_abstain_count"] = int(name_abstain.sum())
+    if capture_choices is not None:
+        capture_choices(query_ids, probabilities, component_keys, ranking)
+
+    decisions: list[LinkOrAbstainDecision] = []
+    for index, best, runner, margin, link, is_forced, conflict in zip(
+        query_ids.tolist(),
+        ranking.best_rows.tolist(),
+        ranking.runner_up_rows.tolist(),
+        ranking.margins.tolist(),
+        links.tolist(),
+        forced.tolist(),
+        name_abstain.tolist(),
+        strict=True,
+    ):
+        runner_up_score = float(probabilities[runner]) if runner >= 0 else None
+        if runner_up_score is not None and np.isnan(runner_up_score):
+            runner_up_score = None
+        decisions.append(
+            LinkOrAbstainDecision(
+                query_signature_index=index,
+                action="link" if link else "abstain",
+                row_index=best if link else None,
+                component_key=str(component_keys[best]) if link and component_keys is not None else None,
+                score=float(probabilities[best]) if best >= 0 else None,
+                runner_up_score=runner_up_score,
+                score_margin=margin if runner_up_score is not None else None,
+                forced=is_forced,
+                name_conflict=conflict,
+            )
+        )
+    return LinkOrAbstainCompactResult(probabilities, tuple(decisions), decision_telemetry)
 
 
 def _pairwise_model_feature_indices(featurizer_info: FeaturizationInfo) -> tuple[int, ...]:

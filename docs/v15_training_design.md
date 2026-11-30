@@ -143,6 +143,11 @@ hidden. Use gold EPS curves as diagnostics. Merge review and pass bar (internal 
 
 ### 4. Judge and set the gate cutoffs
 
+Offline evaluation and judging use the production Rust ranking. The ranking uses descending
+probability, ascending retrieval rank, and ascending component key. Judging records a distinct
+alternative component when one is available. Fitted gate evaluation uses the same ordered `f64`
+arithmetic and expected-cost comparison as [production inference](production_inference.md).
+
 Set `t_full` for full-name queries and `t_init` for initial-only queries after training. Rejudge these
 probability cutoffs for each release ranker. With the 1.4 heads and the refit ranker, `t_init` is 0.792
 and judged cost is flat from 0.74 to 0.89. `t_full` is 0.868, the isotonic 0.80 crossing on held-out

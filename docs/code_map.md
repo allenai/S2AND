@@ -15,9 +15,12 @@
 | Bulk · Join clusters across subblocks by ORCID | [`corrections/orcid_join.py`](../s2and/corrections/orcid_join.py) |
 | Incremental · Set up required seed memberships and disallows | [`model/incremental.py`](../s2and/model/incremental.py) (`Clusterer.predict_incremental_from_arrow`), [`corrections/seed_merging.py`](../s2and/corrections/seed_merging.py), then [`incremental_linking/production.py`](../s2and/incremental_linking/production.py) |
 | Incremental · Retrieve candidate seed profiles | [`raw_candidate_planner.rs`](../s2and_rust/src/raw_candidate_planner.rs) |
-| Incremental · Score and rank candidates | [`incremental_linking/runtime.py`](../s2and/incremental_linking/runtime.py) |
-| Incremental · Gate the best link or abstain | [`incremental_linking/logistic_gate.py`](../s2and/incremental_linking/logistic_gate.py) |
+| Incremental · Score candidates and validate constraints | [`incremental_linking/runtime.py`](../s2and/incremental_linking/runtime.py) |
+| Incremental · Rank candidates and decide link or abstain | [`linker_decision.rs`](../s2and_rust/src/linker_decision.rs), with gate features in [`incremental_linking/logistic_gate.py`](../s2and/incremental_linking/logistic_gate.py) |
 | Incremental · Complete the result, including residual clustering | [`incremental_linking/completion.py`](../s2and/incremental_linking/completion.py) |
+
+Offline evaluation and judging share the production ranking. See the ranking, exclusion, and
+gate arithmetic rules in [Production inference](production_inference.md).
 
 ## Training pipeline
 

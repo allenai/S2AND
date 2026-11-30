@@ -12,10 +12,12 @@ from lightgbm import Booster, LGBMClassifier
 from s2and.consts import MAX_FAST_PLAN_LEAVES
 from s2and.incremental_linking.features import PROMOTED_NON_PAIRWISE_FEATURE_COLUMNS
 from s2and.incremental_linking.linker_pairwise import promoted_pairwise_aggregate_columns
+from s2and.incremental_linking.logistic_gate import _RankedGateRows
 from s2and.thread_config import resolve_n_jobs
 
 from .gate import (
     _classic_gate_first_name_bucket,
+    _rank_candidate_frame,
 )
 
 DEFAULT_CLASSIC_N_JOBS = 20
@@ -266,6 +268,7 @@ def _score_query_choices(
     query_id_column: str,
     include_margin: bool,
     bucket_column: str | None = None,
+    query_rows: _RankedGateRows | None = None,
 ) -> pd.DataFrame:
     keep_columns = [query_id_column, "dataset", "query_view", "candidate_component_key", "retrieval_rank", "label"]
     for optional_column in ("query_author", "query_first_token"):
@@ -315,17 +318,16 @@ def _score_query_choices(
             ]
         )
     scored = df[keep_columns].copy()
-    scored["candidate_probability"] = np.asarray(probabilities, dtype=np.float64)
+    scores = np.asarray(probabilities, dtype=np.float64)
+    if query_rows is None:
+        query_rows = _rank_candidate_frame(scored, scores, query_id_column)
     rows: list[dict[str, Any]] = []
-    for query_id, group in scored.groupby(query_id_column, sort=False):
-        ranked = group.sort_values(
-            by=["candidate_probability", "retrieval_rank", "candidate_component_key"],
-            ascending=[False, True, True],
-            kind="mergesort",
-        )
-        chosen = ranked.iloc[0]
-        second_probability = float(ranked.iloc[1]["candidate_probability"]) if len(ranked) > 1 else np.nan
-        retrieved_window_safe_target = int(group["label"].max())
+    for pos, group in enumerate(query_rows.groups):
+        best = query_rows.best_rows[pos]
+        chosen = scored.iloc[best]
+        query_id = chosen[query_id_column]
+        second_probability = query_rows.runner_up_scores[pos]
+        retrieved_window_safe_target = int(scored["label"].iloc[group].max())
         row = {
             "query_case_id": str(query_id),
             "dataset": str(chosen["dataset"]),
@@ -334,31 +336,27 @@ def _score_query_choices(
             "retrieved_window_safe_target": retrieved_window_safe_target,
             "query_safe_target_source": "retrieved_window",
             "chosen_candidate_target": int(chosen["label"]),
-            "chosen_probability": float(chosen["candidate_probability"]),
+            "chosen_probability": float(scores[best]),
             "chosen_candidate_component_key": str(chosen["candidate_component_key"]),
             "predicted_action": "abstain",
             "correct": 0,
             "first_name_bucket": _classic_gate_first_name_bucket(chosen),
         }
-        if "supervision_type" in group.columns:
+        if "supervision_type" in scored:
             row["supervision_type"] = str(chosen["supervision_type"])
-        if "base_group_id" in group.columns:
+        if "base_group_id" in scored:
             row["base_group_id"] = str(chosen["base_group_id"])
         for column in frozen_columns:
-            if column in group:
+            if column in scored:
                 key = "chosen_candidate_gold_scored" if column == "candidate_gold_scored" else column
                 row[key] = chosen[column]
         if bucket_column:
             row["review_bucket"] = str(chosen[bucket_column])
         if include_margin:
             row["second_probability"] = second_probability if pd.notna(second_probability) else None
-            row["score_margin"] = (
-                float(chosen["candidate_probability"]) - float(second_probability)
-                if pd.notna(second_probability)
-                else None
-            )
-            row["has_runner_up"] = int(len(ranked) > 1)
-            row["candidate_kind"] = "multi_candidate" if len(ranked) > 1 else "single_candidate"
+            row["score_margin"] = query_rows.score_margins[pos] if pd.notna(second_probability) else None
+            row["has_runner_up"] = int(query_rows.has_runner_up[pos])
+            row["candidate_kind"] = "multi_candidate" if query_rows.has_runner_up[pos] else "single_candidate"
             row["top1_correct"] = int(chosen["label"])
         rows.append(row)
     output = pd.DataFrame(rows, columns=pd.Index(output_columns))

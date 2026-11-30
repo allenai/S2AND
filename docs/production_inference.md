@@ -503,6 +503,19 @@ Its checksums bind the booster, pairwise bundle, and complete target JSON.
 The complete model retains the target at `reproducibility/incremental_linker_training_target.json`.
 Finalization and load reject a mismatch.
 
+The incremental linker processes queries in first-seen order. It ranks each query once in Rust
+by descending probability, ascending retrieval rank, and ascending component key. Complete ties
+retain candidate input order.
+After hard exclusions, required links take precedence over ORCID matches. The logistic gate
+scores one feature row per query using its eligible candidates. A hard name conflict can block a
+gate-approved link.
+
+For each gate class, multiply feature values by their weights in `f64`. Sum the products left
+to right in feature index order, then add the bias. Multiplication and addition round separately.
+Softmax subtracts the largest logit, exponentiates, sums the exponentials in class order, and
+divides by the sum. Equal expected costs produce abstention. Batch composition does not change
+the scoring arithmetic.
+
 `load_production_model(path)` rejects legacy pickles, incomplete directories,
 and `pairwise_only` manifests. A pairwise-only bundle is an internal training
 stage and has a separate internal loader; it is never a public inference model.

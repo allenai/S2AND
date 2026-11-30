@@ -32,6 +32,7 @@ mod features;
 mod ingest_dataset;
 mod language_detection;
 mod lightgbm_booster;
+mod linker_decision;
 mod name_conflict_repair;
 mod name_counts;
 pub mod name_normalization;
@@ -837,6 +838,7 @@ mod tests {
 
 #[pymodule]
 fn _s2and_rust(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    linker_decision::register(m)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     // Name affixes dropped from middle-name comparison; `s2and.text.DROPPED_AFFIXES` reads this.
     m.add("DROPPED_AFFIXES", DROPPED_AFFIXES.to_vec())?;

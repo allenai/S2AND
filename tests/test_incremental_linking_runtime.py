@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,7 +24,11 @@ from s2and.incremental_linking.linker_pairwise import (
     LinkerCandidateBatch,
     promoted_pairwise_aggregate_columns,
 )
-from s2and.incremental_linking.logistic_gate import load_logistic_gate_config, logistic_gate_config
+from s2and.incremental_linking.logistic_gate import (
+    build_runtime_logistic_gate_matrix,
+    load_logistic_gate_config,
+    logistic_gate_config,
+)
 from s2and.incremental_linking.retrieval import (
     LinkerRetrievalBatch,
     RawArrowPlanBundle,
@@ -160,15 +165,6 @@ def test_raw_candidate_plan_rejects_invalid_rows(overrides, message):
         build_linker_retrieval_batch_from_raw_plan_bundle(
             RawArrowPlanBundle.from_native_mapping(_minimal_raw_candidate_plan(**overrides)),
             signature_id_to_index={"q0": 0, "s1": 1},
-        )
-
-
-def test_subset_row_signals_rejects_non_1d_signals() -> None:
-    with pytest.raises(ValueError, match="row signal 'bad' must be 1D"):
-        runtime_module._subset_row_signals(
-            {"bad": np.zeros((2, 2), dtype=np.float32)},
-            np.asarray([0], dtype=np.int64),
-            2,
         )
 
 
@@ -1048,15 +1044,15 @@ def test_compact_rejects_conflicting_requirements(excluded, message):
         )
 
 
-def test_compact_constraint_veto_recomputes_gate_only_for_affected_query(monkeypatch):
+def test_compact_builds_one_gate_batch_over_eligible_rows(monkeypatch):
     gate_row_counts = []
-    original = runtime_module.build_runtime_logistic_gate_matrix
+    original = runtime_module._build_logistic_gate_matrix
 
     def recording_gate_builder(*args, **kwargs):
-        gate_row_counts.append(args[1].candidate_batch.row_count)
+        gate_row_counts.append([group.tolist() for group in args[-1].groups])
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(runtime_module, "build_runtime_logistic_gate_matrix", recording_gate_builder)
+    monkeypatch.setattr(runtime_module, "_build_logistic_gate_matrix", recording_gate_builder)
     result = _compact_decisions(
         [0.95, 0.80, 0.90, 0.10],
         queries=[10, 10, 11, 11],
@@ -1066,9 +1062,26 @@ def test_compact_constraint_veto_recomputes_gate_only_for_affected_query(monkeyp
             "constraint_disallow_fraction": [1, 0, 0, 0],
         },
     )
-    assert gate_row_counts == [4, 1]
+    assert gate_row_counts == [[[1], [2, 3]]]
     assert [decision.component_key for decision in result.decisions] == ["c1", "c2"]
     assert result.decisions[0].score == pytest.approx(0.80)
+
+
+def test_compact_rejects_missing_gate_feature_source() -> None:
+    config = logistic_gate_config(
+        feature_names=("top_raw_retrieval_score",),
+        weights=[[0, 0, 0]],
+        bias=[0, 0, 0],
+        missing_values=[0],
+        calibration_mode="test",
+    )
+    batch = _row_only_candidate_batch(
+        row_query_signature_indices=np.array([10], dtype=np.uint32), row_component_keys=("c1",)
+    )
+    with pytest.raises(ValueError, match="'top_raw_retrieval_score' requires 'retrieval_score'"):
+        _predict_incremental_link_or_abstain_compact(
+            StaticArtifact(np.array([0.8]), config), _empty_feature_matrix(batch)
+        )
 
 
 def test_runtime_orcid_force_link_policy_is_independent_of_model_features(
@@ -1329,7 +1342,7 @@ def test_from_retrieval_preserves_author_dependent_gate_decisions(
     assert result.compact_result.decisions[0].action == expected_action
     assert result.linked_signature_clusters == ({"q0": "c1"} if expected_action == "link" else {})
     assert result.compact_result.probabilities.tolist() == [0.9]
-    gate_matrix, _ = runtime_module.build_runtime_logistic_gate_matrix(
+    gate_matrix, _ = build_runtime_logistic_gate_matrix(
         artifact.gate_model,
         result.feature_matrix,
         result.compact_result.probabilities,
@@ -1558,70 +1571,131 @@ def test_supervised_candidate_pairs_match_the_per_pair_string_path() -> None:
         assert ((b, a) in inside) == ((b, a) in all_pairs)
 
 
-def test_batched_subset_gates_match_per_query_gates_bit_for_bit() -> None:
-    # The compact decider builds every subset gate in one call; each result must
-    # equal the per-query gate over the same rows, for a gate over every runtime
-    # feature, with missing values, ties, and groups of one to six rows.
-    from s2and.incremental_linking.logistic_gate import default_logistic_gate_feature_names
+@pytest.mark.parametrize("case", range(6))
+def test_gate_decision_is_independent_of_other_rows(case: int) -> None:
+    fixture = Path(__file__).parent / "fixtures" / "linker_gate_rounding.json"
+    replay = json.loads(fixture.read_text(encoding="utf-8"))[case]
+    config = replay["gate_config"]
+    gate = load_logistic_gate_config(config)
+    features = np.asarray(replay["features"])
+    matrix = np.stack([features, features * 0.5, features * 2])
+    expected = gate.predict_link(matrix[:1])[0]
+    assert gate.predict_link(matrix)[0] == expected
+    assert gate.predict_link(matrix[[2, 0, 1]])[1] == expected
+    np.testing.assert_array_equal(gate.predict_proba(matrix)[0], gate.predict_proba(matrix[:1])[0])
 
-    rng = np.random.default_rng(0)
-    names = default_logistic_gate_feature_names()
-    gate = load_logistic_gate_config(
-        logistic_gate_config(
-            feature_names=names,
-            weights=rng.normal(size=(len(names), 3)),
-            bias=rng.normal(size=3),
-            missing_values=rng.normal(size=len(names)),
-            calibration_mode="test",
+    values = dict(zip(config["feature_names"], features, strict=True))
+    top = values["chosen_probability"]
+    runner = values["second_probability"]
+    third = values["prob_third"]
+    scores = np.array([top, runner, third, third / 2, 0.31, 0.56, 0.19])
+    queries = np.array([10, 10, 10, 10, 11, 11, 12], dtype=np.uint32)
+    keys = tuple(f"c{i}" for i in range(len(scores)))
+    signals = {
+        "query_view": np.full(len(scores), "initial_only" if values.get("query_view_initial_only") else "full"),
+        "min_distance": np.full(len(scores), values.get("top_raw_min_distance", 0.0)),
+        "top5_mean_distance": np.full(len(scores), values.get("top_raw_top5_mean_distance", 0.0)),
+    }
+
+    def predict(indices: list[int], exclude: int = -1) -> tuple:
+        batch = _row_only_candidate_batch(
+            row_query_signature_indices=queries[indices],
+            row_component_keys=tuple(keys[i] for i in indices),
+            retrieval_ranks=np.asarray(indices, dtype=np.uint16) + 1,
         )
-    )
-    group_sizes = rng.integers(1, 7, 40)
-    row_count = int(group_sizes.sum())
-    batch = LinkerCandidateBatch(
-        row_count=row_count,
-        left_signature_indices=np.zeros(0, dtype=np.uint32),
-        right_signature_indices=np.zeros(0, dtype=np.uint32),
-        pair_row_indices=np.zeros(0, dtype=np.uint32),
-        row_query_signature_indices=np.repeat(np.arange(len(group_sizes), dtype=np.uint32), group_sizes),
-        row_component_keys=tuple(f"c{index}" for index in range(row_count)),
-        retrieval_scores=rng.random(row_count).astype(np.float32),
-        retrieval_ranks=np.concatenate([np.arange(1, size + 1) for size in group_sizes]).astype(np.uint16),
-    )
-    values = rng.random((row_count, len(promoted_linker_feature_columns()))).astype(np.float32)
-    values[rng.random(values.shape) < 0.05] = np.nan
-    feature_matrix = LinkerFeatureMatrix(
-        matrix=values,
-        feature_columns=promoted_linker_feature_columns(),
-        candidate_batch=batch,
-        pairwise_stats=None,
-    )
-    # Rounded probabilities make ties that exercise the rank tie-breaks.
-    probabilities = np.round(rng.random(row_count), 1)
-    row_signals = {
-        "query_view": rng.choice(["full", "initial_only"], row_count).astype(object),
-        "query_first_token": rng.choice(["a", "al", "alice", ""], row_count).astype(object),
-        "query_author": rng.choice(["a smith", "alice smith", ""], row_count).astype(object),
-        "first_name_bucket": rng.choice(["single_letter_first", "multi_letter_first"], row_count).astype(object),
-    }
-    starts = np.concatenate([[0], np.cumsum(group_sizes)[:-1]])
-    row_sets = []
-    for start, size in zip(starts, group_sizes, strict=True):
-        group = np.arange(start, start + size, dtype=np.int64)
-        keep = rng.random(size) < 0.7
-        row_sets.append(group[keep] if keep.any() else group[:1])
-    kwargs = {
-        "gate": gate,
-        "feature_matrix": feature_matrix,
-        "probabilities": probabilities,
-        "row_signals": row_signals,
-    }
+        result = _predict_incremental_link_or_abstain_compact(
+            StaticArtifact(scores[indices], config),
+            _empty_feature_matrix(batch),
+            row_signals={name: values[indices] for name, values in signals.items()},
+            hard_excluded_rows=np.asarray(indices) == exclude,
+        )
+        decision = next(item for item in result.decisions if item.query_signature_index == 10)
+        return decision.action, decision.component_key, decision.score, decision.runner_up_score, decision.score_margin
 
-    batched = runtime_module._gate_decisions_for_row_sets(row_sets, **kwargs)  # noqa: SLF001
-    per_query = [runtime_module._gate_decision_for_rows(rows, **kwargs) for rows in row_sets]  # noqa: SLF001
+    alone = predict([0, 1, 2, 3])
+    assert alone[0] == ("link" if expected else "abstain")
+    assert predict(list(range(7))) == alone
+    assert predict([4, 3, 6, 1, 2, 5, 0]) == alone
+    assert predict(list(range(7)), exclude=3) == alone
+    assert predict(list(range(7)), exclude=4) == alone
 
-    assert len(batched) == len(per_query)
-    for (best, runner_up, link), (expected_best, expected_runner_up, expected_link) in zip(
-        batched, per_query, strict=True
-    ):
-        assert (best, link) == (expected_best, expected_link)
-        assert np.float64(runner_up).tobytes() == np.float64(expected_runner_up).tobytes()
+
+def test_gate_abstains_on_equal_expected_costs() -> None:
+    config = logistic_gate_config(
+        feature_names=("chosen_probability",),
+        weights=[[0, 0, 0]],
+        bias=[0, 0, 0],
+        missing_values=[0],
+        calibration_mode="test",
+        error_weights={"false_abstain": 1, "false_link": 2, "wrong_candidate_link": 0},
+    )
+    gate = load_logistic_gate_config(config)
+    assert gate.predict_link(np.array([[0.7], [0.1]])).tolist() == [False, False]
+
+
+def test_gate_adds_bias_after_summing_in_feature_order() -> None:
+    config = logistic_gate_config(
+        feature_names=("chosen_probability", "second_probability", "score_margin"),
+        weights=[[0, 0, 1e16], [0, 0, 1], [0, 0, -1e16]],
+        bias=[0, 0, 1],
+        missing_values=[0, 0, 0],
+        calibration_mode="test",
+    )
+    p0, p1, p2 = load_logistic_gate_config(config).predict_proba(np.ones((1, 3)))[0]
+    assert p0 == p1
+    assert p2 / p0 == pytest.approx(np.e)
+
+
+@pytest.mark.parametrize("batch_index", [0, 1])
+def test_frozen_linker_decisions_match_baseline(batch_index: int) -> None:
+    fixture = Path(__file__).parent / "fixtures" / "linker_decision_baseline.json"
+    replay = json.loads(fixture.read_text(encoding="utf-8"))[batch_index]
+    groups = replay["groups"]
+    rows = [row for group in groups for row in group["rows"]]
+    scores, ranks, keys, required, orcid, vetoed, conflict, excluded, initial, distances = zip(*rows, strict=True)
+    lengths = [len(group["rows"]) for group in groups]
+    batch = _row_only_candidate_batch(
+        row_query_signature_indices=np.repeat(
+            np.asarray([group["query"] for group in groups], dtype=np.uint32), lengths
+        ),
+        row_component_keys=keys,
+        retrieval_ranks=np.asarray(ranks, dtype=np.uint16),
+    )
+    signals = {
+        "query_view": np.where(initial, "initial_only", "full"),
+        "min_distance": np.asarray(distances),
+        "top5_mean_distance": np.asarray(distances),
+        "constraint_require_count": np.asarray(required),
+        "orcid_match": np.asarray(orcid),
+        "constraint_pair_count": np.ones(len(rows)),
+        "constraint_disallow_count": np.asarray(vetoed),
+        "constraint_disallow_fraction": np.asarray(vetoed),
+        "constraint_name_check_disallow_count": np.asarray(conflict),
+    }
+    captured = []
+    result = _predict_incremental_link_or_abstain_compact(
+        StaticArtifact(np.asarray(scores), replay["gate_config"]),
+        _empty_feature_matrix(batch),
+        row_signals=signals,
+        hard_excluded_rows=np.asarray(excluded, dtype=bool),
+        capture_choices=lambda *args: captured.append(args[-1]),
+    )
+    (ranking,) = captured
+    for i, (group, decision) in enumerate(zip(groups, result.decisions, strict=True)):
+        assert decision.query_signature_index == group["query"]
+        start = ranking.all_rows.offsets[i]
+        eligible = ranking.eligible_rows.rows[slice(*ranking.eligible_rows.offsets[i : i + 2])]
+        assert (eligible - start).tolist() == group["eligible"], group["case"]
+        row, runner = ranking.best_rows[i], ranking.runner_up_rows[i]
+        actual = [
+            decision.action,
+            decision.component_key,
+            decision.score,
+            decision.runner_up_score,
+            decision.score_margin,
+            decision.forced,
+            decision.name_conflict,
+            int(row - start) if row >= 0 else -1,
+            int(runner - start) if runner >= 0 else -1,
+        ]
+        assert actual == group["expected"], group["case"]

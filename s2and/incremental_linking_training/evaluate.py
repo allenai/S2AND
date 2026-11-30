@@ -20,6 +20,7 @@ from .gate import (
     _gate_bucket_split_counts,
     _promoted_stratified_gate_spec,
     _query_gate_bucket,
+    _rank_candidate_frame,
     _summarize_predictions,
 )
 from .ranker import (
@@ -116,18 +117,7 @@ def _evaluate_logistic_scored_windows(
         mask = (candidate_rows["retrieval_rank"] <= limit).to_numpy(dtype=bool)
         limited = candidate_rows.loc[mask].copy()
         limited_probabilities = probabilities[np.flatnonzero(mask)]
-        choices = _score_query_choices(
-            limited.rename(columns={"query_group_id": "query_case_id"}),
-            limited_probabilities,
-            query_id_column="query_case_id",
-            include_margin=True,
-        )
-        predictions = _apply_promoted_logistic_gate_to_candidate_rows(
-            limited,
-            choices,
-            limited_probabilities,
-            gate,
-        )
+        predictions = _score_gated_candidate_rows(limited, limited_probabilities, gate)
         if override_df is not None:
             predictions = _apply_clean_hwang_overrides(predictions, override_df)
         results[str(limit)] = {"overall": _summarize_predictions(predictions)}
@@ -142,6 +132,22 @@ def _evaluation_retrieval_limits(retrieval_top_k: int) -> tuple[int, ...]:
     return tuple(sorted({limit for limit in (5, retrieval_top_k) if limit <= retrieval_top_k}))
 
 
+def _score_gated_candidate_rows(
+    rows: pd.DataFrame, probabilities: np.ndarray, gate: NumpyLogisticGate, *, bucket_column: str | None = None
+) -> pd.DataFrame:
+    """Rank once and use the same winner for reporting and gate scoring."""
+    query_rows = _rank_candidate_frame(rows, probabilities)
+    choices = _score_query_choices(
+        rows,
+        probabilities,
+        query_id_column="query_group_id",
+        include_margin=True,
+        bucket_column=bucket_column,
+        query_rows=query_rows,
+    )
+    return _apply_promoted_logistic_gate_to_candidate_rows(rows, choices, probabilities, gate, query_rows=query_rows)
+
+
 def _evaluate_logistic_manual_holdout(
     manual_holdout: pd.DataFrame,
     probabilities: np.ndarray,
@@ -152,19 +158,7 @@ def _evaluate_logistic_manual_holdout(
     candidate_rows = manual_holdout.rename(columns={"binary_safe_link_target": "label"}).copy()
     if "query_group_id" not in candidate_rows and "query_case_id" in candidate_rows:
         candidate_rows["query_group_id"] = candidate_rows["query_case_id"].astype(str)
-    choices = _score_query_choices(
-        candidate_rows,
-        probabilities,
-        query_id_column="query_case_id",
-        include_margin=True,
-        bucket_column="review_bucket",
-    )
-    predictions = _apply_promoted_logistic_gate_to_candidate_rows(
-        candidate_rows,
-        choices,
-        probabilities,
-        gate,
-    )
+    predictions = _score_gated_candidate_rows(candidate_rows, probabilities, gate, bucket_column="review_bucket")
     return {
         "overall": _summarize_predictions(predictions),
         "by_bucket": {
@@ -563,6 +557,7 @@ def _score_classic_stratified_rows(
     splits: Sequence[str],
     include_calibration_source: bool,
     retrieval_top_k: int | None = None,
+    gate: NumpyLogisticGate | None = None,
 ) -> ClassicStratifiedEvalScores:
     """Load and score selected promoted stratified splits."""
 
@@ -594,11 +589,13 @@ def _score_classic_stratified_rows(
         _classic_feature_matrix(split_rows, feature_columns).to_numpy(dtype=np.float32),
     )
     probabilities = np.asarray(predict_probabilities(matrix), dtype=np.float64).reshape(-1)
+    query_rows = _rank_candidate_frame(split_rows, probabilities)
     choices = _score_query_choices(
         split_rows,
         probabilities,
         query_id_column="query_group_id",
         include_margin=True,
+        query_rows=query_rows,
     )
     metadata_columns = [
         "query_group_id",
@@ -628,6 +625,10 @@ def _score_classic_stratified_rows(
         manual_target = pd.to_numeric(choices["manual_safe_target"], errors="coerce")
         choices["manual_safe_target_matches_active_label"] = manual_target.isna() | manual_target.astype("Int64").eq(
             choices["query_safe_target"].astype("Int64")
+        )
+    if gate is not None:
+        choices = _apply_promoted_logistic_gate_to_candidate_rows(
+            split_rows, choices, probabilities, gate, query_rows=query_rows
         )
     return ClassicStratifiedEvalScores(
         rows=split_rows,
@@ -768,14 +769,10 @@ def _classic_internal_eval(
         context="classic_gate_source",
     )
     probabilities = predict_rows(rows)
-    choices = _score_eval_candidate_rows(rows, probabilities, include_margin=True, limits=(retrieval_top_k,))
     groups_path = _resolve_path(bundle, spec["classic_gate_internal_eval_base_groups_path"])
     groups = set(_read_csv(groups_path)["base_group_id"].astype(str))
-    choices = choices[choices["base_group_id"].isin(groups)].drop(columns=["retrieval_rank_limit"])
-    internal = rows[rows["base_group_id"].astype(str).isin(groups)]
-    predictions = _apply_promoted_logistic_gate_to_candidate_rows(
-        internal, choices, probabilities[internal.index.to_numpy(dtype=np.int64)], gate
-    )
+    mask = rows["base_group_id"].astype(str).isin(groups).to_numpy()
+    predictions = _score_gated_candidate_rows(rows.loc[mask], probabilities[mask], gate)
     return _summarize_predictions(predictions)
 
 
@@ -818,13 +815,9 @@ def evaluate_linker(
         splits=(test_split,),
         include_calibration_source=False,
         retrieval_top_k=retrieval_top_k,
+        gate=gate,
     )
-    test_predictions = _apply_promoted_logistic_gate_to_candidate_rows(
-        stratified_scores.rows,
-        stratified_scores.choices,
-        stratified_scores.probabilities,
-        gate,
-    )
+    test_predictions = stratified_scores.choices
     stratified_eval_test_summary = _summarize_classic_stratified_predictions(
         test_predictions,
         stratified_scores.assignments,

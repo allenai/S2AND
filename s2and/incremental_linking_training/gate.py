@@ -14,7 +14,9 @@ from s2and.incremental_linking.gate_buckets import first_name_bucket_from_token_
 from s2and.incremental_linking.logistic_gate import (
     LOGISTIC_GATE_ERROR_WEIGHTS,
     NumpyLogisticGate,
-    build_logistic_gate_matrix,
+    _build_logistic_gate_matrix,
+    _ranked_gate_rows,
+    _RankedGateRows,
     feature_values_from_candidate_frame,
     logistic_gate_config,
 )
@@ -315,41 +317,38 @@ def _apply_logistic_gate_predictions(choices: pd.DataFrame, link: np.ndarray) ->
     return pred
 
 
+def _rank_candidate_frame(
+    rows: pd.DataFrame, probabilities: np.ndarray, query_id_column: str = "query_group_id"
+) -> _RankedGateRows:
+    """Rank the exact candidate rows used for offline choices and gate features."""
+    return _ranked_gate_rows(
+        rows[query_id_column].to_numpy(),
+        probabilities,
+        retrieval_ranks=rows["retrieval_rank"].to_numpy(),
+        component_keys=rows["candidate_component_key"].tolist(),
+    )
+
+
 def _apply_promoted_logistic_gate_to_candidate_rows(
     candidate_rows: pd.DataFrame,
     choices: pd.DataFrame,
     probabilities: np.ndarray,
     gate: NumpyLogisticGate,
+    *,
+    query_rows: _RankedGateRows,
 ) -> pd.DataFrame:
-    """Apply a logistic gate to raw candidate rows and scored choices."""
-
-    matrix, query_rows = build_logistic_gate_matrix(
-        gate.feature_names,
-        query_indices=candidate_rows["query_group_id"].astype(str).to_numpy(),
-        probabilities=probabilities,
-        feature_values=feature_values_from_candidate_frame(candidate_rows),
-        retrieval_ranks=candidate_rows["retrieval_rank"].to_numpy() if "retrieval_rank" in candidate_rows else None,
-        component_keys=(
-            candidate_rows["candidate_component_key"].astype(str).to_numpy()
-            if "candidate_component_key" in candidate_rows
-            else None
-        ),
+    """Score gate features using the same ranking that produced the choices."""
+    matrix = _build_logistic_gate_matrix(
+        gate.feature_names, probabilities, feature_values_from_candidate_frame(candidate_rows), query_rows
     )
-    if len(matrix) != len(choices):
-        raise ValueError(f"logistic gate query matrix mismatch: {len(matrix)} != {len(choices)}")
-    matrix_query_ids = candidate_rows["query_group_id"].astype(str).to_numpy()[query_rows.best_rows]
-    choice_query_ids = choices["query_case_id"].astype(str).to_numpy()
-    if not np.array_equal(matrix_query_ids, choice_query_ids):
-        mismatch_positions = np.flatnonzero(matrix_query_ids != choice_query_ids)[:5]
-        sample = [
-            {
-                "position": int(position),
-                "matrix_query_id": str(matrix_query_ids[position]),
-                "choice_query_id": str(choice_query_ids[position]),
-            }
-            for position in mismatch_positions
-        ]
-        raise ValueError(f"logistic gate query order mismatch between candidate rows and choices: sample={sample}")
+    winners = candidate_rows.iloc[query_rows.best_rows]
+    if not (
+        np.array_equal(winners["query_group_id"].astype(str), choices["query_case_id"].astype(str))
+        and np.array_equal(
+            winners["candidate_component_key"].astype(str), choices["chosen_candidate_component_key"].astype(str)
+        )
+    ):
+        raise ValueError("logistic gate query order or winning component disagrees with choices")
     return _apply_logistic_gate_predictions(choices, gate.predict_link(matrix))
 
 

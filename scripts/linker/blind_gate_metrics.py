@@ -13,13 +13,12 @@ import pandas as pd
 
 from s2and._sha256 import sha256_file
 from s2and.incremental_linking.artifact import INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION
+from s2and.incremental_linking_training.evaluate import _score_gated_candidate_rows
 from s2and.incremental_linking_training.gate import (
-    _apply_promoted_logistic_gate_to_candidate_rows,
     _summarize_predictions,
 )
 from s2and.incremental_linking_training.ranker import (
     _classic_feature_matrix,
-    _score_query_choices,
 )
 from s2and.production_model import load_production_model
 from s2and.production_training_contract import load_packaged_artifact_authority
@@ -132,21 +131,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     matrix = _classic_feature_matrix(rows, artifact.feature_columns).to_numpy(dtype=np.float32)
     probabilities = artifact.predict_probabilities(np.ascontiguousarray(matrix), num_threads=args.n_jobs)
-    choices = _score_query_choices(rows, probabilities, query_id_column="query_group_id", include_margin=True)
-    choices = with_query_gold_scored(choices, rows)
-    gate = artifact.gate_model
-    predictions = _apply_promoted_logistic_gate_to_candidate_rows(rows, choices, probabilities, gate)
+    predictions = _score_gated_candidate_rows(rows, probabilities, artifact.gate_model)
+    predictions = with_query_gold_scored(predictions, rows)
     requested = sum(block["counts"]["requested_queries"] for block in table["blocks"].values())
-    judged = int(choices["chosen_candidate_gold_scored"].sum())
+    judged = int(predictions["chosen_candidate_gold_scored"].sum())
     result = {
         "model_manifest_sha256": sha256_file(args.model_path / "manifest.json"),
         "task_manifest_sha256": sha256_file(args.linker_task_manifest),
         "judgments_sha256": sha256_file(args.gate_thresh_judgments),
         "judged_choice_coverage": {
             "requested_queries": requested,
-            "queries_with_choices": len(choices),
+            "queries_with_choices": len(predictions),
             "judged_choices": judged,
-            "share_of_choices_judged": judged / len(choices),
+            "share_of_choices_judged": judged / len(predictions),
             "share_of_requests_with_judged_choice": judged / requested,
         },
         "resolved_window_metrics": summarize_blind_gate_predictions(predictions),

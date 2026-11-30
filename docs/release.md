@@ -115,6 +115,8 @@ Check record counts, gold coverage, masks, pair endpoints, split assignments, an
 See [the preparation commands](../scripts/intake/README.md).
 
 Freeze identity-gold cases against the final snapshot with `evaluate_incremental_gold.py prepare`.
+Pass `--eligible-mask` with the frozen eligible population and give positive limits with
+`--max-blocks` and `--max-cases`.
 The cases bind the published benchmark files, so evaluation needs only the `dataset` bundle.
 Freeze them again after any change to the benchmark Arrow data or the count index.
 
@@ -235,7 +237,8 @@ Run required project checks from the final source commit.
 Build the unified source archive and platform wheels from that commit.
 Verify wheel and source archive contents.
 Install the candidate distributions in an empty environment outside the checkout.
-Run bulk and incremental prediction with the real complete model and combined data root.
+Run `smoke_installed_incremental_arrow.py release-candidate` for bulk and incremental
+prediction with the real complete model and combined data root.
 The workflow's synthetic smoke does not replace this check.
 See [installed release smoke](../scripts/release/README.md#installed-release-smoke).
 

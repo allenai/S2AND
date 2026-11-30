@@ -83,7 +83,13 @@ Keep at least half the scored mentions as seeds. The miner writes an optional re
 samples directly from the same frozen partitions, excludes query endpoints, fits only pairs with two
 ledger scores, and requires mined validation pairs. Judge-only `merged_unlabeled` pairs have a separate budget.
 
+The trainer requires an existing Arrow-backed model plan. Run `scripts.release.write_release_bundles`
+on the prepared snapshot with `--model` omitted to write
+`dataset/pairwise/model_plan.json` in the new output root.
+
 ~~~sh
+uv run --offline --no-sync python -m scripts.release.write_release_bundles \
+  --snapshot prepared-snapshot --output-root pairwise-fit-data --skip-source-bundle
 uv run --offline --no-sync python -m scripts.linker.build_linker_inputs \
   --identity-evidence evidence/manifest.json --block-role-assignments freeze/assignments.json \
   --fit-pool-only --model-path inference/production_model_v1.4 \
@@ -93,13 +99,14 @@ uv run --offline --no-sync python -m scripts.pairwise.mine_pairwise_pairs \
   --block-inputs mining-inputs/inputs.json --pairs-per-block 2000 --verified-pair-fraction 0.05 \
   --pairs-per-block-floor 100 --output mined/pairs.csv
 uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
-  --model-plan model-plan.json --name-counts-index-root inference/name_counts_index \
+  --model-plan pairwise-fit-data/dataset/pairwise/model_plan.json \
+  --name-counts-index-root inference/name_counts_index \
   --block-inputs mining-inputs/inputs.json --identity-evidence evidence/manifest.json \
   --block-role-assignments freeze/assignments.json --matrix-work-dir matrix-work \
   --pairs-per-block 2000 --verified-pair-fraction 0.05 --pairs-per-block-floor 100 \
   --output-dir pairwise-model --n-jobs N --run-full
 uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate-eps \
-  --source-bundle pairwise-model --model-plan model-plan.json \
+  --source-bundle pairwise-model --model-plan pairwise-fit-data/dataset/pairwise/model_plan.json \
   --output-bundle calibrated-pairwise-1.5 --output-report benchmark-eps.json \
   --name-counts-index-root inference/name_counts_index --n-jobs N
 ~~~
@@ -109,12 +116,15 @@ uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate
 Recluster the same `fit_pool` seed population with the benchmark-calibrated pairwise model. Cluster oversized
 blocks within native subblocks before the linker exists. For `gate_thresh`, use the latest eligible
 arrivals and keep the production seed IDs for remaining mentions. Inspect request shortfalls and seed coverage.
+Pass only the selected `gate_thresh` incremental archives. A directory argument expands to every
+`*.arrow.tar.gz` inside it, and the builder rejects archives outside the selected blocks or duplicates.
 Pass provisional values to the trainer's required `--gate-cutoffs`.
 
 ~~~sh
 uv run --offline --no-sync python -m scripts.linker.build_linker_inputs \
   --identity-evidence evidence/manifest.json --block-role-assignments freeze/assignments.json \
-  --model-path calibrated-pairwise-1.5 --incremental-requests requests/incremental \
+  --model-path calibrated-pairwise-1.5 \
+  --incremental-requests requests/incremental/GATE_BLOCK_A.arrow.tar.gz requests/incremental/GATE_BLOCK_B.arrow.tar.gz \
   --arrivals arrivals.parquet --since 2026-10-20 --requests-per-block 300 \
   --output-dir linker-inputs --n-jobs N
 uv run --offline --no-sync python -m scripts.linker.build_linker_task_tables \
@@ -162,8 +172,10 @@ bands, including ordinary gate abstentions. Record inclusion probabilities and e
 the judge check passes, fit isotonic P(right) with inverse inclusion weights. Choose the lowest score
 where the curve reaches 0.80. Give undecided items half credit and report both sensitivities from the pass bar.
 
-1. Run `sweep_eps_on_linking_gold --capture-dir` with the production route and one `--eps-values` value.
-   Replay real incremental requests at the reviewed EPS with the same [decision recorder](../scripts/judging/decision_capture.py).
+1. Run `sweep_eps_on_linking_gold --capture-dir` with the production route and one explicit `--eps-values` value.
+   It records attachments initiated by bulk subblocking. With frozen block roles, the sweep accepts only
+   `eps_cal` blocks. Replay the natural `gate_thresh` incremental archives separately at the reviewed EPS
+   with the same [decision recorder](../scripts/judging/decision_capture.py).
 2. Run `judged_bank build-package --captured`. Reserve 10–15% for planted same-person and different-person
    controls, including same-name different-person pairs. The bank matches query and block, then requires
    all previously shown signatures to remain and form a [strict majority of the evidence](judged_bank.md#build-a-package).

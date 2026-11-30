@@ -9,16 +9,14 @@ The loader does not select a default model.
 
 ## Load a production model
 
-The public loader accepts one format: an explicit, complete, canonical native
-bundle.
-
-> **Update at v1.5 release:** This release reads feature contract 3 only. Model `1.4` uses contract 1
-> and runs on the `1.0.0b14` wheel. Use the `1.5` model path here once it is published.
+This checkout loads complete canonical native bundles with feature contract 3.
+The published model `1.4` uses contract 1. Install the published `s2and==1.0.0b14`
+wheel to run model `1.4`. Use a contract 3 bundle with this checkout.
 
 ```python
 from s2and.production_model import load_production_model
 
-clusterer = load_production_model("/path/to/production_model_v1.4", n_jobs=8)
+clusterer = load_production_model("/path/to/contract-3-model", n_jobs=8)
 ```
 
 Without `n_jobs`, a loaded bundle keeps its stored `n_jobs=1` and scores

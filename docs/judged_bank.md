@@ -25,8 +25,11 @@ can supply new seeds. Compare linked targets across arms with `targets_match` in
 
 ## Build a package
 
-```text
-uv run --offline --no-sync python -m scripts.judging.judged_bank build-package --bank BANK --captured decisions.parquet --strata strata.json --snapshot ARROW_ROOT --output-dir BLIND_DIR --key PRIVATE/key.json
+```sh
+uv run --offline --no-sync python -m scripts.judging.judged_bank build-package \
+  --bank BANK --captured decisions.parquet --strata strata.json --snapshot ARROW_ROOT \
+  --block-role-assignments freeze/assignments.json --identity-evidence evidence/manifest.json \
+  --orcid-cache PRIVATE/orcid-cache --output-dir BLIND_DIR --key PRIVATE/key.json
 ```
 
 Pass a replay capture file or its directory to `--captured` directly. Set quotas for the

@@ -8,7 +8,7 @@ import logging
 import math
 import os
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Never
@@ -162,7 +162,9 @@ def _raise_lock_timeout(
     raise TimeoutError(message) from cause
 
 
-def write_fresh_json(path: str | Path, payload: Mapping[str, Any], *, private: bool = False) -> None:
+def write_fresh_json(
+    path: str | Path, payload: Mapping[str, Any] | Sequence[Any], *, private: bool = False, sort_keys: bool = True
+) -> None:
     """Publish one new JSON report; refuse an existing output and leave no staging file behind.
 
     The staging file is linked into place, so the output appears whole or not
@@ -173,16 +175,27 @@ def write_fresh_json(path: str | Path, payload: Mapping[str, Any], *, private: b
         path: Destination for the published report.
         payload: Report data to serialize.
         private: Use mode 0600 instead of 0666 before applying the umask.
+        sort_keys: Sort object keys before writing.
 
     Raises:
         FileExistsError: The output path already exists.
     """
 
-    path = Path(path)
-    if path.exists():
+    _publish_json(Path(path), payload, private=private, sort_keys=sort_keys, replace=False)
+
+
+def replace_json(path: Path, payload: Mapping[str, Any] | Sequence[Any]) -> None:
+    """Atomically replace a JSON file with sorted, UTF-8 content and LF endings."""
+    _publish_json(path, payload, private=False, sort_keys=True, replace=True)
+
+
+def _publish_json(
+    path: Path, payload: Mapping[str, Any] | Sequence[Any], *, private: bool, sort_keys: bool, replace: bool
+) -> None:
+    if not replace and path.exists():
         raise FileExistsError(f"Report output already exists: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    contents = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    contents = (json.dumps(payload, indent=2, sort_keys=sort_keys) + "\n").encode("utf-8")
     staging = path.with_name(f".s2and-{uuid4().hex}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     descriptor = os.open(staging, flags, 0o600 if private else 0o666)
@@ -191,7 +204,10 @@ def write_fresh_json(path: str | Path, payload: Mapping[str, Any], *, private: b
             output.write(contents)
             output.flush()
             os.fsync(output.fileno())
-        os.link(staging, path)
+        if replace:
+            staging.replace(path)
+        else:
+            os.link(staging, path)
         fsync_directory(path.parent)
     finally:
         staging.unlink(missing_ok=True)

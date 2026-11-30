@@ -107,8 +107,8 @@ def resolve_gate_exemplars(
     seed_digests = {}
     for block, block_items in by_block.items():
         spec = blocks[block]
-        dataset_dir = Path(spec["arrow_dir"])
-        members = members_by_component(read_frozen_seeds(spec))
+        dataset_dir = task_manifest_path.parent / spec["arrow_dir"]
+        members = members_by_component(read_frozen_seeds(spec, manifest_dir=task_manifest_path.parent))
         keys = {str(candidate["candidate_key"]) for item in block_items for candidate in item["candidates"]}
         if missing := keys - members.keys():
             raise ValueError(f"Gate candidates have no frozen seed members in {block!r}: {sorted(missing)}")

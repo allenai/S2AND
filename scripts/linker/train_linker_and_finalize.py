@@ -1891,6 +1891,7 @@ def _validate_frozen_task_bindings(
     task_role: str | None = None,
     index_sha256: str | None = None,
     pairwise_model_path: Path | None = None,
+    manifest_dir: Path = Path("."),
 ) -> None:
     """Check the roles and block provenance of every frozen task table."""
     roles.require_current_exclusions()
@@ -1925,7 +1926,11 @@ def _validate_frozen_task_bindings(
             if not isinstance(path, str) or not path:
                 raise ValueError(f"Missing frozen linker input receipt for {block!r}. Rebuild frozen linker tasks.")
             require_linker_input_receipt(
-                roles, block, read_json_object(Path(path)), common, {Path(spec["seeds"]): spec["seeds_sha256"]}
+                roles,
+                block,
+                read_json_object(manifest_dir / path),
+                common,
+                {manifest_dir / spec["seeds"]: spec["seeds_sha256"]},
             )
 
 
@@ -1953,7 +1958,12 @@ def _materialize_frozen_linker_tasks(
         raise ValueError("Frozen linker tasks require top-25 windows")
     index_sha256 = clusterer.feature_contract[NAME_COUNTS_MANIFEST_SHA256_FIELD]
     _validate_frozen_task_bindings(
-        manifest, roles, task_role=role, index_sha256=index_sha256, pairwise_model_path=pairwise_model_path
+        manifest,
+        roles,
+        task_role=role,
+        index_sha256=index_sha256,
+        pairwise_model_path=pairwise_model_path,
+        manifest_dir=manifest_path.parent,
     )
     summaries = []
     table = manifest["tables"][role]
@@ -1971,9 +1981,11 @@ def _materialize_frozen_linker_tasks(
     materialized = []
     for block, block_rows in rows.groupby("dataset", sort=False):
         spec = table["blocks"][block]
-        seeds = read_frozen_seeds(spec)
+        seeds = read_frozen_seeds(spec, manifest_dir=manifest_path.parent)
         members = members_by_component(seeds)
-        with ArrowDataset.open(spec["arrow_dir"], require_specter=True, require_name_counts_index=True) as arrow:
+        with ArrowDataset.open(
+            manifest_path.parent / spec["arrow_dir"], require_specter=True, require_name_counts_index=True
+        ) as arrow:
             if arrow.generation_id != spec["arrow_generation_id"]:
                 raise ValueError(f"Frozen linker Arrow generation changed for {block!r}")
             require_arrow_name_counts_index_for_clusterer(clusterer, arrow, context=f"frozen linker task {block!r}")

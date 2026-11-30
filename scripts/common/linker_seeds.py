@@ -27,9 +27,9 @@ def read_seed_components(path: Path) -> dict[str, str]:
     return components
 
 
-def read_frozen_seeds(spec: Mapping[str, Any]) -> dict[str, str]:
+def read_frozen_seeds(spec: Mapping[str, Any], *, manifest_dir: Path = Path(".")) -> dict[str, str]:
     """Check the frozen seed receipt before reading the assignments."""
-    path = Path(spec["seeds"])
+    path = manifest_dir / spec["seeds"]
     if sha256_file(path) != spec["seeds_sha256"]:
         raise ValueError(f"Frozen linker seed assignments changed: {path}")
     return read_seed_components(path)

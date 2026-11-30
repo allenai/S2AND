@@ -45,7 +45,12 @@ def summarize_blind_gate_predictions(predictions: pd.DataFrame) -> dict:
 
 
 def _apply_blind_gate_labels(
-    rows: pd.DataFrame, report: Mapping[str, Any], roles: BlockRoles, blocks: Mapping[str, Any]
+    rows: pd.DataFrame,
+    report: Mapping[str, Any],
+    roles: BlockRoles,
+    blocks: Mapping[str, Any],
+    *,
+    manifest_dir: Path = Path("."),
 ) -> pd.DataFrame:
     """Attach agreed blind outcomes to the matching frozen production window."""
     if not rows["label"].isna().all() or rows["query_gold_scored"].any() or rows["candidate_gold_scored"].any():
@@ -76,7 +81,7 @@ def _apply_blind_gate_labels(
     ):
         raise ValueError("Gate threshold judgments do not match the frozen seed assignments")
     for block, block_rows in rows.groupby("dataset", sort=False):
-        members = members_by_component(read_frozen_seeds(blocks[str(block)]))
+        members = members_by_component(read_frozen_seeds(blocks[str(block)], manifest_dir=manifest_dir))
         if missing := set(block_rows["candidate_component_key"]) - members.keys():
             raise ValueError(f"Gate candidates have no frozen seed members in {block!r}: {sorted(missing)}")
     labeled = rows.copy()
@@ -127,7 +132,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         role="gate_thresh",
     )
     rows = _apply_blind_gate_labels(
-        tasks["gate_thresh"], read_json_object(args.gate_thresh_judgments), roles, table["blocks"]
+        tasks["gate_thresh"],
+        read_json_object(args.gate_thresh_judgments),
+        roles,
+        table["blocks"],
+        manifest_dir=args.linker_task_manifest.parent,
     )
     matrix = _classic_feature_matrix(rows, artifact.feature_columns).to_numpy(dtype=np.float32)
     probabilities = artifact.predict_probabilities(np.ascontiguousarray(matrix), num_threads=args.n_jobs)

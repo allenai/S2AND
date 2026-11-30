@@ -161,7 +161,7 @@ def load_identity_evidence(path: Path) -> IdentityEvidence:
         payload["intake_sha256"],
         payload["name_counts_index_sha256"],
         payload["blocks"],
-        Path(payload["snapshot_root"]),
+        (path.parent / payload["snapshot_root"]).resolve(),
     )
 
 

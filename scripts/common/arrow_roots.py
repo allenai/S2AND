@@ -6,11 +6,11 @@ import json
 import os
 import shutil
 import stat
-import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from s2and._atomic_io import replace_json as _replace_json
 from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import (
     ARROW_COLLECTION_KIND,
@@ -148,28 +148,6 @@ def rebind_dataset_manifests(root: Path, *, name_counts_index: Path) -> None:
             dataset: manifest_path.relative_to(root.resolve()).as_posix() for dataset, manifest_path in entries.items()
         },
     )
-
-
-def _replace_json(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            encoding="utf-8",
-            delete=False,
-        ) as tmp_file:
-            tmp_file.write(encoded)
-            tmp_path = Path(tmp_file.name)
-        tmp_path.replace(path)
-    except Exception:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _root_child_manifest_path(root: Path, raw_path: Any, *, label: str) -> Path:

@@ -73,6 +73,8 @@ def condensed_row_start(width: int, row: np.ndarray) -> np.ndarray: ...
 
 def condensed_row_start(width: int, row: int | np.ndarray) -> int | np.ndarray:
     """Count the pairs before each given row of the upper triangle."""
+    if isinstance(row, np.ndarray):
+        row = row.astype(np.int64, copy=False)
     return width * row - row * (row + 1) // 2
 
 

@@ -37,6 +37,15 @@ def test_condensed_index_round_trips_at_large_row_boundaries(width: int) -> None
     np.testing.assert_array_equal(condensed_index(width, right, left), offsets)
 
 
+def test_condensed_row_start_widens_int32_before_multiplying() -> None:
+    rows = np.array([0, 49_998], dtype=np.int32)
+
+    offsets = condensed_row_start(50_000, rows)
+
+    assert offsets.dtype == np.int64
+    np.testing.assert_array_equal(offsets, [0, 1_249_974_999])
+
+
 def test_condensed_override_order_and_exclusion_diagonal() -> None:
     for left, right in ((1, 0), (1, 1)):
         with pytest.raises(ValueError, match="Expected left < right"):

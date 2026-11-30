@@ -3,13 +3,12 @@
 import numpy as np
 import pytest
 from fastcluster import linkage
-from scipy.cluster.hierarchy import fcluster
-from scipy.spatial.distance import squareform
 
 from s2and import model_pairwise
 from s2and.consts import HARD_LINKAGE_DISTANCE, LARGE_DISTANCE
-from s2and.model_pairwise import FastCluster, constrained_linkage
+from s2and.model_pairwise import FastCluster, constrained_linkage, cut_linkage
 from s2and.runtime import load_s2and_rust_extension
+from tests.helpers import condensed_from_square
 
 BONUS, CLOSE = 8.0, 0.05
 
@@ -20,7 +19,7 @@ def _two_groups(cross: list[float]) -> np.ndarray:
     square[:3, 3:] = np.asarray(cross).reshape(3, 3)
     square[3:, :3] = square[:3, 3:].T
     np.fill_diagonal(square, 0.0)
-    return squareform(square)
+    return condensed_from_square(square)
 
 
 def test_bonus_merges_clusters_that_few_close_pairs_link() -> None:
@@ -64,8 +63,8 @@ def test_tree_heights_are_average_minus_bonus_times_close_share() -> None:
     assert np.array_equal(tree[:, :2], reference[:, :2])
     assert np.allclose(tree[:, 2], np.maximum(reference[:, 2] - BONUS, 0.0), atol=1e-12)
     for eps in (0.0, 0.41, 0.9):
-        cut = fcluster(tree, t=eps, criterion="distance")
-        expected = fcluster(reference, t=eps + BONUS, criterion="distance")
+        cut = cut_linkage(tree, eps)
+        expected = cut_linkage(reference, eps + BONUS)
         assert np.array_equal(cut, expected)
 
 
@@ -88,7 +87,7 @@ def test_soft_sentinel_above_one_is_not_treated_as_close() -> None:
 
     # Without the shift of sentinels, this height would fall to zero and merge at every EPS.
     assert tree[-1, 2] == pytest.approx(5.0)
-    assert len(set(fcluster(tree, t=0.9, criterion="distance"))) == 2
+    assert len(set(cut_linkage(tree, 0.9))) == 2
 
 
 def test_read_only_input_is_copied() -> None:

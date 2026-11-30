@@ -11,6 +11,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from s2and.data import ANDData
 from s2and.model import _IncrementalSeedSetup
 from s2and.name_counts_index import NameCountsIndex
@@ -428,3 +430,8 @@ def request_bundle(
         for arrow in directory.glob("*.arrow"):
             archive.add(arrow, arcname=arrow.name)
     return path
+
+
+def condensed_from_square(square: np.ndarray) -> np.ndarray:
+    """Return the condensed upper triangle of a square distance matrix."""
+    return np.asarray(square)[np.triu_indices(len(square), 1)]

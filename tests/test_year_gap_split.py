@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-from scipy.spatial.distance import squareform
 
 import s2and.corrections.block_corrections as block_corrections
 from s2and import pair_codes
@@ -22,7 +21,7 @@ from s2and.model import Clusterer
 from s2and.model_pairwise import FastCluster
 from s2and.pair_codes import quantize_distances
 from s2and.text import canonical_name_count_keys, canonicalize_name_parts
-from tests.helpers import build_arrow_training_dataset
+from tests.helpers import build_arrow_training_dataset, condensed_from_square
 from tests.incremental_test_helpers import _dataset
 from tests.model_helpers import constant_distance_classifier
 
@@ -48,7 +47,7 @@ def _square(old_new: float = 0.3) -> np.ndarray:
 
 
 def _codes(square: np.ndarray) -> np.ndarray:
-    codes = quantize_distances(squareform(square))
+    codes = quantize_distances(condensed_from_square(square))
     assert codes is not None
     return codes
 
@@ -245,7 +244,7 @@ def test_block_clustering_splits_year_gaps_after_the_repair(tmp_path: Path) -> N
     square = _square(0.25)
     model = _model(8.0)
     assert _cluster(model, dataset, square) == SPLIT
-    signatures, labels = model.predict_eps_grid({"b": ids}, dataset, {"b": squareform(square)}, [0.5])
+    signatures, labels = model.predict_eps_grid({"b": ids}, dataset, {"b": condensed_from_square(square)}, [0.5])
     assert signatures == ids
     assert _partition(labels[0.5]) == SPLIT
 
@@ -257,7 +256,9 @@ def test_block_clustering_splits_year_gaps_after_the_repair(tmp_path: Path) -> N
 def _cluster(model: Clusterer, dataset: ANDData, square: np.ndarray, **kwargs: Any) -> set[frozenset[str]]:
     ids = [str(i) for i in range(13)]
     repair = block_corrections.corrections_from_dataset(model, {"b": ids}, dataset)
-    labels = model._cluster_one_block(ids, squareform(square), None, dataset, {}, corrections=repair, **kwargs)
+    labels = model._cluster_one_block(
+        ids, condensed_from_square(square), None, dataset, {}, corrections=repair, **kwargs
+    )
     return _partition(labels)
 
 
@@ -293,7 +294,7 @@ def test_block_clustering_splits_when_no_code_is_certainly_close(tmp_path: Path)
 
 
 def test_mean_cross_code_reads_in_batches(monkeypatch: pytest.MonkeyPatch) -> None:
-    codes = quantize_distances(squareform(_square(0.25)), require_hard=False)
+    codes = quantize_distances(condensed_from_square(_square(0.25)), require_hard=False)
     assert codes is not None
     rows, cols = np.arange(0, 5), np.arange(5, 13)
     expected = float(codes[pair_codes.condensed_index(13, rows[:, None], cols[None, :])].mean())
@@ -325,7 +326,7 @@ def _small_block_labels(
     repair = block_corrections.corrections_from_dataset(model, {"b": ids}, dataset)
     square = np.full((5, 5), 0.25)
     np.fill_diagonal(square, 0.0)
-    labels = model._cluster_one_block(ids, squareform(square), None, dataset, {}, corrections=repair)
+    labels = model._cluster_one_block(ids, condensed_from_square(square), None, dataset, {}, corrections=repair)
     return np.asarray(labels).tolist()
 
 

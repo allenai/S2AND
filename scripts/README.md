@@ -43,7 +43,6 @@ The [1.5 runbook](../docs/v15_training_design.md) gives the order and commands.
 | `pairwise/mine_pairwise_pairs.py` | Mine 1.4 errors and random controls from frozen `fit_pool` blocks |
 | `linker/build_linker_inputs.py` | Build held-out request lists and ORCID-hidden 1.4 assignments |
 | `linker/build_linker_task_tables.py` | Freeze top-25 linker fitting windows and blind-review gate windows |
-| `linker/blind_gate_metrics.py` | Score query outcomes on fully judged `gate_thresh` windows (older JSONL review path) |
 | `eps/orcid_b3.py` | Keep giant-block ORCID references outside prediction and score known identities |
 
 ### Tutorials
@@ -70,12 +69,11 @@ Use [the data guide](../docs/data.md) to download them.
 | `eps/plot_b3_eps_sweeps.py` | Plot completed giant-block B3 curves for manual EPS review |
 | `eps/apply_reviewed_eps.py` | Apply the explicit reviewed EPS to a fresh complete model and preserve all trained weights |
 | `release/verification/validate_local_arrow_release.py` | Non-network local Arrow release-root smoke; checks manifests, checksum fields, required files, batch-index paths, replay bundle manifests, and `name_counts_index` targets without scanning large Arrow tables |
-| `release/verification/verify_production_model_distributions.py` | Verify wheel/sdist bytes, require canonical tuple/ORCID assets and an exact `s2and` package inventory, and reject packaged default/model paths |
+| `release/verification/verify_production_model_distributions.py` | Verify wheel/sdist bytes, require canonical tuple/ORCID assets and an exact `s2and` package inventory, reject packaged default/model paths, and check license notices with `--with-rust-licenses` |
 | `release/verification/smoke_installed_incremental_arrow.py` | Installed-wheel synthetic canonical Arrow/linker smoke; the release runbook additionally requires one smoke with the real v1.3 bundle |
 | `release/verification/evaluate_incremental_gold.py` | Freeze bounded gold identity cases before scores; test positive and author-absent profiles through the complete model's public Arrow API |
 | `release/verification/profile_promoted_incremental_arrow.py` | Produce the release performance report from a bounded promoted incremental Arrow workload |
 | `release/verification/smoke_installed_rust_api.py` | Check that the installed `s2and._s2and_rust` extension exposes the expected API |
-| `release/verification/verify_rust_distribution_licenses.py` | Release CI check that Rust wheels and source distributions keep their license notices |
 
 ### CI & release
 
@@ -165,4 +163,3 @@ Look up a former path to find its current location.
 | `scripts/verification/smoke_installed_rust_api.py` | [release/verification/smoke_installed_rust_api.py](release/verification/smoke_installed_rust_api.py) |
 | `scripts/verification/validate_local_arrow_release.py` | [release/verification/validate_local_arrow_release.py](release/verification/validate_local_arrow_release.py) |
 | `scripts/verification/verify_production_model_distributions.py` | [release/verification/verify_production_model_distributions.py](release/verification/verify_production_model_distributions.py) |
-| `scripts/verification/verify_rust_distribution_licenses.py` | [release/verification/verify_rust_distribution_licenses.py](release/verification/verify_rust_distribution_licenses.py) |

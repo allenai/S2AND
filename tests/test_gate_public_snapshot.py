@@ -174,3 +174,35 @@ def test_gate_public_dataset_preserves_has_abstract_redacts_history_and_filters_
             allowed_paper_ids=load_paper_id_set(allowed_file),
             abstract_allowed_paper_ids=load_paper_id_set(abs_allowed_file),
         )
+
+
+def test_gate_filters_matrix_and_id_specter_pickles(tmp_path: Path) -> None:
+    # Corrected sources store SPECTER2 vectors as (matrix, paper ids); the gate keeps that form.
+    src = tmp_path / "src"
+    src.mkdir()
+    papers = {pid: {"paper_id": pid, "title": "T", "abstract": "", "authors": []} for pid in ("1", "2", "3")}
+    signatures = {
+        f"s{pid}": {"signature_id": f"s{pid}", "paper_id": pid, "author_info": {"block": "b", "email": None}}
+        for pid in papers
+    }
+    (src / "demo_papers.json").write_text(json.dumps(papers), encoding="utf-8")
+    (src / "demo_signatures.json").write_text(json.dumps(signatures), encoding="utf-8")
+    matrix = np.arange(12, dtype=np.float32).reshape(3, 4)
+    with (src / "demo_specter2.pkl").open("wb") as handle:
+        pickle.dump((matrix, np.array(["1", "2", "3"], dtype=object)), handle)
+
+    report = gate_public_dataset(
+        dataset_name="demo",
+        signatures_json=src / "demo_signatures.json",
+        papers_json=src / "demo_papers.json",
+        specter_pickle=src / "demo_specter2.pkl",
+        output_dir=tmp_path / "out",
+        allowed_paper_ids={"1", "3"},
+        abstract_allowed_paper_ids=set(),
+    )
+
+    with (tmp_path / "out" / "demo_specter2.pkl").open("rb") as handle:
+        kept_matrix, kept_ids = pickle.load(handle)
+    assert kept_ids.tolist() == ["1", "3"]
+    np.testing.assert_array_equal(kept_matrix, matrix[[0, 2]])
+    assert (report["specter_before"], report["specter_after"]) == (3, 2)

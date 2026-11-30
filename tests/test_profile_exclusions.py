@@ -6,7 +6,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from scipy.spatial.distance import squareform
 
 from s2and.consts import LARGE_DISTANCE
 from s2and.corrections.profile_exclusions import (
@@ -20,7 +19,7 @@ from s2and.incremental_linking.feature_block import read_profile_exclusions_arro
 from s2and.model import Clusterer, classic
 from s2and.model import clusterer as clusterer_module
 from s2and.model_pairwise import FastCluster
-from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
+from tests.helpers import build_arrow_training_dataset, build_dummy_dataset, condensed_from_square
 from tests.model_helpers import constant_distance_classifier
 
 # Mentions: p0, p1 placed on the profile; w0..w3 the person's other work;
@@ -51,9 +50,9 @@ def _labels(condensed: np.ndarray) -> list[int]:
 
 def test_eviction_keeps_profile_and_removes_excluded_mention() -> None:
     square = _square()
-    condensed = squareform(square)
+    condensed = condensed_from_square(square)
     square[0, 6] = square[6, 0] = LARGE_DISTANCE
-    vetoed = _labels(squareform(square))
+    vetoed = _labels(condensed_from_square(square))
     assert vetoed[0] == vetoed[1] != vetoed[2]
 
     scratch = np.zeros_like(condensed)
@@ -78,7 +77,7 @@ def test_eviction_keeps_profile_and_removes_excluded_mention() -> None:
 def test_majority_excluded_cluster_is_still_evicted() -> None:
     # Most of the cluster is excluded. The unexcluded rest stays with the profile:
     # no share cutoff turns the exclusions back into a veto.
-    condensed = squareform(_square())
+    condensed = condensed_from_square(_square())
     exclusions = normalize_profile_exclusions([("p0", s) for s in ("w0", "w1", "w2", "x")])
     first = _labels(condensed.copy())
     assert len(set(first)) == 1
@@ -93,7 +92,7 @@ def test_enforcement_leaves_unviolated_labels_alone() -> None:
     square = _square()
     square[6, :] = square[:, 6] = 0.9
     square[6, 6] = 0.0
-    condensed = squareform(square)
+    condensed = condensed_from_square(square)
     first = _labels(condensed.copy())
     labels = enforce_profile_exclusions_in_block(
         SIGNATURES, first, condensed, normalize_profile_exclusions([("p0", "x")]), _labels
@@ -103,7 +102,7 @@ def test_enforcement_leaves_unviolated_labels_alone() -> None:
 
 def test_unsettled_block_returns_labels_for_the_final_pass() -> None:
     # A relabel that never separates the block stands in for a chain longer than the round bound.
-    condensed = squareform(_square())
+    condensed = condensed_from_square(_square())
     exclusions = normalize_profile_exclusions([("p0", "x")])
     stuck = [0] * len(SIGNATURES)
 
@@ -197,7 +196,7 @@ def test_final_pass_keeps_required_groups_and_every_signature() -> None:
 def test_mutual_exclusions_separate_the_two_mentions() -> None:
     # p0 and x exclude each other, so both are anchors. One relink must separate them
     # and leave every other mention in a cluster with one of the two.
-    condensed = squareform(_square())
+    condensed = condensed_from_square(_square())
     exclusions = normalize_profile_exclusions([("p0", "x"), ("x", "p0")])
     first = _labels(condensed.copy())
     assert first[0] == first[6]

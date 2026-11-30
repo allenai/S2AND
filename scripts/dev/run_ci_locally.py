@@ -14,7 +14,7 @@ With no argument, execution order is:
      - type-check s2and and the active scripts with ty
      - run the full suite with Python orchestration
 
-Pass ``lint`` or ``typecheck-and-test`` to run only one hosted-CI job.
+Pass ``lint`` or ``typecheck-and-test`` to run one job. See scripts/release/README.md for release checks.
 """
 
 import argparse

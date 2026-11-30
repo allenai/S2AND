@@ -45,7 +45,9 @@ uv run --offline --no-sync python -m scripts.intake.assign_block_roles \
 ~~~
 
 Intake filters non-S2AG papers, preserves restricted abstracts as `Has Abstract`, hashes structured
-email, and scrubs plaintext before sampling. The release bundle writer scans for plaintext by default.
+email, and scrubs plaintext before sampling. Gate the seven JSON benchmarks against the same lists every
+release, even unchanged ones, before [preparing them](../scripts/intake/README.md#prepare-the-next-data-update).
+The release bundle writer scans for plaintext by default.
 Supply reviewed signature vetoes with `--reviewed-errors-json`. Inspect per-block join and exclusion counts.
 Evidence excludes blocks above 2% join errors or 10% missing export rows by default.
 If any block is excluded, re-intake the accepted cohort in a clean fit root before freezing. Rejected joins veto affected
@@ -125,6 +127,15 @@ for the seed step when it supports the previous model's feature contract.
 git diff 67051bb7 HEAD -- s2and/_atomic_io.py scripts/common/arrow_roots.py \
   scripts/common/identity_ledger.py scripts/linker/build_linker_inputs.py > fit-producer.patch
 git -C "$SEED_CHECKOUT" apply "$PWD/fit-producer.patch"
+(
+  REPO="$PWD"
+  cd "$SEED_CHECKOUT" || exit
+  uv run --offline --no-sync python -m scripts.linker.build_linker_inputs \
+    --identity-evidence "$REPO/$FIT/evidence/manifest.json" \
+    --block-role-assignments "$REPO/$FIT/freeze/assignments.json" \
+    --fit-pool-only --model-path "$REPO/inference/production_model_v1.4" \
+    --output-dir "$REPO/$FIT/mining-inputs" --n-jobs N
+)
 ~~~
 
 Keep at least half the scored mentions as seeds. The miner writes an optional review report. Training
@@ -143,10 +154,6 @@ uv run --offline --no-sync python -m scripts.release.write_release_bundles \
 mkdir pairwise-fit-root matrix-work
 cp -R pairwise-fit-data/dataset/. pairwise-fit-root/
 cp -R pairwise-fit-data/inference/name_counts_index pairwise-fit-root/
-uv run --offline --no-sync python -m scripts.linker.build_linker_inputs \
-  --identity-evidence "$FIT/evidence/manifest.json" --block-role-assignments "$FIT/freeze/assignments.json" \
-  --fit-pool-only --model-path inference/production_model_v1.4 \
-  --output-dir "$FIT/mining-inputs" --n-jobs N
 uv run --offline --no-sync python -m scripts.pairwise.mine_pairwise_pairs \
   --identity-evidence "$FIT/evidence/manifest.json" --block-role-assignments "$FIT/freeze/assignments.json" \
   --block-inputs "$FIT/mining-inputs/inputs.json" --pairs-per-block 2000 --verified-pair-fraction 0.05 \

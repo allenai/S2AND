@@ -1944,10 +1944,10 @@ def _materialize_frozen_linker_tasks(
     n_jobs: int,
     total_ram_bytes: int,
     max_query_groups: int | None,
-    role: str = "fit_pool",
     pairwise_model_path: Path | None = None,
 ) -> tuple[dict[str, pd.DataFrame], list[dict[str, Any]]]:
     """Verify frozen inputs and attach model features without changing candidate windows."""
+    role = "fit_pool"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if (
         manifest.get("distance_policy_version") != DISTANCE_POLICY_VERSION

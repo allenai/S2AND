@@ -10,7 +10,6 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
-from scipy.spatial.distance import squareform
 
 import s2and.corrections.name_conflict_repair as name_conflict_repair_module
 from s2and.arrow_inputs import ArrowDataset
@@ -29,7 +28,7 @@ from s2and.model import Clusterer, _RustFeaturizerPredictDataset
 from s2and.model_pairwise import FastCluster
 from s2and.pair_codes import quantize_distances
 from s2and.prediction_state import PredictionState
-from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
+from tests.helpers import build_arrow_training_dataset, build_dummy_dataset, condensed_from_square
 from tests.incremental_test_helpers import _dataset, attach_tiny_incremental_linker, prepare_seed_arrow_bundle
 from tests.model_helpers import constant_distance_classifier
 
@@ -57,13 +56,13 @@ def _square(cross: float = 0.1) -> np.ndarray:
 
 
 def _labels(square: np.ndarray) -> list[int]:
-    labels = FastCluster(eps=0.5).fit(squareform(square)).labels_
+    labels = FastCluster(eps=0.5).fit(condensed_from_square(square)).labels_
     assert labels is not None
     return [int(label) for label in labels]
 
 
 def _repair(square: np.ndarray, repair: NameConflictRepair, **kwargs: Any) -> list[int]:
-    codes = quantize_distances(squareform(square))
+    codes = quantize_distances(condensed_from_square(square))
     assert codes is not None
     return [int(x) for x in repair_name_conflicts_in_block(SIGNATURES, _labels(square), codes, repair, **kwargs)]
 
@@ -84,7 +83,7 @@ def test_repair_merges_the_two_clusters_and_keeps_the_odd_mention() -> None:
         frozenset(SIGNATURES[11:]),
     }
 
-    codes = quantize_distances(squareform(square))
+    codes = quantize_distances(condensed_from_square(square))
     assert codes is not None
     repaired = repair_name_conflicts_in_block(SIGNATURES, labels, codes, NameConflictRepair(0.2, FULL))
     assert _partition(list(repaired)) == {frozenset(SIGNATURES[:11]), frozenset(SIGNATURES[11:])}
@@ -96,7 +95,7 @@ def test_repair_needs_five_mentions_on_each_side() -> None:
     square = _square()[np.ix_(keep, keep)]
     signatures = [SIGNATURES[i] for i in keep]
     labels = _labels(square)
-    codes = quantize_distances(squareform(square))
+    codes = quantize_distances(condensed_from_square(square))
     assert codes is not None
     repaired = repair_name_conflicts_in_block(signatures, labels, codes, NameConflictRepair(0.2, FULL))
     assert list(repaired) == labels
@@ -191,7 +190,7 @@ def test_bonus_bounds_apply_in_block_repair() -> None:
     # Nine of 25 clean pairs are close and the plain average is about 0.52.
     square = _half_close_square()
     labels = _labels(square)
-    codes = quantize_distances(squareform(square))
+    codes = quantize_distances(condensed_from_square(square))
     assert codes is not None
     for repair, merges in (
         (_bounded(0.10, None), True),
@@ -333,7 +332,7 @@ def test_two_initials_are_not_a_full_first_name(first: str | None, full: bool) -
 
 
 def test_one_thread_quantization_matches_the_pooled_one() -> None:
-    condensed = squareform(_square())
+    condensed = condensed_from_square(_square())
     serial = quantize_distances(condensed, num_threads=1)
     pooled = quantize_distances(condensed, num_threads=2)
     assert serial is not None and pooled is not None
@@ -377,7 +376,7 @@ def test_block_clustering_does_not_repair_across_a_soft_distance_above_one() -> 
     square[0, 11] = square[11, 0] = LARGE_DISTANCE
     labels = _model()._cluster_one_block(
         SIGNATURES,
-        squareform(square),
+        condensed_from_square(square),
         None,
         build_dummy_dataset("name_conflict_repair"),
         {},
@@ -397,7 +396,7 @@ def test_repair_accepts_two_odd_mentions_but_not_three() -> None:
         for i, j in impossible:
             square[i, j] = square[j, i] = LARGE_DISTANCE
         np.fill_diagonal(square, 0.0)
-        codes = quantize_distances(squareform(square))
+        codes = quantize_distances(condensed_from_square(square))
         assert codes is not None
         return [int(x) for x in repair_name_conflicts_in_block(signatures, labels, codes, repair)]
 
@@ -432,7 +431,7 @@ def test_one_repair_round_matches_a_direct_pair_search(seed: int, odd_count: int
         forbid(rng.choice(np.flatnonzero(labels == a)), [b, c])
         forbid(rng.choice(np.flatnonzero(labels == b)), [c])
     np.fill_diagonal(square, 0.0)
-    codes = quantize_distances(squareform(square))
+    codes = quantize_distances(condensed_from_square(square))
     assert codes is not None
     signatures = [str(i) for i in range(n)]
     repair = NameConflictRepair(0.2, frozenset(signatures))
@@ -484,7 +483,7 @@ def _three_clusters() -> tuple[np.ndarray, list[int], list[str]]:
 
 def _repair_three(square: np.ndarray, **kwargs: Any) -> list[int]:
     _, labels, signatures = _three_clusters()
-    codes = quantize_distances(squareform(square), num_threads=1)
+    codes = quantize_distances(condensed_from_square(square), num_threads=1)
     assert codes is not None
     repair = kwargs.pop("repair", NameConflictRepair(0.2, frozenset(signatures), rounds=REPAIR_ROUNDS))
     return [int(label) for label in repair_name_conflicts_in_block(signatures, labels, codes, repair, **kwargs)]
@@ -557,7 +556,7 @@ def test_block_clustering_applies_the_repair_and_respects_exclusions() -> None:
 
     def run(**kwargs: Any) -> set[frozenset[str]]:
         # Linkage may overwrite the matrix; each run gets its own.
-        labels = _model()._cluster_one_block(SIGNATURES, squareform(_square()), None, dataset, {}, **kwargs)
+        labels = _model()._cluster_one_block(SIGNATURES, condensed_from_square(_square()), None, dataset, {}, **kwargs)
         return _partition([int(label) for label in labels])
 
     assert len(run()) == 3
@@ -578,7 +577,7 @@ def test_block_clustering_keeps_two_claimed_profiles_apart(dont_merge_cluster_se
 
     labels = model._cluster_one_block(
         SIGNATURES,
-        squareform(_square()),
+        condensed_from_square(_square()),
         None,
         dataset,
         {},
@@ -630,7 +629,7 @@ def test_predict_eps_grid_cuts_as_predict_does_and_repairs(tmp_path: Path) -> No
     names = [("Ada", "", "Smith")] * 5 + [("Alan", "", "Smith")] + [("Ada", "", "Smith")] * 10
     dataset = build_arrow_training_dataset(_dataset(names, {}), tmp_path / "arrow")
     blocks = {"a smith": [str(i) for i in range(16)]}
-    dists = {"a smith": squareform(_square())}
+    dists = {"a smith": condensed_from_square(_square())}
     model = Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
         classifier=constant_distance_classifier(0.4, features=6),
@@ -666,7 +665,7 @@ def test_predict_eps_grid_cuts_as_predict_does_and_repairs(tmp_path: Path) -> No
 def test_repair_does_not_merge_across_pairs_that_the_name_rules_do_not_explain() -> None:
     # The featurizer answers that the impossible pairs are seed constraints, not name conflicts.
     _, ids_by_eps = _model().predict_eps_grid_from_rust_featurizer(
-        {"b": SIGNATURES}, _facts_featurizer(name_rule_conflicts=False), {"b": squareform(_square())}, [0.5]
+        {"b": SIGNATURES}, _facts_featurizer(name_rule_conflicts=False), {"b": condensed_from_square(_square())}, [0.5]
     )
     assert len(set(ids_by_eps[0.5].tolist())) == 3
 
@@ -771,23 +770,25 @@ def test_eps_grid_from_a_rust_featurizer_repairs_as_its_predict_does() -> None:
     model = _model()
 
     signatures, ids_by_eps = model.predict_eps_grid_from_rust_featurizer(
-        blocks, _facts_featurizer(), {"b": squareform(_square())}, [0.3, 0.5]
+        blocks, _facts_featurizer(), {"b": condensed_from_square(_square())}, [0.3, 0.5]
     )
 
     assert signatures == SIGNATURES
     # At 0.5 the repair joins the two clusters that the odd mention keeps apart.
     assert len(set(ids_by_eps[0.5].tolist())) == 2
-    clusters, _ = model.predict_from_rust_featurizer(blocks, _facts_featurizer(), dists={"b": squareform(_square())})
+    clusters, _ = model.predict_from_rust_featurizer(
+        blocks, _facts_featurizer(), dists={"b": condensed_from_square(_square())}
+    )
     assert len(clusters) == 3
     # Without the repair, the grid gives the clusters of prediction from the same matrices.
     model.name_conflict_repair_max_distance = None
     _, unrepaired = model.predict_eps_grid_from_rust_featurizer(
-        blocks, _facts_featurizer(), {"b": squareform(_square())}, [0.3, 0.5]
+        blocks, _facts_featurizer(), {"b": condensed_from_square(_square())}, [0.3, 0.5]
     )
     for eps in (0.3, 0.5):
         model.cluster_model.eps = eps
         expected, _ = model.predict_from_rust_featurizer(
-            blocks, _facts_featurizer(), dists={"b": squareform(_square())}
+            blocks, _facts_featurizer(), dists={"b": condensed_from_square(_square())}
         )
         assert _partition(unrepaired[eps].tolist()) == {frozenset(group) for group in expected.values()}
 
@@ -800,7 +801,9 @@ def test_eps_grid_from_a_rust_featurizer_refuses_required_seeds() -> None:
     )
 
     with pytest.raises(ValueError, match="cluster_seeds_require cannot be used with precomputed dists"):
-        _model().predict_eps_grid_from_rust_featurizer({"b": SIGNATURES}, seeded, {"b": squareform(_square())}, [0.5])
+        _model().predict_eps_grid_from_rust_featurizer(
+            {"b": SIGNATURES}, seeded, {"b": condensed_from_square(_square())}, [0.5]
+        )
 
 
 def test_eps_sweep_applies_the_repair_to_cached_distances(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -808,7 +811,9 @@ def test_eps_sweep_applies_the_repair_to_cached_distances(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(sweep_eps_on_linking_gold, "_build_arrow_featurizer", lambda *_args: _facts_featurizer())
     monkeypatch.setattr(sweep_eps_on_linking_gold, "_cache_metadata", lambda *_args: {})
-    monkeypatch.setattr(sweep_eps_on_linking_gold, "_load_cached_distance", lambda *_args: squareform(_square()))
+    monkeypatch.setattr(
+        sweep_eps_on_linking_gold, "_load_cached_distance", lambda *_args: condensed_from_square(_square())
+    )
 
     blocks, _ = sweep_eps_on_linking_gold._cluster_cached_blocks(  # noqa: SLF001
         args=cast(Any, SimpleNamespace(dataset="d")),
@@ -910,7 +915,7 @@ def test_later_rounds_rejoin_a_person_split_four_ways(rounds: int, clusters: int
     square, signatures = _four_way_split()
     labels = _labels(square)
     assert len(set(labels)) == 4
-    codes = quantize_distances(squareform(square))
+    codes = quantize_distances(condensed_from_square(square))
     assert codes is not None
     repair = NameConflictRepair(0.2, frozenset(signatures), rounds=rounds)
     repaired = repair_name_conflicts_in_block(signatures, labels, codes, repair)
@@ -1028,7 +1033,7 @@ def test_reading_step_takes_the_lowest_height_cover(b_label_first: bool, caplog:
     square[0, 7] = square[7, 0] = LARGE_DISTANCE
     np.fill_diagonal(square, 0.0)
     labels = [1 if b_label_first else 0] * 6 + [0 if b_label_first else 1] * 6 + [2] * 5
-    codes = quantize_distances(squareform(square))
+    codes = quantize_distances(condensed_from_square(square))
     assert codes is not None
     repair = NameConflictRepair(
         0.5, frozenset(signatures), joined_readings={"a4": "Jec", "a5": "Jec"}, reading_spellers={"Jec": {"b0"}}

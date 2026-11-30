@@ -347,7 +347,6 @@ def build_linker_task_tables(
         "seed": seed,
         "holdout_fraction": holdout_fraction,
         "tables": tables,
-        **({"gate_label_source": "blind_judging"} if "gate_thresh" in tables else {}),
     }
     (output_dir / TASK_MANIFEST).write_text(
         json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8", newline="\n"

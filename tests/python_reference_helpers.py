@@ -14,11 +14,15 @@ from __future__ import annotations
 
 import json
 import pickle
+from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from s2and.arrow_tables import write_name_counts_index
+from s2and.text import canonical_name_count_keys, canonicalize_name_parts
 from scripts.intake.convert_to_arrow import benchmark_dataset_sources, convert_runtime_dataset_to_arrow
 
 REFERENCE_DIR = Path(__file__).parent / "fixtures" / "python_reference"
@@ -43,10 +47,35 @@ VARIANTS = [("orcid", True), ("no_orcid", False)]
 def write_reference_name_counts(fixture_dir: Path, output_dir: Path) -> str:
     """Write a name-count index from the fixture's own names, so count features vary."""
 
-    from scripts.common.arrow_conversion_helpers import write_bounded_name_counts_index
-
     signatures = json.loads((fixture_dir / "signatures.json").read_text(encoding="utf-8"))
-    index_path, _digest = write_bounded_name_counts_index(signatures, output_dir)
+    counters: dict[str, Counter[str]] = {
+        key: Counter() for key in ("first", "last", "first_last", "last_first_initial")
+    }
+    for signature in signatures.values():
+        if not isinstance(signature, Mapping):
+            raise TypeError("bounded signatures must contain object records")
+        author_info = signature.get("author_info") or {}
+        if not isinstance(author_info, Mapping):
+            raise TypeError("bounded signature author_info must be an object")
+        keys = canonical_name_count_keys(
+            canonicalize_name_parts(
+                author_info.get("first"),
+                author_info.get("middle"),
+                author_info.get("last"),
+            )
+        )
+        for key, value in keys.items():
+            if value is not None:
+                counters[key][value] += 1
+    index_path, _metrics = write_name_counts_index(
+        output_dir,
+        (
+            dict(counters["first"]),
+            dict(counters["last"]),
+            dict(counters["first_last"]),
+            dict(counters["last_first_initial"]),
+        ),
+    )
     return index_path
 
 

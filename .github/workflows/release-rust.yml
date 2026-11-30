@@ -98,11 +98,8 @@ jobs:
       - name: Build s2and distributions
         run: uv build --sdist --out-dir dist --clear
 
-      - name: Verify package data inventory
-        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root .
-
-      - name: Verify Rust distribution license notices
-        run: uv run --no-project python scripts/release/verification/verify_rust_distribution_licenses.py --dist-dir dist
+      - name: Verify package inventory and license notices
+        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root . --with-rust-licenses
 
       # Building from sdist compiles the extension, which is a distinct path from
       # installing a wheel. Exercise it on every supported interpreter.
@@ -153,11 +150,8 @@ jobs:
           command: build
           args: --release --locked --compatibility pypi --out dist
 
-      - name: Verify package data inventory
-        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root .
-
-      - name: Verify Rust distribution license notices
-        run: uv run --no-project python scripts/release/verification/verify_rust_distribution_licenses.py --dist-dir dist
+      - name: Verify package inventory and license notices
+        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root . --with-rust-licenses
 
       - name: Install and exercise Windows wheel
         shell: pwsh
@@ -206,11 +200,8 @@ jobs:
           command: build
           args: --release --locked --compatibility pypi --out dist
 
-      - name: Verify package data inventory
-        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root .
-
-      - name: Verify Rust distribution license notices
-        run: uv run --no-project python scripts/release/verification/verify_rust_distribution_licenses.py --dist-dir dist
+      - name: Verify package inventory and license notices
+        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root . --with-rust-licenses
 
       - name: Install and exercise macOS wheel
         shell: bash
@@ -270,11 +261,8 @@ jobs:
             --release --locked --compatibility pypi --out dist
             -i python3.11 -i python3.12 -i python3.13
 
-      - name: Verify package data inventory
-        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root .
-
-      - name: Verify Rust distribution license notices
-        run: uv run --no-project python scripts/release/verification/verify_rust_distribution_licenses.py --dist-dir dist
+      - name: Verify package inventory and license notices
+        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root . --with-rust-licenses
 
       - name: Set up QEMU for the arm64 wheel import
         if: matrix.platform.docker-platform == 'linux/arm64'

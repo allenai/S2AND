@@ -41,6 +41,47 @@ REQUIRED_RUNTIME_PATHS = CANONICAL_TUPLE_PATHS | CANONICAL_ORCID_PATHS
 NATIVE_EXTENSION_PATTERN = re.compile(r"s2and/_s2and_rust\.[^/]+\.(?:pyd|so)")
 # Maturin bundles these compiler runtimes when repairing musllinux wheels.
 BUNDLED_RUNTIME_PATTERN = re.compile(r"s2and\.libs/(?:libgcc_s-[0-9a-f]+\.so\.1|libstdc\+\+-[0-9a-f]+\.so\.6)")
+LICENSE_PATHS = (
+    "LICENSE",
+    "LICENSE-DATA",
+    "s2and_rust/THIRD_PARTY_NOTICES.md",
+    "s2and_rust/vendor/cld2/LICENSE-APACHE.txt",
+    "s2and_rust/vendor/cld2/UNLICENSE.txt",
+)
+
+
+def _verify_wheel_licenses(archive: Path, wheel: zipfile.ZipFile, source_root: Path) -> None:
+    names = wheel.namelist()
+    roots = [name.removesuffix("METADATA") for name in names if name.endswith(".dist-info/METADATA")]
+    if len(roots) != 1:
+        raise ValueError(f"{archive}: expected one wheel metadata directory")
+    expected = {f"{roots[0]}licenses/{path}": (source_root / path).read_bytes() for path in LICENSE_PATHS}
+    for name, payload in expected.items():
+        if name not in names or wheel.read(name) != payload:
+            raise ValueError(f"{archive}: missing or changed license notice {name}")
+
+
+def _verify_sdist_licenses(archive: Path, sdist: tarfile.TarFile, source_root: Path) -> None:
+    for path in LICENSE_PATHS:
+        matches = [member for member in sdist.getmembers() if member.name.split("/", 1)[-1] == path]
+        if len(matches) != 1 or not matches[0].isfile():
+            raise ValueError(f"{archive}: missing or duplicate license notice {path}")
+        source = sdist.extractfile(matches[0])
+        if source is None or source.read() != (source_root / path).read_bytes():
+            raise ValueError(f"{archive}: changed license notice {path}")
+
+
+def _verify_license_archive(archive: Path, source_root: Path) -> None:
+    if archive.suffix == ".whl":
+        with zipfile.ZipFile(archive) as wheel:
+            _verify_wheel_licenses(archive, wheel, source_root)
+    else:
+        with tarfile.open(archive, "r:gz") as sdist:
+            _verify_sdist_licenses(archive, sdist, source_root)
+
+
+def _license_archives(dist_dir: Path) -> list[Path]:
+    return sorted([*dist_dir.glob("*.whl"), *dist_dir.glob("*.tar.gz")])
 
 
 def _sha256_bytes(payload: bytes) -> str:
@@ -155,14 +196,18 @@ def _sdist_package_path(member_name: str, *, archive_root: str) -> str | None:
     return PurePosixPath(*parts[1:]).as_posix()
 
 
-def verify_production_model_distributions(*, dist_dir: Path, source_root: Path) -> None:
+def verify_production_model_distributions(
+    *, dist_dir: Path, source_root: Path, license_archives: Iterable[Path] = ()
+) -> None:
     """Validate every release wheel and source archive under ``dist_dir``."""
 
     source_root = Path(source_root)
     expected = _load_expected_paths(source_root)
     package_files = expected | _source_module_paths(source_root)
     wheels = sorted(Path(dist_dir).glob("s2and-*.whl"))
-    if not wheels and not list(Path(dist_dir).glob("s2and-*.tar.gz")):
+    sdists = sorted(Path(dist_dir).glob("s2and-*.tar.gz"))
+    pending_licenses = set(license_archives)
+    if not wheels and not sdists:
         raise ValueError("expected at least one s2and distribution")
     for wheel_path in wheels:
         with zipfile.ZipFile(wheel_path) as wheel:
@@ -192,8 +237,10 @@ def verify_production_model_distributions(*, dist_dir: Path, source_root: Path) 
             )
             if errors:
                 raise ValueError("; ".join(errors))
+            if wheel_path in pending_licenses and wheel_path.suffix == ".whl":
+                _verify_wheel_licenses(wheel_path, wheel, source_root)
+                pending_licenses.remove(wheel_path)
 
-    sdists = sorted(Path(dist_dir).glob("s2and-*.tar.gz"))
     for sdist_path in sdists:
         with tarfile.open(sdist_path, "r:gz") as sdist:
             archive_root = sdist_path.name.removesuffix(".tar.gz")
@@ -233,15 +280,27 @@ def verify_production_model_distributions(*, dist_dir: Path, source_root: Path) 
             )
             if errors:
                 raise ValueError("; ".join(errors))
+            if sdist_path in pending_licenses:
+                _verify_sdist_licenses(sdist_path, sdist, source_root)
+                pending_licenses.remove(sdist_path)
+
+    for archive in sorted(pending_licenses):
+        _verify_license_archive(archive, source_root)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist-dir", type=Path, default=Path("dist"))
     parser.add_argument("--source-root", type=Path, default=Path("."))
+    parser.add_argument("--with-rust-licenses", action="store_true", help="Also verify Rust distribution notices.")
     args = parser.parse_args()
-    verify_production_model_distributions(dist_dir=args.dist_dir, source_root=args.source_root)
+    archives = _license_archives(args.dist_dir) if args.with_rust_licenses else []
+    verify_production_model_distributions(
+        dist_dir=args.dist_dir, source_root=args.source_root, license_archives=archives
+    )
     print("Verified release inventory and content digests in the distributions.")
+    for archive in archives:
+        print(f"Verified license notices: {archive}")
 
 
 if __name__ == "__main__":

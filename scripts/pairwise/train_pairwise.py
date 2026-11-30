@@ -78,10 +78,11 @@ from scripts.pairwise.augmented_leakage import (  # noqa: E402
     require_validation_members,
     source_members,
 )
-from scripts.pairwise.mine_pairwise_pairs import SamplingPolicy, add_sampling_arguments  # noqa: E402
-from scripts.pairwise.training_pairs import (  # noqa: E402
+from scripts.pairwise.mine_pairwise_pairs import (  # noqa: E402
     DEFAULT_MIN_MINED_VALIDATION_PAIRS,
+    SamplingPolicy,
     TrainingBlock,
+    add_sampling_arguments,
     training_pairs,
 )
 

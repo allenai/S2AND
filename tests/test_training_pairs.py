@@ -10,8 +10,7 @@ import pytest
 from s2and._sha256 import sha256_file
 from scripts.common.block_roles import load_block_roles
 from scripts.common.identity_ledger import IdentityLedger, ledger_for_roles
-from scripts.pairwise.mine_pairwise_pairs import SamplingPolicy, mine_pairs
-from scripts.pairwise.training_pairs import FitPair, TrainValPairs, training_pairs
+from scripts.pairwise.mine_pairwise_pairs import FitPair, SamplingPolicy, TrainValPairs, mine_pairs, training_pairs
 from tests.stage0_world import Stage0World, build_stage0_world
 
 # These publish datasets, which needs the release email key.

@@ -8,9 +8,6 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from _fastcluster import linkage_wrap as _fastcluster_linkage_wrap
-from fastcluster import mthidx as _FASTCLUSTER_METHOD_INDEX
-from scipy.cluster.hierarchy import fcluster
-from scipy.spatial.distance import pdist
 
 from s2and.consts import HARD_LINKAGE_DISTANCE, LARGE_DISTANCE, MAX_FAST_PLAN_LEAVES
 
@@ -27,6 +24,16 @@ MAX_CLOSE_PAIR_BONUS = 100.0
 # Giant blocks can hold hard negatives in most pairs; scan in bounded chunks so
 # the temporary mask stays small, not one byte or index per pair.
 _HARD_NEGATIVE_SCAN_CHUNK = 1 << 22
+# fastcluster.mthidx. Importing fastcluster's Python module loads SciPy, which prediction never needs.
+_FASTCLUSTER_METHOD_INDEX = {
+    "single": 0,
+    "complete": 1,
+    "average": 2,
+    "weighted": 3,
+    "ward": 4,
+    "centroid": 5,
+    "median": 6,
+}
 _NATIVE_LINKAGE_TRANSFORM: ContextVar[Callable[[np.ndarray, float, float, float, float], None] | None] = ContextVar(
     "_NATIVE_LINKAGE_TRANSFORM", default=None
 )
@@ -62,6 +69,48 @@ def _linkage_in_place(condensed: np.ndarray, method: str) -> np.ndarray:
     if count > 1:
         _fastcluster_linkage_wrap(count, condensed, tree, _FASTCLUSTER_METHOD_INDEX[method])
     return tree
+
+
+def cut_linkage(tree: np.ndarray, eps: float) -> np.ndarray:
+    """Number the flat clusters of a linkage tree cut at EPS.
+
+    Numbers match SciPy's ``fcluster(tree, eps, criterion="distance")``.
+
+    Args:
+        tree: Linkage matrix with at least one merge.
+        eps: Highest merge height inside a cluster.
+
+    Returns:
+        One int32 cluster number per observation, starting at 1.
+    """
+    from s2and.runtime import load_s2and_rust_extension
+
+    return load_s2and_rust_extension().cut_linkage_at_distance(np.ascontiguousarray(tree, dtype=np.float64), float(eps))
+
+
+def euclidean_condensed(observations: np.ndarray) -> np.ndarray:
+    """Return condensed Euclidean distances between observation rows.
+
+    The extension sums squares one feature at a time, as SciPy's ``pdist`` does on
+    x86-64. It never fuses a multiply and an add, so every platform gets the same values.
+
+    Args:
+        observations: Two-dimensional array of real numbers with one row per observation.
+
+    Returns:
+        The condensed float64 distance matrix.
+
+    Raises:
+        ValueError: If the observations are not real numbers.
+    """
+    from s2and.runtime import load_s2and_rust_extension
+
+    rows = np.asarray(observations)
+    # SciPy rejected complex, text, object, and time values; casting them would hide that.
+    if rows.dtype.kind not in "biuf":
+        raise ValueError(f"Observations must be real numbers, not {rows.dtype}")
+    rows = np.ascontiguousarray(rows, dtype=np.float64)
+    return load_s2and_rust_extension().euclidean_condensed_distances(rows)
 
 
 def constrained_linkage(
@@ -612,7 +661,7 @@ class FastCluster:
         -------
         self
         """
-        self.labels_ = fcluster(self.linkage_matrix(X), t=self.eps, criterion="distance")
+        self.labels_ = cut_linkage(self.linkage_matrix(X), self.eps)
         return self
 
     def linkage_matrix(self, X: np.ndarray) -> np.ndarray:
@@ -652,7 +701,7 @@ class FastCluster:
         if self.input_as_observation_matrix:
             # The pairwise distances are this call's own array, so linkage works in them.
             # fastcluster.linkage derives the same Euclidean distances and then copies them.
-            return _linkage_in_place(pdist(X, metric="euclidean"), self.linkage)
+            return _linkage_in_place(euclidean_condensed(X), self.linkage)
         return constrained_linkage(
             X,
             self.linkage,

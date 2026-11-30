@@ -32,6 +32,7 @@ mod features;
 mod ingest_dataset;
 mod language_detection;
 mod lightgbm_booster;
+mod linkage_cut;
 mod linker_decision;
 mod name_conflict_repair;
 mod name_counts;
@@ -875,6 +876,11 @@ fn _s2and_rust(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         RAW_ARROW_QUERY_SIGNATURE_PLANNER_METHODS.to_vec(),
     )?;
     m.add_function(wrap_pyfunction!(get_build_info, m)?)?;
+    m.add_function(wrap_pyfunction!(linkage_cut::cut_linkage_at_distance, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        linkage_cut::euclidean_condensed_distances,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(
         name_conflict_repair::quantize_block_distances,
         m

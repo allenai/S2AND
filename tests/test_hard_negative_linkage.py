@@ -6,15 +6,14 @@ from typing import Any, cast
 import numpy as np
 import pytest
 from fastcluster import linkage
-from scipy.cluster.hierarchy import fcluster
-from scipy.spatial.distance import squareform
 
 from s2and import model_pairwise
 from s2and.consts import LARGE_DISTANCE
 from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer
-from s2and.model_pairwise import FastCluster, constrained_linkage
+from s2and.model_pairwise import FastCluster, constrained_linkage, cut_linkage
 from scripts.eps import sweep_eps_on_linking_gold
+from tests.helpers import condensed_from_square
 from tests.model_helpers import constant_distance_classifier
 
 pytestmark = pytest.mark.tooling
@@ -30,7 +29,7 @@ def _two_clusters(hard_distance: float = LARGE_DISTANCE) -> np.ndarray:
     matrix[SIZE:, SIZE:] = 0.05
     matrix[0, SIZE] = matrix[SIZE, 0] = hard_distance
     np.fill_diagonal(matrix, 0.0)
-    return squareform(matrix, checks=False)
+    return condensed_from_square(matrix)
 
 
 def _partition(labels: np.ndarray) -> set[frozenset[int]]:
@@ -43,7 +42,7 @@ def _partition(labels: np.ndarray) -> set[frozenset[int]]:
 def test_average_linkage_keeps_hard_negative_apart_in_large_merge() -> None:
     condensed = _two_clusters()
     # 160 x 160 cross pairs average the finite sentinel to about 0.49, below EPS.
-    raw = fcluster(linkage(condensed, "average", preserve_input=True), EPS, "distance")
+    raw = cut_linkage(linkage(condensed, "average", preserve_input=True), EPS)
     assert raw[0] == raw[SIZE]
 
     labels = FastCluster(linkage="average", eps=EPS, preserve_input=False).fit_transform(condensed)

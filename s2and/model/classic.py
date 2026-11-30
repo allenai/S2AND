@@ -19,7 +19,7 @@ from s2and.corrections.profile_exclusions import (
 from s2and.corrections.seed_merging import seed_disallow_adjacency
 from s2and.data import ANDData
 from s2and.incremental_linking.policy import require_dataset_name_counts_binding_for_clusterer
-from s2and.model_pairwise import clone_cluster_model
+from s2and.model_pairwise import clone_cluster_model, cut_linkage
 from s2and.prediction_state import PredictionState
 from s2and.runtime import RuntimeContext, build_runtime_context, require_arrow_backed_dataset
 from s2and.supervision import normalize_partial_supervision, validate_seed_group_separations
@@ -335,15 +335,6 @@ def predict_eps_grid(
     """
     if self.cluster_model.input_as_observation_matrix or _prediction_cluster_model_params(self, None) is not None:
         raise ValueError("predict_eps_grid needs a FastCluster over condensed distances and no prediction params")
-    from scipy.cluster.hierarchy import fcluster
-
-    try:
-        # fcluster validates the linkage on every call, about 0.15 ms; the
-        # cut itself is this C routine, so later EPS call it directly.
-        from scipy.cluster._hierarchy import cluster_dist
-    except ImportError:
-        cluster_dist = None
-
     prediction_state = _prediction_state_from_dataset(dataset)
     disallow_adjacency = seed_disallow_adjacency(
         prediction_state.cluster_seeds_disallow, normalize_partial_supervision(None)
@@ -377,12 +368,8 @@ def predict_eps_grid(
             else corrections.codes_for(block_signatures, np.asarray(block_distances), resolve_n_jobs(self.n_jobs))
         )
         del block_distances
-        for eps_index, (eps, ids) in enumerate(ids_by_eps.items()):
-            if eps_index == 0 or cluster_dist is None:
-                cut = fcluster(linkage_matrix, t=eps, criterion="distance")
-            else:
-                cut = np.zeros(block_width, dtype="i")
-                cluster_dist(linkage_matrix, cut, float(eps), block_width)
+        for eps, ids in ids_by_eps.items():
+            cut = cut_linkage(linkage_matrix, eps)
             labels = self._finish_block_labels(
                 block_signatures,
                 cut,

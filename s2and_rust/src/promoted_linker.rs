@@ -18,8 +18,8 @@ const LINKER_GENERIC_FAMILY_MIN_RATIO: f32 = 0.6;
 
 fn linker_round(value: f32, scale: f32) -> f32 {
     // Use round-half-to-even (banker's rounding) to match np.round, which the
-    // Python reference at tests/linker_row_feature_reference.py applies to every
-    // value passed through linker_round.
+    // retired Python reference applied to every value passed through linker_round.
+    // tests/fixtures/linker_row_features_reference.json freezes its outputs.
     (value * scale).round_ties_even() / scale
 }
 
@@ -336,7 +336,7 @@ fn linker_derive_group_features(
             same_dominant_first_as_best_top5[*index] = best_top5.map_or(f32::NAN, |best| {
                 linker_optional_match(&dominant_first_alpha[*index], &dominant_first_alpha[best])
             });
-            // Match the Python reference in tests/linker_row_feature_reference.py:
+            // Match the retired Python reference (frozen in tests/fixtures/linker_row_features_reference.json):
             // retrieval_score is used raw inside the product; do not clip to [0,1].
             same_family_as_heuristic_choice[*index] = linker_round(
                 linker_product(&[dominant_first_top1_match[*index], retrieval_score[*index]])
@@ -381,7 +381,7 @@ fn linker_year_gap_features(
         }
         if !range_missing {
             let raw_span = (candidate_year_max[index] - candidate_year_min[index]).max(0.0);
-            // Match the Python reference in tests/linker_row_feature_reference.py,
+            // Match the retired Python reference (frozen in tests/fixtures/linker_row_features_reference.json),
             // which applies np.round(span, 6) at the end.
             span[index] = linker_round(raw_span, 1_000_000.0);
         }

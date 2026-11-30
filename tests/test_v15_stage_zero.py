@@ -22,6 +22,7 @@ from s2and.incremental_linking.feature_block import write_arrow_ipc_table
 from s2and.production_model import load_production_model
 from scripts.common.block_roles import BLOCK_BINDINGS_FIELD, ROLE_SHA256_FIELD, load_block_roles
 from scripts.common.identity_ledger import IdentityLedger, ledger_for_roles, load_identity_evidence
+from scripts.common.linker_seeds import GATE_SEED_DIGESTS
 from scripts.eps import apply_reviewed_eps, orcid_b3, sweep_eps_on_linking_gold
 from scripts.intake import (
     assign_block_roles,
@@ -30,8 +31,7 @@ from scripts.intake import (
     requests_to_datasets,
 )
 from scripts.judging import review_packets
-from scripts.linker import blind_gate_metrics, build_linker_inputs, build_linker_task_tables
-from scripts.linker.blind_gate_metrics import _apply_blind_gate_labels
+from scripts.linker import build_linker_inputs, build_linker_task_tables
 from scripts.linker.train_linker_and_finalize import _validate_frozen_task_bindings
 from scripts.pairwise import mine_pairwise_pairs
 from tests.helpers import request_bundle
@@ -326,9 +326,48 @@ def test_gate_scorer_rejects_old_votes_for_swapped_query_display(
             review_packets.score_judges(judges, ledger=ledger)
     for _, path, _ in judges:
         _json(path, {**votes, "display_sha256": canonical_json_digest(display)})
-    assert review_packets.score_judges(judges, ledger=ledger)["gate_thresh_labels"] == [
-        {"dataset": block, "query_signature_id": "13-0", "candidate_component_key": "other", "verdict": "same"}
+    assert len(review_packets.score_judges(judges, ledger=ledger)["cross_family_agreement"]) == 1
+
+
+def test_gate_scorer_rejects_keys_from_different_frozen_seeds(
+    tmp_path: Path, gate_packet_inputs: tuple[str, IdentityLedger, Path]
+) -> None:
+    # A candidate key names different members under another seed set, so votes would not be comparable.
+    block, ledger, task = gate_packet_inputs
+    output = tmp_path / "packet"
+    report = review_packets.build_blind_linker_packets(
+        queries=[
+            {
+                "block_key": block,
+                "source_id": "gate",
+                "query": {"signature_id": "13-0"},
+                "candidates": [{"candidate_key": "other"}],
+            }
+        ],
+        block_roles=ledger.roles,
+        ledger=ledger,
+        allowed_roles={"gate_thresh"},
+        linker_task_manifest=task,
+        output_dir=output,
+        control_fraction=0,
+    )
+    key = Path(report["answer_key_path"])
+    payload = json.loads(key.read_text(encoding="utf-8"))
+    assert set(payload[GATE_SEED_DIGESTS]) == {block}
+    other_key = _json(key.with_name("other-key.json"), {**payload, GATE_SEED_DIGESTS: {block: "0" * 64}})
+    display = json.loads((output / report["shards"][0]).read_text(encoding="utf-8"))
+    votes = {
+        "item_id": display["item_id"],
+        "display_sha256": canonical_json_digest(display),
+        "candidate_verdicts": {"C1": "same"},
+    }
+    judges = [
+        ("one", _json(tmp_path / "one.jsonl", votes), key),
+        ("two", _json(tmp_path / "two.jsonl", votes), other_key),
     ]
+    with pytest.raises(ValueError, match="same frozen seed assignments"):
+        review_packets.score_judges(judges, ledger=ledger)
+    assert len(review_packets.score_judges([*judges[:1], ("two", judges[1][1], key)], ledger=ledger)["judges"]) == 2
 
 
 @pytest.mark.parametrize("control", [False, True])
@@ -362,7 +401,6 @@ def test_score_gate_key_after_unrelated_control_change(
     block, ledger, task = gate_packet_inputs
     control_block = "a lovelace"
     fit_block = "p dirac"
-    holder = "e noether"
     key = tmp_path / "key.json"
     review_packets.build_blind_linker_packets(
         queries=[
@@ -422,10 +460,8 @@ def test_score_gate_key_after_unrelated_control_change(
         judges.append((family, verdicts, key))
     before = review_packets.score_judges(judges, ledger=replace(ledger, roles=roles))
     assert before["judges"][0]["overall"]["control_requests"] == 1
-    assert len(before["gate_thresh_labels"]) == 1
     changed = replace(roles, evidence_blocks={**roles.evidence_blocks, control_block: "b" * 64})
     after = review_packets.score_judges(judges, ledger=replace(ledger, roles=changed))
-    assert after["gate_thresh_labels"] == before["gate_thresh_labels"]
     assert after["judges"][0]["overall"]["control_requests"] == 0
 
     fit_key = _json(
@@ -443,26 +479,14 @@ def test_score_gate_key_after_unrelated_control_change(
         path.write_bytes(original.read_bytes())
         fit_judges.append((family, path, fit_key))
     combined = review_packets.score_judges([*judges, *fit_judges], ledger=replace(ledger, roles=changed))
-    assert combined["gate_thresh_labels"] == before["gate_thresh_labels"]
     assert [judge["overall"]["control_requests"] for judge in combined["judges"]] == [0, 0, 0, 0]
     changed_fit = replace(changed, evidence_blocks={**changed.evidence_blocks, fit_block: "e" * 64})
     with pytest.raises(ValueError, match="judging key block provenance"):
         review_packets.score_judges([*judges, *fit_judges], ledger=replace(ledger, roles=changed_fit))
 
-    relevant = replace(
-        changed,
-        block_to_role={**changed.block_to_role, holder: "gate_thresh"},
-        source_splits={**changed.source_splits, holder: "development"},
-        evidence_blocks={**changed.evidence_blocks, holder: "c" * 64},
-        block_orcids={**changed.block_orcids, holder: frozenset({HOLDOUT})},
-        gate_block_orcids={**changed.gate_block_orcids, holder: frozenset({HOLDOUT})},
-    )
-    with pytest.raises(ValueError, match="gate judging key block provenance"):
-        review_packets.score_judges(judges, ledger=replace(ledger, roles=relevant))
-
 
 def test_stage_zero_commands_use_one_ledger_and_production_requests(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
 ) -> None:
     eps_orcid = "0000-0001-5000-0007"
     other_orcid = "0000-0002-9079-593X"
@@ -793,10 +817,8 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     blind_judges.extend(["--judge", "audit", audit_verdict, audit_key])
     judged_path = tmp_path / "gate-judgments.json"
     _run(review_packets, "score", *binding, *blind_judges, "--output-json", judged_path)
-    report = json.loads(judged_path.read_text())
     gate_table = pq.read_table(tasks / "gate_thresh.parquet").to_pandas()
     task_manifest = json.loads((tasks / build_linker_task_tables.TASK_MANIFEST).read_text())
-    gate_blocks = task_manifest["tables"]["gate_thresh"]["blocks"]
     index_digest = ledger.evidence.name_counts_index_sha256
     _validate_frozen_task_bindings(task_manifest, roles, index_sha256=index_digest, manifest_dir=tasks)
     _validate_frozen_task_bindings(
@@ -813,53 +835,15 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         rebound = {**task_manifest, "linker_input_binding": {**task_manifest["linker_input_binding"], field: "0" * 64}}
         with pytest.raises(ValueError, match=error):
             _validate_frozen_task_bindings(rebound, roles, index_sha256=index_digest, manifest_dir=tasks)
-    stale_seed_report = {**report, "gate_seed_sha256": {gate: "0" * 64}}
-    with pytest.raises(ValueError, match="frozen seed assignments"):
-        _apply_blind_gate_labels(gate_table, stale_seed_report, roles, gate_blocks, manifest_dir=tasks)
-    scored = _apply_blind_gate_labels(gate_table, report, roles, gate_blocks, manifest_dir=tasks)
-    unlabeled = gate_table.drop(columns="label")
-    outcome = _apply_blind_gate_labels(unlabeled, report, roles, gate_blocks, manifest_dir=tasks)
-    assert outcome["label"].equals(scored["label"])
-    assert scored["label"].sum() == 1
-    assert scored["candidate_gold_scored"].sum() == 2
-    assert report["gate_thresh_audit_coverage"]["audit"]["planned_share"] == 0.5
-    assert scored["query_gold_scored"].sum() == 0
-    assert scored.loc[scored["label"].eq(1), "candidate_gold_mixed"].all()
-    capsys.readouterr()
-    _run(
-        blind_gate_metrics,
-        "--model-path",
-        model,
-        "--linker-task-manifest",
-        tasks / build_linker_task_tables.TASK_MANIFEST,
-        "--block-role-assignments",
-        role_path,
-        "--gate-thresh-judgments",
-        judged_path,
-        "--name-counts-index-root",
-        index,
-        "--n-jobs",
-        "1",
-    )
-    metrics = json.loads(capsys.readouterr().out)
-    coverage = metrics["judged_choice_coverage"]
-    assert coverage["requested_queries"] == coverage["queries_with_choices"] == 2
-    assert metrics["resolved_window_metrics"]["n_queries"] == 0
     vetoed = gate_table.loc[gate_table["candidate_component_key"].isin(vetoed_components)]
     assert set(vetoed["candidate_component_key"]) == vetoed_components
     assert gate_table["candidate_has_vetoed_identity"].equals(
         gate_table["candidate_component_key"].isin(vetoed_components)
     )
-    vetoed_votes = vetoed[["dataset", "query_signature_id", "candidate_component_key"]].assign(verdict="same")
-    unsafe_report = {**report, "gate_thresh_labels": [*report["gate_thresh_labels"], *vetoed_votes.to_dict("records")]}
-    assert _apply_blind_gate_labels(gate_table, unsafe_report, roles, gate_blocks, manifest_dir=tasks).equals(scored)
-    with pytest.raises(ValueError, match="candidate identity vetoes"):
-        _apply_blind_gate_labels(
-            gate_table.drop(columns="candidate_has_vetoed_identity"), report, roles, gate_blocks, manifest_dir=tasks
-        )
-    report["gate_thresh_labels"][0]["candidate_component_key"] = "outside-window"
-    with pytest.raises(ValueError, match="outside the frozen windows"):
-        _apply_blind_gate_labels(gate_table, report, roles, gate_blocks, manifest_dir=tasks)
+    # Both judged requests reach the frozen table, and both candidates that mix gold identities stay marked.
+    gate_counts = task_manifest["tables"]["gate_thresh"]["blocks"][gate]["counts"]
+    assert gate_counts["requested_queries"] == 2
+    assert int(gate_table["candidate_gold_mixed"].sum()) == gate_counts["mixed_candidate_rows"] == 2
 
     pairs = tmp_path / "pairs.csv"
     _run(
@@ -923,30 +907,6 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         judge_paths.extend(["--judge", family, verdict, answer_key])
     mixed_report = tmp_path / "gate-and-pair-judgments.json"
     _run(review_packets, "score", *binding, *blind_judges, *judge_paths, "--output-json", mixed_report)
-    judged = json.loads(mixed_report.read_text())
-    changed_pair_role = replace(roles, evidence_blocks={**roles.evidence_blocks, "b ross": "0" * 64})
-    assert _apply_blind_gate_labels(gate_table, judged, changed_pair_role, gate_blocks, manifest_dir=tasks).equals(
-        scored
-    )
-
-    # A same-role block may hold an identity named by the judged candidates.
-    candidate_id = judged["gate_thresh_candidate_orcids"][gate][0]
-    shared = "same role block"
-    holders = replace(
-        roles,
-        block_to_role={**roles.block_to_role, shared: "gate_thresh"},
-        block_orcids={**roles.block_orcids, shared: frozenset({candidate_id})},
-        gate_block_orcids={**roles.gate_block_orcids, shared: frozenset({candidate_id})},
-        source_splits={**roles.source_splits, shared: "development"},
-        evidence_blocks={**roles.evidence_blocks, shared: "1" * 64},
-    )
-    with pytest.raises(ValueError, match="block provenance"):
-        _apply_blind_gate_labels(gate_table, judged, holders, gate_blocks, manifest_dir=tasks)
-    bound_shared = {**judged, "gate_thresh_block_bindings": holders.bindings_for({gate, shared})}
-    assert _apply_blind_gate_labels(gate_table, bound_shared, holders, gate_blocks, manifest_dir=tasks).equals(scored)
-    changed_shared = replace(holders, evidence_blocks={**holders.evidence_blocks, shared: "0" * 64})
-    with pytest.raises(ValueError, match="block provenance"):
-        _apply_blind_gate_labels(gate_table, bound_shared, changed_shared, gate_blocks, manifest_dir=tasks)
 
     eps_root = tmp_path / "eps"
     eps_output = eps_root / "b_ross"
@@ -1072,10 +1032,6 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         _validate_frozen_task_bindings(
             {**task_manifest, ROLE_SHA256_FIELD: foreign_roles.sha256}, foreign_roles, manifest_dir=tasks
         )
-    with pytest.raises(ValueError, match="block provenance"):
-        _apply_blind_gate_labels(
-            gate_table, json.loads(judged_path.read_text()), foreign_roles, gate_blocks, manifest_dir=tasks
-        )
     newer_judged = tmp_path / "gate-judgments-after-append.json"
     _run(
         review_packets,
@@ -1088,9 +1044,6 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         "--output-json",
         newer_judged,
     )
-    assert _apply_blind_gate_labels(
-        gate_table, json.loads(newer_judged.read_text()), newer_roles, gate_blocks, manifest_dir=tasks
-    ).equals(scored)
     raised_targets = _json(
         tmp_path / "raised-targets.json",
         {"fit_pool": 2, "eps_cal": 1, "final_test": 3},

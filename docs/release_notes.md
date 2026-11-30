@@ -7,6 +7,9 @@
   `release_pairwise.py calibrate-eps`. Supply a configured `FastCluster` to set
   clustering parameters directly. `Clusterer.filter_blocks` now keeps every
   block with at least one pair.
+- Removed balanced pair sampling and the `ANDData` option `pair_sampling_mode`.
+  Sampling stays within blocks. Pass the block mapping directly to
+  `ANDData.pair_sampling` without the former `signature_ids` argument.
 - Intake stores raw source text. `convert_to_arrow.py` and `requests_to_datasets.py` keep raw
   titles, venues, journal names, author names, and affiliations; the extension normalizes the text
   when it builds a featurizer. Both store the title language detected on the raw title; request

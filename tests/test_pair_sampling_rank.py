@@ -69,11 +69,10 @@ def test_within_block_rank_sampling_matches_legacy_output(
     signature_to_cluster_id = cluster_ids if with_cluster_labels else None
 
     dataset = ANDData.__new__(ANDData)
-    dataset.pair_sampling_mode = "within_block_random"
     dataset.signature_to_cluster_id = signature_to_cluster_id
     dataset.random_seed = random_seed
 
-    actual = dataset.pair_sampling(sample_size, [], blocks)
+    actual = dataset.pair_sampling(sample_size, blocks)
     expected = _legacy_sample(blocks, signature_to_cluster_id, sample_size, random_seed)
 
     _assert_pairs_equal(actual, expected)
@@ -96,15 +95,14 @@ def test_pair_rank_row_boundaries_preserve_pair_identity() -> None:
 
 def test_within_block_rank_sampling_validates_size_and_cluster_labels() -> None:
     dataset = ANDData.__new__(ANDData)
-    dataset.pair_sampling_mode = "within_block_random"
     dataset.signature_to_cluster_id = None
     dataset.random_seed = 7
 
     with pytest.raises(ValueError, match="Sample larger than population or is negative"):
-        dataset.pair_sampling(-1, [], {"block": ["a", "b"]})
+        dataset.pair_sampling(-1, {"block": ["a", "b"]})
     dataset.signature_to_cluster_id = {"a": "cluster"}
     with pytest.raises(KeyError, match="b"):
-        dataset.pair_sampling(0, [], {"block": ["a", "b"]})
+        dataset.pair_sampling(0, {"block": ["a", "b"]})
 
 
 def test_within_block_rank_sampling_memory_is_independent_of_candidate_count() -> None:

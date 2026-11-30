@@ -2,7 +2,6 @@ import json
 import unittest
 from functools import cached_property, partial
 from types import SimpleNamespace
-from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -316,37 +315,6 @@ def test_signature_full_name_uses_only_canonical_fields() -> None:
     assert dataset.papers["1"].title == "part 1"
 
 
-def test_split_pairs_global_balanced_classes_routes_split_signatures() -> None:
-    dataset = ANDData.__new__(ANDData)
-    dataset.pair_sampling_mode = "global_balanced_classes"
-    dataset.train_pairs_size, dataset.val_pairs_size, dataset.test_pairs_size = 11, 12, 13
-    dataset.all_test_pairs_flag = True
-    calls: list[tuple[int, list[str], dict[str, list[str]], bool]] = []
-
-    def record_call(
-        sample_size: int,
-        signature_ids: list[str],
-        blocks: dict[str, list[str]],
-        all_pairs: bool = False,
-    ) -> list[tuple[str, str, int]]:
-        calls.append((sample_size, signature_ids, blocks, all_pairs))
-        return [(signature_ids[0], signature_ids[-1], sample_size)]
-
-    dataset.pair_sampling = cast(Any, record_call)
-    train = {"train": ["t1", "t2"]}
-    val = {"val": ["v1", "v2"]}
-    test = {"test": ["x1", "x2"]}
-
-    outputs = dataset.split_pairs(train, val, test)
-
-    assert calls == [
-        (11, ["t1", "t2"], train, False),
-        (12, ["v1", "v2"], val, False),
-        (13, ["x1", "x2"], test, True),
-    ]
-    assert outputs == ([("t1", "t2", 11)], [("v1", "v2", 12)], [("x1", "x2", 13)])
-
-
 class TestData(unittest.TestCase):
     @cached_property
     def qian_dataset(self):
@@ -394,26 +362,13 @@ class TestData(unittest.TestCase):
         validation = {"val": ["3", "4", "5"]}
         test = {"test": ["6", "7", "8"]}
 
-        dataset.pair_sampling_mode = "within_block_random"
         sampled = dataset.split_pairs(train, validation, test)
         assert all(len(pairs) == 2 for pairs in sampled)
 
-        dataset.pair_sampling_mode = "within_block_balanced_classes"
-        balanced = dataset.split_pairs(train, validation, test)
-        assert {pair[2] for pair in balanced[0]} == {0, 1}
-        assert all(len(pairs) == 2 for pairs in balanced)
-
-        dataset.pair_sampling_mode = "within_block_balanced_homonym_synonym"
         dataset.all_test_pairs_flag = True
         train_pairs, val_pairs, test_pairs = dataset.split_pairs(train, validation, test)
-        assert {pair[2] for pair in train_pairs} == {0, 1}
-        assert len(val_pairs) == 2
-        assert len(test_pairs) == 3
-        dataset.train_pairs_size = 3
-        dataset.signatures["1"] = dataset.signatures["1"]._replace(author_info_first="Abdul Rahman")
-        dataset.signatures["2"] = dataset.signatures["2"]._replace(author_info_first="Abdul Hadi")
-        train_pairs, _, _ = dataset.split_pairs(train, validation, test)
-        assert len(train_pairs) == 3
+        assert (train_pairs, val_pairs) == sampled[:2]
+        assert test_pairs == [("6", "7", 1), ("6", "8", 0), ("7", "8", 0)]
 
     def test_split_cluster_signatures_rejects_out_of_range_ratios(self):
         self.qian_dataset.train_ratio = 1.1
@@ -496,23 +451,17 @@ class TestData(unittest.TestCase):
             preprocess=False,
         )
         for options, message in (
-            (
-                {"clusters": {}, "unit_of_data_split": "blocks", "pair_sampling_mode": "global_balanced_classes"},
-                "Block-based cluster splits",
-            ),
             ({"clusters": {}, "train_pairs": []}, "Set exactly one"),
             ({}, "Set exactly one"),
             ({"train_blocks": [], "train_pairs": []}, "both train_blocks and train_pairs"),
             ({"train_blocks": []}, "Train blocks still needs clusters"),
             ({"mode": "dummy", "clusters": {}}, "Unknown mode"),
-            ({"clusters": {}, "pair_sampling_mode": "global_unbalanced"}, "Unknown pair_sampling_mode"),
         ):
             with pytest.raises(ValueError, match=message):
                 make_dataset(**options)
 
         dataset = make_dataset(mode="inference")
         assert dataset.signature_to_cluster_id is None
-        assert dataset.pair_sampling_mode == "within_block_random"
         assert dataset.all_test_pairs_flag
 
     def test_multiprocessing_preprocessing_consistency(self):

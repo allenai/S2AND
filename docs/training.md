@@ -52,7 +52,9 @@ Opening the handle validates required tables, raw-planner batch indexes,
 checksums, public format `1`, and the name-count index before any pairs are sampled.
 Keep `arrow_dataset` open while using the returned dataset, then close it.
 The constructor selects the Rust training runtime and pins canonical preprocessing.
-The requested pair counts are upper bounds when a split contains fewer eligible within-block pairs.
+Pair sampling is random within blocks. The requested pair counts are upper
+bounds when a split contains fewer eligible pairs. Set `all_test_pairs_flag`
+on `ANDData` to enumerate every within-block test pair.
 The returned dataset's Python-visible signatures and papers are reconstructed
 from the validated Arrow bundle; the constructor never injects pre-conversion
 source objects. Keep source and reconstructed datasets separate in parity

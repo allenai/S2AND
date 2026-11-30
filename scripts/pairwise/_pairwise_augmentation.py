@@ -154,7 +154,6 @@ def candidates(
             known = {block: ids for block, ids in known.items() if ids}
             selections[split] = dataset.pair_sampling(
                 train_candidates if split == "train" else evaluation_candidates,
-                [],
                 known,
             )
             if split == "train":

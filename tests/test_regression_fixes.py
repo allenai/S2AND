@@ -11,7 +11,6 @@ from s2and.featurizer import FeaturizationInfo
 from s2and.incremental_linking.completion import first_initials, residual_first_initial_groups
 from s2and.incremental_linking.completion_metadata import SignatureFirstNames, SignatureOrcids
 from s2and.model import Clusterer, bulk
-from s2and.sampling import sampling
 from tests.helpers import write_minimal_arrow_prediction_bundle
 from tests.model_helpers import constant_distance_classifier
 
@@ -146,26 +145,6 @@ def test_residual_first_initial_groups_union_orcids_and_handle_blanks():
     assert first_initials("  ") == frozenset()
     assert groups(["s1", "s2", "s3", "blank"]) == [["s1", "s2", "s3", "blank"]]
     assert groups(["s1", "s2", "s3", "empty"]) == [["s1", "s2", "s3", "empty"]]
-
-
-def test_sampling_balanced_homonym_synonym_respects_sample_size():
-    all_pairs = [
-        ("a", "b", 0),
-        ("c", "d", 1),
-        ("e", "f", 1),
-        ("g", "h", 0),
-    ]
-    sampled = sampling(
-        same_name_different_cluster=[all_pairs[0]],
-        different_name_same_cluster=[all_pairs[1]],
-        same_name_same_cluster=[all_pairs[2]],
-        different_name_different_cluster=[all_pairs[3]],
-        sample_size=1,
-        balanced_homonyms_and_synonyms=True,
-        random_seed=3,
-    )
-    assert len(sampled) == 1
-    assert sampled[0] in all_pairs
 
 
 def test_propagate_n_jobs_re_raises_unexpected_set_params_error():

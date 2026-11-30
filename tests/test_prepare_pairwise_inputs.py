@@ -264,7 +264,7 @@ def test_reserved_scope_stays_out_of_pairs_and_eps(inputs: tuple[Path, Path, Pat
     with threadpool_limits(limits=1):
         model_dataset = dataset_for_split("qian", model, model_clusters)
         train, eps_validation, unused = model_dataset.split_cluster_signatures()
-        pairs = model_dataset.pair_sampling(10, [], train)
+        pairs = model_dataset.pair_sampling(10, train)
     for actual, key in zip(
         (train, eps_validation, unused), ("train", "validation", "unused_internal_test"), strict=True
     ):

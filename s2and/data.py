@@ -11,7 +11,9 @@ from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from functools import cached_property, partial
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypedDict, cast
+from itertools import combinations
+from random import Random
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, cast
 
 import numpy as np
 from tqdm import tqdm
@@ -26,7 +28,6 @@ from s2and.mp import UniversalPool
 from s2and.name_counts_index import NameCountsIndex
 from s2and.name_tuple_artifact import load_packaged_name_tuple_artifact
 from s2and.runtime import build_runtime_context
-from s2and.sampling import random_sampling, sampling
 from s2and.text import (
     CanonicalNameParts,
     canonical_name_count_keys,
@@ -49,20 +50,6 @@ CHUNK_SIZE = 1000  # for multiprocessing imap chunks
 _PAIR_LABEL_MAP: dict[str | int, int] = {"NO": 0, "YES": 1, "0": 0, 0: 0, "1": 1, 1: 1}
 
 SIGNATURE_PREPROCESS_BATCH_SIZE = 2048
-PairSamplingMode = Literal[
-    "within_block_random",
-    "within_block_balanced_classes",
-    "within_block_balanced_homonym_synonym",
-    "global_balanced_classes",
-]
-_PAIR_SAMPLING_MODES: frozenset[str] = frozenset(
-    {
-        "within_block_random",
-        "within_block_balanced_classes",
-        "within_block_balanced_homonym_synonym",
-        "global_balanced_classes",
-    }
-)
 
 
 def _normalize_specter_keys(embeddings: Iterable[tuple[Any, Any]]) -> dict[str, Any]:
@@ -229,20 +216,6 @@ def _map_fixed_pair_labels(pair_frame: pd.DataFrame, split_name: str) -> pd.Data
     return output
 
 
-def _validate_pair_sampling_mode(mode: str) -> PairSamplingMode:
-    """Return a validated pair sampling mode."""
-
-    if mode not in _PAIR_SAMPLING_MODES:
-        raise ValueError(f"Unknown pair_sampling_mode: {mode!r}")
-    return cast(PairSamplingMode, mode)
-
-
-def _pair_sampling_uses_blocks(mode: PairSamplingMode) -> bool:
-    """Return whether a pair sampling mode samples within blocks."""
-
-    return mode != "global_balanced_classes"
-
-
 def _upper_triangle_pair_indices(block_size: int, pair_rank: int) -> tuple[int, int]:
     """Map a lexicographic upper-triangle rank to its signature indices.
 
@@ -320,7 +293,7 @@ def _sample_within_block_random_pairs(
         cumulative_pair_counts.append(total_pairs)
 
     resolved_sample_size = min(total_pairs, sample_size)
-    sampled_pair_ranks = random_sampling(range(total_pairs), resolved_sample_size, random_seed)
+    sampled_pair_ranks = Random(random_seed).sample(range(total_pairs), resolved_sample_size)
     sampled_pairs: list[tuple[str, str, int | float]] = []
     for pair_rank in sampled_pair_ranks:
         block_index = bisect_right(cumulative_pair_counts, pair_rank)
@@ -458,7 +431,6 @@ class ANDData:
         train_pairs_size: number of training pairs for learning the linkage function
         val_pairs_size: number of validation pairs for fine-tuning the linkage function parameters
         test_pairs_size: number of test pairs for evaluating the linkage function
-        pair_sampling_mode: strategy for sampling training/eval pairs.
         all_test_pairs_flag: With blocking, for the linkage function evaluation task, should the test
             contain all possible pairs from test blocks, or the given number of pairs (test_pairs_size)
         random_seed: random seed
@@ -542,7 +514,6 @@ class ANDData:
         train_pairs_size: int = 30000,
         val_pairs_size: int = 5000,
         test_pairs_size: int = 5000,
-        pair_sampling_mode: PairSamplingMode = "within_block_random",
         all_test_pairs_flag: bool = False,
         random_seed: int = 1111,
         name_counts_index: str | os.PathLike[str] | NameCountsIndex | None = NAME_COUNTS_INDEX_PATH,
@@ -569,12 +540,8 @@ class ANDData:
         self.arrow_dataset = _arrow_dataset
         self._arrow_paper_ids: set[str] | None = None
         self.use_orcid_id = bool(use_orcid_id)
-        pair_sampling_mode = _validate_pair_sampling_mode(pair_sampling_mode)
 
         if mode == "train":
-            if unit_of_data_split == "blocks" and not _pair_sampling_uses_blocks(pair_sampling_mode):
-                raise ValueError("Block-based cluster splits are not compatible with sampling strategies 0 and 1.")
-
             if (clusters is not None and train_pairs is not None) or (
                 clusters is None and train_pairs is None and train_blocks is None
             ):
@@ -753,7 +720,6 @@ class ANDData:
         self.train_pairs_size = train_pairs_size
         self.val_pairs_size = val_pairs_size
         self.test_pairs_size = test_pairs_size
-        self.pair_sampling_mode = pair_sampling_mode
         self.all_test_pairs_flag = all_test_pairs_flag
         self.random_seed = random_seed
         self.signature_to_cluster_id = None
@@ -767,7 +733,6 @@ class ANDData:
                         self.signature_to_cluster_id[signature] = cluster_id
                 logger.info("made signature to cluster id")
         elif self.mode == "inference":
-            self.pair_sampling_mode = "within_block_random"
             self.all_test_pairs_flag = True
         else:
             raise ValueError(f"Unknown mode: {self.mode}")
@@ -1445,38 +1410,9 @@ class ANDData:
             and isinstance(val_signatures, dict)
             and isinstance(test_signatures, dict)
         )
-        use_block_sampling = _pair_sampling_uses_blocks(self.pair_sampling_mode)
-        train_signature_ids = (
-            [] if use_block_sampling else [sig for signatures in train_signatures.values() for sig in signatures]
-        )
-        val_signature_ids = (
-            [] if use_block_sampling else [sig for signatures in val_signatures.values() for sig in signatures]
-        )
-        test_signature_ids = (
-            [] if use_block_sampling else [sig for signatures in test_signatures.values() for sig in signatures]
-        )
-
-        train_pairs = self.pair_sampling(
-            self.train_pairs_size,
-            train_signature_ids,
-            train_signatures,
-        )
-        val_pairs = (
-            self.pair_sampling(
-                self.val_pairs_size,
-                val_signature_ids,
-                val_signatures,
-            )
-            if len(val_signatures) > 0
-            else []
-        )
-
-        test_pairs = self.pair_sampling(
-            self.test_pairs_size,
-            test_signature_ids,
-            test_signatures,
-            self.all_test_pairs_flag,
-        )
+        train_pairs = self.pair_sampling(self.train_pairs_size, train_signatures)
+        val_pairs = self.pair_sampling(self.val_pairs_size, val_signatures) if val_signatures else []
+        test_pairs = self.pair_sampling(self.test_pairs_size, test_signatures, self.all_test_pairs_flag)
 
         return train_pairs, val_pairs, test_pairs
 
@@ -1589,171 +1525,33 @@ class ANDData:
         -------
         all pairs, where each pair is (signature_id_1, signature_id_2, label)
         """
-        all_pairs_output = self.pair_sampling(
-            0,  # ignored when all_test_pairs_flag is True
-            [],  # no training/test pairs
-            self.get_blocks(),
-            self.all_test_pairs_flag,
-        )
-        return all_pairs_output
-
-    def get_full_name(self, signature_id: str) -> str:
-        """
-        Creates the full name from the name parts.
-
-        Parameters
-        ----------
-        signature_id: str
-            the signature id to create the full name for
-
-        Returns
-        -------
-        string: the full name
-        """
-        first = self.signatures[signature_id].author_info_first
-        middle = self.signatures[signature_id].author_info_middle
-        last = self.signatures[signature_id].author_info_last
-        suffix = self.signatures[signature_id].author_info_suffix
-        name_parts = [part.strip() for part in [first, middle, last, suffix] if part is not None]
-        return " ".join(name_parts)
+        return self.pair_sampling(0, self.get_blocks(), self.all_test_pairs_flag)
 
     def pair_sampling(
         self,
         sample_size: int,
-        signature_ids: list[str],
         blocks: dict[str, list[str]],
         all_pairs: bool = False,
     ) -> list[tuple[str, str, int | float]]:
+        """Sample signature pairs within blocks.
+
+        Args:
+            sample_size: Upper bound on the number of sampled pairs.
+            blocks: Signature IDs grouped by block, in sampling order.
+            all_pairs: Return every within-block pair in enumeration order.
+
+        Returns:
+            Signature ID pairs with binary labels, or NaN labels without ground truth.
         """
-        Samples pairs according to the configured strategy.
+        cluster_ids = self.signature_to_cluster_id
+        if not all_pairs:
+            return _sample_within_block_random_pairs(blocks, cluster_ids, sample_size, self.random_seed)
 
-        Random within-block sampling maps sampled integer ranks directly to
-        signature pairs. Exhaustive output and balanced strategies still
-        enumerate their candidate pairs.
-
-        Parameters
-        ----------
-        sample_size: integer
-            The desired sample size
-        signature_ids: list
-            List of signature ids from which pairs can be sampled from.
-            List must be provided if blocking is not used
-        blocks: dict
-            It has block ids as keys, and list of signature ids under each block as values.
-            Must be provided when blocking is used
-        all_pairs: bool
-            Whether or not to return all pairs
-
-        Returns
-        -------
-        list: list of signature pairs
-        """
-        pair_sampling_mode = _validate_pair_sampling_mode(str(self.pair_sampling_mode))
-
-        if pair_sampling_mode == "within_block_random" and not all_pairs:
-            return _sample_within_block_random_pairs(
-                blocks,
-                self.signature_to_cluster_id,
-                sample_size,
-                self.random_seed,
-            )
-
-        same_name_different_cluster: list[tuple[str, str, int | float]] = []
-        same_name_same_cluster: list[tuple[str, str, int | float]] = []
-        different_name_same_cluster: list[tuple[str, str, int | float]] = []
-        different_name_different_cluster: list[tuple[str, str, int | float]] = []
-        possible: list[tuple[str, str, int | float]] = []
-
-        if pair_sampling_mode == "global_balanced_classes":
-            if self.signature_to_cluster_id is None:
-                raise ValueError("signature_to_cluster_id is required for non-block pair sampling")
-            signature_to_cluster_id = self.signature_to_cluster_id
-            for i, s1 in enumerate(signature_ids):
-                for s2 in signature_ids[i + 1 :]:
-                    s1_name = self.get_full_name(s1)
-                    s2_name = self.get_full_name(s2)
-                    s1_cluster = signature_to_cluster_id[s1]
-                    s2_cluster = signature_to_cluster_id[s2]
-                    if s1_cluster == s2_cluster:
-                        if s1_name == s2_name:
-                            same_name_same_cluster.append((s1, s2, 1))
-                        else:
-                            different_name_same_cluster.append((s1, s2, 1))
-                    else:
-                        if s1_name == s2_name:
-                            same_name_different_cluster.append((s1, s2, 0))
-                        else:
-                            different_name_different_cluster.append((s1, s2, 0))
-        elif pair_sampling_mode == "within_block_random":
-            for _, signatures in blocks.items():
-                for i, s1 in enumerate(signatures):
-                    for s2 in signatures[i + 1 :]:
-                        if self.signature_to_cluster_id is not None:
-                            s1_cluster = self.signature_to_cluster_id[s1]
-                            s2_cluster = self.signature_to_cluster_id[s2]
-                            if s1_cluster == s2_cluster:
-                                possible.append((s1, s2, 1))
-                            else:
-                                possible.append((s1, s2, 0))
-                        else:
-                            possible.append((s1, s2, NUMPY_NAN))
-        else:
-            if self.signature_to_cluster_id is None:
-                raise ValueError("signature_to_cluster_id is required for balanced pair sampling")
-            signature_to_cluster_id = self.signature_to_cluster_id
-            for _, signatures in blocks.items():
-                for i, s1 in enumerate(signatures):
-                    for s2 in signatures[i + 1 :]:
-                        s1_name = self.get_full_name(s1)
-                        s2_name = self.get_full_name(s2)
-                        s1_cluster = signature_to_cluster_id[s1]
-                        s2_cluster = signature_to_cluster_id[s2]
-                        if s1_cluster == s2_cluster:
-                            if s1_name == s2_name:
-                                same_name_same_cluster.append((s1, s2, 1))
-                            else:
-                                different_name_same_cluster.append((s1, s2, 1))
-                        else:
-                            if s1_name == s2_name:
-                                same_name_different_cluster.append((s1, s2, 0))
-                            else:
-                                different_name_different_cluster.append((s1, s2, 0))
-
-        if all_pairs:
-            if pair_sampling_mode != "within_block_random":
-                all_pairs_output: list[tuple[str, str, int | float]] = (
-                    same_name_different_cluster
-                    + same_name_same_cluster
-                    + different_name_same_cluster
-                    + different_name_different_cluster
-                )
-                return all_pairs_output
-            else:
-                return possible
-        else:
-            if pair_sampling_mode in {
-                "within_block_balanced_classes",
-                "within_block_balanced_homonym_synonym",
-                "global_balanced_classes",
-            }:
-                pairs = sampling(
-                    same_name_different_cluster,
-                    different_name_same_cluster,
-                    same_name_same_cluster,
-                    different_name_different_cluster,
-                    sample_size,
-                    pair_sampling_mode == "within_block_balanced_homonym_synonym",
-                    self.random_seed,
-                )
-            elif pair_sampling_mode == "within_block_random":
-                sample_size = min(len(possible), sample_size)
-                pairs = random_sampling(possible, sample_size, self.random_seed)
-            else:
-                raise ValueError(
-                    "Unsupported pair sampling configuration for non-exhaustive sampling "
-                    f"(pair_sampling_mode={pair_sampling_mode})"
-                )
-            return pairs
+        return [
+            (first, second, NUMPY_NAN if cluster_ids is None else int(cluster_ids[first] == cluster_ids[second]))
+            for signatures in blocks.values()
+            for first, second in combinations(signatures, 2)
+        ]
 
 
 def _resolve_signature_splits(

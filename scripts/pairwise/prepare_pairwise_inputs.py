@@ -325,7 +325,7 @@ def prepare_benchmark(
         dataset.test_pairs_size = evaluation_pairs
         known_heldout = {block: [sid for sid in ids if sid not in unknown] for block, ids in heldout.items()}
         known_heldout = {block: ids for block, ids in known_heldout.items() if ids}
-        test_pairs = dataset.pair_sampling(evaluation_pairs, [], known_heldout)
+        test_pairs = dataset.pair_sampling(evaluation_pairs, known_heldout)
         write(
             eval_directory / "test_pairs.json",
             [

@@ -40,7 +40,7 @@ def test_fit_pool_predicts_only_non_queries_and_rejects_stale_assignments(
     counts = build_linker_inputs.build_linker_inputs(*args, queries_per_block=1)
     inputs = output / "inputs.json"
     entry = json.loads(inputs.read_text(encoding="utf-8"))[block]
-    queries = set(json.loads(Path(entry["queries"]).read_text(encoding="utf-8")))
+    queries = set(json.loads((output / entry["queries"]).read_text(encoding="utf-8")))
     assert len(queries) == 1
     assert calls == {
         key: sorted(
@@ -49,7 +49,7 @@ def test_fit_pool_predicts_only_non_queries_and_rejects_stale_assignments(
         )
         for key in world.inputs
     }
-    partition = Path(entry["seeds"])
+    partition = output / entry["seeds"]
     rows = pd.read_parquet(partition)
     assert list(partition.parent.glob("*.parquet")) == [partition]
     calls.clear()

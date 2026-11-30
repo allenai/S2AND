@@ -163,7 +163,7 @@ def _raise_lock_timeout(
 
 
 def write_fresh_json(
-    path: str | Path, payload: Mapping[str, Any], *, private: bool = False, sort_keys: bool = True
+    path: str | Path, payload: Mapping[str, Any] | Sequence[Any], *, private: bool = False, sort_keys: bool = True
 ) -> None:
     """Publish one new JSON report; refuse an existing output and leave no staging file behind.
 

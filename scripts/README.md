@@ -43,7 +43,6 @@ The [1.5 runbook](../docs/v15_training_design.md) gives the order and commands.
 | `pairwise/mine_pairwise_pairs.py` | Mine 1.4 errors and random controls from frozen `fit_pool` blocks |
 | `linker/build_linker_inputs.py` | Build held-out request lists and ORCID-hidden 1.4 assignments |
 | `linker/build_linker_task_tables.py` | Freeze top-25 linker fitting windows and blind-review gate windows |
-| `linker/blind_gate_metrics.py` | Score query outcomes on fully judged `gate_thresh` windows (older JSONL review path) |
 | `eps/orcid_b3.py` | Keep giant-block ORCID references outside prediction and score known identities |
 
 ### Tutorials

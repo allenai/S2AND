@@ -319,6 +319,35 @@ def test_bulk_caller_distances_preserve_seed_groups(tmp_path, route):
         )
 
 
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [(7, 8), ("a", "b"), (7, "b"), (2**64 - 1, "-1"), (2**64 - 1, -1)],
+)
+def test_classic_prediction_keeps_distinct_seed_groups_apart(tmp_path, left, right):
+    source = _dataset([("Ada", "", "Smith")] * 3, {})
+    dataset = build_arrow_training_dataset(source, tmp_path)
+    dataset.cluster_seeds_require = {"0": left, "1": left, "2": right}
+    blocks = {"smith": ["0", "1", "2"]}
+
+    clusters, _ = _clusterer(0.1).predict(blocks, dataset)
+
+    assert sorted(sorted(members) for members in clusters.values()) == [["0", "1"], ["2"]]
+    assert dataset.cluster_seeds_require == {"0": left, "1": left, "2": right}
+
+
+@pytest.mark.parametrize(
+    ("group_id", "message"),
+    [("7", "have the same string form"), (1.2, "must be an integer or string"), ("\ud800", "valid UTF-8")],
+)
+def test_classic_prediction_rejects_invalid_seed_group_ids(tmp_path, group_id, message):
+    source = _dataset([("Ada", "", "Smith")] * 2, {})
+    dataset = build_arrow_training_dataset(source, tmp_path)
+    dataset.cluster_seeds_require = {"0": 7, "1": group_id}
+
+    with pytest.raises(ValueError, match=message):
+        _clusterer(0.1).predict({"smith": ["0", "1"]}, dataset)
+
+
 def test_predict_helper_limits_seed_validation_to_the_requested_block(tmp_path):
     source = _dataset([("Ada", "", "Smith")] * 4, {"0": "profileA", "1": "profileB"})
     dataset = build_arrow_training_dataset(source, tmp_path)

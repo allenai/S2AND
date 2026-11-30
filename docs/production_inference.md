@@ -45,9 +45,10 @@ a missing binary or a version mismatch.
 Use `predict_incremental_from_arrow` for incremental prediction and
 `predict_from_arrow` with `batching_threshold` for subblocking.
 `Clusterer.predict` with generated distances uses the production full-block
-executor and emits singleton clusters in input block order. It compares required
-seed group IDs as strings and raises `ValueError` if distinct IDs have the same
-string form. It builds matrices largest-first and can overlap distance generation
+executor and emits singleton clusters in input block order. It converts integer
+and string seed group IDs to UTF-8 strings before building distances and restoring
+seed memberships. It raises `ValueError` for unsupported IDs or distinct IDs with
+the same string form. It builds matrices largest-first and can overlap distance generation
 with linkage, which can change peak memory and which block reports a memory-budget
 error. Supplied matrices use the direct clustering path without post-linkage repairs.
 `author_info.block` is the sole grouping authority of `ANDData`; keep any other

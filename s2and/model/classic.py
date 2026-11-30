@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -66,6 +67,28 @@ def _prediction_state_from_dataset(dataset: ANDData) -> PredictionState:
         cluster_seeds_disallow=set(dataset.cluster_seeds_disallow),
         altered_cluster_signatures=list(_dataset_altered_cluster_signatures(dataset)),
     )
+
+
+def _normalize_required_seed_groups(cluster_seeds_require: Mapping[str, int | str]) -> dict[str, int | str]:
+    """Normalize IDs before Rust reads them so linkage and seed restoration agree."""
+    ids_by_string: dict[str, int | str] = {}
+    normalized: dict[str, int | str] = {}
+    for signature_id, group_id in cluster_seeds_require.items():
+        if isinstance(group_id, int):
+            group_key = str(int.__int__(group_id))
+        elif isinstance(group_id, str):
+            group_key = str.__str__(group_id)
+        else:
+            raise ValueError(f"Required seed group ID {group_id!r} must be an integer or string")
+        try:
+            group_key.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"Required seed group ID {group_id!r} must be valid UTF-8") from exc
+        previous = ids_by_string.setdefault(group_key, group_id)
+        if previous != group_id:
+            raise ValueError(f"Required seed group IDs {previous!r} and {group_id!r} have the same string form")
+        normalized[signature_id] = group_key
+    return normalized
 
 
 def _predict_subblocked_multiple_letter_groups(
@@ -169,8 +192,8 @@ def predict(
 
     Raises
     ------
-    ValueError: Two distinct required seed group IDs have the same string form
-        when prediction builds the distances.
+    ValueError: A required seed group ID cannot be encoded as a string, or
+        distinct IDs have the same string form when prediction builds distances.
     """
 
     if batching_threshold is not None:
@@ -498,13 +521,11 @@ def _predict_with_normalized_supervision(
     require_dataset_name_counts_binding_for_clusterer(self, dataset, context="Clusterer.predict_helper")
     if prediction_state is None:
         prediction_state = _prediction_state_from_dataset(dataset)
-    # The production executor restores memberships using string group IDs.
-    ids_by_string: dict[str, int | str] = {}
-    for group_id in prediction_state.cluster_seeds_require.values():
-        previous = ids_by_string.setdefault(str(group_id), group_id)
-        if previous != group_id:
-            raise ValueError(f"Required seed group IDs {previous!r} and {group_id!r} have the same string form")
-    rust_featurizer = _request_rust_featurizer(self, dataset, prediction_state)
+    native_state = replace(
+        prediction_state,
+        cluster_seeds_require=_normalize_required_seed_groups(prediction_state.cluster_seeds_require),
+    )
+    rust_featurizer = _request_rust_featurizer(self, dataset, native_state)
     return self._predict_from_rust_featurizer(
         block_dict,
         rust_featurizer,

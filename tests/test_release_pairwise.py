@@ -4,20 +4,66 @@ import argparse
 import hashlib
 import json
 import shutil
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import numpy as np
+import pyarrow as pa
 import pytest
 
+from s2and.arrow_inputs import ArrowDataset
+from s2and.arrow_training import load_signatures_from_arrow
+from s2and.feature_port import read_arrow_signature_ids
 from s2and.name_counts_index import NameCountsIndex
 from s2and.name_tuple_artifact import NameTupleArtifact
 from s2and.orcid_prefix_counts import LoadedOrcidPrefixCounts
 from s2and.production_training_contract import block_membership_sha256, load_model_plan
 from scripts.pairwise import release_pairwise
+from tests.helpers import write_minimal_arrow_prediction_bundle
 
 pytestmark = pytest.mark.tooling
+
+
+@pytest.mark.parametrize(
+    ("values", "error"),
+    [
+        (["s1", "s2"], None),
+        (["s1", None], "nonempty string"),
+        (["s1", ""], "nonempty string"),
+        ([1, 2], "nonempty string"),
+        (["s1", "s1"], "duplicate signature_id='s1'"),
+    ],
+)
+def test_read_arrow_signature_ids_projects_and_validates(tmp_path: Path, values: list[Any], error: str | None) -> None:
+    # Use raw IPC to exercise validation independently of the native lookup index.
+    path = tmp_path / "signatures.arrow"
+    table = pa.table({"unrelated": [0, 0], "signature_id": values})
+    with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table, max_chunksize=1)
+    lease = SimpleNamespace(open_file=lambda _key: path.open("rb"))
+    arrow = cast(ArrowDataset, SimpleNamespace(use=lambda: nullcontext(lease)))
+    if error is None:
+        assert read_arrow_signature_ids(arrow) == {"s1", "s2"}
+    else:
+        with pytest.raises(ValueError, match=error):
+            read_arrow_signature_ids(arrow)
+
+
+def test_plan_populations_match_training_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plan = load_model_plan(_arrow_model_plan(tmp_path))
+    root = tmp_path / "arrow"
+    paths = write_minimal_arrow_prediction_bundle(root)
+    complete = set(load_signatures_from_arrow(paths["signatures"]))
+    monkeypatch.setattr(release_pairwise, "open_plan_arrow", lambda _dataset: ArrowDataset.open(root))
+    monkeypatch.setattr(release_pairwise, "heldout_signature_ids", lambda _dataset: {"q1", "q2"})
+    monkeypatch.setattr(release_pairwise, "excluded_signature_ids", lambda _dataset: {"seed1"})
+    _write_json(plan.datasets["random"].files["heldout_pairs"], [{"signature_id_1": "q1", "signature_id_2": "q2"}])
+    populations = release_pairwise._plan_populations(plan)
+    release_pairwise._check_plan_leakage(plan, populations)
+    assert populations["random"]["development"] == complete - {"q1", "q2", "seed1"}
+    assert populations["random"]["heldout"] == {"q1", "q2"}
 
 
 def _sha256(path: Path) -> str:

@@ -22,10 +22,13 @@ from s2and._atomic_io import write_fresh_json  # noqa: E402
 from s2and._sha256 import is_lowercase_sha256  # noqa: E402
 from s2and._sha256 import sha256_file as _sha256_file  # noqa: E402
 from s2and.arrow_inputs import ArrowDataset  # noqa: E402
-from s2and.arrow_training import load_signatures_from_arrow  # noqa: E402
 from s2and.data import ANDData  # noqa: E402
 from s2and.eval import b3_precision_recall_fscore, pairwise_probability_metrics  # noqa: E402
-from s2and.feature_port import build_verified_rust_featurizer, featurize_pairs_with_rust  # noqa: E402
+from s2and.feature_port import (  # noqa: E402
+    build_verified_rust_featurizer,
+    featurize_pairs_with_rust,
+    read_arrow_signature_ids,
+)
 from s2and.metrics import _validated_cluster_partition_coverage  # noqa: E402
 from s2and.production_bundle import finalize_pairwise_eps  # noqa: E402
 from s2and.production_model import (  # noqa: E402
@@ -360,11 +363,6 @@ def _aggregate_b3(dataset_metrics: Mapping[str, Mapping[str, Any]]) -> dict[str,
     return report
 
 
-def _signature_ids_from_arrow(arrow_dataset: ArrowDataset) -> set[str]:
-    with arrow_dataset.use() as lease, lease.open_file("signatures") as source:
-        return set(load_signatures_from_arrow(source))
-
-
 def _plan_populations(plan: ModelPlan) -> dict[str, dict[str, Any]]:
     """Read each dataset's signature populations without reading held-out labels."""
 
@@ -380,7 +378,7 @@ def _plan_populations(plan: ModelPlan) -> dict[str, dict[str, Any]]:
             }
             continue
         with open_plan_arrow(dataset) as arrow_dataset:
-            complete = _signature_ids_from_arrow(arrow_dataset)
+            complete = read_arrow_signature_ids(arrow_dataset)
         heldout = set(heldout_signature_ids(dataset))
         if not heldout <= complete:
             raise ValueError(f"Held-out blocks name signatures outside the Arrow dataset {name!r}")

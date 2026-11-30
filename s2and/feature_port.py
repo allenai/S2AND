@@ -193,18 +193,25 @@ class HeldRowFeaturizer:
 RESIDUAL_FEATURIZER: ContextVar[HeldRowFeaturizer | None] = ContextVar("s2and_residual_featurizer", default=None)
 
 
-def _arrow_signature_ids(arrow_dataset: ArrowDataset) -> set[str]:
-    """Read the Arrow signatures table's IDs without building native signature records."""
+def read_arrow_signature_ids(arrow_dataset: ArrowDataset) -> set[str]:
+    """Read and validate unique, nonempty IDs from the Arrow signatures table."""
 
     import pyarrow.ipc as ipc
 
     with arrow_dataset.use() as lease, lease.open_file("signatures") as source:
-        reader = ipc.open_file(source)
-        return {
-            str(value)
-            for batch_index in range(reader.num_record_batches)
-            for value in reader.get_batch(batch_index).column("signature_id").to_pylist()
-        }
+        column = ipc.open_file(source).schema.get_field_index("signature_id")
+        if column < 0:
+            raise ValueError("Arrow signatures table requires a signature_id column")
+        reader = ipc.open_file(source, options=ipc.IpcReadOptions(included_fields=[column]))
+        signature_ids: set[str] = set()
+        for batch_index in range(reader.num_record_batches):
+            for value in reader.get_batch(batch_index).column(0).to_pylist():
+                if not isinstance(value, str) or not value:
+                    raise ValueError(f"Arrow signature_id must be a nonempty string, got {value!r}")
+                if value in signature_ids:
+                    raise ValueError(f"signatures Arrow contains duplicate signature_id={value!r}")
+                signature_ids.add(value)
+        return signature_ids
 
 
 def build_verified_rust_featurizer(
@@ -247,7 +254,7 @@ def build_verified_rust_featurizer(
             f"expected={name_counts_manifest_sha256!r} arrow={observed_counts!r}"
         )
     json_signature_ids = {str(signature_id) for signature_id in dataset.signatures}
-    arrow_signature_ids = _arrow_signature_ids(arrow_dataset)
+    arrow_signature_ids = read_arrow_signature_ids(arrow_dataset)
     # A dataset built from this Arrow dataset selects one population from it, such as the
     # development blocks. A JSON-loaded dataset must name exactly the converted signatures.
     if getattr(dataset, "arrow_dataset", None) is arrow_dataset:

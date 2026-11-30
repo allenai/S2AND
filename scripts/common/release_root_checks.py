@@ -1,4 +1,4 @@
-"""Validate a local Arrow release root without network access or table scans.
+"""Validate a local Arrow release root without network access.
 
 The linker and release stages both call `validate_release_root`.
 """
@@ -12,11 +12,13 @@ from typing import Any
 
 from s2and.arrow_inputs import (
     ARROW_COLLECTION_KIND,
+    FIT_ARTIFACTS_FIELD,
     PUBLIC_DATA_KIND,
     ArrowDataset,
     read_arrow_collection_root,
     require_name_counts_index_artifact,
 )
+from scripts.common.release_fit_artifacts import FIT_DIRECTORY, validate_fit_artifacts
 
 ROOT_HELPER_FILES = ("LICENSE.txt",)
 
@@ -162,10 +164,19 @@ def validate_release_root(release_root: Path) -> dict[str, Any]:
 
     if errors:
         raise ValueError("\n".join(errors))
-    return {
+    metrics = {
         "release_root": str(resolved_root),
         "dataset_manifest_count": validated_datasets,
         "replay_dataset_manifest_count": validated_replay_datasets,
         "name_counts_index": str(resolved_root / "name_counts_index"),
         "network_access": False,
     }
+    root_manifest = _load_json_object(root_manifest_path)
+    if FIT_ARTIFACTS_FIELD in root_manifest:
+        try:
+            metrics["fit_coverage"] = validate_fit_artifacts(resolved_root, root_manifest[FIT_ARTIFACTS_FIELD])
+        except (OSError, KeyError, TypeError) as exc:
+            raise ValueError(f"Invalid published fit inputs: {exc}") from exc
+    elif (resolved_root / FIT_DIRECTORY).exists():
+        raise ValueError("Release root does not bind its fit directory")
+    return metrics

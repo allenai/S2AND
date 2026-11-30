@@ -29,6 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from s2and._atomic_io import replace_json, write_fresh_json  # noqa: E402
 from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.arrow_inputs import ArrowDataset, read_arrow_collection_root  # noqa: E402
 from s2and.arrow_provenance import PROVENANCE_FILENAME, verify_conversion_provenance  # noqa: E402
@@ -42,6 +43,12 @@ from scripts.common.email_redaction import (  # noqa: E402
     scan_tree_for_plaintext_emails,
 )
 from scripts.common.plan_datasets import require_arrow_plan  # noqa: E402
+from scripts.common.release_fit_artifacts import (  # noqa: E402
+    FIT_DIRECTORY,
+    mining_binding,
+    publish_fit_artifacts,
+    require_portable_metadata,
+)
 from scripts.common.release_root_checks import validate_release_root  # noqa: E402
 from scripts.common.unknown_signatures import load_unknown_signatures  # noqa: E402
 
@@ -70,11 +77,6 @@ def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _write_json(path: Path, payload: Any, *, sort_keys: bool = False) -> None:
-    # Published bytes must not depend on the writer's platform line endings.
-    path.write_text(json.dumps(payload, indent=2, sort_keys=sort_keys) + "\n", encoding="utf-8", newline="\n")
-
-
 def _place(source: Path, target: Path) -> None:
     """Hardlink one immutable file, or copy it across volumes."""
 
@@ -100,6 +102,36 @@ def _place_tree(source: Path, target: Path) -> int:
             _place(path, target / path.relative_to(source))
             count += 1
     return count
+
+
+def _place_model(
+    source: Path, target: Path, dataset: Path, plan_roles: Mapping[str, Mapping[str, Path]], fit_root: Path | None
+) -> None:
+    """Replace machine-local training paths and refresh their model manifest hash."""
+    _place_tree(source, target)
+    relative = "reproducibility/pairwise_training_config.json"
+    config_path = target / relative
+    if not config_path.is_file():
+        return
+    config = _read_json(config_path)
+    for name, spec in config.get("dataset_inputs", {}).items():
+        roles = plan_roles[name]
+        spec["arrow_dir"] = roles["arrow"].parent.relative_to(dataset).as_posix()
+        spec["files"] = {role: roles[role].relative_to(dataset).as_posix() for role in spec["files"]}
+    for name, spec in config.get("unknown_signature_inputs", {}).items():
+        if spec["path"] is not None:
+            path = plan_roles[name]["unknown_signatures"]
+            _require(sha256_file(path) == spec["sha256"], f"Model unknown-signature list differs for {name}")
+            spec["path"] = path.relative_to(dataset).as_posix()
+    if fit_root is not None and (recipe := config.get("mined_pairs")) is not None:
+        _require(mining_binding(fit_root, recipe["sampling"]) == recipe, "Model used different mining inputs")
+        config["mined_pairs"] = mining_binding(dataset / FIT_DIRECTORY, recipe["sampling"])
+    manifest_path = target / "manifest.json"
+    manifest = _read_json(manifest_path)
+    _require(manifest["sha256"][relative] == sha256_file(config_path), "Model training configuration digest mismatch")
+    replace_json(config_path, config)
+    manifest["sha256"][relative] = sha256_file(config_path)
+    replace_json(manifest_path, manifest)
 
 
 def _validate_benchmark_training_metadata(arrow_dataset: ArrowDataset) -> None:
@@ -186,7 +218,7 @@ def _random_block_roles(
         # Producers can reserve signatures outside both development and the outer test.
         roles["excluded_signatures"] = pairwise / "excluded" / f"{name}.json"
         roles["excluded_signatures"].parent.mkdir(parents=True, exist_ok=True)
-        _write_json(roles["excluded_signatures"], sorted(excluded))
+        write_fresh_json(roles["excluded_signatures"], sorted(excluded))
     return roles
 
 
@@ -209,7 +241,7 @@ def _fixed_pair_roles(
     # The dataset moves, so only its relative path to the shared count index changes.
     index = Path(os.path.relpath(dataset / "name_counts_index", target)).as_posix()
     manifest["paths"]["name_counts_index"] = index
-    _write_json(target / "manifest.json", manifest, sort_keys=True)
+    write_fresh_json(target / "manifest.json", manifest)
     _place(model["train_pairs"], target / "train_pairs.csv")
     _place(model["val_pairs"], target / "val_pairs.csv")
     _place(evaluation["pairs"], target / "test_pairs.json")
@@ -242,6 +274,7 @@ def write_release_bundles(
     output_root: Path,
     *,
     model: Path | None = None,
+    fit_root: Path | None = None,
     skip_source_bundle: bool = False,
     scrub_free_text_emails: bool = True,
     verify_no_plaintext_emails: bool = True,
@@ -252,6 +285,7 @@ def write_release_bundles(
         snapshot: Prepared snapshot from ``package_corrected_datasets.py``.
         output_root: New directory for the bundles.
         model: Optional complete model directory for the inference bundle.
+        fit_root: Frozen 1.5 fit artifacts and calibrated pairwise model to publish.
         skip_source_bundle: Omit the ``source`` bundle (recommended for 1.5+).
         scrub_free_text_emails: Scrub plaintext emails from free-text fields in addition
             to hashing structured email columns (default on).
@@ -284,11 +318,14 @@ def write_release_bundles(
             snapshot,
             output_root,
             model=model,
+            fit_root=fit_root.resolve() if fit_root is not None else None,
             skip_source_bundle=skip_source_bundle,
             scrub_free_text_emails=scrub_free_text_emails,
             verify_no_plaintext_emails=verify_no_plaintext_emails,
         )
-        _verify_user_root(output_root)
+        fit_coverage = _verify_user_root(output_root).get("fit_coverage")
+        if fit_coverage is not None:
+            result["fit_coverage"] = fit_coverage
         if final_root.exists():
             raise FileExistsError(final_root)
         output_root.replace(final_root)
@@ -298,7 +335,7 @@ def write_release_bundles(
     return {**result, "output_root": str(final_root)}
 
 
-def _verify_user_root(output_root: Path) -> None:
+def _verify_user_root(output_root: Path) -> dict[str, Any]:
     """Open the staged bundles as a user does after syncing ``inference`` and ``dataset`` into one root.
 
     Every dataset that the root and replay manifests bind must pass the normal release-root reader,
@@ -310,12 +347,13 @@ def _verify_user_root(output_root: Path) -> None:
         # Links, not copies: the view costs no disk space and is removed afterwards.
         _place_tree(output_root / "dataset", view)
         _place_tree(output_root / "inference" / "name_counts_index", view / "name_counts_index")
-        validate_release_root(view)
+        metrics = validate_release_root(view)
         for record in sorted(view.rglob(PROVENANCE_FILENAME)):
             verify_conversion_provenance(record.parent, expected_source_sha256={})
         benchmarks, _, _ = read_arrow_collection_root(view / "manifest.json")
         missing = sorted(name for name, path in benchmarks.items() if not (path.parent / PROVENANCE_FILENAME).is_file())
         _require(not missing, f"Benchmark datasets have no conversion provenance: {missing}")
+        return metrics
     finally:
         shutil.rmtree(view, ignore_errors=True)
 
@@ -325,11 +363,15 @@ def _assemble_release(
     output_root: Path,
     *,
     model: Path | None,
+    fit_root: Path | None,
     skip_source_bundle: bool,
     scrub_free_text_emails: bool,
     verify_no_plaintext_emails: bool,
 ) -> dict[str, Any]:
     old_plan = _read_json(snapshot / "pairwise" / "model_plan.json")
+    version = old_plan["release_version"].split(".")
+    if model is not None and fit_root is None and version[0:2] == ["1", "5"]:
+        raise ValueError("Publishing a complete 1.5 or later model requires --fit-root")
     inputs, files = _resolve_inputs(snapshot)
     inference, dataset, source = (output_root / name for name in ("inference", "dataset", "source"))
 
@@ -347,8 +389,6 @@ def _assemble_release(
             )
     _place_tree(snapshot / "name_counts_index", inference / "name_counts_index")
     _place(snapshot / "LICENSE.txt", inference / "LICENSE.txt")
-    if model is not None:
-        _place_tree(model.resolve(), inference / model.resolve().name)
 
     for name in DATASET_FILES:
         _place(snapshot / name, dataset / name)
@@ -391,23 +431,6 @@ def _assemble_release(
                 dataset=dataset,
                 source=None if skip_source_bundle else source,
             )
-    # Replay datasets, benchmarks and pairwise data were redacted at intake and are pinned by root
-    # manifests and conversion provenance, so here they are only verified: a value redaction would
-    # still change means intake must be re-run. The source JSON is redacted before any hash below is
-    # computed; rewrites replace files, so the snapshot files placed by link stay unchanged.
-    email_redaction: dict[str, Any] = {}
-    for tree in (dataset / "datasets", dataset / "benchmarks", pairwise):
-        if not tree.is_dir():
-            continue
-        pending = redact_source_tree(tree, scrub_free_text=scrub_free_text_emails, check_only=True)
-        if any(pending.values()):
-            raise ValueError(
-                f"{tree.name}/ holds emails intake did not redact ({pending}); re-run intake "
-                "(scripts/intake/convert_to_arrow.py), then repackage the snapshot"
-            )
-        email_redaction[tree.name] = pending
-    if source.is_dir():
-        email_redaction[source.name] = redact_source_tree(source, scrub_free_text=scrub_free_text_emails)
     plan = {
         "release_version": old_plan["release_version"],
         "datasets": {
@@ -420,14 +443,49 @@ def _assemble_release(
         "eps": old_plan["eps"],
     }
     plan_path = pairwise / "model_plan.json"
-    _write_json(plan_path, plan)
+    write_fresh_json(plan_path, plan, sort_keys=False)
     require_arrow_plan(load_model_plan(plan_path).datasets)
+    for record in sorted(dataset.rglob(PROVENANCE_FILENAME)):
+        provenance = _read_json(record)
+        for entry in provenance["sources"].values():
+            entry.pop("path", None)
+        replace_json(record, provenance)
+    if fit_root is not None:
+        publish_fit_artifacts(
+            fit_root,
+            dataset,
+            place=_place,
+            place_model=lambda original, published: _place_model(original, published, dataset, plan_roles, fit_root),
+            index_digest=index.manifest_sha256,
+        )
+    if model is not None:
+        target = inference / model.name
+        _place_model(model.resolve(), target, dataset, plan_roles, fit_root)
+        if fit_root is not None:
+            require_portable_metadata(target)
+    # Replay datasets, benchmarks and pairwise data were redacted at intake and are pinned by root
+    # manifests and conversion provenance, so here they are only verified: a value redaction would
+    # still change means intake must be re-run. The source JSON is redacted before any hash below is
+    # computed; rewrites replace files, so the snapshot files placed by link stay unchanged.
+    email_redaction: dict[str, Any] = {}
+    for tree in (dataset / "datasets", dataset / "benchmarks", pairwise, dataset / FIT_DIRECTORY):
+        if not tree.is_dir():
+            continue
+        pending = redact_source_tree(tree, scrub_free_text=scrub_free_text_emails, check_only=True)
+        if any(pending.values()):
+            raise ValueError(
+                f"{tree.name}/ holds emails intake did not redact ({pending}); re-run intake "
+                "(scripts/intake/convert_to_arrow.py), then repackage the snapshot"
+            )
+        email_redaction[tree.name] = pending
+    if source.is_dir():
+        email_redaction[source.name] = redact_source_tree(source, scrub_free_text=scrub_free_text_emails)
     if verify_no_plaintext_emails:
         findings = scan_tree_for_plaintext_emails(output_root, strict=True)
         if findings:
             # Paths and locations are masked by the scanner; the matched text is never printed.
             sample = ", ".join(f"{item['path']} ({item['location']})" for item in findings[:5])
-            raise ValueError(f"Plaintext email scan found {len(findings)} match(es) in staged bundles: {sample}")
+            raise ValueError(f"Plaintext email scan found {len(findings)} match(es) or unreadable files: {sample}")
     bundles = (inference, dataset) if skip_source_bundle else (inference, dataset, source)
     bundle_files = {bundle.name: [path for path in bundle.rglob("*") if path.is_file()] for bundle in bundles}
     return {
@@ -444,6 +502,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--snapshot", type=Path, required=True, help="Prepared snapshot root.")
     parser.add_argument("--output-root", type=Path, required=True, help="New directory for the bundles.")
     parser.add_argument("--model", type=Path, help="Complete model directory for the inference bundle.")
+    parser.add_argument("--fit-root", type=Path, help="Frozen fit inputs and calibrated pairwise model for 1.5.")
     parser.add_argument("--skip-source-bundle", action="store_true", help="Omit the redundant source bundle.")
     parser.add_argument(
         "--no-scrub-free-text-emails",
@@ -466,6 +525,7 @@ def main(argv: list[str] | None = None) -> None:
                 args.snapshot,
                 args.output_root,
                 model=args.model,
+                fit_root=args.fit_root,
                 skip_source_bundle=args.skip_source_bundle,
                 scrub_free_text_emails=args.scrub_free_text_emails,
                 verify_no_plaintext_emails=args.verify_no_plaintext_emails,

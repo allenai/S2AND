@@ -631,8 +631,11 @@ def _type_contains_text(ftype: pa.DataType) -> bool:
 
 
 def _scan_tokens(text: str) -> list[tuple[str, str]]:
-    """Return ``(kind, token)`` for every plaintext email in ``text``."""
-    return [("email", token) for token in text_email_findings(text)]
+    """Find plaintext emails and retired email tokens."""
+    findings = [("email", token) for token in text_email_findings(text)]
+    if "s2e1:" in text:
+        findings.append(("former_email_token", "s2e1:"))
+    return findings
 
 
 def _unreadable_arrow_type(ftype: pa.DataType) -> bool:
@@ -1037,9 +1040,9 @@ def scan_tree_for_plaintext_emails(
     max_findings: int = 20,
     strict: bool = False,
 ) -> list[dict[str, str]]:
-    """Scan every file under ``root`` for plaintext emails with both detectors.
+    """Scan every file under ``root`` for plaintext emails and retired email tokens.
 
-    Covers file names, JSON and other text (including JSON-escaped at-signs), gzip members,
+    Both email detectors cover file names, JSON and other text (including JSON-escaped at-signs), gzip members,
     Arrow and Parquet columns of any nested string type, and their schema and field metadata,
     LightGBM text models, the strings and text arrays stored in pickles, and the name blob of name-count
     indexes (Arrow lookup indexes hold no text). With ``strict``, any file type outside that

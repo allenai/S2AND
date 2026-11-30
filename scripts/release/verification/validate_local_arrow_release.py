@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Validate a local Arrow release root without network access or table scans.
+"""Validate a local Arrow release root without network access.
 
 The library code lives in `scripts.common.release_root_checks`.
 """
@@ -16,12 +16,13 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from s2and._atomic_io import replace_json  # noqa: E402
 from scripts.common.release_root_checks import validate_release_root  # noqa: E402
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Validate a local Arrow release root with manifest/file checks only; no S3 or table scans."
+        description="Validate a local Arrow release root and any published fit inputs without network access."
     )
     parser.add_argument("--release-root", type=Path, default=Path("s2and/data"))
     parser.add_argument("--write-json", type=Path, default=None)
@@ -36,11 +37,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
-    payload = json.dumps(metrics, indent=2, sort_keys=True)
     if args.write_json is not None:
-        args.write_json.parent.mkdir(parents=True, exist_ok=True)
-        args.write_json.write_text(payload + "\n", encoding="utf-8")
-    print(payload)
+        replace_json(args.write_json, metrics)
+    print(json.dumps(metrics, indent=2, sort_keys=True))
     return 0
 
 

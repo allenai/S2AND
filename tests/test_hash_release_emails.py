@@ -134,7 +134,7 @@ def test_hashing_preserves_native_pairwise_and_incremental_aggregates(tmp_path: 
         native = feature_port._get_rust_featurizer(data)
         size = len(native.signature_ids())
         pairs = list(product(range(size), repeat=2))
-        matrices.append(np.asarray(native.featurize_pairs_matrix_indexed(pairs, list(range(NUM_FEATURES)), 1, np.nan)))
+        matrices.append(np.asarray(native.featurize_pairs_matrix_indexed(pairs, list(range(NUM_FEATURES)), 1)))
         batch = linker_pairwise.LinkerCandidateBatch(
             row_count=size,
             left_signature_indices=np.asarray([a for a, _ in pairs], dtype=np.uint32),
@@ -142,7 +142,7 @@ def test_hashing_preserves_native_pairwise_and_incremental_aggregates(tmp_path: 
             pair_row_indices=np.repeat(np.arange(size, dtype=np.uint32), size),
         )
         stats = linker_pairwise.compute_candidate_batch_pairwise_aggregate_stats_rust(
-            data, batch, n_jobs=1, nan_value=0.0, aggregate_nan_value=0.0, featurizer=native
+            data, batch, n_jobs=1, featurizer=native
         )
         aggregates.append(stats.feature_matrix())
     np.testing.assert_allclose(*matrices, rtol=0, atol=0, equal_nan=True)

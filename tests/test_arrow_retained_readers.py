@@ -40,7 +40,7 @@ def test_sha256_uses_retained_file_without_moving_cursor(tmp_path: Path) -> None
 def _native_features(dataset: ArrowDataset) -> np.ndarray:
     """Read the retained native tables and score one fixed signature pair."""
     featurizer = build_rust_featurizer_from_arrow_dataset(dataset, num_threads=1)
-    return np.asarray(featurizer.featurize_pairs_matrix_indexed([(0, 1)], None, 1, np.nan))
+    return np.asarray(featurizer.featurize_pairs_matrix_indexed([(0, 1)], None, 1))
 
 
 def test_native_and_python_readers_share_retained_dataset_after_replacement(tmp_path: Path) -> None:

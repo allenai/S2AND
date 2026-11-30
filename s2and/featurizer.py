@@ -38,8 +38,6 @@ class FeaturizationInfo:
             list of feature types to use
     """
 
-    legacy_paper_years = False
-
     def __init__(
         self,
         features_to_use: list[str] | None = None,
@@ -105,7 +103,6 @@ def many_pairs_featurize(
     *,
     n_jobs: int,
     nameless_featurizer_info: FeaturizationInfo | None = None,
-    nan_value: float = np.nan,
     delete_training_data: bool = False,
     total_ram_bytes: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
@@ -116,12 +113,10 @@ def many_pairs_featurize(
             to featurize. Negative labels encode partial-supervision
             constraints; their rows are not computed and keep ``-LARGE_INTEGER``.
         dataset: An Arrow-backed dataset, such as one from ``build_training_anddata_from_arrow``.
-        featurizer_info: Listing of feature groups to use. Its ``legacy_paper_years``
-            selects the contract-1 paper-year rule.
+        featurizer_info: Listing of feature groups to use.
         n_jobs: Native featurization threads.
         nameless_featurizer_info: FeaturizationInfo for the features that do
             not use any name features; those are not computed when ``None``.
-        nan_value: The value to replace NaNs with in computed rows.
         delete_training_data: Whether to drop label-0 rows whose coauthor similarity
             exceeds 0.95.
         total_ram_bytes: Optional explicit RAM budget for native batch sizing.
@@ -157,7 +152,6 @@ def many_pairs_featurize(
         featurizer_info,
         nameless_featurizer_info=nameless_featurizer_info,
         n_jobs=n_jobs,
-        nan_value=nan_value,
         total_ram_bytes=total_ram_bytes,
     )
     if all_computed:
@@ -175,10 +169,8 @@ def many_pairs_featurize(
     if delete_training_data:
         coauthor_index = featurizer_info.feature_group_to_index["coauthor_similarity"][1]
         coauthor_similarity = np.full(len(signature_pairs), -float(LARGE_INTEGER))
-        if coauthor_index in main_indices and (
-            np.isnan(nan_value) or nan_value <= _SUSPICIOUS_NEGATIVE_COAUTHOR_SIMILARITY
-        ):
-            # The main matrix already holds the column; a missing value fails the threshold either way.
+        if coauthor_index in main_indices:
+            # The main matrix already holds the column; a missing value fails the threshold.
             coauthor_similarity[computed_rows] = computed[:, main_indices.index(coauthor_index)]
         else:
             coauthor_info = FeaturizationInfo(features_to_use=["coauthor_similarity"])
@@ -188,7 +180,6 @@ def many_pairs_featurize(
                 coauthor_info,
                 nameless_featurizer_info=None,
                 n_jobs=n_jobs,
-                nan_value=np.nan,
                 total_ram_bytes=total_ram_bytes,
             )
             coauthor_similarity[computed_rows] = coauthor_values[
@@ -270,7 +261,6 @@ def featurize(
     *,
     n_jobs: int = 1,
     nameless_featurizer_info: FeaturizationInfo | None = None,
-    nan_value: float = np.nan,
     delete_training_data: bool = False,
     total_ram_bytes: int | None = None,
 ) -> tuple[TupleOfArrays, TupleOfArrays, TupleOfArrays] | TupleOfArrays:
@@ -282,7 +272,6 @@ def featurize(
         n_jobs: Native featurization threads.
         nameless_featurizer_info: FeaturizationInfo for the features that do
             not use any name features; those are not computed when ``None``.
-        nan_value: The value to replace NaNs with.
         delete_training_data: Whether to delete some suspicious training examples.
         total_ram_bytes: Optional explicit RAM input used for stage-wise memory budgeting.
 
@@ -303,7 +292,6 @@ def featurize(
             featurizer_info,
             n_jobs=n_jobs,
             nameless_featurizer_info=nameless_featurizer_info,
-            nan_value=nan_value,
             total_ram_bytes=total_ram_bytes,
         )
         logger.info("featurized all pairs")
@@ -324,7 +312,6 @@ def featurize(
                 featurizer_info,
                 n_jobs=n_jobs,
                 nameless_featurizer_info=nameless_featurizer_info,
-                nan_value=nan_value,
                 delete_training_data=split_delete_training_data,
                 total_ram_bytes=total_ram_bytes,
             )

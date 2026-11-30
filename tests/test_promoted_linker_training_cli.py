@@ -3,20 +3,15 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
-from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
-import numpy as np
 import pandas as pd
 import pytest
 
 from s2and.arrow_inputs import ArrowDataset
-from s2and.data import ANDData
-from s2and.featurizer import FeaturizationInfo
-from s2and.incremental_linking.linker_pairwise import LinkerCandidateBatch
-from s2and.incremental_linking.runtime import CandidateBatchPairwiseModelResult
+from s2and.incremental_linking.contracts import INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION
 from s2and.incremental_linking_training import classic as classic_training
 from scripts.intake.assign_block_roles import BlockSpec, assign_block_roles
 from scripts.linker import train_linker_and_finalize as promoted_train
@@ -281,8 +276,6 @@ def test_arrow_rust_materialization_passes_dataset_handle_to_native_planner(
                 n_jobs=1,
                 total_ram_bytes=1,
                 max_exemplars=1,
-                pairwise_model_nan_value=0.0,
-                pairwise_aggregate_nan_value=0.0,
             )
 
         assert captured["native_dataset"] is arrow_dataset.native
@@ -718,10 +711,7 @@ def _fixed_ranker_fixture(tmp_path: Path, *, counts_hash: str | None = None) -> 
     hashes = canonical_artifact_hashes()
     if counts_hash is not None:
         hashes["name_counts_manifest_sha256"] = counts_hash
-    write_synthetic_pairwise_bundle(pairwise, artifact_hashes=hashes, release_version="1.4")
-    manifest_path = pairwise / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest_path.write_text(json.dumps({**manifest, "feature_contract_version": 1}), encoding="utf-8")
+    write_synthetic_pairwise_bundle(pairwise, artifact_hashes=hashes, release_version="1.5")
     target = tmp_path / "target.json"
     target_payload = {
         "features": list(promoted_train.promoted_linker_feature_columns()),
@@ -739,9 +729,6 @@ def _fixed_ranker_fixture(tmp_path: Path, *, counts_hash: str | None = None) -> 
         target_spec=target_payload,
         pairwise_bundle_binding=pairwise_bundle_binding(pairwise),
     )
-    metadata_path = artifact / "metadata.json"
-    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    metadata_path.write_text(json.dumps({**metadata, "feature_contract_version": 1}), encoding="utf-8")
     complete = tmp_path / "fixed"
     finalize_production_bundle(
         pairwise_bundle_dir=pairwise,
@@ -778,7 +765,7 @@ def _fixed_ranker_source_fixture(tmp_path: Path) -> Path:
     return source
 
 
-@pytest.mark.parametrize("check", ["run", "contract", "source_manifest", "legacy_frozen"])
+@pytest.mark.parametrize("check", ["run", "contract", "source_manifest"])
 def test_fixed_ranker_run_preserves_booster_with_cutoff_gate(
     tmp_path: Path, check: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -812,20 +799,6 @@ def test_fixed_ranker_run_preserves_booster_with_cutoff_gate(
             "1",
         ]
     )
-    if check == "legacy_frozen":
-        roles = tmp_path / "roles.json"
-        roles.write_text(json.dumps(assign_block_roles([BlockSpec("a ross", 1, frozenset())], {"fit_pool": 1})))
-        args.linker_task_manifest = tmp_path / "frozen.json"
-        args.block_role_assignments = roles
-
-        def reject_task_read(*args, **kwargs):
-            pytest.fail("contract-1 ranker reached frozen task materialization")
-
-        monkeypatch.setattr(promoted_train, "_materialize_frozen_linker_tasks", reject_task_read)
-        with pytest.raises(ValueError, match="Contract-1 fixed ranker requires legacy source inputs"):
-            promoted_train.run(args)
-        assert not output.exists()
-        return
     if check == "source_manifest":
         path = fixed / "manifest.json"
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -833,10 +806,11 @@ def test_fixed_ranker_run_preserves_booster_with_cutoff_gate(
         with pytest.raises(ValueError, match="format_version"):
             promoted_train._load_fixed_ranker(fixed, digest)
     elif check == "contract":
+        # Pairwise heads from an older feature contract cannot back a current ranker.
         path = pairwise / "manifest.json"
         manifest = json.loads(path.read_text(encoding="utf-8"))
         path.write_text(json.dumps({**manifest, "feature_contract_version": 2}), encoding="utf-8")
-        with pytest.raises(ValueError, match="Fixed ranker pairwise binding"):
+        with pytest.raises(ValueError, match="Unsupported production model bundle feature_contract_version"):
             promoted_train.run(args)
         assert not output.exists()
     else:
@@ -844,44 +818,12 @@ def test_fixed_ranker_run_preserves_booster_with_cutoff_gate(
         target = json.loads(target_path.read_text(encoding="utf-8"))
         target["params"]["n_estimators"] = 999
         target_path.write_text(json.dumps(target), encoding="utf-8")
-        pairwise_year_diffs: list[float] = []
-        query_years: list[int] = []
-        linker_year_gaps: list[float] = []
-        year_indices = FeaturizationInfo(["year_diff"]).selected_feature_indices()
-        compute_pairs = promoted_train.compute_candidate_batch_pairwise_model_and_aggregate_stats
-        build_rows = promoted_train.build_promoted_non_pairwise_row_features
-
-        def record_pairwise_years(
-            dataset: ANDData | None, batch: LinkerCandidateBatch, **kwargs: Any
-        ) -> CandidateBatchPairwiseModelResult:
-            pairs = list(
-                zip(batch.left_signature_indices.tolist(), batch.right_signature_indices.tolist(), strict=True)
-            )
-            matrix = kwargs["featurizer"].featurize_pairs_matrix_indexed(pairs, year_indices, 1, np.nan)
-            pairwise_year_diffs.extend(np.asarray(matrix)[:, 0].tolist())
-            return compute_pairs(dataset, batch, **kwargs)
-
-        def record_linker_years(
-            batch: LinkerCandidateBatch, row_signals: Mapping[str, Any], *, legacy_paper_years: bool = False
-        ) -> dict[str, np.ndarray]:
-            features = build_rows(batch, row_signals, legacy_paper_years=legacy_paper_years)
-            query_years.extend(row_signals["query_year"].tolist())
-            linker_year_gaps.extend(features["year_gap_to_candidate_range"].tolist())
-            return features
-
-        monkeypatch.setattr(
-            promoted_train, "compute_candidate_batch_pairwise_model_and_aggregate_stats", record_pairwise_years
-        )
-        monkeypatch.setattr(promoted_train, "build_promoted_non_pairwise_row_features", record_linker_years)
         report = promoted_train.run(args)
-        assert set(pairwise_year_diffs) == {20.0}
-        assert set(query_years) == {1800}
-        assert set(linker_year_gaps) == {20.0}
         training_tables = {summary["table_key"] for summary in report["feature_materialization_summaries"]["training"]}
         assert not training_tables
         complete = Path(report["complete_model_path"])
         assert report["evaluation_summary"]["training_summary"]["ranker_refit"] is False
-        fixed_booster, _, _ = promoted_train._load_fixed_ranker(fixed, digest)
+        fixed_booster, _ = promoted_train._load_fixed_ranker(fixed, digest)
         assert report["n_estimators"] == report["model_params"]["n_estimators"] == fixed_booster.num_trees()
         assert "training_rows" not in report["observed_metrics"]
         assert report["observed_metrics"]["stratified_test_queries"] == 1
@@ -889,7 +831,7 @@ def test_fixed_ranker_run_preserves_booster_with_cutoff_gate(
         booster = Path("incremental_linker/booster.lgb")
         assert (complete / booster).read_bytes() == (fixed / booster).read_bytes()
         reloaded = load_production_model(complete).incremental_linker_artifact
-        assert reloaded is not None and reloaded.feature_contract_version == 1
+        assert reloaded is not None and reloaded.feature_contract_version == INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION
         assert report["artifact_summary"]["gate_config"]["training_summary"] == {"t_full": 0.7, "t_init": 0.72}
         assert report["evaluation_summary"]["abstain_rule"]["internal_eval_metrics"]["n_queries"] == 1
 

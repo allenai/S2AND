@@ -36,8 +36,8 @@ CONSTRAINT_FLAGS = [
     for ignore_seeds in (False, True)
     for suppress_orcid in (False, True)
 ]
-# (tag, use_orcid_id, legacy_paper_years): ORCID on and off, and the contract-1 year rule.
-VARIANTS = [("orcid", True, False), ("no_orcid", False, False), ("orcid_legacy_years", True, True)]
+# (tag, use_orcid_id): ORCID on and off.
+VARIANTS = [("orcid", True), ("no_orcid", False)]
 
 
 def write_reference_name_counts(fixture_dir: Path, output_dir: Path) -> str:

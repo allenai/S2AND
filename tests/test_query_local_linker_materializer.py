@@ -135,8 +135,6 @@ def test_materializer_ranks_match_the_native_labeled_plan(tmp_path: Path) -> Non
             total_ram_bytes=1_000_000_000,
             table_keys=("train_path",),
             max_exemplars=1,
-            pairwise_model_nan_value=np.nan,
-            pairwise_aggregate_nan_value=0.0,
             arrow_datasets={"toy": arrow},
         )
     materialized = pd.read_parquet(output / "features_corrected" / "train.parquet")
@@ -281,8 +279,6 @@ def test_initial_clone_matches_public_overlay_and_keeps_origin_constraints(tmp_p
             n_jobs=1,
             total_ram_bytes=1_000_000_000,
             max_exemplars=1,
-            pairwise_model_nan_value=np.nan,
-            pairwise_aggregate_nan_value=0.0,
         )
         assert selected.tolist() == [0, 1]
         assert summary["constraint_seed_bypass_pair_count"] == 2
@@ -303,8 +299,6 @@ def test_initial_clone_matches_public_overlay_and_keeps_origin_constraints(tmp_p
             total_ram_bytes=1_000_000_000,
             table_keys=("train_path",),
             max_exemplars=1,
-            pairwise_model_nan_value=np.nan,
-            pairwise_aggregate_nan_value=0.0,
             arrow_datasets={"toy": arrow},
         )
         projected = pd.read_parquet(output / "features_corrected" / "train.parquet")

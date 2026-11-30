@@ -36,7 +36,6 @@ from s2and.production_bundle_contract import (
     CLOSE_PAIR_FIELDS,
     COMPLETE_BUNDLE_KIND,
     COMPLETE_MANIFEST_FILES,
-    LEGACY_PAIRWISE_FEATURE_CONTRACT_VERSION,
     PAIRWISE_FEATURE_CONTRACT_VERSION,
     PAIRWISE_ONLY_BUNDLE_KIND,
     PAIRWISE_ONLY_MANIFEST_FILES,
@@ -315,11 +314,11 @@ def _validate_manifest(
             f"Production model bundle format_version must equal supported version {PRODUCTION_MODEL_FORMAT_VERSION}"
         )
     feature_version = manifest["feature_contract_version"]
-    if type(feature_version) is not int or feature_version not in {
-        LEGACY_PAIRWISE_FEATURE_CONTRACT_VERSION,
-        PAIRWISE_FEATURE_CONTRACT_VERSION,
-    }:
-        raise ValueError(f"Unsupported production model bundle feature_contract_version: {feature_version!r}")
+    if type(feature_version) is not int or feature_version != PAIRWISE_FEATURE_CONTRACT_VERSION:
+        raise ValueError(
+            f"Unsupported production model bundle feature_contract_version: {feature_version!r}; this release "
+            f"reads version {PAIRWISE_FEATURE_CONTRACT_VERSION}. Use s2and 1.0.0b14 for older models."
+        )
 
     expected_hashes = manifest["sha256"]
     if not isinstance(expected_hashes, dict):
@@ -738,9 +737,6 @@ def _load_bundle_clusterer(
         suppress_orcid=bool(clusterer_config["suppress_orcid"]),
     )
     clusterer.feature_contract = dict(feature_contract)
-    legacy_paper_years = manifest["feature_contract_version"] == LEGACY_PAIRWISE_FEATURE_CONTRACT_VERSION
-    featurizer_info.legacy_paper_years = legacy_paper_years
-    nameless_featurizer_info.legacy_paper_years = legacy_paper_years
     clusterer.best_params = (
         {
             "eps": effective_eps,

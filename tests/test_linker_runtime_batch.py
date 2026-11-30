@@ -101,6 +101,77 @@ def test_rust_promoted_non_pairwise_row_features_match_python_reference() -> Non
         np.testing.assert_allclose(rust_features[column], python_features[column], rtol=1e-6, atol=1e-6)
 
 
+def test_missing_row_evidence_stays_missing_in_rust_and_python_reference() -> None:
+    """LightGBM handles NaN natively, so missing evidence must reach it as NaN, never as a number."""
+    queries = [10, 10, 10, 11, 12, 12]
+    candidate_batch = LinkerCandidateBatch(
+        row_count=6,
+        left_signature_indices=np.asarray(queries, dtype=np.uint32),
+        right_signature_indices=np.asarray([1, 2, 3, 4, 5, 6], dtype=np.uint32),
+        pair_row_indices=np.arange(6, dtype=np.uint32),
+        row_query_signature_indices=np.asarray(queries, dtype=np.uint32),
+        row_component_keys=("c0", "c1", "c2", "c3", "c4", "c5"),
+    )
+    signals = {
+        key: np.concatenate([np.asarray(value), np.asarray(value)[:1], np.asarray(value)[:2]])
+        for key, value in _base_row_signals(3).items()
+    }
+    signals["candidate_component_key"] = np.asarray(["c0", "c1", "c2", "c3", "c4", "c5"], dtype=object)
+    signals["retrieval_score"] = np.asarray([0.9, 0.8, 0.7, 0.6, 0.9, 0.5], dtype=np.float32)
+    signals["retrieval_rank"] = np.asarray([1, 2, 3, 1, 1, 2], dtype=np.float32)
+    # Rows 4 and 5 form a group without any scored pair, and their dominant first names differ.
+    signals["min_distance"][4:] = np.nan
+    signals["top5_mean_distance"][4:] = np.nan
+    signals["dominant_first_name"][4:] = np.asarray(["bob", "carol"], dtype=object)
+    # Row 1 has no scored pair, no dominant first name, and no affiliation overlap.
+    signals["min_distance"][1] = np.nan
+    signals["top5_mean_distance"][1] = np.nan
+    signals["dominant_first_name"][1] = ""
+    signals["affiliation_overlap"][1] = np.nan
+    # Row 2 has a query without a year; row 3 a candidate without a year range and a query without affiliations.
+    signals["query_year_missing"][2] = 1.0
+    signals["candidate_year_range_missing"][3] = 1.0
+    signals["query_has_affiliations"][3] = 0.0
+    signals["query_first_token"][3] = ""
+
+    rust = build_promoted_non_pairwise_row_features(candidate_batch, signals)
+    python = build_promoted_non_pairwise_row_features_python_reference(candidate_batch, signals)
+
+    for column in rust:
+        np.testing.assert_allclose(rust[column], python[column], rtol=1e-6, atol=1e-6, err_msg=column)
+    missing = {
+        "min_distance": [1, 4, 5],
+        "top5_mean_distance": [1, 4, 5],
+        # Row 3 is a lone candidate without a competitor gap.
+        "anchor_evidence_count": [1, 3, 4, 5],
+        "strong_positive_anchor_score": [1, 4, 5],
+        "candidate_dominant_first_name_length": [1],
+        "query_first_prefix_match_any_length": [1, 3],
+        # Without any distance, group 12 has no best top-5 candidate to match.
+        "same_dominant_first_as_best_top5": [1, 4, 5],
+        "same_family_as_heuristic_choice": [1, 4, 5],
+        # A known different family or a lower rank fixes these at 0.0 without a distance.
+        "weak_residual_anchor_score": [3, 4],
+        "sparse_relative_winner_score": [3, 4],
+        "affiliation_contradiction_severity": [1, 3],
+        "year_gap_to_candidate_range": [2, 3],
+        "year_gap_signed_to_candidate_range": [2, 3],
+        "candidate_year_span": [3],
+    }
+    for column, rows in missing.items():
+        assert np.flatnonzero(np.isnan(rust[column])).tolist() == rows, column
+    # Present evidence keeps real zeros: the query year lies inside row 0's candidate range.
+    assert rust["year_gap_to_candidate_range"][0] == 0.0
+    # The best top-5 candidate ignores the missing distance, so row 0 still matches it.
+    assert rust["same_dominant_first_as_best_top5"][0] == 1.0
+    assert rust["weak_residual_anchor_score"][[1, 5]].tolist() == [0.0, 0.0]
+    assert rust["sparse_relative_winner_score"][[1, 5]].tolist() == [0.0, 0.0]
+    # A score, rank, size or year flag is present on every row; NaN there is invalid input.
+    signals["retrieval_score"][0] = np.nan
+    with pytest.raises(ValueError, match="retrieval_score.*present on every row"):
+        build_promoted_non_pairwise_row_features(candidate_batch, signals)
+
+
 def test_promoted_row_features_reject_missing_rust_feature(monkeypatch: pytest.MonkeyPatch) -> None:
     candidate_batch = LinkerCandidateBatch(
         row_count=1,
@@ -192,16 +263,14 @@ def test_linker_and_gate_year_features_ignore_corpus_placeholders() -> None:
     signals["query_year"] = np.asarray([1601, 2020, 2020], dtype=np.float32)
     signals["candidate_year_min"] = np.asarray([2010, 1800, 2010], dtype=np.float32)
     features = build_promoted_non_pairwise_row_features(rows, signals)
-    legacy = build_promoted_non_pairwise_row_features(rows, signals, legacy_paper_years=True)
-    assert legacy["year_gap_to_candidate_range"][0] == 409
-    assert legacy["year_gap_signed_to_candidate_range"][0] == -409
 
     signals["candidate_year_min"] = np.asarray([1700] * 3, dtype=np.float32)
     signals["candidate_year_max"] = np.asarray([1800] * 3, dtype=np.float32)
     upper_placeholder = build_promoted_non_pairwise_row_features(rows, signals)
+    # Placeholder years are missing years, so the year features are missing too.
     for feature in ("year_compatibility", "candidate_year_span", "year_gap_to_candidate_range"):
-        np.testing.assert_array_equal(upper_placeholder[feature], [0.0] * 3)
-    np.testing.assert_allclose(features["year_compatibility"], [0.0, 0.0, 0.8])
-    np.testing.assert_allclose(features["candidate_year_span"], [5.0, 0.0, 5.0])
+        np.testing.assert_array_equal(upper_placeholder[feature], [np.nan] * 3)
+    np.testing.assert_allclose(features["year_compatibility"], [np.nan, np.nan, 0.8])
+    np.testing.assert_allclose(features["candidate_year_span"], [5.0, np.nan, 5.0])
     for feature in ("year_gap_to_candidate_range", "year_gap_signed_to_candidate_range"):
-        np.testing.assert_allclose(features[feature], [0.0, 0.0, 5.0])
+        np.testing.assert_allclose(features[feature], [np.nan, np.nan, 5.0])

@@ -205,7 +205,7 @@ def test_one_pass_fill_matches_per_pair_scores_and_constraint_labels(native: Any
     indices = list(range(len(ids)))
     pairs = list(combinations(indices, 2))
     features = native.featurize_pairs_matrix_indexed(
-        pairs, list(clusterer.featurizer_info.selected_feature_indices()), 1, np.nan
+        pairs, list(clusterer.featurizer_info.selected_feature_indices()), 1
     )
     expected = 1.0 - scorer.predict_proba_positive(features)
     for start in range(0, len(pairs), 37):

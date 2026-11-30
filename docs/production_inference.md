@@ -12,6 +12,10 @@ The loader does not select a default model.
 The public loader accepts one format: an explicit, complete, canonical native
 bundle.
 
+> **Update at v1.5 release:** This release reads feature contract 3 only. Model `1.4` uses contract 1:
+> load it from an environment with the `1.0.0b14` wheel, or check out commit `67051bb7` and run `uv sync`
+> there to build its matching extension. Use the `1.5` model path here once it is published.
+
 ```python
 from s2and.production_model import load_production_model
 
@@ -471,10 +475,12 @@ production_model_vX.Y/
     pairwise_training_summary.json
 ```
 
-The root manifest contains `kind: "s2and_model"`, `format_version: 1`, and `feature_contract_version: 1`.
+The root manifest contains `kind: "s2and_model"`, `format_version: 1`, and `feature_contract_version: 3`.
 It also contains `feature_names`, `release_version`, `eps_calibration`, and `sha256`.
 `feature_names` declares the exact main and nameless column order.
-The loader checks supported contract versions and feature names.
+The loader accepts only feature contract 3 and checks the feature names. Contract 3 keeps every
+missing feature value as NaN for LightGBM. Models `1.4` and earlier use contract 1 and
+load only with `s2and` `1.0.0b14` and earlier.
 The bundle does not record the producer package version, so the loader does not compare it.
 The installed Python and Rust packages still require matched versions for their internal interfaces.
 

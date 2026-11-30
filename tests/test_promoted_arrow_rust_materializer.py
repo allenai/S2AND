@@ -237,8 +237,6 @@ def test_fresh_materialization_writes_one_bundle_without_identity_sidecars(
             total_ram_bytes=1,
             table_keys=("train_path",),
             max_exemplars=4,
-            pairwise_model_nan_value=np.nan,
-            pairwise_aggregate_nan_value=0.0,
             arrow_datasets={"toy": arrow_dataset},
         )
 
@@ -360,8 +358,6 @@ def test_materialization_preserves_mixed_query_views_and_source_row_order(
         "n_jobs": 1,
         "total_ram_bytes": 100_000_000,
         "max_exemplars": 1,
-        "pairwise_model_nan_value": np.nan,
-        "pairwise_aggregate_nan_value": 0.0,
     }
     output_root = tmp_path / "output"
     feature_columns = target_payload["features"]
@@ -416,13 +412,14 @@ def test_materialization_preserves_mixed_query_views_and_source_row_order(
 def test_arrow_rust_structural_cleaning_preserves_only_nonself_local_candidates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One real membership table covers self-only, mixed, unrelated, and foreign components."""
+    """One real membership table covers self-only, duplicated self, mixed, unrelated, and foreign components."""
     members = {
         "toy block::self": ["q1"],
         "toy block::with_neighbor": ["q1", "n1", "f1"],
         "toy block::other": ["n2"],
         "plain_self": ["q3"],
         "toy block::foreign": ["f1", "f2"],
+        "toy block::duplicate_self": ["q5", "q5"],
     }
     components = tmp_path / "components"
     components.mkdir()
@@ -455,6 +452,7 @@ def test_arrow_rust_structural_cleaning_preserves_only_nonself_local_candidates(
                 ("q2", "toy block::other", 1),
                 ("q3", "plain_self", 0),
                 ("q4", "toy block::foreign", 1),
+                ("q5", "toy block::duplicate_self", 0),
             ]
         ]
     )
@@ -462,7 +460,7 @@ def test_arrow_rust_structural_cleaning_preserves_only_nonself_local_candidates(
         promoted_train,
         "_load_arrow_signature_blocks",
         lambda *_args, **_kwargs: (
-            dict.fromkeys(["q1", "q2", "q3", "q4", "n1", "n2"], "toy block") | {"f1": "foreign", "f2": "foreign"}
+            dict.fromkeys(["q1", "q2", "q3", "q4", "q5", "n1", "n2"], "toy block") | {"f1": "foreign", "f2": "foreign"}
         ),
     )
     dataset_root = tmp_path / "datasets" / "toy"
@@ -476,10 +474,10 @@ def test_arrow_rust_structural_cleaning_preserves_only_nonself_local_candidates(
             arrow_datasets={"toy": arrow_dataset},
         )
     assert cleaned["candidate_component_key"].tolist() == ["toy block::with_neighbor", "toy block::other"]
-    assert summary["rows_removed"] == 3
+    assert summary["rows_removed"] == 4
     assert summary["positive_rows_removed"] == 2
-    assert summary["negative_rows_removed"] == 1
-    assert summary["queries_removed"] == 2
+    assert summary["negative_rows_removed"] == 2
+    assert summary["queries_removed"] == 3
     assert summary["positive_queries_changed_or_removed"] == 2
 
 

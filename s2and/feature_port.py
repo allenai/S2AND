@@ -286,14 +286,13 @@ def featurize_pairs_with_rust(
     *,
     nameless_featurizer_info: FeaturizationInfo | None,
     n_jobs: int,
-    nan_value: float,
     total_ram_bytes: int | None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """Featurize explicit signature pairs with a Rust featurizer.
 
     Returns the same ``(features, labels, nameless_features)`` layout as
     :func:`s2and.featurizer.many_pairs_featurize`: selected columns in canonical
-    order, labels in input order, and NaN replaced by ``nan_value``. Chunks are
+    order, labels in input order, and missing values as NaN. Chunks are
     sized by the Rust batch memory planner from ``total_ram_bytes``.
 
     Args:
@@ -302,16 +301,12 @@ def featurize_pairs_with_rust(
         featurizer_info: Main model feature selection.
         nameless_featurizer_info: Nameless model feature selection, or ``None``.
         n_jobs: Native featurization threads.
-        nan_value: Replacement for missing feature values.
         total_ram_bytes: Explicit RAM budget, or ``None`` to autodetect.
 
     Returns:
         Tuple of (features, labels, nameless features or None).
     """
 
-    # A contract-1 model (such as 1.4) was trained on placeholder years; score it the same way.
-    if featurizer_info.legacy_paper_years:
-        rust_featurizer = rust_featurizer.with_legacy_paper_years()
     # Fixed-pair selections arrive as numpy records; normalize like many_pairs_featurize.
     signature_pairs = [(str(pair[0]), str(pair[1]), pair[2]) for pair in signature_pairs]
     labels = np.asarray([float(pair[2]) for pair in signature_pairs], dtype=np.float64)
@@ -349,7 +344,6 @@ def featurize_pairs_with_rust(
                     [(index_by_signature_id[str(left)], index_by_signature_id[str(right)]) for left, right, _ in chunk],
                     union_indices,
                     resolve_n_jobs(n_jobs),
-                    np.nan,
                 ),
                 dtype=np.float64,
             )
@@ -368,10 +362,6 @@ def featurize_pairs_with_rust(
             features[start:stop] = computed[:, [column_of[feature] for feature in main_indices]]
             if nameless_features is not None:
                 nameless_features[start:stop] = computed[:, [column_of[feature] for feature in nameless_indices]]
-    if not np.isnan(nan_value):
-        features[np.isnan(features)] = nan_value
-        if nameless_features is not None:
-            nameless_features[np.isnan(nameless_features)] = nan_value
     return features, labels, nameless_features
 
 

@@ -1280,16 +1280,19 @@ pub(crate) fn exact_name_match_compat(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
+/// Mean share of the component that carries each query value, or NaN when either side has no values.
+///
+/// Only the chooser row signals use it; they reach LightGBM, which handles NaN natively.
 pub(crate) fn counter_query_overlap_hashes(
     query_hashes: &[u64],
     counter: &Option<CounterData>,
     size: usize,
 ) -> f64 {
     let Some(counter_data) = counter.as_ref() else {
-        return 0.0;
+        return f64::NAN;
     };
     if size == 0 || query_hashes.is_empty() || counter_data.is_empty() {
-        return 0.0;
+        return f64::NAN;
     }
     let mut overlap = 0.0f64;
     for query_hash in query_hashes {
@@ -1393,12 +1396,13 @@ pub(crate) fn first_name_score_mode(
     best
 }
 
+/// Year compatibility of the query with a component, or NaN when either year is missing.
 pub(crate) fn year_score(query_year: Option<i64>, summary: &RetrievalSummaryData) -> f64 {
     let Some(query_year_value) = query_year else {
-        return 0.0;
+        return f64::NAN;
     };
     let Some(year_mean) = summary.year_mean else {
-        return 0.0;
+        return f64::NAN;
     };
     let distance = ((query_year_value as f64) - year_mean).abs();
     let mut score = (1.0 - (distance / RETRIEVAL_YEAR_SCORE_DECAY_YEARS)).max(0.0);
@@ -2073,11 +2077,22 @@ pub(crate) fn chooser_summary_features(
     query: &RetrievalQueryData,
     summary: &RetrievalSummaryData,
 ) -> [f32; 8] {
-    let middle_score = middle_initial_score_hashes(
-        &query.middle_initial_hashes,
-        &summary.middle_initial_counts,
-        summary.size,
-    ) as f32;
+    // Retrieval scoring shares this score and needs a number; the row signal needs NaN when missing.
+    let middle_missing = query.middle_initial_hashes.is_empty()
+        || summary.size == 0
+        || summary
+            .middle_initial_counts
+            .as_ref()
+            .is_none_or(|counter| counter.is_empty());
+    let middle_score = if middle_missing {
+        f32::NAN
+    } else {
+        middle_initial_score_hashes(
+            &query.middle_initial_hashes,
+            &summary.middle_initial_counts,
+            summary.size,
+        ) as f32
+    };
     let affiliation_score = counter_query_overlap_hashes(
         &query.affiliation_hashes,
         &summary.affiliation_counts,
@@ -2110,17 +2125,22 @@ pub(crate) fn chooser_summary_features(
 
 /// The chooser's centroid cosine and best exemplar cosine (at least 0.0), as f32.
 ///
-/// Equals `cosine_sim_with_norms` of the centroid and the fold of
-/// `specter_exemplar_score`, bit for bit. Each dot keeps its sequential f64
-/// sum; the sums run side by side, so their add latencies overlap.
+/// A vector that is absent, all zero, non-finite or of another length is missing,
+/// as in the pairwise SPECTER feature. Each score is NaN when no cosine is defined.
+///
+/// Each defined cosine equals `cosine_sim_with_norms`, bit for bit. Each dot keeps
+/// its sequential f64 sum; the sums run side by side, so their add latencies overlap.
 fn chooser_specter_scores(
     query: &RetrievalQueryData,
     summary: &RetrievalSummaryData,
 ) -> (f32, f32) {
     let (Some(query_specter), Some(query_norm)) = (query.specter.as_ref(), query.specter_norm)
     else {
-        return (0.0, 0.0);
+        return (f32::NAN, f32::NAN);
     };
+    if query_norm == 0.0 || !query_norm.is_finite() {
+        return (f32::NAN, f32::NAN);
+    }
     let query_specter: &[f32] = query_specter;
     let len = query_specter.len();
     let centroid = match (
@@ -2155,10 +2175,9 @@ fn chooser_specter_scores(
         }
     };
     for (index, &(vector, norm)) in vectors.iter().enumerate() {
-        if vector.len() != len {
+        if vector.len() != len || norm == 0.0 {
+            // A mismatched or all-zero vector is missing.
             cosines[index] = f64::NAN;
-        } else if query_norm == 0.0 || norm == 0.0 {
-            cosines[index] = 0.0;
         } else {
             dotted[group] = index;
             group += 1;
@@ -2172,11 +2191,22 @@ fn chooser_specter_scores(
         flush(&dotted[..group], &mut cosines);
     }
     let exemplar_start = usize::from(centroid.is_some());
-    let centroid_score = if centroid.is_some() { cosines[0] } else { 0.0 };
-    let exemplar_score = cosines[exemplar_start..]
+    let centroid_score = if centroid.is_some() {
+        cosines[0]
+    } else {
+        f64::NAN
+    };
+    // The best defined exemplar cosine, floored at 0.0; NaN when none is defined.
+    let mut defined = cosines[exemplar_start..]
         .iter()
         .copied()
-        .fold(0.0f64, f64::max);
+        .filter(|cosine| !cosine.is_nan())
+        .peekable();
+    let exemplar_score = if defined.peek().is_none() {
+        f64::NAN
+    } else {
+        defined.fold(0.0f64, f64::max)
+    };
     (centroid_score as f32, exemplar_score as f32)
 }
 
@@ -3508,25 +3538,55 @@ mod overlap_index_tests {
         zero.specter = Some(Arc::new(vec![0.0f32; 16].into()));
         zero.specter_norm = Some(0.0);
         queries.push(zero);
+        // A cosine is defined only for present, nonzero, finite vectors of one length.
+        let defined = |q: &[f32], qn: f64, v: &[f32], n: f64| -> Option<f64> {
+            if qn == 0.0 || !qn.is_finite() || n == 0.0 || v.len() != q.len() {
+                return None;
+            }
+            let cosine = cosine_sim_with_norms(q, qn, v, n);
+            (!cosine.is_nan()).then_some(cosine)
+        };
+        let same = |left: f32, right: f32| {
+            (left.is_nan() && right.is_nan()) || left.to_bits() == right.to_bits()
+        };
+        let mut missing_exemplar_scores = 0;
         for query in &queries {
             for summary in &summaries {
-                let reference_centroid = match (
-                    query.specter.as_ref(),
-                    query.specter_norm,
-                    summary.specter_centroid.as_ref(),
-                    summary.specter_centroid_norm,
-                ) {
-                    (Some(q), Some(qn), Some(c), Some(cn)) => {
-                        cosine_sim_with_norms(q, qn, c, cn) as f32
-                    }
-                    _ => 0.0,
-                };
-                let reference_exemplar = specter_exemplar_score(query, summary) as f32;
+                let (reference_centroid, reference_exemplar) =
+                    match (query.specter.as_ref(), query.specter_norm) {
+                        (Some(q), Some(qn)) => {
+                            let centroid = match (
+                                summary.specter_centroid.as_ref(),
+                                summary.specter_centroid_norm,
+                            ) {
+                                (Some(c), Some(cn)) => defined(q, qn, c, cn),
+                                _ => None,
+                            };
+                            let exemplars: Vec<f64> = summary
+                                .exemplar_vectors
+                                .iter()
+                                .zip(summary.exemplar_norms.iter())
+                                .filter_map(|(v, n)| defined(q, qn, v, *n))
+                                .collect();
+                            (
+                                centroid.map_or(f32::NAN, |value| value as f32),
+                                if exemplars.is_empty() {
+                                    f32::NAN
+                                } else {
+                                    exemplars.into_iter().fold(0.0f64, f64::max) as f32
+                                },
+                            )
+                        }
+                        _ => (f32::NAN, f32::NAN),
+                    };
                 let (centroid, exemplar) = chooser_specter_scores(query, summary);
-                assert_eq!(centroid.to_bits(), reference_centroid.to_bits());
-                assert_eq!(exemplar.to_bits(), reference_exemplar.to_bits());
+                assert!(same(centroid, reference_centroid));
+                assert!(same(exemplar, reference_exemplar));
+                missing_exemplar_scores += usize::from(exemplar.is_nan());
             }
         }
+        // The zero-vector query and the exemplar-free summaries exercise the missing case.
+        assert!(missing_exemplar_scores > 0);
     }
 
     #[test]

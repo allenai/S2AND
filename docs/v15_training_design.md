@@ -68,13 +68,17 @@ uv run --offline --no-sync python -m scripts.intake.check_v14_training_overlap \
 
 ## Run the fitting passes
 
-Use fresh output directories and set `N` to the approved thread allocation. Feature contract 2 treats
-1601 and 1800 as missing publication years. Rebuild features, linker windows, and EPS distances when their
-package or distance-policy binding changes.
+Use fresh output directories and set `N` to the approved thread allocation. Feature contract 3 treats
+1601 and 1800 as missing publication years and keeps every missing feature value as NaN. Rebuild
+features, linker windows, and EPS distances when their package or distance-policy binding changes.
 
 ### 1. Seed and fit the pairwise heads
 
 Hold out the queries and hide ORCID while clustering `fit_pool` with the 1.4 pairwise model.
+The current code reads only feature contract 3, and 1.4 uses contract 1. Run `build_linker_inputs` below
+in a checkout of commit `67051bb7`, a pushed commit that loads 1.4, and every later command in the
+current checkout. The `1.0.0b14` wheel predates this script. Later releases seed with the previous
+release model, which loads in the current code until the feature contract changes again.
 Keep at least half the scored mentions as seeds. The miner writes an optional review report. Training
 samples directly from the same frozen partitions, excludes query endpoints, fits only pairs with two
 ledger scores, and requires mined validation pairs. Judge-only `merged_unlabeled` pairs have a separate budget.
@@ -131,10 +135,11 @@ digests and writes `linker_training_report.json`. Ship the validated fit without
 ### 3. Review production EPS
 
 Start at 0.38, the EPS shipped in 1.4. With new heads, keep 0.38 if the cluster count is within ±2% of
-1.4 on the same blocks. Otherwise blind-judge the marginal merges. To move EPS, judge the merges the
-new value adds or removes relative to 0.38. Require at most 15% wrong merges and a 95% Wilson upper
-bound of at most 25%. Keep the full clustering population with ORCID hidden. Use gold EPS curves as
-diagnostics. Merge review and pass bar (internal report `gate_shape_blind/PASS_BAR.md`)
+1.4 on the same blocks. Cluster with 1.4 using `s2and` `1.0.0b14`. Otherwise blind-judge the marginal
+merges. To move EPS, judge the merges the new value adds or removes relative to 0.38. Require at most 15%
+wrong merges and a 95% Wilson upper bound of at most 25%. Keep the full clustering population with ORCID
+hidden. Use gold EPS curves as diagnostics. Merge review and pass bar (internal report
+`gate_shape_blind/PASS_BAR.md`)
 
 ### 4. Judge and set the gate cutoffs
 
@@ -185,10 +190,11 @@ uv run --offline --no-sync python -m scripts.eps.apply_reviewed_eps \
 
 ### 5. Validate on fresh blocks
 
-Reload the reviewed bundle and verify its EPS and cutoffs. Freeze it before comparing it with shipped
-1.4 on fresh blocks disjoint from the cutoff review. Score every eligible signature with `orcid_b3`.
-Report B-cubed (B3) with and without singletons. Require pooled B3 F1 ≥ −0.30 points, every size band
-≥ −1.0 F1 points, B3 precision ≥ −0.10 points, and cluster count within ±2% of 1.4. Deltas are candidate minus shipped.
+Reload the reviewed bundle and verify its EPS and cutoffs. Freeze it before comparing it with shipped 1.4
+on fresh blocks disjoint from the cutoff review. Run the 1.4 side with `s2and` `1.0.0b14`. Score every
+eligible signature with `orcid_b3`. Report B-cubed (B3) with and without singletons. Require pooled B3 F1
+≥ −0.30 points, every size band ≥ −1.0 F1 points, B3 precision ≥ −0.10 points, and cluster count within
+±2% of 1.4. Deltas are candidate minus shipped.
 
 Apply the paired-cost rule (internal report `step6_compare/PASS_BAR.md`) to final runtime
 disagreements in both views. Match linked targets by shared decision-time seed members. Weight cost by

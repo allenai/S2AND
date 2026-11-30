@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -304,8 +303,6 @@ def iter_candidate_batch_scored_chunks_rust(
     aggregate_indices: Sequence[int],
     pair_labels: np.ndarray,
     n_jobs: int = 1,
-    nan_value: float = math.nan,
-    aggregate_nan_value: float | None = None,
 ) -> Iterator[LinkerPairFeatureChunk]:
     """Yield each chunk's aggregates and model distances from one fused Rust pass.
 
@@ -336,8 +333,6 @@ def iter_candidate_batch_scored_chunks_rust(
                 aggregate_indices=resolved_aggregate_indices,
                 pair_labels=pair_labels[start:stop],
                 num_threads=resolve_n_jobs(n_jobs),
-                nan_value=float(nan_value),
-                aggregate_nan_value=aggregate_nan_value,
             )
         )
         yield LinkerPairFeatureChunk(
@@ -363,8 +358,6 @@ def compute_candidate_batch_pairwise_aggregate_stats_rust(
     aggregate_feature_names: Sequence[str] = PROMOTED_PAIRWISE_AGG_BASE_FEATURE_NAMES,
     n_jobs: int = 1,
     total_ram_bytes: int | None = None,
-    nan_value: float = math.nan,
-    aggregate_nan_value: float | None = None,
     runtime_context: Any | None = None,
     featurizer: Any | None = None,
 ) -> PairwiseAggregateStats:
@@ -410,8 +403,6 @@ def compute_candidate_batch_pairwise_aggregate_stats_rust(
                 featurizer=featurizer,
                 aggregate_indices=list(aggregate_indices),
                 num_threads=resolve_n_jobs(n_jobs),
-                nan_value=float(nan_value),
-                aggregate_nan_value=aggregate_nan_value,
             )
         )
         chunk_count += 1

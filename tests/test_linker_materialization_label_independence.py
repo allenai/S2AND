@@ -97,8 +97,6 @@ def test_materialized_features_ignore_labels_and_match_runtime(
                 n_jobs=1,
                 total_ram_bytes=_MEMORY_BUDGET,
                 max_exemplars=1,
-                pairwise_model_nan_value=np.nan,
-                pairwise_aggregate_nan_value=0.0,
                 frozen_retrieval=frozen_retrieval,
             )
             np.testing.assert_array_equal(selected, [0, 1])

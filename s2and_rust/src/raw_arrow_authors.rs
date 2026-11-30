@@ -588,40 +588,52 @@ mod tests {
         query: &ReferenceSignals,
         members: &[(String, usize, ReferenceSignals)],
     ) -> [u32; 6] {
-        let (mut jaccard, mut containment, mut overlap) = (0.0f64, 0.0f64, 0.0f64);
-        let (mut local_jaccard, mut local_overlap) = (0.0f64, 0.0f64);
+        let (mut jaccard, mut containment, mut overlap) = (None, None, None);
+        let (mut local_jaccard, mut local_overlap) = (None, None);
         let mut log_absdiff: Option<f64> = None;
+        let max_into = |best: &mut Option<f64>, value: f64| {
+            *best = Some(best.map_or(value, |current: f64| current.max(value)));
+        };
         for (signature_id, count, (names, local)) in members {
+            if query_count > 0 && *count > 0 {
+                let delta = ((query_count as f64).ln_1p() - (*count as f64).ln_1p()).abs();
+                log_absdiff = Some(log_absdiff.map_or(delta, |current| current.min(delta)));
+            }
+            // Only author lists recorded on both sides are compared.
+            if query.0.is_empty() || names.is_empty() {
+                continue;
+            }
             let intersection = reference_intersection(&query.0, names);
             let union = query.0.len() + names.len() - intersection;
-            if union > 0 {
-                jaccard = jaccard.max((intersection as f64) / (union as f64));
-            }
+            max_into(&mut jaccard, (intersection as f64) / (union as f64));
+            max_into(&mut overlap, intersection as f64);
             let denominator = query.0.len().min(names.len());
-            if denominator > 0 {
-                containment = containment.max((intersection as f64) / (denominator as f64));
-            }
-            overlap = overlap.max(intersection as f64);
-            let delta = ((query_count as f64).ln_1p() - (*count as f64).ln_1p()).abs();
-            log_absdiff = Some(log_absdiff.map_or(delta, |current| current.min(delta)));
+            max_into(
+                &mut containment,
+                (intersection as f64) / (denominator as f64),
+            );
             if query_signature_id == signature_id {
                 continue;
             }
             let local_intersection = reference_intersection(&query.1, local);
             let local_union = query.1.len() + local.len() - local_intersection;
+            max_into(&mut local_overlap, local_intersection as f64);
             if local_union > 0 {
-                local_jaccard =
-                    local_jaccard.max((local_intersection as f64) / (local_union as f64));
+                max_into(
+                    &mut local_jaccard,
+                    (local_intersection as f64) / (local_union as f64),
+                );
             }
-            local_overlap = local_overlap.max(local_intersection as f64);
         }
+        // A comparison without data on both sides is missing, as in the planner.
+        let finish = |best: Option<f64>| best.map_or(f32::NAN, round_six).to_bits();
         [
-            round_six(jaccard).to_bits(),
-            round_six(containment).to_bits(),
-            round_six(overlap).to_bits(),
-            round_six(local_jaccard).to_bits(),
-            round_six(local_overlap).to_bits(),
-            round_six(log_absdiff.unwrap_or(0.0)).to_bits(),
+            finish(jaccard),
+            finish(containment),
+            finish(overlap),
+            finish(local_jaccard),
+            finish(local_overlap),
+            finish(log_absdiff),
         ]
     }
 

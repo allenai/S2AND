@@ -35,10 +35,45 @@ fn linker_bool(value: bool) -> f32 {
     }
 }
 
+/// Product of `factors`: 0.0 when any factor is a known 0.0, else NaN when any is missing.
+///
+/// A known zero factor fixes the product, so a missing factor beside it changes nothing.
+fn linker_product(factors: &[f32]) -> f32 {
+    if factors.contains(&0.0) {
+        0.0
+    } else {
+        factors.iter().product()
+    }
+}
+
+/// 1.0 or 0.0 for equal names, or NaN when either name is missing.
+fn linker_optional_match(left: &str, right: &str) -> f32 {
+    if left.is_empty() || right.is_empty() {
+        f32::NAN
+    } else {
+        linker_bool(left == right)
+    }
+}
+
 fn linker_dict_item<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
     dict.get_item(key)?.ok_or_else(|| {
         pyo3::exceptions::PyKeyError::new_err(format!("Missing linker row signal: {key}"))
     })
+}
+
+/// A signal every row has (score, rank, size, year or flag); NaN there is invalid input.
+fn linker_extract_present_f32_vec(
+    dict: &Bound<'_, PyDict>,
+    key: &str,
+    row_count: usize,
+) -> PyResult<Vec<f32>> {
+    let values = linker_extract_f32_vec(dict, key, row_count)?;
+    if values.iter().any(|value| value.is_nan()) {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Signal {key:?} must be present on every row"
+        )));
+    }
+    Ok(values)
 }
 
 fn linker_extract_f32_vec(
@@ -93,9 +128,10 @@ fn linker_extract_f32_vec(
             values.len()
         )));
     }
-    if values.iter().any(|value| !value.is_finite()) {
+    // NaN marks a missing input and passes through to LightGBM; infinity is invalid.
+    if values.iter().any(|value| value.is_infinite()) {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "Signal {key:?} contains non-finite values"
+            "Signal {key:?} contains infinite values"
         )));
     }
     Ok(values)
@@ -263,45 +299,51 @@ fn linker_derive_group_features(
         } else {
             ordered[0]
         };
-        let mut best_top5 = ordered[0];
-        for index in ordered.iter().copied().skip(1) {
-            let current_key = (
-                top5_mean_distance[index],
-                retrieval_rank_order[index],
-                component_keys[index].as_str(),
-            );
-            let best_key = (
-                top5_mean_distance[best_top5],
-                retrieval_rank_order[best_top5],
-                component_keys[best_top5].as_str(),
-            );
-            if current_key < best_key {
-                best_top5 = index;
+        // Only candidates with a distance compete; without one, the group has no winner.
+        let mut best_top5: Option<usize> = None;
+        for index in ordered.iter().copied() {
+            if top5_mean_distance[index].is_nan() {
+                continue;
+            }
+            let wins = best_top5.is_none_or(|best| {
+                top5_mean_distance[index]
+                    .total_cmp(&top5_mean_distance[best])
+                    .then(retrieval_rank_order[index].cmp(&retrieval_rank_order[best]))
+                    .then(component_keys[index].cmp(&component_keys[best]))
+                    .is_lt()
+            });
+            if wins {
+                best_top5 = Some(index);
             }
         }
         for (current_rank, index) in ordered.iter().enumerate() {
             let competitor = if *index == top1 { runner_up } else { top1 };
             current_retrieval_rank[*index] = (current_rank + 1) as f32;
-            retrieval_score_gap_vs_best_competitor[*index] = linker_round(
-                retrieval_score[*index] - retrieval_score[competitor],
-                1_000_000.0,
-            );
+            // A lone candidate has no competitor, so its gap is missing.
+            retrieval_score_gap_vs_best_competitor[*index] = if ordered.len() == 1 {
+                f32::NAN
+            } else {
+                linker_round(
+                    retrieval_score[*index] - retrieval_score[competitor],
+                    1_000_000.0,
+                )
+            };
             same_family_as_top1[*index] = linker_bool(
                 !family_ids[*index].is_empty() && family_ids[*index] == family_ids[top1],
             );
-            dominant_first_top1_match[*index] = linker_bool(
-                !dominant_first_alpha[*index].is_empty()
-                    && dominant_first_alpha[*index] == dominant_first_alpha[top1],
-            );
-            same_dominant_first_as_best_top5[*index] = linker_bool(
-                !dominant_first_alpha[*index].is_empty()
-                    && dominant_first_alpha[*index] == dominant_first_alpha[best_top5],
-            );
+            dominant_first_top1_match[*index] =
+                linker_optional_match(&dominant_first_alpha[*index], &dominant_first_alpha[top1]);
+            same_dominant_first_as_best_top5[*index] = best_top5.map_or(f32::NAN, |best| {
+                linker_optional_match(&dominant_first_alpha[*index], &dominant_first_alpha[best])
+            });
             // Match the Python reference in tests/linker_row_feature_reference.py:
             // retrieval_score is used raw inside the product; do not clip to [0,1].
             same_family_as_heuristic_choice[*index] = linker_round(
-                dominant_first_top1_match[*index] * retrieval_score[*index]
-                    + same_dominant_first_as_best_top5[*index] * (1.0 - top5_mean_distance[*index]),
+                linker_product(&[dominant_first_top1_match[*index], retrieval_score[*index]])
+                    + linker_product(&[
+                        same_dominant_first_as_best_top5[*index],
+                        1.0 - top5_mean_distance[*index],
+                    ]),
                 1_000_000.0,
             );
         }
@@ -323,21 +365,19 @@ fn linker_year_gap_features(
     candidate_year_max: &[f32],
     candidate_year_range_missing: &[f32],
     year_compatibility: &mut [f32],
-    legacy_paper_years: bool,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    let mut gap = vec![0.0f32; query_year.len()];
-    let mut signed_gap = vec![0.0f32; query_year.len()];
-    let mut span = vec![0.0f32; query_year.len()];
+    // Missing or placeholder years leave the year features missing.
+    let mut gap = vec![f32::NAN; query_year.len()];
+    let mut signed_gap = vec![f32::NAN; query_year.len()];
+    let mut span = vec![f32::NAN; query_year.len()];
     for index in 0..query_year.len() {
-        let is_placeholder = |year| {
-            !legacy_paper_years && PLACEHOLDER_YEARS.iter().any(|&stamp| year == stamp as f32)
-        };
+        let is_placeholder = |year| PLACEHOLDER_YEARS.iter().any(|&stamp| year == stamp as f32);
         let placeholder_query = is_placeholder(query_year[index]);
         let placeholder_range =
             is_placeholder(candidate_year_min[index]) || is_placeholder(candidate_year_max[index]);
         let range_missing = candidate_year_range_missing[index] != 0.0 || placeholder_range;
         if placeholder_query || placeholder_range {
-            year_compatibility[index] = 0.0;
+            year_compatibility[index] = f32::NAN;
         }
         if !range_missing {
             let raw_span = (candidate_year_max[index] - candidate_year_min[index]).max(0.0);
@@ -356,6 +396,10 @@ fn linker_year_gap_features(
             let current_gap = query_year[index] - candidate_year_max[index];
             gap[index] = linker_round(current_gap, 1_000_000.0);
             signed_gap[index] = linker_round(current_gap, 1_000_000.0);
+        } else {
+            // The query year lies inside the candidate range.
+            gap[index] = 0.0;
+            signed_gap[index] = 0.0;
         }
     }
     (gap, signed_gap, span)
@@ -376,11 +420,10 @@ fn linker_set_f32_array<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (signals, *, legacy_paper_years = false))]
+#[pyo3(signature = (signals))]
 fn promoted_linker_non_pairwise_features<'py>(
     py: Python<'py>,
     signals: &Bound<'py, PyDict>,
-    legacy_paper_years: bool,
 ) -> PyResult<Py<PyDict>> {
     let row_query_signature_indices_obj = linker_dict_item(signals, "row_query_signature_indices")?;
     let row_query_signature_indices =
@@ -395,23 +438,26 @@ fn promoted_linker_non_pairwise_features<'py>(
         };
     let row_count = row_query_signature_indices.len();
 
-    let retrieval_score = linker_extract_f32_vec(signals, "retrieval_score", row_count)?;
-    let retrieval_rank = linker_extract_f32_vec(signals, "retrieval_rank", row_count)?;
+    let retrieval_score = linker_extract_present_f32_vec(signals, "retrieval_score", row_count)?;
+    let retrieval_rank = linker_extract_present_f32_vec(signals, "retrieval_rank", row_count)?;
     let retrieval_rank_order = linker_rank_order_values(&retrieval_rank, "retrieval_rank")?;
     let component_keys = linker_extract_string_vec(signals, "candidate_component_key", row_count)?;
-    let cluster_size = linker_extract_f32_vec(signals, "cluster_size", row_count)?;
+    let cluster_size = linker_extract_present_f32_vec(signals, "cluster_size", row_count)?;
     let named_signature_count =
-        linker_extract_f32_vec(signals, "named_signature_count", row_count)?;
+        linker_extract_present_f32_vec(signals, "named_signature_count", row_count)?;
     let dominant_first_name = linker_extract_string_vec(signals, "dominant_first_name", row_count)?;
-    let candidate_year_min = linker_extract_f32_vec(signals, "candidate_year_min", row_count)?;
-    let candidate_year_max = linker_extract_f32_vec(signals, "candidate_year_max", row_count)?;
+    let candidate_year_min =
+        linker_extract_present_f32_vec(signals, "candidate_year_min", row_count)?;
+    let candidate_year_max =
+        linker_extract_present_f32_vec(signals, "candidate_year_max", row_count)?;
     let candidate_year_range_missing =
-        linker_extract_f32_vec(signals, "candidate_year_range_missing", row_count)?;
+        linker_extract_present_f32_vec(signals, "candidate_year_range_missing", row_count)?;
     let query_first_token = linker_extract_string_vec(signals, "query_first_token", row_count)?;
-    let query_year = linker_extract_f32_vec(signals, "query_year", row_count)?;
-    let query_year_missing = linker_extract_f32_vec(signals, "query_year_missing", row_count)?;
+    let query_year = linker_extract_present_f32_vec(signals, "query_year", row_count)?;
+    let query_year_missing =
+        linker_extract_present_f32_vec(signals, "query_year_missing", row_count)?;
     let query_has_affiliations =
-        linker_extract_f32_vec(signals, "query_has_affiliations", row_count)?;
+        linker_extract_present_f32_vec(signals, "query_has_affiliations", row_count)?;
     let affiliation_overlap = linker_extract_f32_vec(signals, "affiliation_overlap", row_count)?;
     let coauthor_overlap = linker_extract_f32_vec(signals, "coauthor_overlap", row_count)?;
     let mut year_compatibility = linker_extract_f32_vec(signals, "year_compatibility", row_count)?;
@@ -489,10 +535,10 @@ fn promoted_linker_non_pairwise_features<'py>(
             &candidate_year_max,
             &candidate_year_range_missing,
             &mut year_compatibility,
-            legacy_paper_years,
         );
 
-    let mut affiliation_contradiction_severity = vec![0.0f32; row_count];
+    // Affiliation contradiction needs affiliations on both sides.
+    let mut affiliation_contradiction_severity = vec![f32::NAN; row_count];
     let mut anchor_evidence_count = vec![0.0f32; row_count];
     let mut strong_positive_anchor_score = vec![0.0f32; row_count];
     let mut weak_residual_anchor_score = vec![0.0f32; row_count];
@@ -503,15 +549,19 @@ fn promoted_linker_non_pairwise_features<'py>(
     let mut retrieval_reciprocal_rank = vec![0.0f32; row_count];
 
     for index in 0..row_count {
-        if query_has_affiliations[index] > 0.0 {
+        if query_has_affiliations[index] > 0.0 && !affiliation_overlap[index].is_nan() {
             affiliation_contradiction_severity[index] =
                 linker_round((1.0 - affiliation_overlap[index]).max(0.0), 1_000_000.0);
         }
         let query_first = &query_first_alpha[index];
         let dominant_first = &dominant_first_alpha[index];
         let retrieval_gap = group_features.retrieval_score_gap_vs_best_competitor[index];
-        anchor_evidence_count[index] =
-            linker_bool(min_distance[index] <= 0.15) + linker_bool(retrieval_gap >= 0.02);
+        // Without a scored pair or a competitor, part of the evidence is missing, and so is the count.
+        anchor_evidence_count[index] = if min_distance[index].is_nan() || retrieval_gap.is_nan() {
+            f32::NAN
+        } else {
+            linker_bool(min_distance[index] <= 0.15) + linker_bool(retrieval_gap >= 0.02)
+        };
         let distance_signal = 1.0 - linker_clip01(min_distance[index]);
         let support_strength = 0.20 * distance_signal;
         let same_top1 = group_features.same_family_as_top1[index];
@@ -521,22 +571,34 @@ fn promoted_linker_non_pairwise_features<'py>(
         );
         let retrieval_gap_scaled = linker_clip01((retrieval_gap.clamp(-0.2, 0.3) + 0.2) / 0.5);
         let residual_support = 0.28 * distance_signal + 0.08 * retrieval_gap_scaled;
-        weak_residual_anchor_score[index] =
-            linker_round(same_top1 * linker_clip01(residual_support), 1_000_000.0);
-        sparse_relative_winner_score[index] = linker_round(
-            linker_bool(group_features.current_retrieval_rank[index] <= 1.0)
-                * same_top1
-                * linker_clip01(retrieval_gap.clamp(0.0, 0.3) / 0.3)
-                * linker_clip01(residual_support),
+        // A known zero family or rank factor fixes these scores even without a distance.
+        weak_residual_anchor_score[index] = linker_round(
+            linker_product(&[same_top1, linker_clip01(residual_support)]),
             1_000_000.0,
         );
-        query_first_prefix_match_any_length[index] = linker_bool(
-            !query_first.is_empty()
-                && !dominant_first.is_empty()
-                && (query_first.starts_with(dominant_first)
-                    || dominant_first.starts_with(query_first)),
+        sparse_relative_winner_score[index] = linker_round(
+            linker_product(&[
+                linker_bool(group_features.current_retrieval_rank[index] <= 1.0),
+                same_top1,
+                linker_clip01(retrieval_gap.clamp(0.0, 0.3) / 0.3),
+                linker_clip01(residual_support),
+            ]),
+            1_000_000.0,
         );
-        candidate_dominant_first_name_length[index] = linker_alpha_length(dominant_first);
+        query_first_prefix_match_any_length[index] =
+            if query_first.is_empty() || dominant_first.is_empty() {
+                f32::NAN
+            } else {
+                linker_bool(
+                    query_first.starts_with(dominant_first.as_str())
+                        || dominant_first.starts_with(query_first.as_str()),
+                )
+            };
+        candidate_dominant_first_name_length[index] = if dominant_first.is_empty() {
+            f32::NAN
+        } else {
+            linker_alpha_length(dominant_first)
+        };
         cluster_size_log[index] = (1.0 + cluster_size[index].max(0.0)).ln();
         retrieval_reciprocal_rank[index] = linker_round(
             1.0 / group_features.current_retrieval_rank[index].max(1.0),

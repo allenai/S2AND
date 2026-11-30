@@ -178,7 +178,7 @@ def test_large_author_list_subset_features_match_a_full_build(tmp_path: Path) ->
             random_seed=1111,
             name_tuples=load_name_tuple_artifact(tuple_path).pairs,
         )
-        python, _, _ = many_pairs_featurize(pairs, reference, info, n_jobs=1, nan_value=np.nan)
+        python, _, _ = many_pairs_featurize(pairs, reference, info, n_jobs=1)
         featurizer = build_verified_rust_featurizer(
             dataset,
             arrow,
@@ -192,7 +192,6 @@ def test_large_author_list_subset_features_match_a_full_build(tmp_path: Path) ->
             info,
             nameless_featurizer_info=None,
             n_jobs=2,
-            nan_value=np.nan,
             total_ram_bytes=1_000_000_000,
         )
 
@@ -264,7 +263,7 @@ def test_giant_paper_featurizer_builds_featurizes_and_frees_quickly(tmp_path: Pa
         index = {signature_id: position for position, signature_id in enumerate(featurizer.signature_ids())}
         features = np.asarray(
             featurizer.featurize_pairs_matrix_indexed(
-                [(index[str(left)], index[str(right)]) for left, right in pairs], COAUTHOR_COLUMNS, 2, np.nan
+                [(index[str(left)], index[str(right)]) for left, right in pairs], COAUTHOR_COLUMNS, 2
             )
         )
         del featurizer

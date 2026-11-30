@@ -142,8 +142,9 @@ def _coerce_row_feature_column(row_features: Mapping[str, Any], column: str, row
         raise ValueError(f"Feature column {column!r} must be 1D, got shape={values.shape}")
     if len(values) != row_count:
         raise ValueError(f"Feature column {column!r} must have length row_count: {len(values)} != {row_count}")
-    if np.isnan(values).any():
-        raise ValueError(f"Feature column {column!r} contains NaN values")
+    # NaN marks a missing input; LightGBM handles it natively.
+    if np.isinf(values).any():
+        raise ValueError(f"Feature column {column!r} contains infinite values")
     return values
 
 
@@ -159,10 +160,9 @@ def _pairwise_feature_columns_to_matrix(
             "pairwise feature matrix shape must match row_count and aggregate columns: "
             f"{pairwise_matrix.shape} != ({row_count}, {len(pairwise_stats.aggregate_feature_columns)})"
         )
+    # A row whose pairs all lack a feature keeps NaN for that aggregate.
     if np.isinf(pairwise_matrix).any():
         raise ValueError("pairwise feature matrix contains infinite values")
-    if np.isnan(pairwise_matrix).any():
-        raise ValueError("pairwise feature matrix contains NaN values")
     pairwise_columns = {
         feature_column: pairwise_matrix[:, column_index]
         for column_index, feature_column in enumerate(pairwise_stats.aggregate_feature_columns)

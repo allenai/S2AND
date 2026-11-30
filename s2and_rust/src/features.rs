@@ -584,13 +584,13 @@ pub(crate) fn counter_jaccard_data(
     }
 }
 
-pub(crate) fn nanmin(a: f64, b: f64) -> f64 {
-    if a.is_nan() && b.is_nan() {
+/// Minimum of two counts, or NaN when either is missing.
+///
+/// The minimum of a missing count and a present one is unknown, so it stays
+/// missing; LightGBM handles NaN natively.
+pub(crate) fn min_propagate_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
         f64::NAN
-    } else if a.is_nan() {
-        b
-    } else if b.is_nan() {
-        a
     } else {
         a.min(b)
     }
@@ -611,10 +611,10 @@ pub(crate) fn compute_name_counts_data(
     let (Some(c1), Some(c2)) = (counts1, counts2) else {
         return [f64::NAN; 6];
     };
-    let min_first = nanmin(c1.first, c2.first);
-    let min_first_last = nanmin(c1.first_last, c2.first_last);
-    let min_last = nanmin(c1.last, c2.last);
-    let min_last_first_initial = nanmin(c1.last_first_initial, c2.last_first_initial);
+    let min_first = min_propagate_nan(c1.first, c2.first);
+    let min_first_last = min_propagate_nan(c1.first_last, c2.first_last);
+    let min_last = min_propagate_nan(c1.last, c2.last);
+    let min_last_first_initial = min_propagate_nan(c1.last_first_initial, c2.last_first_initial);
     let max_first = max_propagate_nan(c1.first, c2.first);
     let max_first_last = max_propagate_nan(c1.first_last, c2.first_last);
     [
@@ -762,10 +762,16 @@ pub(crate) fn middle_one_missing(name1: Option<&str>, name2: Option<&str>) -> f6
     }
 }
 
+/// 1.0 when either first name is a single character, 0.0 when neither is, and
+/// NaN when that depends on a missing first name.
 pub(crate) fn single_char_first(name1: Option<&str>, name2: Option<&str>) -> f64 {
     let n1 = name1.unwrap_or("");
     let n2 = name2.unwrap_or("");
     let val = py_len_is_one(n1) || py_len_is_one(n2);
+    if !val && (n1.is_empty() || n2.is_empty()) {
+        // A missing first name could be an initial, so the answer is unknown.
+        return f64::NAN;
+    }
     if val {
         1.0
     } else {
@@ -834,15 +840,9 @@ pub(crate) fn normalize_paper_year(year: Option<i64>) -> Option<i64> {
     year.filter(|year| *year > 0 && !PLACEHOLDER_YEARS.contains(year))
 }
 
-pub(crate) fn year_diff(year1: Option<i64>, year2: Option<i64>, legacy_paper_years: bool) -> f64 {
-    let normalize = |year: Option<i64>| {
-        if legacy_paper_years {
-            year.filter(|year| *year > 0)
-        } else {
-            normalize_paper_year(year)
-        }
-    };
-    let (Some(y1_raw), Some(y2_raw)) = (normalize(year1), normalize(year2)) else {
+pub(crate) fn year_diff(year1: Option<i64>, year2: Option<i64>) -> f64 {
+    let (Some(y1_raw), Some(y2_raw)) = (normalize_paper_year(year1), normalize_paper_year(year2))
+    else {
         return f64::NAN;
     };
     let y1 = y1_raw as f64;
@@ -1263,6 +1263,22 @@ mod dot_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod missing_pair_input_tests {
+    use super::{min_propagate_nan, single_char_first};
+
+    #[test]
+    fn missing_inputs_stay_missing_unless_the_present_side_decides() {
+        assert!(min_propagate_nan(f64::NAN, 3.0).is_nan());
+        assert_eq!(min_propagate_nan(2.0, 3.0), 2.0);
+        // A single-character name decides the flag; a missing name beside a full one is unknown.
+        assert_eq!(single_char_first(Some("j"), None), 1.0);
+        assert!(single_char_first(Some("john"), None).is_nan());
+        assert!(single_char_first(Some(""), Some("john")).is_nan());
+        assert_eq!(single_char_first(Some("john"), Some("mary")), 0.0);
     }
 }
 

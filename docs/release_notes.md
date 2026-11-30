@@ -39,12 +39,50 @@
   cannot read, and never prints a matched address.
   Before the rename it opens the dataset bundle, merged with the count index as users sync it, with
   the normal release-root reader, and checks every conversion provenance record.
+- LightGBM inputs keep missing values as NaN; nothing fills them. The pairwise and linker feature
+  contracts move to version 3, and loaders refuse versions 1 and 2: 1.5 models must be trained on
+  this code, and 1.4 and earlier models stay on `1.0.0b14`. The contract-1 raw paper-year rule is
+  removed: `RustFeaturizer.with_legacy_paper_years`, the planners' and row builder's
+  `legacy_paper_years` options, and `FeaturizationInfo.legacy_paper_years`. Fixed rankers must come
+  from a current-contract bundle.
+  - `many_pairs_featurize`, `featurize` and `featurize_pairs_with_rust` no longer take `nan_value`,
+    and the native featurizer no longer takes a fill value.
+  - Pairwise name-count minima are NaN when either signature's count is missing. They used to take
+    the other signature's count.
+  - `english_count`, `same_language` and `language_reliability_min` are NaN unless both papers have
+    a detected language; an undetected title (`"un"`) counts as missing. `specter_cosine_sim` needs
+    two titles detected as English, so it is NaN when either is undetected. `single_char_first` is NaN
+    when a first name is missing and neither name is a single character.
+  - Component summaries skip all-zero and non-finite SPECTER vectors, so they no longer take exemplar
+    slots or poison the centroid.
+  - A lone retrieved candidate has no competitor, so its retrieval gap is NaN, and so are the linker
+    scores built on it unless a known zero factor decides them. Linker row signals that every row has
+    (retrieval score and rank, cluster size, years and their missing flags) reject NaN.
+  - Linker `pw_*` aggregates skip missing pair values instead of counting them as 0, and a row with
+    no observed value gets NaN.
+  - Linker row features are NaN when their evidence is missing: distances of a row without scored
+    pairs (were 1.0), SPECTER similarities without a usable vector (absent, all zero or non-finite),
+    name-count rarities without counts, affiliation and coauthor overlaps with an empty side,
+    author-list evidence without recorded author lists on both sides, candidate author counts without
+    recorded authors, year compatibility, gaps and span with a missing or placeholder year, affiliation
+    contradiction without affiliations, anchor evidence count without a distance, and first-name match
+    and length features without a dominant first name. All of these used to be 0.0. A product with a
+    known zero factor stays 0.0, and a group without any distance has no best top-5 candidate.
+  - Linker training and inference accept NaN features and reject only infinity. The private
+    `pairwise_model_nan_value`, `pairwise_aggregate_nan_value` and runtime `nan_value` parameters
+    are removed.
+- Split checks and Medline augmentation read pair CSV identifiers as text, as training does, so
+  `001` and `NA` keep their identity.
+- The EPS sweep allocates subblock keys as production does, so a block named like a generated
+  subblock keeps all of its signatures.
+- Linker training uses the inference feature assembler. Structural cleaning counts each component
+  member once, so a component that lists its query twice is still dropped as self-only.
 
 ## 1.0.0b14 and model 1.4 (2026-11-23)
 
 - Model and data release `1.4` is published under `s3://ai2-s2-research-public/s2and/1.4/`
   (`inference/` and `dataset/`; no `source/` bundle). Load `production_model_v1.4` with
-  `s2and` `1.0.0b14` or later. See [data](data.md).
+  `s2and` `1.0.0b14`; releases after it read only feature contract 3. See [data](data.md).
 - `1.4` retrains both pairwise heads and the incremental linker on corrected labels and
   November giant-block ORCID data, with a refreshed name-count index and ORCID counts.
   EPS is `0.38`; see [the EPS decisions](eps_calibration.md#recorded-release-decisions).

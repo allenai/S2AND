@@ -41,7 +41,8 @@ def _row_feature_fixture(row_count: int) -> dict[str, np.ndarray]:
     }
 
 
-def test_assemble_linker_feature_matrix_rejects_nonfinite_pairwise_values() -> None:
+def test_assemble_linker_feature_matrix_keeps_missing_and_rejects_infinite_values() -> None:
+    """NaN marks a missing value and reaches LightGBM; infinity is invalid."""
     row_count = 2
     candidate_batch = LinkerCandidateBatch(
         row_count=row_count,
@@ -56,10 +57,19 @@ def test_assemble_linker_feature_matrix_rejects_nonfinite_pairwise_values() -> N
     stats = _static_pairwise_stats(pairwise_matrix, pairwise_columns)
 
     pairwise_matrix[0, column] = np.nan
-    with pytest.raises(ValueError, match="NaN values"):
-        features.assemble_linker_feature_matrix(candidate_batch, row_features, pairwise_stats=stats)
+    row_features["min_distance"][1] = np.nan
+    assembled = features.assemble_linker_feature_matrix(candidate_batch, row_features, pairwise_stats=stats)
+    columns = list(assembled.feature_columns)
+    assert np.isnan(assembled.matrix[0, columns.index("pw_mean_middle_names_equal")])
+    assert np.isnan(assembled.matrix[1, columns.index("min_distance")])
+    assert np.isfinite(np.delete(assembled.matrix, [columns.index("pw_mean_middle_names_equal")], axis=1)[0]).all()
 
     pairwise_matrix[0, column] = np.inf
+    with pytest.raises(ValueError, match="infinite values"):
+        features.assemble_linker_feature_matrix(candidate_batch, row_features, pairwise_stats=stats)
+
+    pairwise_matrix[0, column] = 0.0
+    row_features["min_distance"][1] = np.inf
     with pytest.raises(ValueError, match="infinite values"):
         features.assemble_linker_feature_matrix(candidate_batch, row_features, pairwise_stats=stats)
 

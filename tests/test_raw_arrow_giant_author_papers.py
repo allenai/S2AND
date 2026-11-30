@@ -154,26 +154,31 @@ def _reference_evidence(
 
     query_paper, query_position, _ = signatures[query]
     query_local = _local_names(query_paper, query_position)
-    jaccard = containment = overlap = local_jaccard = local_overlap = 0.0
-    log_absdiff = math.inf
+    # A comparison without data on both sides stays missing (NaN), as in the planner.
+    jaccard = containment = overlap = local_jaccard = local_overlap = log_absdiff = math.nan
     for member in members:
         member_paper, member_position, _ = signatures[member]
         pair_jaccard, pair_containment, pair_overlap, pair_log_absdiff = _paper_pair_evidence(query_paper, member_paper)
-        jaccard = max(jaccard, pair_jaccard)
-        containment = max(containment, pair_containment)
-        overlap = max(overlap, pair_overlap)
-        log_absdiff = min(log_absdiff, pair_log_absdiff)
+        jaccard = max(jaccard, pair_jaccard) if not math.isnan(jaccard) else pair_jaccard
+        containment = max(containment, pair_containment) if not math.isnan(containment) else pair_containment
+        overlap = max(overlap, pair_overlap) if not math.isnan(overlap) else pair_overlap
+        log_absdiff = min(log_absdiff, pair_log_absdiff) if not math.isnan(log_absdiff) else pair_log_absdiff
         if member == query:
             continue
         member_local = _local_names(member_paper, member_position)
         local_intersection = len(query_local & member_local)
         local_union = len(query_local | member_local)
         if local_union:
-            local_jaccard = max(local_jaccard, local_intersection / local_union)
-        local_overlap = max(local_overlap, float(local_intersection))
+            pair_local_jaccard = local_intersection / local_union
+            local_jaccard = pair_local_jaccard if math.isnan(local_jaccard) else max(local_jaccard, pair_local_jaccard)
+            local_overlap = (
+                float(local_intersection)
+                if math.isnan(local_overlap)
+                else max(local_overlap, float(local_intersection))
+            )
     return [
-        _round_six(value)
-        for value in (jaccard, containment, overlap, local_jaccard, local_overlap, 0.0 if not members else log_absdiff)
+        np.float32(np.nan) if math.isnan(value) else _round_six(value)
+        for value in (jaccard, containment, overlap, local_jaccard, local_overlap, log_absdiff)
     ]
 
 

@@ -117,7 +117,7 @@ def test_rust_fastcluster_condensed_order_overrides_and_chunk_telemetry(
     by_id = {signature_id: index for index, signature_id in enumerate(rust_featurizer.signature_ids())}
     pairs = list(combinations((by_id[signature_id] for signature_id in signatures), 2))
     rows = rust_featurizer.featurize_pairs_matrix_indexed(
-        pairs, list(clusterer.featurizer_info.selected_feature_indices()), 1, np.nan
+        pairs, list(clusterer.featurizer_info.selected_feature_indices()), 1
     )
     expected = 1.0 - clusterer.classifier.predict_proba_positive(rows)
     np.testing.assert_array_equal(unsupervised.view(np.uint64), expected.view(np.uint64))

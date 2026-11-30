@@ -55,8 +55,9 @@ def _float_signal(row_signals: Mapping[str, Any], name: str, row_count: int) -> 
     values = np.asarray(row_signals[name], dtype=np.float32)
     if values.ndim != 1 or len(values) != row_count:
         raise ValueError(f"Signal {name!r} must be 1D with row_count={row_count}, got shape={values.shape}")
-    if np.isnan(values).any():
-        raise ValueError(f"Signal {name!r} contains NaN values")
+    # NaN marks missing evidence and reaches LightGBM as missing.
+    if np.isinf(values).any():
+        raise ValueError(f"Signal {name!r} contains infinite values")
     return values
 
 
@@ -125,17 +126,13 @@ def _coerce_promoted_row_feature_telemetry(result: Mapping[str, Any]) -> dict[st
 def build_promoted_non_pairwise_row_features_with_telemetry(
     candidate_batch: LinkerCandidateBatch,
     row_signals: Mapping[str, Any],
-    *,
-    legacy_paper_years: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, int]]:
     """Build promoted non-`pw_*` linker features and return Rust row-formula telemetry."""
 
     from s2and.runtime import load_s2and_rust_extension
 
     s2and_rust = load_s2and_rust_extension()
-    result = s2and_rust.promoted_linker_non_pairwise_features(
-        _rust_payload(candidate_batch, row_signals), legacy_paper_years=legacy_paper_years
-    )
+    result = s2and_rust.promoted_linker_non_pairwise_features(_rust_payload(candidate_batch, row_signals))
     if not isinstance(result, Mapping):
         raise RuntimeError("Rust promoted row-feature result must be a mapping")
     telemetry = _coerce_promoted_row_feature_telemetry(result)
@@ -158,12 +155,8 @@ def build_promoted_non_pairwise_row_features_with_telemetry(
 def build_promoted_non_pairwise_row_features(
     candidate_batch: LinkerCandidateBatch,
     row_signals: Mapping[str, Any],
-    *,
-    legacy_paper_years: bool = False,
 ) -> dict[str, np.ndarray]:
     """Build promoted non-`pw_*` linker features with the Rust row-formula kernel."""
 
-    features, _telemetry = build_promoted_non_pairwise_row_features_with_telemetry(
-        candidate_batch, row_signals, legacy_paper_years=legacy_paper_years
-    )
+    features, _telemetry = build_promoted_non_pairwise_row_features_with_telemetry(candidate_batch, row_signals)
     return features

@@ -74,10 +74,9 @@ def test_fixed_ranker_load_checks_bundle_and_requested_hash(tmp_path: Path) -> N
 
     _, bundle, digest = _fixed_ranker_fixture(tmp_path)
     path = bundle / COMPLETE_MANIFEST_FILES["incremental_linker_booster"]
-    loaded, source, contract = promoted_train._load_fixed_ranker(bundle, digest)
+    loaded, source = promoted_train._load_fixed_ranker(bundle, digest)
     assert source == path
     assert loaded.num_feature() == len(promoted_train.promoted_linker_feature_columns())
-    assert contract == 1
     with pytest.raises(ValueError, match="ranker.*SHA-256"):
         promoted_train._load_fixed_ranker(bundle, "0" * 64)
     path.write_text("changed", encoding="utf-8")

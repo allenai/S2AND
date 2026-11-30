@@ -47,9 +47,7 @@ def native_block_scorers(native_features: Any, tmp_path_factory: pytest.TempPath
     for index, features in enumerate((FEATURES, NAMELESS_FEATURES)):
         info = FeaturizationInfo(features_to_use=features)
         rows = np.asarray(
-            native_features.featurize_pairs_matrix_indexed(
-                _block_pairs(), list(info.selected_feature_indices()), 1, np.nan
-            )
+            native_features.featurize_pairs_matrix_indexed(_block_pairs(), list(info.selected_feature_indices()), 1)
         )
         labels = rng.integers(0, 2, size=len(rows))
         labels[0], labels[1] = 0, 1
@@ -76,7 +74,7 @@ def _featurize_then_score(
 
     def model_distances(classifier: Any, info: FeaturizationInfo) -> np.ndarray:
         indices = list(info.selected_feature_indices())
-        rows = np.asarray(native_features.featurize_pairs_matrix_indexed(pairs, indices, 1, np.nan))
+        rows = np.asarray(native_features.featurize_pairs_matrix_indexed(pairs, indices, 1))
         return 1.0 - classifier.predict_proba_positive(rows)
 
     scores = model_distances(clusterer.classifier, clusterer.featurizer_info)

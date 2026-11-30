@@ -576,7 +576,7 @@ def test_distance_cache_rejects_a_different_pairwise_contract(tmp_path: Path) ->
 
     path = bundle / "manifest.json"
     manifest = json.loads(path.read_text(encoding="utf-8"))
-    manifest["feature_contract_version"] = 1
+    manifest["feature_contract_version"] += 1
     path.write_text(json.dumps(manifest), encoding="utf-8")
     current = sweep_eps_on_linking_gold._cache_metadata(cast(Any, args), "block", ["1", "2"], "generation")
     with pytest.raises(ValueError, match="pairwise_model_sha256"):

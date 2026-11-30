@@ -57,7 +57,7 @@ _NAME_COUNTS_INDEX_HEADER_LEN = 32
 def _indexed_pair_matrix(featurizer: Any, pairs: list[tuple[str, str]]) -> np.ndarray:
     signature_id_to_index = {str(signature_id): index for index, signature_id in enumerate(featurizer.signature_ids())}
     indexed_pairs = [(signature_id_to_index[left], signature_id_to_index[right]) for left, right in pairs]
-    return np.asarray(featurizer.featurize_pairs_matrix_indexed(indexed_pairs, None, 1, np.nan))
+    return np.asarray(featurizer.featurize_pairs_matrix_indexed(indexed_pairs, None, 1))
 
 
 @pytest.mark.parametrize(
@@ -516,9 +516,11 @@ def test_raw_arrow_candidate_plans_accept_empty_paper_author_lists(tmp_path: Pat
         assert set(plan["row_component_keys"]) == {"c_match", "c_other"}
         assert set(plan_pair_ids(plan)[1]) == {"s1", "s2"}
         matching_row = plan["row_component_keys"].index("c_match")
-        assert plan["coauthor_overlap"][matching_row] == 0
+        # A query without coauthors has no coauthor overlap to measure.
+        assert np.isnan(plan["coauthor_overlap"][matching_row])
         np.testing.assert_array_equal(plan["row_query_has_coauthors"], np.zeros(2, dtype=np.uint8))
-        assert plan["row_candidate_cluster_max_paper_author_count"][matching_row] == 0
+        # No author rows were recorded for the candidate paper, so its author count is missing.
+        assert np.isnan(plan["row_candidate_cluster_max_paper_author_count"][matching_row])
     with pa.memory_map(paths["paper_authors"], "r") as source:
         assert pa.ipc.open_file(source).read_all().equals(retained_authors)
 
@@ -632,7 +634,6 @@ def test_rust_featurizer_from_arrow_dataset_accepts_empty_specter_table(tmp_path
             [(signature_index["q1"], signature_index["s1"])],
             None,
             1,
-            np.nan,
         )
     )
 
@@ -1151,7 +1152,10 @@ def test_raw_arrow_candidate_plan_matches_multi_query_auto_views_and_specter(tmp
 
     assert with_zero["telemetry"]["specter_count"] == 5
     assert "s_other" in plan_pair_ids(with_zero)[1]
-    assert np.isfinite(with_zero["specter_centroid_similarity"]).all()
+    # p_other's all-zero vector is missing, as in the pairwise SPECTER feature.
+    zero_rows = np.asarray(with_zero["row_component_keys"]) == "c_other"
+    assert zero_rows.any()
+    np.testing.assert_array_equal(np.isnan(with_zero["specter_centroid_similarity"]), zero_rows)
 
 
 def test_raw_arrow_candidate_plan_excludes_query_seed_and_handles_missing_metadata(tmp_path: Path) -> None:
@@ -1209,7 +1213,8 @@ def test_raw_arrow_candidate_plan_excludes_query_seed_and_handles_missing_metada
     assert set(plan_pair_ids(plan)[1]) == {"s1", "s2"}
     assert plan["query_views"] == ["full"]
     np.testing.assert_array_equal(plan["row_query_has_coauthors"], np.zeros(int(plan["row_count"]), dtype=np.uint8))
-    np.testing.assert_allclose(plan["coauthor_overlap"], np.zeros(int(plan["row_count"]), dtype=np.float32))
+    # A query without coauthors has no coauthor overlap to measure.
+    assert np.isnan(plan["coauthor_overlap"]).all()
 
     narrow_plan = _raw_candidate_plan_arrow(paths, ["q1"], top_k=1, query_view="auto")
 
@@ -1668,36 +1673,9 @@ def test_index_verification_rejects_out_of_bounds_record_and_runtime_open_stays_
     assert _native_featurizer(paths, ["q1", "s1", "s2"], set()) is not None
 
 
-def test_labeled_planner_preserves_contract_one_years(tmp_path: Path) -> None:
-    from s2and.runtime import load_s2and_rust_extension
-
-    paths = base_arrow_paths(tmp_path, years=[1800, 2015, 2010])
-    with open_arrow_dataset(paths) as arrow:
-        planner_type = load_s2and_rust_extension().RawArrowLabeledCandidatePlanner
-        legacy = planner_type(arrow.native, {"component": ("s1",)}, num_threads=1, legacy_paper_years=True)
-        modern = planner_type(arrow.native, {"component": ("s1",)}, num_threads=1)
-        legacy_plan = legacy.plan(["q1"], ["full"], ["group"], ["component"], [1])
-        modern_plan = modern.plan(["q1"], ["full"], ["group"], ["component"], [1])
-    assert list(legacy_plan["row_query_year_missing"]) == [0]
-    assert list(legacy_plan["row_query_years"]) == [1800]
-    assert list(modern_plan["row_query_year_missing"]) == [1]
-
-
-def test_legacy_pairwise_year_diff_treats_nonpositive_as_missing(tmp_path: Path) -> None:
-    from s2and.featurizer import FeaturizationInfo
-
-    paths = base_arrow_paths(tmp_path, years=[0, 2015, 2010])
-    legacy = _native_featurizer(paths, ["q1", "s1"], set()).with_legacy_paper_years()
-    matrix = _indexed_pair_matrix(legacy, [("q1", "s1")])
-    year_index = FeaturizationInfo(["year_diff"]).selected_feature_indices()[0]
-    assert np.isnan(matrix[0, year_index])
-
-
 @pytest.mark.parametrize(
     ("years", "year_options", "query_year_missing", "candidate_year_min"),
     [
-        pytest.param([0, 2015, 2010], {"legacy_paper_years": True}, 1, 2015, id="nonpositive"),
-        pytest.param([1801, 1800, 1810], {"legacy_paper_years": True}, 0, 1800, id="legacy-seed"),
         pytest.param([1800, 2015, 2010], {}, 1, 2015, id="default"),
     ],
 )

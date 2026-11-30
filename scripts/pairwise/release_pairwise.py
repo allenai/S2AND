@@ -244,7 +244,6 @@ def _pairwise_predictions(
         clusterer.featurizer_info,
         nameless_featurizer_info=clusterer.nameless_featurizer_info,
         n_jobs=int(args.n_jobs),
-        nan_value=np.nan,
         total_ram_bytes=args.total_ram_bytes,
     )
     if nameless_features is None or clusterer.nameless_classifier is None:

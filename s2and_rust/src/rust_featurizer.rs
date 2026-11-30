@@ -15,7 +15,6 @@ pub(crate) struct RustFeaturizer {
     cluster_seeds_require: HashMap<String, ClusterId>,
     cluster_seed_require_value: f64,
     cluster_seed_disallow_value: f64,
-    legacy_paper_years: bool,
     name_counts_manifest_sha256: Option<String>,
     cluster_seeds_disallow_index: OnceLock<HashMap<String, HashSet<String>>>,
 }
@@ -169,7 +168,6 @@ mod constraint_key_tests {
             cluster_seeds_require,
             cluster_seed_require_value: -1.0,
             cluster_seed_disallow_value: 1e6,
-            legacy_paper_years: false,
             name_counts_manifest_sha256: None,
             cluster_seeds_disallow_index: OnceLock::new(),
         }
@@ -678,9 +676,10 @@ impl<'a> PairNameMemo<'a> {
 /// The SPECTER cosine feature of one pair, plus one; NaN unless both papers
 /// are English or unknown and have nonzero vectors.
 fn specter_pair_feature(p1: &PaperData, p2: &PaperData) -> f64 {
-    let english_or_unknown =
-        |paper: &PaperData| matches!(paper.predicted_language.as_deref(), Some("en" | "un"));
-    if !(english_or_unknown(p1) && english_or_unknown(p2)) {
+    // SPECTER is compared only between English papers; an undetected ("un") or absent
+    // language leaves that unknown, so the feature is missing.
+    let english = |paper: &PaperData| paper.predicted_language.as_deref() == Some("en");
+    if !(english(p1) && english(p2)) {
         return f64::NAN;
     }
     let (Some(specter_a), Some(specter_b)) = (p1.specter.as_ref(), p2.specter.as_ref()) else {
@@ -820,17 +819,6 @@ impl SharedOutput {
     #[inline]
     unsafe fn write(&self, offset: usize, value: f64) {
         *self.0.add(offset) = value;
-    }
-}
-
-/// A feature value as the pairwise model reads it: `nan_value` for a missing
-/// value, unless `nan_value` is itself NaN.
-#[inline]
-fn model_input(value: f64, nan_value: f64) -> f64 {
-    if value.is_nan() && !nan_value.is_nan() {
-        nan_value
-    } else {
-        value
     }
 }
 
@@ -1177,7 +1165,7 @@ impl RustFeaturizer {
         feats[columns::COAUTHOR_MATCH] = coauthors.name_match;
 
         feats[columns::VENUE_OVERLAP] = dense_counter_jaccard(&p1.venue_ngrams, &p2.venue_ngrams);
-        feats[columns::YEAR_DIFF] = year_diff(p1.year, p2.year, self.legacy_paper_years);
+        feats[columns::YEAR_DIFF] = year_diff(p1.year, p2.year);
 
         feats[columns::TITLE_OVERLAP_WORDS] =
             dense_counter_jaccard(&p1.title_words, &p2.title_words);
@@ -1186,35 +1174,31 @@ impl RustFeaturizer {
                 dense_counter_jaccard(&p1.title_chars, &p2.title_chars);
         }
 
-        let english_or_unknown_count = {
-            let mut count = 0i64;
-            if let Some(l1) = p1.predicted_language.as_deref() {
-                if l1 == "en" || l1 == "un" {
-                    count += 1;
-                }
-            }
-            if let Some(l2) = p2.predicted_language.as_deref() {
-                if l2 == "en" || l2 == "un" {
-                    count += 1;
-                }
-            }
-            count
-        };
-
         feats[columns::POSITION_DIFF] = position_diff(s1.position, s2.position);
         feats[columns::ABSTRACT_COUNT] = (p1.has_abstract as i64 + p2.has_abstract as i64) as f64;
-        feats[columns::ENGLISH_COUNT] = english_or_unknown_count as f64;
-        let same_lang = match (
-            p1.predicted_language.as_deref(),
-            p2.predicted_language.as_deref(),
-        ) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a == b,
-            _ => false,
-        };
-        feats[columns::SAME_LANGUAGE] = if same_lang { 1.0 } else { 0.0 };
-        feats[columns::LANGUAGE_RELIABILITY_MIN] =
-            p1.language_reliability.min(p2.language_reliability);
+        // An absent or undetected ("un") language is missing, so every language feature
+        // of the pair is NaN unless both languages are known.
+        fn known_language(paper: &PaperData) -> Option<&str> {
+            paper
+                .predicted_language
+                .as_deref()
+                .filter(|language| *language != "un")
+        }
+        let (language_features, language_reliability_min) =
+            match (known_language(p1), known_language(p2)) {
+                (Some(l1), Some(l2)) => (
+                    Some((
+                        f64::from(u8::from(l1 == "en")) + f64::from(u8::from(l2 == "en")),
+                        f64::from(u8::from(l1 == l2)),
+                    )),
+                    p1.language_reliability.min(p2.language_reliability),
+                ),
+                _ => (None, f64::NAN),
+            };
+        let (english_count, same_language) = language_features.unwrap_or((f64::NAN, f64::NAN));
+        feats[columns::ENGLISH_COUNT] = english_count;
+        feats[columns::SAME_LANGUAGE] = same_language;
+        feats[columns::LANGUAGE_RELIABILITY_MIN] = language_reliability_min;
 
         let counts = compute_name_counts_data(s1.name_counts.as_ref(), s2.name_counts.as_ref());
         feats[columns::FIRST_NAME_COUNT_MIN] = counts[0];
@@ -1862,7 +1846,6 @@ impl RustFeaturizer {
         &'data self,
         pairs: &[(u32, u32)],
         indices: &[usize],
-        nan_value: f64,
         lookup: &Lookup,
     ) -> Vec<f64>
     where
@@ -1878,11 +1861,7 @@ impl RustFeaturizer {
                 let (s2, p2) = lookup(*right_idx);
                 let row = self.featurize_pair_data(s1, s2, p1, p2);
                 for (dest, idx) in out_row.iter_mut().zip(indices.iter()) {
-                    let mut value = row[*idx];
-                    if value.is_nan() && !nan_value.is_nan() {
-                        value = nan_value;
-                    }
-                    *dest = value;
+                    *dest = row[*idx];
                 }
             });
         buffer
@@ -1896,7 +1875,6 @@ impl RustFeaturizer {
         row_ranges: Option<&[PairAggregateRowRange]>,
         row_count: usize,
         aggregate_indices: &[usize],
-        nan_value: f64,
         lookup: &Lookup,
     ) -> PairAggregateBuffers
     where
@@ -1909,7 +1887,6 @@ impl RustFeaturizer {
                 ranges,
                 row_count,
                 aggregate_indices,
-                nan_value,
                 lookup,
             ),
             None => self.aggregate_pair_index_arrays_sequential(
@@ -1918,7 +1895,6 @@ impl RustFeaturizer {
                 owner_row_indices,
                 row_count,
                 aggregate_indices,
-                nan_value,
                 lookup,
             ),
         }
@@ -1942,7 +1918,6 @@ impl RustFeaturizer {
         nameless: Option<(&[usize], &RustLightGBMBooster)>,
         aggregate_indices: &[usize],
         aggregate_stride: usize,
-        nan_value: f64,
         lookup: &Lookup,
     ) -> (Vec<f64>, Vec<f64>)
     where
@@ -2019,13 +1994,13 @@ impl RustFeaturizer {
                         scored_rows.push(row);
                         let main_row = &mut main_tile[scored * main_cols..(scored + 1) * main_cols];
                         for (dest, index) in main_row.iter_mut().zip(main_indices.iter()) {
-                            *dest = model_input(features[*index], nan_value);
+                            *dest = features[*index];
                         }
                         if let Some((indices, _)) = nameless {
                             let nameless_row = &mut nameless_tile
                                 [scored * nameless_cols..(scored + 1) * nameless_cols];
                             for (dest, index) in nameless_row.iter_mut().zip(indices.iter()) {
-                                *dest = model_input(features[*index], nan_value);
+                                *dest = features[*index];
                             }
                         }
                     }
@@ -2109,14 +2084,11 @@ impl RustFeaturizer {
         sum: &mut f64,
         min: &mut f64,
         max: &mut f64,
-        mut value: f64,
-        nan_value: f64,
+        value: f64,
     ) {
+        // A missing value is skipped; LightGBM reads an aggregate without one as NaN.
         if value.is_nan() {
-            if nan_value.is_nan() {
-                return;
-            }
-            value = nan_value;
+            return;
         }
         *valid_count = valid_count.saturating_add(1);
         *sum += value;
@@ -2135,7 +2107,6 @@ impl RustFeaturizer {
         row_ranges: &[PairAggregateRowRange],
         row_count: usize,
         aggregate_indices: &[usize],
-        nan_value: f64,
         lookup: &Lookup,
     ) -> PairAggregateBuffers
     where
@@ -2180,7 +2151,6 @@ impl RustFeaturizer {
                                 &mut mins_row[aggregate_position],
                                 &mut maxs_row[aggregate_position],
                                 row[*feature_index],
-                                nan_value,
                             );
                         }
                     }
@@ -2210,7 +2180,6 @@ impl RustFeaturizer {
         owner_row_indices: &[u32],
         row_count: usize,
         aggregate_indices: &[usize],
-        nan_value: f64,
         lookup: &Lookup,
     ) -> PairAggregateBuffers
     where
@@ -2240,7 +2209,6 @@ impl RustFeaturizer {
                     &mut out.mins[stats_index],
                     &mut out.maxs[stats_index],
                     row[*feature_index],
-                    nan_value,
                 );
             }
         }
@@ -2612,7 +2580,6 @@ impl RustFeaturizer {
             cluster_seeds_require,
             cluster_seed_require_value,
             cluster_seed_disallow_value,
-            legacy_paper_years: false,
             name_counts_manifest_sha256: raw_name_counts.manifest_sha256().map(str::to_owned),
             cluster_seeds_disallow_index: OnceLock::new(),
         })
@@ -2621,14 +2588,6 @@ impl RustFeaturizer {
 
 #[pymethods]
 impl RustFeaturizer {
-    /// Keep source stamps on requests scored by contract 1.
-    fn with_legacy_paper_years(&self) -> Self {
-        Self {
-            legacy_paper_years: true,
-            ..self.clone()
-        }
-    }
-
     #[staticmethod]
     #[pyo3(
         signature = (
@@ -2810,7 +2769,6 @@ impl RustFeaturizer {
             cluster_seeds_require,
             cluster_seed_require_value: self.cluster_seed_require_value,
             cluster_seed_disallow_value: self.cluster_seed_disallow_value,
-            legacy_paper_years: self.legacy_paper_years,
             name_counts_manifest_sha256: self.name_counts_manifest_sha256.clone(),
             cluster_seeds_disallow_index: OnceLock::new(),
         })
@@ -2832,7 +2790,6 @@ impl RustFeaturizer {
             cluster_seeds_disallow: extract_pair_set(cluster_seeds_disallow)?,
             cluster_seed_require_value: self.cluster_seed_require_value,
             cluster_seed_disallow_value: self.cluster_seed_disallow_value,
-            legacy_paper_years: self.legacy_paper_years,
             name_counts_manifest_sha256: self.name_counts_manifest_sha256.clone(),
             cluster_seeds_disallow_index: OnceLock::new(),
         })
@@ -3359,14 +3316,13 @@ impl RustFeaturizer {
         pairs
     }
 
-    #[pyo3(signature = (pairs, selected_indices = None, num_threads = None, nan_value = f64::NAN))]
+    #[pyo3(signature = (pairs, selected_indices = None, num_threads = None))]
     fn featurize_pairs_matrix_indexed<'py>(
         &self,
         py: Python<'py>,
         mut pairs: Vec<(u32, u32)>,
         selected_indices: Option<Vec<usize>>,
         num_threads: Option<usize>,
-        nan_value: f64,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let row_count = pairs.len();
         let full_cols = self.full_feature_count();
@@ -3391,13 +3347,13 @@ impl RustFeaturizer {
         let out = py.allow_threads(|| {
             let compute = || match &lookup {
                 OwnedSignaturePaperLookup::Dense(dense_lookup) => {
-                    self.featurize_pair_index_matrix(&pairs, &indices, nan_value, &|index| {
+                    self.featurize_pair_index_matrix(&pairs, &indices, &|index| {
                         dense_lookup[index as usize]
                             .expect("dense signature index was validated before featurization")
                     })
                 }
                 OwnedSignaturePaperLookup::Compact(compact_lookup) => self
-                    .featurize_pair_index_matrix(&pairs, &indices, nan_value, &|index| {
+                    .featurize_pair_index_matrix(&pairs, &indices, &|index| {
                         compact_lookup[index as usize]
                     }),
             };
@@ -3846,7 +3802,7 @@ impl RustFeaturizer {
     /// Build row aggregates of index-array pair features without returning the features.
     ///
     /// Returns `(counts, valid_counts, sums, mins, maxs)`: the raw feature
-    /// values walked in pair order under `aggregate_nan_value`.
+    /// values walked in pair order, skipping missing values.
     #[pyo3(
         signature = (
             left_signature_indices,
@@ -3854,8 +3810,7 @@ impl RustFeaturizer {
             row_indices,
             row_count,
             aggregate_indices = None,
-            num_threads = None,
-            aggregate_nan_value = f64::NAN
+            num_threads = None
         )
     )]
     fn linker_pair_index_arrays_and_aggregate_stats<'py>(
@@ -3867,7 +3822,6 @@ impl RustFeaturizer {
         row_count: usize,
         aggregate_indices: Option<Vec<usize>>,
         num_threads: Option<usize>,
-        aggregate_nan_value: f64,
     ) -> PyResult<(
         Bound<'py, PyArray1<u32>>,
         Bound<'py, PyArray2<u64>>,
@@ -3918,7 +3872,6 @@ impl RustFeaturizer {
                         row_ranges.as_deref(),
                         row_count,
                         &resolved_aggregate_indices,
-                        aggregate_nan_value,
                         &|index| {
                             dense_lookup[index as usize]
                                 .expect("dense signature index was validated before aggregation")
@@ -3935,7 +3888,6 @@ impl RustFeaturizer {
                     row_ranges.as_deref(),
                     row_count,
                     &resolved_aggregate_indices,
-                    aggregate_nan_value,
                     &|index| compact_lookup[index as usize],
                 ),
             };
@@ -3995,11 +3947,11 @@ impl RustFeaturizer {
     ///
     /// Returns `(distances, counts, valid_counts, sums, mins, maxs)`. A
     /// distance is `1 - p_main`, or `((1 - p_main) + (1 - p_nameless)) / 2`
-    /// with a nameless booster, over the model columns with `nan_value`
-    /// applied; a pair with a label is not scored and reads `0.0`. The
+    /// with a nameless booster, over the model columns with missing values
+    /// kept as NaN; a pair with a label is not scored and reads `0.0`. The
     /// aggregates equal those of
     /// `linker_pair_index_arrays_and_aggregate_stats`: the raw feature
-    /// values walked in pair order under `aggregate_nan_value`.
+    /// values walked in pair order, skipping missing values.
     #[pyo3(signature = (
         left_signature_indices,
         right_signature_indices,
@@ -4011,9 +3963,7 @@ impl RustFeaturizer {
         nameless_booster = None,
         aggregate_indices = None,
         pair_labels = None,
-        num_threads = None,
-        nan_value = f64::NAN,
-        aggregate_nan_value = None
+        num_threads = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn score_linker_pair_index_arrays_and_aggregate_stats<'py>(
@@ -4030,8 +3980,6 @@ impl RustFeaturizer {
         aggregate_indices: Option<Vec<usize>>,
         pair_labels: Option<PyReadonlyArray1<'py, f64>>,
         num_threads: Option<usize>,
-        nan_value: f64,
-        aggregate_nan_value: Option<f64>,
     ) -> PyResult<(
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<u32>>,
@@ -4114,7 +4062,6 @@ impl RustFeaturizer {
         // The pool splits the aggregate buffer by tile, so it keeps one value
         // per pair even when no aggregates are asked for.
         let aggregate_stride = aggregate_cols.max(1);
-        let resolved_aggregate_nan_value = aggregate_nan_value.unwrap_or(nan_value);
 
         let lookup = py.allow_threads(|| {
             install_with_optional_rayon_pool(num_threads, || {
@@ -4132,7 +4079,6 @@ impl RustFeaturizer {
                     nameless,
                     &aggregate_indices,
                     aggregate_stride,
-                    nan_value,
                     &|index| {
                         dense_lookup[index as usize]
                             .expect("dense signature index was validated before scoring")
@@ -4151,7 +4097,6 @@ impl RustFeaturizer {
                     nameless,
                     &aggregate_indices,
                     aggregate_stride,
-                    nan_value,
                     &|index| compact_lookup[index as usize],
                 ),
             };
@@ -4171,7 +4116,6 @@ impl RustFeaturizer {
                         &mut out.mins[stats_start + position],
                         &mut out.maxs[stats_start + position],
                         aggregate_values[value_start + position],
-                        resolved_aggregate_nan_value,
                     );
                 }
             }

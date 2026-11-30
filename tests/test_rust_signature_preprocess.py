@@ -61,7 +61,7 @@ def test_short_coauthor_tokens_count_as_shared_coauthors(tmp_path):
     rust_featurizer = feature_port._get_rust_featurizer(dataset)  # noqa: SLF001
     index = {str(signature_id): position for position, signature_id in enumerate(rust_featurizer.signature_ids())}
     rust_features = np.asarray(
-        rust_featurizer.featurize_pairs_matrix_indexed([(index["s1"], index["s2"])], None, 1, np.nan),
+        rust_featurizer.featurize_pairs_matrix_indexed([(index["s1"], index["s2"])], None, 1),
         dtype=np.float64,
     )[0]
     coauthor_similarity_idx = FeaturizationInfo().feature_group_to_index["coauthor_similarity"][1]

@@ -34,7 +34,6 @@ def _featurize_pair_indexed_rust(dataset, sig_id_1: str, sig_id_2: str) -> np.nd
             [(signature_id_to_index[str(sig_id_1)], signature_id_to_index[str(sig_id_2)])],
             None,
             getattr(dataset, "n_jobs", 1),
-            np.nan,
         ),
         dtype=np.float64,
     )[0]
@@ -217,13 +216,13 @@ def test_rust_indexed_featurization_keeps_empty_shape_and_validation(arrow_datas
     rust_featurizer = _get_rust_featurizer(arrow_dataset)
 
     matrix = np.asarray(
-        rust_featurizer.featurize_pairs_matrix_indexed([], [0, 1], 1, np.nan),
+        rust_featurizer.featurize_pairs_matrix_indexed([], [0, 1], 1),
         dtype=np.float64,
     )
 
     assert matrix.shape == (0, 2)
     with pytest.raises(ValueError, match="selected_indices contains out-of-range index"):
-        rust_featurizer.featurize_pairs_matrix_indexed([], [10_000], 1, np.nan)
+        rust_featurizer.featurize_pairs_matrix_indexed([], [10_000], 1)
 
 
 def test_single_initial_name_text_features_are_computed(tmp_path):
@@ -390,9 +389,11 @@ def test_raw_arrow_language_detection_rejects_control_characters(tmp_path, contr
     rust_features = _featurize_pair_indexed_rust(arrow_dataset, signature_id_1, signature_id_2)
     feature_names = featurizer_mod.FeaturizationInfo().get_feature_names()
 
-    for feature_name in ("same_language", "language_reliability_min"):
+    # The control-character title detects as "un", an undetected language, so the pair's
+    # language features are missing.
+    for feature_name in ("same_language", "language_reliability_min", "english_count"):
         feature_index = feature_names.index(feature_name)
-        assert equalish(rust_features[feature_index], 0.0)
+        assert np.isnan(rust_features[feature_index])
 
 
 def test_indexed_constraint_rust_uses_dataset_name_tuple_aliases(tmp_path):

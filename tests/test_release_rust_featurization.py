@@ -154,7 +154,7 @@ def _arrow_reference(inputs: dict[str, Any], arrow_dataset: ArrowDataset) -> AND
     )
 
 
-def _reference_features(pairs: list[Any], dataset: ANDData, nan_value: float = np.nan) -> tuple[Any, ...]:
+def _reference_features(pairs: list[Any], dataset: ANDData) -> tuple[Any, ...]:
     """Features from ``many_pairs_featurize`` over the full Arrow featurizer."""
     return many_pairs_featurize(
         pairs,
@@ -162,18 +162,16 @@ def _reference_features(pairs: list[Any], dataset: ANDData, nan_value: float = n
         MAIN_INFO,
         n_jobs=1,
         nameless_featurizer_info=NAMELESS_INFO,
-        nan_value=nan_value,
     )
 
 
-def _rust_features(pairs: list[Any], featurizer: Any, nan_value: float = np.nan) -> tuple[Any, ...]:
+def _rust_features(pairs: list[Any], featurizer: Any) -> tuple[Any, ...]:
     return featurize_pairs_with_rust(
         featurizer,
         pairs,
         MAIN_INFO,
         nameless_featurizer_info=NAMELESS_INFO,
         n_jobs=2,
-        nan_value=nan_value,
         total_ram_bytes=1_000_000_000,
     )
 
@@ -337,10 +335,8 @@ def test_rust_training_features_and_cluster_partitions_match_the_generic_route(
         assert len(featurizer.signature_ids()) < len(dataset.signatures)
         _assert_features_match(reference_train, _rust_features(train_pairs, featurizer))
         _assert_features_match(_reference_features(val_pairs, arrow_reference), _rust_features(val_pairs, featurizer))
-        # A non-NaN nan_value is applied after featurization, as many_pairs_featurize does.
-        replaced = _rust_features(train_pairs, featurizer, nan_value=-1.0)
-        _assert_features_match(_reference_features(train_pairs, arrow_reference, nan_value=-1.0), replaced)
-        assert not np.isnan(replaced[0]).any()
+        # Missing features reach LightGBM as NaN; nothing replaces them.
+        assert np.isnan(_rust_features(train_pairs, featurizer)[0]).any()
 
         features, labels, nameless = _rust_features([], featurizer)
         assert features.shape == (0, len(MAIN_INFO.selected_feature_indices()))

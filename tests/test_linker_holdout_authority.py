@@ -207,8 +207,6 @@ def test_materializer_filters_before_structural_or_feature_work(
             table_keys=("train_path",),
             holdout_identities=identities,
             max_exemplars=4,
-            pairwise_model_nan_value=float("nan"),
-            pairwise_aggregate_nan_value=0.0,
             arrow_datasets=cast(Any, {"toy": None}),
             query_sources=InitialQuerySources({}, None),
         )

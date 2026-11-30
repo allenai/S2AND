@@ -129,14 +129,13 @@ def test_native_candidate_aggregates_preserve_sparse_rows_across_chunks(tmp_path
         right_signature_indices=np.asarray([right for _, right in pairs], dtype=np.uint32),
         pair_row_indices=rows,
     )
-    matrix = np.asarray(native.featurize_pairs_matrix_indexed(pairs, feature_indices, 1, 0.0))
+    matrix = np.asarray(native.featurize_pairs_matrix_indexed(pairs, feature_indices, 1))
     monkeypatch.setattr(memory_budget, "RUST_BATCH_MAX_CHUNK_PAIRS", chunk_size)
     stats = linker_pairwise.compute_candidate_batch_pairwise_aggregate_stats_rust(
         dataset,
         batch,
         aggregate_feature_names=feature_names,
         n_jobs=2,
-        nan_value=0.0,
         featurizer=native if chunk_size == 2 else None,
         total_ram_bytes=1 << 40,
     )
@@ -145,10 +144,11 @@ def test_native_candidate_aggregates_preserve_sparse_rows_across_chunks(tmp_path
     np.testing.assert_array_equal(stats.counts, [2, 0, 1, 0, 0, 2])
     for row in range(6):
         values = matrix[rows == row]
-        np.testing.assert_array_equal(stats.valid_counts[row], [len(values)] * len(feature_names))
-        np.testing.assert_allclose(stats.sums[row], values.sum(axis=0))
-        np.testing.assert_allclose(stats.mins[row], np.min(values, axis=0, initial=np.inf))
-        np.testing.assert_allclose(stats.maxs[row], np.max(values, axis=0, initial=-np.inf))
+        valid = ~np.isnan(values)
+        np.testing.assert_array_equal(stats.valid_counts[row], valid.sum(axis=0))
+        np.testing.assert_allclose(stats.sums[row], np.nansum(values, axis=0))
+        np.testing.assert_allclose(stats.mins[row], np.min(np.where(valid, values, np.inf), axis=0, initial=np.inf))
+        np.testing.assert_allclose(stats.maxs[row], np.max(np.where(valid, values, -np.inf), axis=0, initial=-np.inf))
     assert np.isnan(stats.feature_matrix()[[1, 3, 4]]).all()
 
 
@@ -174,9 +174,9 @@ def test_dense_and_sparse_signature_index_layouts_produce_identical_features(tmp
     dense_pairs = [target_pair, *((index, index + 1) for index in range(signature_count - 1))]
     selected_indices = [0, 6, 10]
 
-    dense_owned = np.asarray(rust_featurizer.featurize_pairs_matrix_indexed(dense_pairs, selected_indices, 1, 0.0))
-    sparse_owned = np.asarray(rust_featurizer.featurize_pairs_matrix_indexed([target_pair], selected_indices, 1, 0.0))
-    np.testing.assert_allclose(sparse_owned[0], dense_owned[0], rtol=0.0, atol=0.0)
+    dense_owned = np.asarray(rust_featurizer.featurize_pairs_matrix_indexed(dense_pairs, selected_indices, 1))
+    sparse_owned = np.asarray(rust_featurizer.featurize_pairs_matrix_indexed([target_pair], selected_indices, 1))
+    np.testing.assert_allclose(sparse_owned[0], dense_owned[0], rtol=0.0, atol=0.0, equal_nan=True)
 
     def array_result(pairs: list[tuple[int, int]]):
         left = np.asarray([pair[0] for pair in pairs], dtype=np.uint32)
@@ -189,13 +189,14 @@ def test_dense_and_sparse_signature_index_layouts_produce_identical_features(tmp
             len(pairs),
             selected_indices,
             1,
-            0.0,
         )
 
     dense_counts, dense_valid, dense_sums, dense_mins, dense_maxs = array_result(dense_pairs)
     sparse_counts, sparse_valid, sparse_sums, sparse_mins, sparse_maxs = array_result([target_pair])
-    # Each pair is its own row, so the sums of a row are the feature values of its pair.
-    np.testing.assert_array_equal(np.asarray(dense_sums), dense_owned)
+    # Each pair is its own row, so a row's sums are its pair's present values; missing values are skipped.
+    present = ~np.isnan(dense_owned)
+    np.testing.assert_array_equal(np.asarray(dense_valid), present.astype(np.uint64))
+    np.testing.assert_array_equal(np.asarray(dense_sums), np.where(present, dense_owned, 0.0))
     np.testing.assert_array_equal(np.asarray(sparse_counts), np.asarray(dense_counts)[:1])
     np.testing.assert_array_equal(np.asarray(sparse_valid), np.asarray(dense_valid)[:1])
     np.testing.assert_allclose(np.asarray(sparse_sums), np.asarray(dense_sums)[:1], rtol=0.0, atol=0.0)

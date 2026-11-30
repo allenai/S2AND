@@ -44,12 +44,70 @@ def reference(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     }
 
 
-def _infos(legacy_years: bool) -> tuple[FeaturizationInfo, FeaturizationInfo]:
+def _infos() -> tuple[FeaturizationInfo, FeaturizationInfo]:
     main = FeaturizationInfo(features_to_use=list(DEFAULT_FEATURE_GROUPS))
     nameless = FeaturizationInfo(features_to_use=list(DEFAULT_NAMELESS_FEATURE_GROUPS))
-    main.legacy_paper_years = legacy_years
-    nameless.legacy_paper_years = legacy_years
     return main, nameless
+
+
+# The frozen reference took the other signature's count when one count was missing, treated an
+# undetected ("un") title language as a value, and compared SPECTER for undetected titles. The model
+# contract now keeps all of these missing, as LightGBM handles NaN natively. The missing inputs are
+# frozen in current_contract_missing.json, so a detector or name-key change fails this test.
+_COUNT_KEY_BY_COLUMN = {
+    "first_name_count_min": "first",
+    "last_first_name_count_min": "first_last",
+    "last_name_count_min": "last",
+    "last_first_initial_count_min": "last_first_initial",
+}
+_LANGUAGE_COLUMNS = ("english_count", "same_language", "language_reliability_min", "specter_cosine_sim")
+
+
+def _signature_inputs() -> dict[str, dict[str, Any]]:
+    """Missing name-count keys, empty first name and unknown title language of every signature."""
+
+    source = read_reference_source()
+    frozen = json.loads((REFERENCE_DIR / "current_contract_missing.json").read_text(encoding="utf-8"))
+    unknown_language = set(frozen["unknown_language_paper_ids"])
+    empty_first = set(frozen["empty_first_name_signature_ids"])
+    return {
+        signature_id: {
+            "missing_keys": set(frozen["missing_name_count_keys"].get(signature_id, ())),
+            "first": signature_id not in empty_first,
+            "language_known": str(record["paper_id"]) not in unknown_language,
+        }
+        for signature_id, record in source["signatures"].items()
+    }
+
+
+def _current_contract_expected(
+    pairs: list[tuple[str, str]], info: FeaturizationInfo, expected: np.ndarray
+) -> np.ndarray:
+    """Return the frozen `expected` with the current contract's missing values set to NaN."""
+
+    inputs = _signature_inputs()
+    adjusted = expected.copy()
+    names = info.get_feature_names()
+
+    def either(condition: Any) -> np.ndarray:
+        return np.asarray([condition(inputs[left]) or condition(inputs[right]) for left, right in pairs])
+
+    for name, kind in _COUNT_KEY_BY_COLUMN.items():
+        if name in names:
+            adjusted[either(lambda side, kind=kind: kind in side["missing_keys"]), names.index(name)] = np.nan
+    unknown_language = either(lambda side: not side["language_known"])
+    for name in _LANGUAGE_COLUMNS:
+        if name in names:
+            adjusted[unknown_language, names.index(name)] = np.nan
+    if "single_char_first" in names:
+        # A single-character first name still decides 1.0; otherwise a missing one could be an initial.
+        column = names.index("single_char_first")
+        adjusted[either(lambda side: not side["first"]) & (expected[:, column] == 0.0), column] = np.nan
+    # Every adjusted column keeps present values, so a featurizer that lost one entirely still fails.
+    for name in (*_COUNT_KEY_BY_COLUMN, *_LANGUAGE_COLUMNS, "single_char_first"):
+        if name in names:
+            assert (~np.isnan(adjusted[:, names.index(name)])).any(), name
+    return adjusted
 
 
 def _assert_matches(label: str, expected: np.ndarray, observed: np.ndarray, *, atol: float) -> None:
@@ -59,19 +117,17 @@ def _assert_matches(label: str, expected: np.ndarray, observed: np.ndarray, *, a
 
 
 def test_reference_columns_match_current_schema(reference: dict[str, Any]) -> None:
-    main, nameless = _infos(False)
+    main, nameless = _infos()
     assert reference["expected"]["main_columns"].tolist() == main.get_feature_names()
     assert reference["expected"]["nameless_columns"].tolist() == nameless.get_feature_names()
 
 
-@pytest.mark.parametrize(("tag", "use_orcid_id", "legacy_years"), VARIANTS)
-def test_rust_reproduces_python_reference(
-    reference: dict[str, Any], tag: str, use_orcid_id: bool, legacy_years: bool
-) -> None:
+@pytest.mark.parametrize(("tag", "use_orcid_id"), VARIANTS)
+def test_rust_reproduces_python_reference(reference: dict[str, Any], tag: str, use_orcid_id: bool) -> None:
     expected = reference["expected"]
     pairs = reference["pairs"]
     require, disallow = reference["seeds"]
-    main, nameless = _infos(legacy_years)
+    main, nameless = _infos()
     with ArrowDataset.open(reference["arrow_dir"], require_specter=True, require_name_counts_index=True) as arrow:
         featurizer = build_rust_featurizer_from_arrow_dataset(
             arrow,
@@ -87,12 +143,14 @@ def test_rust_reproduces_python_reference(
             main,
             nameless_featurizer_info=nameless,
             n_jobs=2,
-            nan_value=np.nan,
             total_ram_bytes=1_000_000_000,
         )
-        _assert_matches(f"{tag} main", expected[f"{tag}__main"], features, atol=1e-6)
+        expected_main = _current_contract_expected(pairs, main, expected[f"{tag}__main"])
+        assert np.isnan(expected_main).sum() > np.isnan(expected[f"{tag}__main"]).sum()
+        _assert_matches(f"{tag} main", expected_main, features, atol=1e-6)
         assert nameless_features is not None
-        _assert_matches(f"{tag} nameless", expected[f"{tag}__nameless"], nameless_features, atol=1e-6)
+        expected_nameless = _current_contract_expected(pairs, nameless, expected[f"{tag}__nameless"])
+        _assert_matches(f"{tag} nameless", expected_nameless, nameless_features, atol=1e-6)
 
         seeded = featurizer.with_cluster_seeds(require, disallow)
         index = {str(signature_id): position for position, signature_id in enumerate(seeded.signature_ids())}
@@ -127,7 +185,7 @@ def test_many_pairs_featurize_keeps_rows_aligned_around_partial_supervision(refe
             rows.append((left, right, -1.0))
         source_index[len(rows)] = pair_index
         rows.append((left, right, float(pair_index % 2)))
-    main, nameless = _infos(False)
+    main, nameless = _infos()
     with ArrowDataset.open(reference["arrow_dir"], require_specter=True, require_name_counts_index=True) as arrow:
         # Training datasets need clusters; one per signature is enough for featurization.
         signature_ids = read_reference_source()["signatures"]
@@ -136,17 +194,21 @@ def test_many_pairs_featurize_keeps_rows_aligned_around_partial_supervision(refe
         }
         dataset = build_training_anddata_from_arrow(arrow, "python_reference", clusters=clusters, n_jobs=1)
         features, labels, nameless_features = many_pairs_featurize(
-            rows, dataset, main, n_jobs=2, nameless_featurizer_info=nameless, nan_value=np.nan
+            rows, dataset, main, n_jobs=2, nameless_featurizer_info=nameless
+        )
+        expected_main = _current_contract_expected(reference["pairs"], main, reference["expected"]["orcid__main"])
+        expected_nameless = _current_contract_expected(
+            reference["pairs"], nameless, reference["expected"]["orcid__nameless"]
         )
     np.testing.assert_array_equal(labels, [row[2] for row in rows])
     computed = sorted(source_index)
     skipped = [position for position, row in enumerate(rows) if row[2] < 0]
     expected_rows = [source_index[position] for position in computed]
-    _assert_matches("wrapper main", reference["expected"]["orcid__main"][expected_rows], features[computed], atol=1e-6)
+    _assert_matches("wrapper main", expected_main[expected_rows], features[computed], atol=1e-6)
     assert nameless_features is not None
     _assert_matches(
         "wrapper nameless",
-        reference["expected"]["orcid__nameless"][expected_rows],
+        expected_nameless[expected_rows],
         nameless_features[computed],
         atol=1e-6,
     )

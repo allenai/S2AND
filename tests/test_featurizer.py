@@ -119,7 +119,6 @@ def test_malformed_emails_produce_only_missing_features(tmp_path: Path) -> None:
         arrow_dataset,
         featurizer,
         n_jobs=1,
-        nan_value=np.nan,
     )
 
     assert features.shape == (1, 2)
@@ -143,7 +142,6 @@ def test_concurrent_featurization_uses_each_request_dataset(tmp_path: Path) -> N
             dataset,
             featurizer,
             n_jobs=1,
-            nan_value=np.nan,
         )
         return float(features[0, 0])
 
@@ -167,7 +165,6 @@ def test_pair_featurization_reads_specter_embeddings(tmp_path: Path) -> None:
         arrow_dataset,
         featurizer,
         n_jobs=1,
-        nan_value=np.nan,
     )
 
     np.testing.assert_array_equal(features, np.asarray([[2.0]]))
@@ -183,9 +180,9 @@ def test_delete_training_data_uses_global_coauthor_similarity_index(monkeypatch:
             return ["a", "b", "c", "d"]
 
         def featurize_pairs_matrix_indexed(
-            self, pairs: object, selected_indices: object, num_threads: object, nan_value: object
+            self, pairs: object, selected_indices: object, num_threads: object
         ) -> np.ndarray:
-            del selected_indices, num_threads, nan_value
+            del selected_indices, num_threads
             rows = np.zeros((len(cast(Any, pairs)), NUM_FEATURES), dtype=np.float64)
             rows[:, coauthor_index] = 1.0
             return rows
@@ -230,8 +227,8 @@ def test_threaded_featurization_consistency(tmp_path: Path) -> None:
         ("3", "2", -1),
     ]
 
-    features_single, labels_single, _ = many_pairs_featurize(test_pairs, dataset, featurizer, n_jobs=1, nan_value=-1)
-    features_multi, labels_multi, _ = many_pairs_featurize(test_pairs, dataset, featurizer, n_jobs=2, nan_value=-1)
+    features_single, labels_single, _ = many_pairs_featurize(test_pairs, dataset, featurizer, n_jobs=1)
+    features_multi, labels_multi, _ = many_pairs_featurize(test_pairs, dataset, featurizer, n_jobs=2)
 
     assert features_single.shape == (5, len(featurizer.get_feature_names()))
     assert np.any(features_single != -LARGE_INTEGER)

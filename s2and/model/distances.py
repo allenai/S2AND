@@ -218,14 +218,11 @@ def _request_rust_featurizer(
     dataset: ANDData,
     prediction_state: PredictionState | None = None,
 ) -> Any:
-    """Return the dataset's Rust featurizer with request seeds and the model's paper-year rule.
+    """Return the dataset's Rust featurizer with request seeds.
 
     Seeds come from ``prediction_state`` when given, else from ``dataset``.
     """
-    rust_featurizer = _get_rust_featurizer(dataset, prediction_state=prediction_state)
-    if self.featurizer_info.legacy_paper_years:
-        rust_featurizer = rust_featurizer.with_legacy_paper_years()
-    return rust_featurizer
+    return _get_rust_featurizer(dataset, prediction_state=prediction_state)
 
 
 def make_distance_matrices(
@@ -309,8 +306,6 @@ def make_distance_matrices_from_rust_featurizer(
         rust_featurizer,
         context="Clusterer.make_distance_matrices_from_rust_featurizer",
     )
-    if self.featurizer_info.legacy_paper_years:
-        rust_featurizer = cast(Any, rust_featurizer).with_legacy_paper_years()
     return self._make_distance_matrices_from_verified_rust_featurizer(
         block_dict,
         rust_featurizer,
@@ -349,7 +344,6 @@ def _fill_cached_residual_model_distances(
         _estimator_cache_fingerprint(self.nameless_classifier),
         tuple(selected_indices),
         None if nameless_selected_indices is None else tuple(nameless_selected_indices),
-        self.featurizer_info.legacy_paper_years,
     )
     with reuse.residual_lock:
         cached = reuse.residuals.get(key)

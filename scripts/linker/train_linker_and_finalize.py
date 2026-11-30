@@ -33,8 +33,6 @@ from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.arrow_inputs import ArrowDataset  # noqa: E402
 from s2and.incremental_linking.array_validation import as_retrieval_rank_uint16_1d  # noqa: E402
 from s2and.incremental_linking.artifact import (  # noqa: E402
-    INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION,
-    LEGACY_INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION,
     save_incremental_linking_artifact,
 )
 from s2and.incremental_linking.contracts import canonical_json_digest  # noqa: E402
@@ -42,7 +40,10 @@ from s2and.incremental_linking.feature_block import (  # noqa: E402
     read_cluster_seed_disallows_arrow,
     read_cluster_seeds_arrow,
 )
-from s2and.incremental_linking.features import promoted_linker_feature_columns  # noqa: E402
+from s2and.incremental_linking.features import (  # noqa: E402
+    assemble_linker_feature_matrix,
+    promoted_linker_feature_columns,
+)
 from s2and.incremental_linking.linker_pairwise import LinkerCandidateBatch  # noqa: E402
 from s2and.incremental_linking.policy import (  # noqa: E402
     NAME_COUNTS_MANIFEST_SHA256_FIELD,
@@ -119,9 +120,10 @@ evaluate_classic = evaluate_linker
 fit_classic = fit_linker
 
 DEFAULT_TOTAL_RAM_BYTES = 48 * 1024**3
+# LightGBM handles NaN natively: no model input fills a missing value.
 PRODUCTION_PAIRWISE_MODEL_NAN_POLICY = "preserve"
-PRODUCTION_PAIRWISE_AGGREGATE_NAN_POLICY = "zero"
-PRODUCTION_ROW_NAN_POLICY = "finite"
+PRODUCTION_PAIRWISE_AGGREGATE_NAN_POLICY = "skip_missing"
+PRODUCTION_ROW_NAN_POLICY = "missing_as_nan"
 LINKER_STAGING_DIRNAME = ".incremental_linker_staging"
 REQUIRED_TABLE_KEYS = REQUIRED_LINKER_TABLE_KEYS
 
@@ -140,7 +142,6 @@ class ArrowRustDatasetContext:
     cluster_seeds_disallow: frozenset[tuple[str, str]]
     max_block_component_size: int
     initial_query_sources: dict[str, str] = field(default_factory=dict)
-    linker_legacy_paper_years: bool = False
     # Every shard of the dataset plans against the same components; these are
     # built at the first shard and reused, instead of rereading and refeaturizing
     # every member per shard.
@@ -516,6 +517,8 @@ def _arrow_component_membership_summary(
     for component_key, group in members.groupby("candidate_component_key", sort=False):
         member_ids = tuple(str(value) for value in group.sort_values("member_index")["signature_id"].astype(str))
         member_ids = _block_local_member_ids_from_signature_blocks(str(component_key), member_ids, signature_to_block)
+        # Count each signature once, so a query listed twice still counts as a self-only component.
+        member_ids = tuple(dict.fromkeys(member_ids))
         rows.append(
             {
                 "candidate_component_key": str(component_key),
@@ -596,7 +599,6 @@ def _dataset_labeled_planner(context: ArrowRustDatasetContext, *, n_jobs: int, m
             orcid_enabled=not PROMOTED_LINKER_MODEL_SUPPRESS_ORCID,
             num_threads=max(1, int(n_jobs)),
             max_exemplars=int(max_exemplars),
-            **({"legacy_paper_years": True} if context.linker_legacy_paper_years else {}),
         )
     return context.labeled_planner
 
@@ -811,44 +813,42 @@ def _copy_bundle_support_files(
 
 
 def _validate_row_signals(row_signals: Mapping[str, Any]) -> None:
-    missing: dict[str, int] = {}
+    """Reject infinite row signals; NaN marks missing evidence and is valid."""
+
+    infinite: dict[str, int] = {}
     for name, values in row_signals.items():
         if np.asarray(values).dtype == object:
             continue
-        array = np.asarray(values, dtype=np.float32)
-        missing_count = int(np.isnan(array).sum())
-        if missing_count:
-            missing[name] = missing_count
-    if missing:
-        raise ValueError(f"Arrow feature materialization left unfilled row signals: {missing}")
-
-
-def _pairwise_feature_values(pairwise_stats: Any) -> dict[str, np.ndarray]:
-    pairwise_columns = tuple(pairwise_stats.aggregate_feature_columns)
-    if pairwise_columns != PROMOTED_PAIRWISE_COLUMNS:
-        raise ValueError("Rust pairwise aggregate column order mismatch in Arrow materialization")
-    pairwise_matrix = pairwise_stats.feature_matrix().astype(np.float32, copy=False)
-    return {
-        column: np.asarray(pairwise_matrix[:, column_index], dtype=np.float32)
-        for column_index, column in enumerate(pairwise_columns)
-    }
+        infinite_count = int(np.isinf(np.asarray(values, dtype=np.float32)).sum())
+        if infinite_count:
+            infinite[name] = infinite_count
+    if infinite:
+        raise ValueError(f"Arrow feature materialization produced infinite row signals: {infinite}")
 
 
 def _assemble_promoted_feature_values(
     *,
+    batch: LinkerCandidateBatch,
     target_features: Sequence[str],
     non_pairwise_features: Mapping[str, Any],
     pairwise_stats: Any,
 ) -> dict[str, np.ndarray]:
-    pairwise_values = _pairwise_feature_values(pairwise_stats)
-    feature_values: dict[str, np.ndarray] = {}
-    for column in target_features:
-        column = str(column)
-        if column.startswith("pw_"):
-            feature_values[column] = pairwise_values[column]
-        else:
-            feature_values[column] = np.asarray(non_pairwise_features[column], dtype=np.float32)
-    return feature_values
+    """Assemble training features with the runtime assembler, one column per target feature.
+
+    Training and inference share one assembler, so both apply the same column lookup,
+    shape checks and finite-value checks to the ranker inputs.
+    """
+
+    # Training tables store the promoted schema, so the native columns must match it exactly.
+    if tuple(pairwise_stats.aggregate_feature_columns) != PROMOTED_PAIRWISE_COLUMNS:
+        raise ValueError("Rust pairwise aggregate column order mismatch in Arrow materialization")
+    assembled = assemble_linker_feature_matrix(
+        batch,
+        non_pairwise_features,
+        pairwise_stats=pairwise_stats,
+        feature_columns=target_features,
+    )
+    return {column: assembled.matrix[:, index] for index, column in enumerate(assembled.feature_columns)}
 
 
 def _rows_in_current_retrieval_window(
@@ -882,8 +882,6 @@ def _materialize_arrow_rust_dataset_rows(
     n_jobs: int,
     total_ram_bytes: int,
     max_exemplars: int,
-    pairwise_model_nan_value: float,
-    pairwise_aggregate_nan_value: float,
     retrieval_top_k: int = DEFAULT_RETRIEVAL_TOP_K,
     frozen_retrieval: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any], np.ndarray]:
@@ -953,8 +951,6 @@ def _materialize_arrow_rust_dataset_rows(
     dataset_featurizer, signature_id_to_index = _dataset_featurizer(
         context, signature_ids, name_tuples=name_tuples, n_jobs=n_jobs
     )
-    if getattr(clusterer.featurizer_info, "legacy_paper_years", False):
-        dataset_featurizer = dataset_featurizer.with_legacy_paper_years()
     request_seeds = dict(context.cluster_seeds_require)
     request_seeds.update(
         {query: request_seeds[origin] for query, origin in query_origins.items() if origin in request_seeds}
@@ -1003,8 +999,6 @@ def _materialize_arrow_rust_dataset_rows(
         pair_labels=pair_labels,
         n_jobs=max(1, int(n_jobs)),
         total_ram_bytes=int(total_ram_bytes),
-        pairwise_model_nan_value=float(pairwise_model_nan_value),
-        pairwise_aggregate_nan_value=float(pairwise_aggregate_nan_value),
         runtime_context=context.runtime_context,
         featurizer=featurizer,
     )
@@ -1018,12 +1012,11 @@ def _materialize_arrow_rust_dataset_rows(
     non_pairwise_started = time.perf_counter()
     non_pairwise_features = {
         str(column): np.asarray(values, dtype=np.float32)
-        for column, values in build_promoted_non_pairwise_row_features(
-            batch, row_signals, **({"legacy_paper_years": True} if context.linker_legacy_paper_years else {})
-        ).items()
+        for column, values in build_promoted_non_pairwise_row_features(batch, row_signals).items()
     }
     non_pairwise_seconds = float(time.perf_counter() - non_pairwise_started)
     feature_values = _assemble_promoted_feature_values(
+        batch=batch,
         target_features=target_features,
         non_pairwise_features=non_pairwise_features,
         pairwise_stats=fused_pairwise.pairwise_stats,
@@ -1048,13 +1041,7 @@ def _materialize_arrow_rust_dataset_rows(
         "retrieval_policy": rust_module.DEFAULT_HYBRID_CENTROID_POLICY_NAME,
         "retrieval_max_block_component_size": int(context.max_block_component_size),
         "specter_embeddings": int(raw_plan_telemetry.get("specter_count", 0) or 0),
-        "pairwise_model_nan_value": "nan"
-        if math.isnan(float(pairwise_model_nan_value))
-        else float(pairwise_model_nan_value),
-        "pairwise_aggregate_nan_value": (
-            "nan" if math.isnan(float(pairwise_aggregate_nan_value)) else float(pairwise_aggregate_nan_value)
-        ),
-        "row_nan_policy": PRODUCTION_ROW_NAN_POLICY,
+        **_feature_nan_policy_summary(),
         **constraint_summary,
         "raw_arrow_labeled_plan_seconds": round(raw_plan_seconds, 3),
         "raw_arrow_featurizer_seconds": round(featurizer_seconds, 3),
@@ -1347,12 +1334,9 @@ def _materialize_arrow_rust_feature_bundle(
     table_keys: Sequence[str],
     holdout_identities: ClassicHoldoutIdentities | None = None,
     max_exemplars: int,
-    pairwise_model_nan_value: float,
-    pairwise_aggregate_nan_value: float,
     arrow_datasets: Mapping[str, ArrowDataset],
     query_sources: InitialQuerySources | None = None,
     max_query_groups_per_table: int | None = None,
-    linker_legacy_paper_years: bool = False,
 ) -> tuple[OfficialBundle, list[dict[str, Any]]]:
     if query_sources is None:
         query_sources = load_initial_query_sources(source_bundle.root, arrow_datasets=arrow_datasets)
@@ -1621,7 +1605,6 @@ def _materialize_arrow_rust_feature_bundle(
             arrow_dataset=arrow_datasets[dataset_name],
             query_sources=query_sources,
         )
-        context.linker_legacy_paper_years = linker_legacy_paper_years
         context.shard_query_signature_ids = frozenset(
             str(signature_id) for shard in shards for signature_id in shard.rows["query_signature_id"]
         )
@@ -1649,8 +1632,6 @@ def _materialize_arrow_rust_feature_bundle(
                     n_jobs=n_jobs,
                     total_ram_bytes=total_ram_bytes,
                     max_exemplars=max_exemplars,
-                    pairwise_model_nan_value=float(pairwise_model_nan_value),
-                    pairwise_aggregate_nan_value=float(pairwise_aggregate_nan_value),
                     retrieval_top_k=retrieval_top_k,
                 )
                 partial_path = partials.add(
@@ -1842,7 +1823,7 @@ def _assert_output_paths_outside_inputs(
 
 def _load_fixed_ranker(
     bundle_dir: Path, expected_sha256: str, *, requested_pairwise_binding: Mapping[str, Any] | None = None
-) -> tuple[Booster, Path, int]:
+) -> tuple[Booster, Path]:
     source = load_production_model(bundle_dir, n_jobs=1)
     artifact = source.incremental_linker_artifact
     if artifact is None:
@@ -1855,7 +1836,7 @@ def _load_fixed_ranker(
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != expected_sha256:
         raise ValueError(f"Fixed ranker SHA-256 mismatch: {path}")
-    return Booster(model_str=data.decode("utf-8")), path, artifact.feature_contract_version
+    return Booster(model_str=data.decode("utf-8")), path
 
 
 def _release_table_plan(
@@ -2026,8 +2007,6 @@ def _materialize_frozen_linker_tasks(
                         n_jobs=n_jobs,
                         total_ram_bytes=total_ram_bytes,
                         max_exemplars=PRODUCTION_MAX_EXEMPLARS,
-                        pairwise_model_nan_value=float("nan"),
-                        pairwise_aggregate_nan_value=0.0,
                         frozen_retrieval=True,
                     )
                     feature_rows = _rows_with_materialized_target_features(shard, features, target_features)
@@ -2048,8 +2027,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     )
     artifact_hashes = artifact_authority.hashes
     name_tuples = artifact_authority.name_tuples.pairs
-    pairwise_model_nan_value = float("nan")
-    pairwise_aggregate_nan_value = 0.0
     feature_nan_policy = _feature_nan_policy_summary()
     frozen_manifest = getattr(args, "linker_task_manifest", None)
     roles_path = getattr(args, "block_role_assignments", None)
@@ -2062,15 +2039,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("--fixed-ranker-bundle and --expected-ranker-sha256 must be used together")
     pairwise_binding = pairwise_bundle_binding(Path(args.pairwise_model_path), expected_artifact_hashes=artifact_hashes)
     fixed_ranker = fixed_booster = None
-    linker_feature_contract = INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION
     if fixed_ranker_bundle is not None and expected_ranker_sha256 is not None:
-        fixed_ranker, ranker_path, linker_feature_contract = _load_fixed_ranker(
+        fixed_ranker, ranker_path = _load_fixed_ranker(
             fixed_ranker_bundle, expected_ranker_sha256, requested_pairwise_binding=pairwise_binding
         )
         fixed_booster = (ranker_path, expected_ranker_sha256)
-    linker_legacy_paper_years = linker_feature_contract == LEGACY_INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION
-    if linker_legacy_paper_years and frozen_manifest is not None:
-        raise ValueError("Contract-1 fixed ranker requires legacy source inputs; frozen task windows use contract 2")
     source_root = getattr(args, "source_bundle_root", None)
     source_bundle = None
     if frozen_manifest is None:
@@ -2161,12 +2134,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 table_keys=("train_path",),
                 holdout_identities=holdout_identities,
                 max_exemplars=PRODUCTION_MAX_EXEMPLARS,
-                pairwise_model_nan_value=pairwise_model_nan_value,
-                pairwise_aggregate_nan_value=pairwise_aggregate_nan_value,
                 arrow_datasets=arrow_datasets,
                 query_sources=query_sources,
                 max_query_groups_per_table=max_query_groups,
-                linker_legacy_paper_years=linker_legacy_paper_years,
             )
             train_summary = next(
                 summary for summary in featureization_summaries if summary["table_key"] == "train_path"
@@ -2194,11 +2164,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             gate_config=calibrated.gate_config,
             target_spec=target,
             pairwise_bundle_binding=pairwise_binding,
-            **(
-                {"fixed_booster": fixed_booster, "feature_contract_version": linker_feature_contract}
-                if fixed_booster is not None
-                else {}
-            ),
+            **({"fixed_booster": fixed_booster} if fixed_booster is not None else {}),
         )
         finalized = finalize_production_bundle(
             pairwise_bundle_dir=Path(args.pairwise_model_path),
@@ -2233,12 +2199,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 total_ram_bytes=int(args.total_ram_bytes),
                 table_keys=tuple(key for key in source_featureless_table_keys(source_bundle) if key != "train_path"),
                 max_exemplars=PRODUCTION_MAX_EXEMPLARS,
-                pairwise_model_nan_value=pairwise_model_nan_value,
-                pairwise_aggregate_nan_value=pairwise_aggregate_nan_value,
                 arrow_datasets=arrow_datasets,
                 query_sources=query_sources,
                 max_query_groups_per_table=max_query_groups,
-                linker_legacy_paper_years=linker_legacy_paper_years,
             )
             evaluation = evaluate_linker(
                 evaluation_feature_bundle,

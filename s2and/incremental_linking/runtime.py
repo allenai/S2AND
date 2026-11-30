@@ -50,10 +50,9 @@ from s2and.thread_config import resolve_n_jobs
 
 LinkAction = Literal["link", "abstain"]
 
-# Production 1.2 dense output semantics. The pairwise distance model preserves
-# NaNs internally; only the exported pw_* aggregate features are zero-filled.
-_PAIRWISE_MODEL_NAN_VALUE: float = float("nan")
-_PAIRWISE_AGGREGATE_NAN_VALUE: float = 0.0
+# LightGBM handles NaN natively, so every model input keeps missing values as NaN:
+# pairwise model features, pw_* aggregates (which skip missing pair values), and row features.
+_MISSING: float = float("nan")
 
 
 @dataclass(frozen=True)
@@ -865,14 +864,14 @@ def _distance_row_signals(
     sums: np.ndarray,
     mins: np.ndarray,
     top_distances: np.ndarray,
-    empty_distance_value: float = 1.0,
 ) -> dict[str, np.ndarray]:
     row_count = len(counts)
     observed = counts > 0
-    min_distance = np.full(row_count, float(empty_distance_value), dtype=np.float32)
-    mean_distance = np.full(row_count, float(empty_distance_value), dtype=np.float32)
-    top3_mean_distance = np.full(row_count, float(empty_distance_value), dtype=np.float32)
-    top5_mean_distance = np.full(row_count, float(empty_distance_value), dtype=np.float32)
+    # A row without a scored pair has no distance evidence.
+    min_distance = np.full(row_count, _MISSING, dtype=np.float32)
+    mean_distance = np.full(row_count, _MISSING, dtype=np.float32)
+    top3_mean_distance = np.full(row_count, _MISSING, dtype=np.float32)
+    top5_mean_distance = np.full(row_count, _MISSING, dtype=np.float32)
     pair_count = counts.astype(np.float32, copy=False)
     if np.any(observed):
         min_distance[observed] = mins[observed].astype(np.float32, copy=False)
@@ -920,17 +919,15 @@ def compute_candidate_batch_pairwise_model_and_aggregate_stats(
     pair_labels: np.ndarray | None = None,
     n_jobs: int = 1,
     total_ram_bytes: int | None = None,
-    pairwise_model_nan_value: float = _PAIRWISE_MODEL_NAN_VALUE,
-    pairwise_aggregate_nan_value: float = _PAIRWISE_AGGREGATE_NAN_VALUE,
     runtime_context: Any | None = None,
     featurizer: Any | None = None,
 ) -> CandidateBatchPairwiseModelResult:
     """Score candidate pairs and compute promoted pairwise aggregates in one Rust feature pass.
 
-    Production defaults reproduce the dense production 1.2 matrix by preserving
-    NaNs for pairwise distance model inputs and zero-filling the exported
-    promoted pairwise aggregate values. With native boosters the pairs are
-    scored inside the feature pass, and that time counts as feature seconds.
+    Missing pairwise feature values stay NaN for the pairwise model, and the
+    pw_* aggregates skip them, so a row with no observed value gets NaN. With
+    native boosters the pairs are scored inside the feature pass, and that time
+    counts as feature seconds.
     """
 
     start_seconds = time.perf_counter()
@@ -989,8 +986,6 @@ def compute_candidate_batch_pairwise_model_and_aggregate_stats(
         aggregate_indices=aggregate_indices,
         pair_labels=labels,
         n_jobs=n_jobs,
-        nan_value=float(pairwise_model_nan_value),
-        aggregate_nan_value=float(pairwise_aggregate_nan_value),
     )
 
     chunk_count = 0
@@ -1147,10 +1142,8 @@ def _featureize_linker_candidates_with_telemetry(
     pairwise_stats: PairwiseAggregateStats | None = None,
     n_jobs: int = 1,
     total_ram_bytes: int | None = None,
-    nan_value: float = _PAIRWISE_AGGREGATE_NAN_VALUE,
     runtime_context: Any | None = None,
     featurizer: Any | None = None,
-    legacy_paper_years: bool = False,
 ) -> tuple[LinkerFeatureMatrix, dict[str, int]]:
     """Private featureizer from compact production-shaped candidate inputs."""
 
@@ -1173,14 +1166,12 @@ def _featureize_linker_candidates_with_telemetry(
             candidate_batch,
             n_jobs=n_jobs,
             total_ram_bytes=total_ram_bytes,
-            nan_value=nan_value,
             runtime_context=runtime_context,
             featurizer=featurizer,
         )
     row_features, row_feature_telemetry = build_promoted_non_pairwise_row_features_with_telemetry(
         candidate_batch,
         row_signals,
-        legacy_paper_years=legacy_paper_years,
     )
     return (
         assemble_linker_feature_matrix(
@@ -1513,7 +1504,6 @@ def _predict_incremental_link_or_abstain_retrieved_candidates(
     partial_supervision: Mapping[Any, Any] | None = None,
     n_jobs: int = 1,
     total_ram_bytes: int | None = None,
-    nan_value: float = _PAIRWISE_AGGREGATE_NAN_VALUE,
     runtime_context: Any | None = None,
     featurizer: Any | None = None,
     hard_excluded_rows: np.ndarray | None = None,
@@ -1536,10 +1526,8 @@ def _predict_incremental_link_or_abstain_retrieved_candidates(
         pairwise_stats=pairwise_stats,
         n_jobs=n_jobs,
         total_ram_bytes=total_ram_bytes,
-        nan_value=nan_value,
         runtime_context=runtime_context,
         featurizer=featurizer,
-        legacy_paper_years=getattr(artifact, "legacy_paper_years", False),
     )
     scorer_plan = memory_budget.compute_native_scorer_chunk_plan(
         row_count=candidate_batch.row_count,
@@ -1825,7 +1813,6 @@ def _predict_incremental_link_or_abstain_production_from_retrieval_private(
         no_candidate_query_signature_indices=no_candidate_query_signature_indices,
         n_jobs=n_jobs_resolved,
         total_ram_bytes=total_ram_bytes,
-        nan_value=_PAIRWISE_AGGREGATE_NAN_VALUE,
         runtime_context=resolved_runtime_context,
         featurizer=featurizer,
         hard_excluded_rows=hard_excluded_rows,

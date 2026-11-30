@@ -76,7 +76,7 @@ def test_native_empty_author_paper_preserves_missing_coauthor_features(tmp_path:
     with ArrowDataset.open(tmp_path) as arrow:
         featurizer = build_rust_featurizer_from_arrow_dataset(arrow, name_tuples=set(), num_threads=1)
         assert featurizer.signature_ids() == ["s1", "s2"]
-        features = np.asarray(featurizer.featurize_pairs_matrix_indexed([(0, 1)], COAUTHOR_COLUMNS, 1, np.nan))
+        features = np.asarray(featurizer.featurize_pairs_matrix_indexed([(0, 1)], COAUTHOR_COLUMNS, 1))
 
     assert features.shape == (1, 3)
     assert np.isnan(features).all()

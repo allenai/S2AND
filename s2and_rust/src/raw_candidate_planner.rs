@@ -835,7 +835,6 @@ pub(crate) struct RawBlockQueryCandidatePlanner {
     query_mode: RawPlannerQueryMode,
     top_k: usize,
     orcid_enabled: bool,
-    legacy_paper_years: bool,
     num_threads: Option<usize>,
     max_exemplars: usize,
     /// Set by `release`; the planner then refuses to plan or reload.
@@ -1305,7 +1304,6 @@ impl RawBlockQueryCandidatePlanner {
         num_threads: Option<usize>,
         max_exemplars: usize,
         retain_seed_rows: bool,
-        legacy_paper_years: bool,
         prefetch_signature_ids: Vec<String>,
     ) -> PyResult<Self> {
         validate_retrieval_rank_top_k(top_k)?;
@@ -1439,7 +1437,6 @@ impl RawBlockQueryCandidatePlanner {
             num_threads,
             max_exemplars,
             retain_seed_rows,
-            legacy_paper_years,
             None,
         )
         .map(|mut planner| {
@@ -1468,7 +1465,6 @@ impl RawBlockQueryCandidatePlanner {
         num_threads: Option<usize>,
         max_exemplars: usize,
         retain_seed_rows: bool,
-        legacy_paper_years: bool,
         previous: Option<ReusableSeedState>,
     ) -> PyResult<Self> {
         let planner_query_signature_id_set = query_signature_ids.iter().cloned().collect();
@@ -1553,7 +1549,6 @@ impl RawBlockQueryCandidatePlanner {
                                     &name_prefixes,
                                     &affiliation_stopwords,
                                     orcid_enabled,
-                                    legacy_paper_years,
                                 )),
                             ))
                         })
@@ -1663,7 +1658,6 @@ impl RawBlockQueryCandidatePlanner {
             query_mode: RawPlannerQueryMode::Declared,
             top_k,
             orcid_enabled,
-            legacy_paper_years,
             num_threads,
             max_exemplars,
             released: false,
@@ -1943,7 +1937,6 @@ impl RawBlockQueryCandidatePlanner {
             self.num_threads,
             self.max_exemplars,
             true,
-            self.legacy_paper_years,
             Some(previous),
         )?;
         planner.query_mode = query_mode;
@@ -1994,7 +1987,6 @@ impl RawBlockQueryCandidatePlanner {
             num_threads,
             max_exemplars,
             false,
-            false,
             Vec::new(),
         )?;
         planner.planner_query_signature_ids = query_signature_ids;
@@ -2017,8 +2009,7 @@ impl RawBlockQueryCandidatePlanner {
         num_threads = None,
         max_exemplars = 4,
         retain_seed_rows = false,
-        prefetch_signature_ids = None,
-        legacy_paper_years = false
+        prefetch_signature_ids = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn from_auto_queries(
@@ -2032,7 +2023,6 @@ impl RawBlockQueryCandidatePlanner {
         max_exemplars: usize,
         retain_seed_rows: bool,
         prefetch_signature_ids: Option<Vec<String>>,
-        legacy_paper_years: bool,
     ) -> PyResult<Self> {
         let mut planner = Self::build_from_query_signature_ids(
             py,
@@ -2045,7 +2035,6 @@ impl RawBlockQueryCandidatePlanner {
             num_threads,
             max_exemplars,
             retain_seed_rows,
-            legacy_paper_years,
             prefetch_signature_ids.unwrap_or_default(),
         )?;
         planner.query_mode = RawPlannerQueryMode::Auto;
@@ -2361,7 +2350,6 @@ impl RawBlockQueryCandidatePlanner {
                                     &self.state.name_prefixes,
                                     &self.state.affiliation_stopwords,
                                     self.orcid_enabled,
-                                    self.legacy_paper_years,
                                 ),
                             ))
                         })
@@ -2907,7 +2895,11 @@ impl RawBlockQueryCandidatePlanner {
                             &author_signals_by_query_offset[&query_offset],
                             summary_signals,
                         );
-                        Ok((summary.max_paper_author_count as f32, rarity, evidence))
+                        Ok((
+                            recorded_author_count(summary.max_paper_author_count),
+                            rarity,
+                            evidence,
+                        ))
                     })
                     .collect::<PyResult<Vec<_>>>()
             })
@@ -3432,7 +3424,6 @@ fn raw_arrow_counter_present(counter: &Option<CounterData>) -> bool {
 /// A signature's features depend only on its own rows, so one value serves
 /// every plan of a dataset. `load` reads and featurizes only new signatures.
 struct LabeledPlanInputs {
-    legacy_paper_years: bool,
     signatures: HashMap<String, RawArrowSignature>,
     papers: HashMap<String, RawArrowPaper>,
     paper_authors: HashMap<String, Vec<(i64, String)>>,
@@ -3460,9 +3451,8 @@ struct LabeledLoadTelemetry {
 }
 
 impl LabeledPlanInputs {
-    fn new(py: Python<'_>, legacy_paper_years: bool) -> PyResult<Self> {
+    fn new(py: Python<'_>) -> PyResult<Self> {
         Ok(Self {
-            legacy_paper_years,
             signatures: HashMap::default(),
             papers: HashMap::default(),
             paper_authors: HashMap::default(),
@@ -3530,7 +3520,6 @@ impl LabeledPlanInputs {
         let raw_name_counts = dataset.name_counts();
         let feature_start = Instant::now();
         let Self {
-            legacy_paper_years,
             papers,
             paper_authors,
             specter_by_paper_id,
@@ -3572,7 +3561,6 @@ impl LabeledPlanInputs {
                                     name_prefixes,
                                     affiliation_stopwords,
                                     orcid_enabled,
-                                    *legacy_paper_years,
                                 ),
                             ))
                         })
@@ -3814,7 +3802,7 @@ pub(crate) fn raw_arrow_labeled_candidate_plan<'py>(
         }
     }
 
-    let mut inputs = LabeledPlanInputs::new(py, false)?;
+    let mut inputs = LabeledPlanInputs::new(py)?;
     let load = inputs.load(
         py,
         &dataset,
@@ -3869,7 +3857,7 @@ pub(crate) struct RawArrowLabeledCandidatePlanner {
 #[pymethods]
 impl RawArrowLabeledCandidatePlanner {
     #[new]
-    #[pyo3(signature = (dataset, component_members, orcid_enabled = false, num_threads = None, max_exemplars = 4, *, legacy_paper_years = false))]
+    #[pyo3(signature = (dataset, component_members, orcid_enabled = false, num_threads = None, max_exemplars = 4))]
     fn new(
         py: Python<'_>,
         dataset: PyRef<'_, ArrowDataset>,
@@ -3877,7 +3865,6 @@ impl RawArrowLabeledCandidatePlanner {
         orcid_enabled: bool,
         num_threads: Option<usize>,
         max_exemplars: usize,
-        legacy_paper_years: bool,
     ) -> PyResult<Self> {
         let dataset = dataset.shared();
         let (component_order, raw_members_by_component) =
@@ -3891,7 +3878,7 @@ impl RawArrowLabeledCandidatePlanner {
                 }
             }
         }
-        let mut inputs = LabeledPlanInputs::new(py, legacy_paper_years)?;
+        let mut inputs = LabeledPlanInputs::new(py)?;
         inputs.load(py, &dataset, &members, orcid_enabled, num_threads)?;
         let components = build_labeled_components(
             py,
@@ -4185,7 +4172,9 @@ fn labeled_row_signals(
         chooser,
         rarity,
         evidence,
-        candidate_cluster_max_paper_author_count: summary.max_paper_author_count as f32,
+        candidate_cluster_max_paper_author_count: recorded_author_count(
+            summary.max_paper_author_count,
+        ),
     })
 }
 

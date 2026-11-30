@@ -77,7 +77,8 @@ use raw_arrow::readers::{
 use raw_arrow_authors::{paper_coauthor_blocks, PaperAuthorIndex, PaperCoauthorBlockIndex};
 use raw_arrow_features::{
     build_raw_arrow_feature, build_raw_arrow_summary, build_raw_arrow_summary_signals,
-    mask_raw_arrow_query, raw_arrow_name_count_rarity_row, raw_arrow_paper_evidence_row, round_six,
+    mask_raw_arrow_query, raw_arrow_name_count_rarity_row, raw_arrow_paper_evidence_row,
+    recorded_author_count, round_six,
 };
 use raw_candidate_planner::{
     raw_arrow_labeled_candidate_plan, RawArrowLabeledCandidatePlanner,

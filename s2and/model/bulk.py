@@ -1040,8 +1040,6 @@ def _predict_from_arrow(
             cluster_seeds_path=cluster_seeds_path,
             cluster_seed_disallows_path=cluster_seed_disallows_path,
         )
-    if rust_featurizer is not None and self.featurizer_info.legacy_paper_years:
-        rust_featurizer = cast(Any, rust_featurizer).with_legacy_paper_years()
     arrow_featurizer_seconds = time.perf_counter() - featurizer_start
     predict_start = time.perf_counter()
     if needs_subblocking:

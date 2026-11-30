@@ -29,7 +29,6 @@ pub(crate) fn build_raw_arrow_feature(
     name_prefixes: &HashSet<String>,
     affiliation_stopwords: &HashSet<String>,
     orcid_enabled: bool,
-    legacy_paper_years: bool,
 ) -> RawArrowFeature {
     // Signature author-name fields are canonical_v2; paper titles, venues,
     // affiliations, and authors-as-text keep the legacy normalize_text_compat
@@ -79,11 +78,7 @@ pub(crate) fn build_raw_arrow_feature(
         (
             term_set_from_normalized_text(&normalized_venue),
             term_set_from_normalized_text(&normalized_title),
-            if legacy_paper_years {
-                paper_data.year.filter(|year| *year > 0)
-            } else {
-                normalize_paper_year(paper_data.year)
-            },
+            normalize_paper_year(paper_data.year),
         )
     } else {
         (HashSet::default(), HashSet::default(), None)
@@ -369,8 +364,13 @@ pub(crate) fn build_raw_arrow_summary<S: AsRef<str>>(
         if let Some(orcid_hash) = feature.query.orcid_hash {
             orcid_hashes.push(orcid_hash);
         }
+        // An all-zero or non-finite vector is missing, as in the pairwise SPECTER feature;
+        // it must not take an exemplar slot or poison the centroid.
         if let Some(specter) = feature.query.specter.as_ref() {
-            specter_vectors.push(&specter[..]);
+            let norm = vector_norm_f32(&specter[..]);
+            if norm > 0.0 && norm.is_finite() {
+                specter_vectors.push(&specter[..]);
+            }
         }
         max_paper_author_count = max_paper_author_count.max(feature.paper_author_count);
     }
@@ -505,10 +505,24 @@ pub(crate) fn update_minimum(target: &mut Option<f64>, value: f64) {
     });
 }
 
+/// A paper author count, or NaN when the paper's author list was not recorded.
+///
+/// Every paper has at least its own author, so a zero count means missing data.
+pub(crate) fn recorded_author_count(count: usize) -> f32 {
+    if count == 0 {
+        f32::NAN
+    } else {
+        count as f32
+    }
+}
+
+/// Rarity of the smallest observed name count, or NaN when no count was observed.
+///
+/// LightGBM handles NaN natively, so a missing count stays missing.
 pub(crate) fn name_count_rarity(value: Option<f64>) -> f32 {
     match value {
         Some(count) if count.is_finite() && count > 0.0 => round_six(1.0 / count.sqrt()),
-        _ => 0.0,
+        _ => f32::NAN,
     }
 }
 
@@ -527,8 +541,9 @@ pub(crate) fn raw_arrow_name_count_rarity_row(
     let candidate_last_name_count_min_rarity = name_count_rarity(candidate_last_min);
     let candidate_last_first_name_count_min_rarity = name_count_rarity(candidate_first_last_min);
 
-    let mut last_name_count_min_rarity = 0.0f32;
-    let mut last_first_name_count_min_rarity = 0.0f32;
+    // A query without name counts, or without a full first name, has no rarity.
+    let mut last_name_count_min_rarity = f32::NAN;
+    let mut last_first_name_count_min_rarity = f32::NAN;
     if let Some(query_counts) = query_name_counts.as_ref() {
         let mut observed_minima: [Option<f64>; 6] = [None, None, None, None, None, None];
         for candidate_counts in summary_signals.name_counts_values.iter() {
@@ -560,9 +575,12 @@ pub(crate) fn raw_arrow_name_count_rarity_row(
         candidate_last_name_count_min_rarity,
         candidate_last_first_name_count_min_rarity,
         last_first_name_count_min_rarity,
-        first_prefix_x_last_first_name_count_min_rarity: round_six(
-            first_prefix_match * (last_first_name_count_min_rarity as f64),
-        ),
+        // A known zero prefix match fixes the product even without a rarity.
+        first_prefix_x_last_first_name_count_min_rarity: if first_prefix_match == 0.0 {
+            0.0
+        } else {
+            round_six(first_prefix_match * (last_first_name_count_min_rarity as f64))
+        },
     }
 }
 
@@ -572,12 +590,19 @@ pub(crate) fn raw_arrow_paper_evidence_row(
     query_author_signals: &RawArrowAuthorSignalData,
     summary_signals: &RawArrowSummarySignalData,
 ) -> RawArrowPaperEvidenceRow {
-    let mut best_author_jaccard = 0.0f64;
-    let mut best_author_containment = 0.0f64;
-    let mut best_author_overlap = 0.0f64;
-    let mut best_local10_jaccard = 0.0f64;
-    let mut best_local10_overlap_count = 0.0f64;
+    // Each maximum stays None until a comparison has data on both sides, then
+    // becomes NaN, so LightGBM sees a missing comparison as missing.
+    let mut best_author_jaccard: Option<f64> = None;
+    let mut best_author_containment: Option<f64> = None;
+    let mut best_author_overlap: Option<f64> = None;
+    let mut best_local10_jaccard: Option<f64> = None;
+    let mut best_local10_overlap_count: Option<f64> = None;
     let mut best_author_count_log_absdiff: Option<f64> = None;
+    let max_into = |best: &mut Option<f64>, value: f64| {
+        *best = Some(best.map_or(value, |current| current.max(value)));
+    };
+    // Every paper has at least its own author, so an empty list was not recorded.
+    let query_recorded = !query_author_signals.paper_author_names.is_empty();
 
     for (((candidate_names, candidate_count), candidate_local10_names), candidate_signature_id) in
         summary_signals
@@ -587,29 +612,36 @@ pub(crate) fn raw_arrow_paper_evidence_row(
             .zip(summary_signals.member_local10_author_names.iter())
             .zip(summary_signals.member_signature_ids.iter())
     {
+        if query_paper_author_count > 0 && *candidate_count > 0 {
+            let count_delta = ((query_paper_author_count as f64).ln_1p()
+                - (*candidate_count as f64).ln_1p())
+            .abs();
+            best_author_count_log_absdiff = Some(match best_author_count_log_absdiff {
+                Some(current) => current.min(count_delta),
+                None => count_delta,
+            });
+        }
+        // Compare only author lists recorded on both sides.
+        if !query_recorded || candidate_names.is_empty() {
+            continue;
+        }
         let intersection =
             sorted_intersection_count(&query_author_signals.paper_author_names, candidate_names);
         let union =
             query_author_signals.paper_author_names.len() + candidate_names.len() - intersection;
-        if union > 0 {
-            best_author_jaccard = best_author_jaccard.max((intersection as f64) / (union as f64));
-        }
+        max_into(
+            &mut best_author_jaccard,
+            (intersection as f64) / (union as f64),
+        );
+        max_into(&mut best_author_overlap, intersection as f64);
         let denominator = query_author_signals
             .paper_author_names
             .len()
             .min(candidate_names.len());
-        if denominator > 0 {
-            best_author_containment =
-                best_author_containment.max((intersection as f64) / (denominator as f64));
-        }
-        best_author_overlap = best_author_overlap.max(intersection as f64);
-
-        let count_delta =
-            ((query_paper_author_count as f64).ln_1p() - (*candidate_count as f64).ln_1p()).abs();
-        best_author_count_log_absdiff = Some(match best_author_count_log_absdiff {
-            Some(current) => current.min(count_delta),
-            None => count_delta,
-        });
+        max_into(
+            &mut best_author_containment,
+            (intersection as f64) / (denominator as f64),
+        );
 
         // Match the Python reference: the query's own member row remains valid
         // evidence for full paper-author-list features, but not for the local10
@@ -625,20 +657,24 @@ pub(crate) fn raw_arrow_paper_evidence_row(
         let local10_union = query_author_signals.local10_author_names.len()
             + candidate_local10_names.len()
             - local10_intersection;
+        // Both lists are recorded, so the window overlap is known even when it is empty.
+        max_into(&mut best_local10_overlap_count, local10_intersection as f64);
         if local10_union > 0 {
-            best_local10_jaccard =
-                best_local10_jaccard.max((local10_intersection as f64) / (local10_union as f64));
+            max_into(
+                &mut best_local10_jaccard,
+                (local10_intersection as f64) / (local10_union as f64),
+            );
         }
-        best_local10_overlap_count = best_local10_overlap_count.max(local10_intersection as f64);
     }
+    let finish = |best: Option<f64>| best.map_or(f32::NAN, round_six);
 
     RawArrowPaperEvidenceRow {
-        paper_author_list_max_jaccard: round_six(best_author_jaccard),
-        paper_author_list_max_containment: round_six(best_author_containment),
-        paper_author_list_max_overlap_count: round_six(best_author_overlap),
-        local_author_window10_jaccard_max: round_six(best_local10_jaccard),
-        local_author_window10_overlap_count_max: round_six(best_local10_overlap_count),
-        best_author_count_log_absdiff: round_six(best_author_count_log_absdiff.unwrap_or(0.0)),
+        paper_author_list_max_jaccard: finish(best_author_jaccard),
+        paper_author_list_max_containment: finish(best_author_containment),
+        paper_author_list_max_overlap_count: finish(best_author_overlap),
+        local_author_window10_jaccard_max: finish(best_local10_jaccard),
+        local_author_window10_overlap_count_max: finish(best_local10_overlap_count),
+        best_author_count_log_absdiff: finish(best_author_count_log_absdiff),
     }
 }
 
@@ -675,9 +711,73 @@ mod tests {
         assert_eq!(row.paper_author_list_max_jaccard, 1.0);
         assert_eq!(row.paper_author_list_max_containment, 1.0);
         assert_eq!(row.paper_author_list_max_overlap_count, 2.0);
-        assert_eq!(row.local_author_window10_jaccard_max, 0.0);
-        assert_eq!(row.local_author_window10_overlap_count_max, 0.0);
+        // Only the query's own row exists, so the local window has no comparison.
+        assert!(row.local_author_window10_jaccard_max.is_nan());
+        assert!(row.local_author_window10_overlap_count_max.is_nan());
         assert_eq!(row.best_author_count_log_absdiff, 0.0);
+    }
+
+    #[test]
+    fn missing_author_and_name_count_evidence_is_nan() {
+        let query = RawArrowAuthorSignalData {
+            paper_author_names: Arc::from([0, 1]),
+            local10_author_names: vec![1],
+        };
+        let empty = RawArrowSummarySignalData {
+            name_counts_values: Vec::new(),
+            member_paper_author_names: Vec::new(),
+            member_paper_author_counts: Vec::new(),
+            member_local10_author_names: Vec::new(),
+            member_signature_ids: Vec::new(),
+        };
+
+        let row = raw_arrow_paper_evidence_row("query", 2, &query, &empty);
+
+        assert!(row.paper_author_list_max_jaccard.is_nan());
+        assert!(row.paper_author_list_max_containment.is_nan());
+        assert!(row.paper_author_list_max_overlap_count.is_nan());
+        assert!(row.local_author_window10_jaccard_max.is_nan());
+        assert!(row.local_author_window10_overlap_count_max.is_nan());
+        assert!(row.best_author_count_log_absdiff.is_nan());
+        // A query paper without recorded authors compares as missing, not as zero overlap.
+        let unrecorded = RawArrowAuthorSignalData {
+            paper_author_names: Arc::from([]),
+            local10_author_names: Vec::new(),
+        };
+        let member = RawArrowSummarySignalData {
+            name_counts_values: Vec::new(),
+            member_paper_author_names: vec![Arc::from([0, 1])],
+            member_paper_author_counts: vec![2],
+            member_local10_author_names: vec![vec![1]],
+            member_signature_ids: vec!["member".to_string()],
+        };
+        let row = raw_arrow_paper_evidence_row("query", 0, &unrecorded, &member);
+        assert!(row.paper_author_list_max_jaccard.is_nan());
+        assert!(row.paper_author_list_max_overlap_count.is_nan());
+        assert!(row.local_author_window10_overlap_count_max.is_nan());
+        assert!(row.best_author_count_log_absdiff.is_nan());
+        assert!(recorded_author_count(0).is_nan());
+        assert_eq!(recorded_author_count(3), 3.0);
+
+        // Two recorded solo papers share no window author: a known zero, with an undefined Jaccard.
+        let solo_query = RawArrowAuthorSignalData {
+            paper_author_names: Arc::from([0]),
+            local10_author_names: Vec::new(),
+        };
+        let solo_member = RawArrowSummarySignalData {
+            name_counts_values: Vec::new(),
+            member_paper_author_names: vec![Arc::from([2])],
+            member_paper_author_counts: vec![1],
+            member_local10_author_names: vec![Vec::new()],
+            member_signature_ids: vec!["member".to_string()],
+        };
+        let row = raw_arrow_paper_evidence_row("query", 1, &solo_query, &solo_member);
+        assert_eq!(row.paper_author_list_max_overlap_count, 0.0);
+        assert_eq!(row.local_author_window10_overlap_count_max, 0.0);
+        assert!(row.local_author_window10_jaccard_max.is_nan());
+        assert!(name_count_rarity(None).is_nan());
+        assert!(name_count_rarity(Some(0.0)).is_nan());
+        assert_eq!(name_count_rarity(Some(4.0)), 0.5);
     }
 
     #[test]
@@ -713,7 +813,6 @@ mod tests {
             &RawNameCountMaps::default(),
             &HashSet::default(),
             &HashSet::default(),
-            false,
             false,
         );
 
@@ -757,7 +856,6 @@ mod tests {
             &RawNameCountMaps::default(),
             &HashSet::default(),
             &HashSet::default(),
-            false,
             false,
         );
         let author_signals = author_index.author_signals(&signature).expect("indexed");
@@ -806,7 +904,6 @@ mod tests {
                 &HashSet::default(),
                 &HashSet::default(),
                 false,
-                false,
             );
 
             assert_eq!(feature.query.year, None, "raw year={year:?}");
@@ -817,5 +914,47 @@ mod tests {
             assert_eq!(summary.year_max, None, "raw year={year:?}");
             assert_eq!(summary.year_mean, None, "raw year={year:?}");
         }
+    }
+
+    #[test]
+    fn summary_skips_unusable_specter_vectors() {
+        let vectors: [&[f32]; 4] = [&[1.0, 0.0], &[0.0, 0.0], &[f32::NAN, 1.0], &[0.0, 1.0]];
+        let mut features = HashMap::default();
+        let mut ids = Vec::new();
+        for (index, values) in vectors.iter().enumerate() {
+            let signature = RawArrowSignature {
+                paper_id: format!("p{index}"),
+                author_first: "Ann".to_string(),
+                author_middle: String::new(),
+                author_last: "Smith".to_string(),
+                author_suffix: String::new(),
+                author_block: None,
+                affiliations: Vec::new(),
+                email: None,
+                orcid: None,
+                position: Some(0),
+            };
+            let mut feature = build_raw_arrow_feature(
+                &signature,
+                None,
+                None,
+                None,
+                &RawNameCountMaps::default(),
+                &HashSet::default(),
+                &HashSet::default(),
+                false,
+            );
+            feature.query.specter = Some(Arc::new(values.to_vec().into()));
+            let id = format!("s{index}");
+            features.insert(id.clone(), Box::new(feature));
+            ids.push(id);
+        }
+
+        let summary = build_raw_arrow_summary("cluster", &ids, &features, 4).expect("summary");
+
+        // The all-zero and non-finite vectors are missing: they take no exemplar slot.
+        assert_eq!(summary.exemplar_vectors.len(), 2);
+        let centroid = summary.specter_centroid.expect("centroid");
+        assert!(centroid.iter().all(|value| value.is_finite()));
     }
 }

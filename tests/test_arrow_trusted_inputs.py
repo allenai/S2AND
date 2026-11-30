@@ -25,7 +25,7 @@ from tests.helpers import (
 
 def _features(dataset: ArrowDataset) -> np.ndarray:
     featurizer = build_rust_featurizer_from_arrow_dataset(dataset, name_tuples=frozenset(), num_threads=1)
-    return np.asarray(featurizer.featurize_pairs_matrix_indexed([(0, 1)], None, 1, np.nan))
+    return np.asarray(featurizer.featurize_pairs_matrix_indexed([(0, 1)], None, 1))
 
 
 def test_trusted_features_match_verified_without_hashing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -172,7 +172,7 @@ def test_featurizer_view_matches_a_fresh_build_with_seed_sidecars(tmp_path: Path
         )
 
         def features(featurizer):
-            return np.asarray(featurizer.featurize_pairs_matrix_indexed(pairs, None, 1, np.nan))
+            return np.asarray(featurizer.featurize_pairs_matrix_indexed(pairs, None, 1))
 
         def constraints(featurizer):
             return featurizer.get_constraints_matrix_indexed(pairs, 0.0, 10000.0, False, False, 1, False)
@@ -247,12 +247,10 @@ def test_released_planner_and_featurizer_refuse_further_work(tmp_path: Path) -> 
         assert view.signature_ids() == []
         assert featurizer.signature_ids() == ["0", "1", "q1"]
         surviving_view = featurizer.view_with_cluster_seed_sidecars(["0", "1"], None, None)
-        expected_features = np.asarray(surviving_view.featurize_pairs_matrix_indexed([(0, 1)], None, 1, np.nan))
+        expected_features = np.asarray(surviving_view.featurize_pairs_matrix_indexed([(0, 1)], None, 1))
         featurizer.release()
         assert featurizer.signature_ids() == []
-        np.testing.assert_equal(
-            surviving_view.featurize_pairs_matrix_indexed([(0, 1)], None, 1, np.nan), expected_features
-        )
+        np.testing.assert_equal(surviving_view.featurize_pairs_matrix_indexed([(0, 1)], None, 1), expected_features)
         surviving_view.release()
 
 
@@ -517,12 +515,10 @@ def test_planner_featurizer_matches_an_arrow_build(tmp_path: Path) -> None:
             cluster_seeds_path=str(seeds_path),
             cluster_seed_disallows_path=str(disallows),
         )
-        expected_features = raw.featurize_pairs_matrix_indexed(pairs, None, 1, np.nan)
+        expected_features = raw.featurize_pairs_matrix_indexed(pairs, None, 1)
         expected_constraints = raw.get_constraints_matrix_indexed(pairs, 0.0, 10000.0, False, False, 1, False)
         for featurizer in (from_arrow, from_planner):
-            np.testing.assert_array_equal(
-                featurizer.featurize_pairs_matrix_indexed(pairs, None, 1, np.nan), expected_features
-            )
+            np.testing.assert_array_equal(featurizer.featurize_pairs_matrix_indexed(pairs, None, 1), expected_features)
             assert (
                 featurizer.get_constraints_matrix_indexed(pairs, 0.0, 10000.0, False, False, 1, False)
                 == expected_constraints
@@ -589,7 +585,8 @@ def test_mutable_aliases_are_snapshots_and_survive_featurizer_release(tmp_path: 
         resolved = ResolvedAliasSet(aliases)
         rules = build_name_rules(resolved)
         shared = build(resolved)
-        sibling = shared.with_legacy_paper_years()
+        # A request overlay shares the prepared backing, so it keeps the alias set after release.
+        sibling = shared.with_cluster_seeds({}, set())
         shared.release(1)
         assert rules.first_names_compatible("ada", "augusta")
         for featurizer, expected in ((empty, 10000.0), (updated, None), (sibling, None)):

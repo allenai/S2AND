@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 
+from s2and.consts import PLACEHOLDER_YEARS
 from s2and.incremental_linking.features import PROMOTED_NON_PAIRWISE_FEATURE_COLUMNS
 from s2and.incremental_linking.linker_pairwise import LinkerCandidateBatch
 from s2and.text import normalize_text
@@ -19,8 +20,8 @@ def _float_signal(row_signals: Mapping[str, Any], name: str, row_count: int) -> 
     values = np.asarray(row_signals[name], dtype=np.float32)
     if values.ndim != 1 or len(values) != row_count:
         raise ValueError(f"Signal {name!r} must be 1D with row_count={row_count}, got shape={values.shape}")
-    if np.isnan(values).any():
-        raise ValueError(f"Signal {name!r} contains NaN values")
+    if np.isinf(values).any():
+        raise ValueError(f"Signal {name!r} contains infinite values")
     return values
 
 
@@ -106,16 +107,26 @@ def _year_gap_to_candidate_range(
     candidate_year_min: np.ndarray,
     candidate_year_max: np.ndarray,
     candidate_year_range_missing: np.ndarray,
+    year_compatibility: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    gap = np.zeros(len(query_year), dtype=np.float32)
-    signed_gap = np.zeros(len(query_year), dtype=np.float32)
-    span = np.zeros(len(query_year), dtype=np.float32)
+    gap = np.full(len(query_year), np.nan, dtype=np.float32)
+    signed_gap = np.full(len(query_year), np.nan, dtype=np.float32)
+    span = np.full(len(query_year), np.nan, dtype=np.float32)
+    # Corpus placeholder stamps are missing years.
+    placeholders = np.asarray(sorted(PLACEHOLDER_YEARS), dtype=np.float32)
+    placeholder_query = np.isin(query_year, placeholders)
+    placeholder_range = np.isin(candidate_year_min, placeholders) | np.isin(candidate_year_max, placeholders)
+    year_compatibility[placeholder_query | placeholder_range] = np.nan
+    query_year_missing = np.where(placeholder_query, 1.0, query_year_missing)
+    candidate_year_range_missing = np.where(placeholder_range, 1.0, candidate_year_range_missing)
     candidate_observed = candidate_year_range_missing == 0
     span[candidate_observed] = np.maximum(
         np.float32(0.0),
         candidate_year_max[candidate_observed] - candidate_year_min[candidate_observed],
     )
     observed = (query_year_missing == 0) & candidate_observed
+    gap[observed] = 0.0
+    signed_gap[observed] = 0.0
     lower = observed & (query_year < candidate_year_min)
     upper = observed & (query_year > candidate_year_max)
     lower_gap = (candidate_year_min[lower] - query_year[lower]).astype(np.float32)
@@ -128,7 +139,23 @@ def _year_gap_to_candidate_range(
 
 
 def _normalized_alpha_lengths(values: np.ndarray) -> np.ndarray:
-    return np.asarray([float(len(str(value or ""))) for value in values], dtype=np.float32)
+    return np.asarray([float(len(str(value))) if value else np.nan for value in values], dtype=np.float32)
+
+
+def _product(*factors: float) -> float:
+    """Product of `factors`: 0.0 when any factor is a known 0.0, else NaN when any is missing."""
+
+    if any(factor == 0.0 for factor in factors):
+        return 0.0
+    return float(np.prod(np.asarray(factors, dtype=np.float32)))
+
+
+def _optional_match(left: Any, right: Any) -> float:
+    """1.0 or 0.0 for equal names, or NaN when either name is missing."""
+
+    if not left or not right:
+        return np.nan
+    return float(str(left) == str(right))
 
 
 def _derive_group_features(
@@ -144,7 +171,6 @@ def _derive_group_features(
     row_count = len(retrieval_score)
     retrieval_score_gap_vs_best_competitor = np.zeros(row_count, dtype=np.float32)
     same_family_as_top1 = np.zeros(row_count, dtype=np.float32)
-    same_family_as_best_top5 = np.zeros(row_count, dtype=np.float32)
     same_family_as_heuristic_choice = np.zeros(row_count, dtype=np.float32)
     dominant_first_top1_match = np.zeros(row_count, dtype=np.float32)
     same_dominant_first_as_best_top5 = np.zeros(row_count, dtype=np.float32)
@@ -153,32 +179,35 @@ def _derive_group_features(
     for ordered in ordered_groups:
         top1 = ordered[0]
         runner_up = ordered[1] if len(ordered) > 1 else ordered[0]
-        best_top5 = min(
-            ordered,
-            key=lambda idx: (float(top5_mean_distance[idx]), int(retrieval_rank[idx]), str(component_keys[idx])),
+        # Only candidates with a distance compete; without one, the group has no winner.
+        with_distance = [idx for idx in ordered if not np.isnan(top5_mean_distance[idx])]
+        best_top5 = (
+            min(
+                with_distance,
+                key=lambda idx: (float(top5_mean_distance[idx]), int(retrieval_rank[idx]), str(component_keys[idx])),
+            )
+            if with_distance
+            else None
         )
         for current_rank, index in enumerate(ordered, start=1):
             competitor = runner_up if int(index) == top1 else top1
             current_retrieval_rank[index] = float(current_rank)
-            retrieval_score_gap_vs_best_competitor[index] = float(retrieval_score[index] - retrieval_score[competitor])
+            # A lone candidate has no competitor, so its gap is missing.
+            retrieval_score_gap_vs_best_competitor[index] = (
+                np.nan if len(ordered) == 1 else float(retrieval_score[index] - retrieval_score[competitor])
+            )
             same_family_as_top1[index] = float(
                 bool(family_ids[index]) and str(family_ids[index]) == str(family_ids[top1])
             )
-            same_family_as_best_top5[index] = float(
-                bool(family_ids[index]) and str(family_ids[index]) == str(family_ids[best_top5])
+            dominant_first_top1_match[index] = _optional_match(dominant_first_alpha[index], dominant_first_alpha[top1])
+            same_dominant_first_as_best_top5[index] = (
+                np.nan
+                if best_top5 is None
+                else _optional_match(dominant_first_alpha[index], dominant_first_alpha[best_top5])
             )
-            dominant_first_top1_match[index] = float(
-                bool(dominant_first_alpha[index])
-                and str(dominant_first_alpha[index]) == str(dominant_first_alpha[top1])
-            )
-            same_dominant_first_as_best_top5[index] = float(
-                bool(dominant_first_alpha[index])
-                and str(dominant_first_alpha[index]) == str(dominant_first_alpha[best_top5])
-            )
-            same_family_as_heuristic_choice[index] = float(
-                dominant_first_top1_match[index] * retrieval_score[index]
-                + same_dominant_first_as_best_top5[index] * (1.0 - top5_mean_distance[index])
-            )
+            same_family_as_heuristic_choice[index] = _product(
+                dominant_first_top1_match[index], retrieval_score[index]
+            ) + _product(same_dominant_first_as_best_top5[index], 1.0 - top5_mean_distance[index])
 
     return {
         "retrieval_score_gap_vs_best_competitor": np.round(retrieval_score_gap_vs_best_competitor, 6),
@@ -245,7 +274,8 @@ def build_promoted_non_pairwise_row_features_python_reference(
     query_has_affiliations = _float_signal(row_signals, "query_has_affiliations", row_count)
     affiliation_overlap = _float_signal(row_signals, "affiliation_overlap", row_count)
     coauthor_overlap = _float_signal(row_signals, "coauthor_overlap", row_count)
-    year_compatibility = _float_signal(row_signals, "year_compatibility", row_count)
+    # Placeholder years clear compatibility below; copy so the caller's signal stays unchanged.
+    year_compatibility = _float_signal(row_signals, "year_compatibility", row_count).copy()
     specter_exemplar_similarity = _float_signal(row_signals, "specter_exemplar_similarity", row_count)
     min_distance = _float_signal(row_signals, "min_distance", row_count)
     top5_mean_distance = _float_signal(row_signals, "top5_mean_distance", row_count)
@@ -289,33 +319,52 @@ def build_promoted_non_pairwise_row_features_python_reference(
         candidate_year_min,
         candidate_year_max,
         candidate_year_range_missing,
+        year_compatibility,
     )
     affiliation_contradiction_severity = np.where(
-        query_has_affiliations > 0.0,
+        (query_has_affiliations > 0.0) & ~np.isnan(affiliation_overlap),
         np.maximum(0.0, 1.0 - affiliation_overlap),
-        0.0,
+        np.nan,
     ).astype(np.float32)
 
     same_top1 = group_features["same_family_as_top1"].astype(np.float32)
     retrieval_gap = group_features["retrieval_score_gap_vs_best_competitor"].astype(np.float32)
-    anchor_evidence_count = (min_distance <= 0.15).astype(np.float32) + (retrieval_gap >= 0.02).astype(np.float32)
+    anchor_evidence_count = np.where(
+        np.isnan(min_distance) | np.isnan(retrieval_gap),
+        np.nan,
+        (min_distance <= 0.15).astype(np.float32) + (retrieval_gap >= 0.02).astype(np.float32),
+    )
     distance_signal = 1.0 - np.clip(min_distance, 0.0, 1.0)
     support_strength = 0.20 * distance_signal
     strong_positive_anchor_score = np.clip(support_strength, 0.0, 1.0) * (0.5 + 0.5 * np.clip(same_top1, 0.0, 1.0))
     retrieval_gap_scaled = np.clip((np.clip(retrieval_gap, -0.2, 0.3) + 0.2) / 0.5, 0.0, 1.0)
     residual_support = 0.28 * distance_signal + 0.08 * retrieval_gap_scaled
-    weak_residual_anchor_score = same_top1 * np.clip(residual_support, 0.0, 1.0)
-    sparse_relative_winner_score = (
-        (group_features["current_retrieval_rank"] <= 1.0).astype(np.float32)
-        * same_top1
-        * np.clip(np.clip(retrieval_gap, 0.0, 0.3) / 0.3, 0.0, 1.0)
-        * np.clip(residual_support, 0.0, 1.0)
+    # A known zero family or rank factor fixes these scores even without a distance.
+    weak_residual_anchor_score = np.asarray(
+        [
+            _product(family, support)
+            for family, support in zip(same_top1, np.clip(residual_support, 0.0, 1.0), strict=True)
+        ],
+        dtype=np.float32,
+    )
+    sparse_relative_winner_score = np.asarray(
+        [
+            _product(*factors)
+            for factors in zip(
+                (group_features["current_retrieval_rank"] <= 1.0).astype(np.float32),
+                same_top1,
+                np.clip(np.clip(retrieval_gap, 0.0, 0.3) / 0.3, 0.0, 1.0),
+                np.clip(residual_support, 0.0, 1.0),
+                strict=True,
+            )
+        ],
+        dtype=np.float32,
     )
     query_first_prefix_match_any_length = np.asarray(
         [
-            1.0
-            if query_first and dominant and (query_first.startswith(dominant) or dominant.startswith(query_first))
-            else 0.0
+            np.nan
+            if not query_first or not dominant
+            else float(query_first.startswith(dominant) or dominant.startswith(query_first))
             for query_first, dominant in zip(query_first_alpha, dominant_first_alpha, strict=True)
         ],
         dtype=np.float32,

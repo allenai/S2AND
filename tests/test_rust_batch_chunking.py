@@ -49,8 +49,8 @@ class FakeIndexedRustFeaturizer:
     def signature_ids(self) -> list[str]:
         return list(self._signature_ids)
 
-    def featurize_pairs_matrix_indexed(self, pairs, selected_indices, num_threads, nan_value):
-        del num_threads, nan_value
+    def featurize_pairs_matrix_indexed(self, pairs, selected_indices, num_threads):
+        del num_threads
         if self.indexed_pairs_seen is not None:
             self.indexed_pairs_seen.extend((int(left), int(right)) for left, right in pairs)
         if self.call_sizes is not None:
@@ -98,7 +98,6 @@ def test_rust_batch_uses_configured_plan_and_normalizes_integer_ids(monkeypatch)
         arrow_backed,  # type: ignore[arg-type]
         featurizer_info,
         n_jobs=2,
-        nan_value=np.nan,
         total_ram_bytes=2 * 1024 * 1024 * 1024,
     )
 

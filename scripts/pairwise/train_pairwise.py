@@ -319,7 +319,6 @@ def _featurize_mined_block(
             featurizer_info,
             nameless_featurizer_info=nameless_featurizer_info,
             n_jobs=n_jobs,
-            nan_value=np.nan,
             total_ram_bytes=total_ram_bytes,
         )
 
@@ -365,7 +364,6 @@ def _featurize_selection(
             featurizer_info,
             nameless_featurizer_info=nameless_featurizer_info,
             n_jobs=n_jobs,
-            nan_value=np.nan,
             total_ram_bytes=total_ram_bytes,
         )
         for pairs in (train_pairs, val_pairs)

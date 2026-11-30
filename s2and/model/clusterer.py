@@ -6,7 +6,7 @@ import copy
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from types import FunctionType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -282,8 +282,6 @@ class Clusterer:
         overrides and remain active when default constraints are disabled.
         """
 
-        if dists is None and self.featurizer_info.legacy_paper_years:
-            rust_featurizer = cast(Any, rust_featurizer).with_legacy_paper_years()
         partial_supervision = normalize_partial_supervision(partial_supervision)
         if (
             partial_supervision

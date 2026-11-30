@@ -114,14 +114,14 @@ def test_vectorized_top_distances_match_the_per_row_loops_bit_for_bit() -> None:
         mins=rng.random(row_count),
         top_distances=top_distances,
     )
-    expected_mean = np.divide(sums, counts, out=np.ones(row_count), where=counts > 0)
+    expected_mean = np.divide(sums, counts, out=np.full(row_count, np.nan), where=counts > 0)
     np.testing.assert_array_equal(signals["mean_distance"], expected_mean.astype(np.float32))
     for limit, key in ((3, "top3_mean_distance"), (5, "top5_mean_distance")):
         # The float64 means, before the float32 cast hides rounding differences.
         rows, means = runtime_module._leading_finite_means(top_distances, np.arange(row_count), limit)
         expected_means = [float(np.mean(top_distances[row][np.isfinite(top_distances[row])][:limit])) for row in rows]
         assert means.tobytes() == np.asarray(expected_means).tobytes(), limit
-        expected = np.full(row_count, 1.0, dtype=np.float32)
+        expected = np.full(row_count, np.nan, dtype=np.float32)
         for row in np.flatnonzero(counts > 0):
             finite = top_distances[row][np.isfinite(top_distances[row])]
             if len(finite):
@@ -547,8 +547,7 @@ def _fake_pairwise_result(candidate_batch: LinkerCandidateBatch) -> CandidateBat
 
 
 def test_fused_native_features_scoring_and_constraints(tmp_path, monkeypatch):
-    """Fail if model scoring keeps a NaN that the model policy replaces with zero."""
-    model_nan, aggregate_nan = 0.0, np.nan
+    """Missing pairwise values reach the models as NaN, and aggregates skip them."""
     dataset = build_arrow_training_dataset(build_dummy_dataset("fused", name_counts_index=True), tmp_path)
     native = runtime_module.feature_port._get_rust_featurizer(dataset)
     pairs = [(0, 1), (0, 2), (3, 4), (0, 3), (1, 4), (2, 5)]
@@ -563,7 +562,7 @@ def test_fused_native_features_scoring_and_constraints(tmp_path, monkeypatch):
         [np.nan, -LARGE_INTEGER, LARGE_DISTANCE - LARGE_INTEGER, np.nan, LARGE_DISTANCE - LARGE_INTEGER, np.nan],
         dtype=np.float64,
     )
-    raw_features = np.asarray(native.featurize_pairs_matrix_indexed(pairs, None, 1, np.nan))
+    raw_features = np.asarray(native.featurize_pairs_matrix_indexed(pairs, None, 1))
     assert np.isnan(raw_features[np.isnan(labels), :7]).any()
 
     main_info = FeaturizationInfo(features_to_use=["name_similarity"])
@@ -603,15 +602,11 @@ def test_fused_native_features_scoring_and_constraints(tmp_path, monkeypatch):
         pair_labels=labels,
         n_jobs=-1,
         featurizer=native,
-        pairwise_model_nan_value=model_nan,
-        pairwise_aggregate_nan_value=aggregate_nan,
     )
     assert threads == [5, 5]
     # Dense reduction is an independent oracle for the fused native aggregation.
     aggregate = raw_features[:, PROMOTED_PAIRWISE_AGG_FEATURE_INDICES].copy()
     assert np.isnan(aggregate).any()
-    if not np.isnan(aggregate_nan):
-        aggregate[np.isnan(aggregate)] = aggregate_nan
     stats = result.pairwise_stats
     assert tuple(stats.aggregate_feature_columns) == tuple(PROMOTED_PAIRWISE_AGG_FEATURE_COLUMNS)
     np.testing.assert_array_equal(stats.counts, [2, 1, 3, 0])
@@ -622,9 +617,13 @@ def test_fused_native_features_scoring_and_constraints(tmp_path, monkeypatch):
         np.testing.assert_allclose(stats.sums[row], np.nansum(values, axis=0))
         np.testing.assert_allclose(stats.mins[row], np.min(np.where(valid, values, np.inf), axis=0, initial=np.inf))
         np.testing.assert_allclose(stats.maxs[row], np.max(np.where(valid, values, -np.inf), axis=0, initial=-np.inf))
-    np.testing.assert_allclose(result.row_signals["min_distance"], [0, LARGE_DISTANCE, 0.4, 1])
+    # Pairs with a missing feature take each scorer's missing branch: (0.9 + 0.6) / 2.
+    # Row 3 has no scored pair, so its distance evidence is missing.
+    np.testing.assert_allclose(result.row_signals["min_distance"], [0, LARGE_DISTANCE, 0.75, np.nan])
     for signal in ("mean_distance", "top3_mean_distance", "top5_mean_distance"):
-        np.testing.assert_allclose(result.row_signals[signal], [0.2, LARGE_DISTANCE, (LARGE_DISTANCE + 0.8) / 3, 1])
+        np.testing.assert_allclose(
+            result.row_signals[signal], [0.375, LARGE_DISTANCE, (LARGE_DISTANCE + 1.5) / 3, np.nan], rtol=1e-6
+        )
     np.testing.assert_array_equal(result.row_signals["pair_count"], [2, 1, 3, 0])
     assert result.telemetry["hard_disallow_distance_pair_count"] == 2
     assert result.telemetry["index_remap_bytes_per_pair"] == 8
@@ -635,7 +634,6 @@ def test_fused_native_aggregates_across_chunks_match_dense_reference(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    aggregate_nan = 0.0
     monkeypatch.setattr(memory_budget, "RUST_BATCH_MAX_CHUNK_PAIRS", 2)
     dataset = build_arrow_training_dataset(build_dummy_dataset("fused-chunks", name_counts_index=True), tmp_path)
     native = runtime_module.feature_port._get_rust_featurizer(dataset)
@@ -653,11 +651,9 @@ def test_fused_native_aggregates_across_chunks_match_dense_reference(
         dtype=np.float64,
     )
     # The dense feature API and NumPy reductions do not use the fused chunk merge.
-    raw_features = np.asarray(native.featurize_pairs_matrix_indexed(pairs, None, 1, np.nan))
+    raw_features = np.asarray(native.featurize_pairs_matrix_indexed(pairs, None, 1))
     aggregate = raw_features[:, PROMOTED_PAIRWISE_AGG_FEATURE_INDICES].copy()
     assert np.isnan(aggregate).any()
-    if not np.isnan(aggregate_nan):
-        aggregate[np.isnan(aggregate)] = aggregate_nan
 
     result = compute_candidate_batch_pairwise_model_and_aggregate_stats(
         dataset,
@@ -665,7 +661,6 @@ def test_fused_native_aggregates_across_chunks_match_dense_reference(
         classifier=constant_distance_classifier(0.2, features=6),
         featurizer_info=FeaturizationInfo(features_to_use=["name_similarity"]),
         pair_labels=labels,
-        pairwise_aggregate_nan_value=aggregate_nan,
         featurizer=native,
     )
 
@@ -689,10 +684,11 @@ def test_fused_native_aggregates_across_chunks_match_dense_reference(
     for values in result.row_signals.values():
         assert values.dtype == np.float32
     np.testing.assert_array_equal(result.row_signals["pair_count"], [1, 1, 4, 0])
-    np.testing.assert_allclose(result.row_signals["min_distance"], [0, 0.2, 0.2, 1])
-    np.testing.assert_allclose(result.row_signals["top3_mean_distance"], [0, 0.2, (LARGE_DISTANCE + 0.4) / 3, 1])
+    # Row 3 has no scored pair, so its distance evidence is missing.
+    np.testing.assert_allclose(result.row_signals["min_distance"], [0, 0.2, 0.2, np.nan])
+    np.testing.assert_allclose(result.row_signals["top3_mean_distance"], [0, 0.2, (LARGE_DISTANCE + 0.4) / 3, np.nan])
     for signal in ("mean_distance", "top5_mean_distance"):
-        np.testing.assert_allclose(result.row_signals[signal], [0, 0.2, (2 * LARGE_DISTANCE + 0.4) / 4, 1])
+        np.testing.assert_allclose(result.row_signals[signal], [0, 0.2, (2 * LARGE_DISTANCE + 0.4) / 4, np.nan])
     assert result.telemetry["hard_disallow_distance_pair_count"] == 2
 
 
@@ -703,7 +699,7 @@ def _native_scorer_on_pairs(native: Any, pairs: list[tuple[int, int]], info: Fea
     from s2and.production_model import NativeLightGBMBinaryClassifier
 
     indices = list(runtime_module._pairwise_model_feature_indices(info))
-    rows = np.asarray(native.featurize_pairs_matrix_indexed(pairs, indices, 1, np.nan))
+    rows = np.asarray(native.featurize_pairs_matrix_indexed(pairs, indices, 1))
     rng = np.random.default_rng(seed)
     labels = rng.integers(0, 2, size=len(rows))
     labels[0], labels[1] = 0, 1
@@ -715,18 +711,16 @@ def _native_scorer_on_pairs(native: Any, pairs: list[tuple[int, int]], info: Fea
 
 
 @pytest.mark.parametrize(
-    ("with_labels", "model_nan", "aggregate_nan", "n_jobs", "with_nameless"),
+    ("with_labels", "n_jobs", "with_nameless"),
     [
-        (True, np.nan, 0.0, 3, True),
-        (False, 0.0, 0.0, 3, False),
+        (True, 3, True),
+        (False, 3, False),
     ],
 )
 def test_fused_native_linker_scoring_matches_per_pair_reference(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     with_labels: bool,
-    model_nan: float,
-    aggregate_nan: float,
     n_jobs: int,
     with_nameless: bool,
 ) -> None:
@@ -764,8 +758,6 @@ def test_fused_native_linker_scoring_matches_per_pair_reference(
         "pair_labels": labels,
         "n_jobs": n_jobs,
         "featurizer": native,
-        "pairwise_model_nan_value": model_nan,
-        "pairwise_aggregate_nan_value": aggregate_nan,
     }
     scored_chunks = []
     thread_counts = []
@@ -786,7 +778,7 @@ def test_fused_native_linker_scoring_matches_per_pair_reference(
     assert result.pairwise_stats.chunk_plan.chunk_pairs == chunk_size
 
     def scores(classifier, info: FeaturizationInfo) -> np.ndarray:
-        features = native.featurize_pairs_matrix_indexed(pairs, list(info.selected_feature_indices()), 1, model_nan)
+        features = native.featurize_pairs_matrix_indexed(pairs, list(info.selected_feature_indices()), 1)
         return 1.0 - classifier.predict_proba_positive(features)
 
     distances = scores(main, main_info)
@@ -797,9 +789,7 @@ def test_fused_native_linker_scoring_matches_per_pair_reference(
     distances[~np.isnan(labels)] = 0.0
     np.testing.assert_array_equal(np.concatenate(scored_chunks).view(np.uint64), distances.view(np.uint64))
 
-    aggregate = native.featurize_pairs_matrix_indexed(
-        pairs, list(PROMOTED_PAIRWISE_AGG_FEATURE_INDICES), 1, aggregate_nan
-    )
+    aggregate = native.featurize_pairs_matrix_indexed(pairs, list(PROMOTED_PAIRWISE_AGG_FEATURE_INDICES), 1)
     shape = (row_count, aggregate.shape[1])
     valid_counts = np.zeros(shape, dtype=np.uint64)
     sums = np.zeros(shape)

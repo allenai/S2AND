@@ -31,6 +31,24 @@ def test_write_fresh_json_publishes_lf_and_refuses_replacement(tmp_path: Path) -
     assert list(target.parent.iterdir()) == [target]
 
 
+def test_write_fresh_json_publishes_240_character_basename(tmp_path: Path) -> None:
+    if os.name == "nt":
+        # Bypass the full-path limit to exercise the filesystem's component limit.
+        tmp_path = Path(f"\\\\?\\{tmp_path}")
+    probe = tmp_path / ("p" * 240)
+    try:
+        probe.touch(exist_ok=False)
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG or getattr(exc, "winerror", None) == 206:
+            pytest.skip("Filesystem does not allow a 240-character basename")
+        raise
+
+    target = tmp_path / ("r" * 235 + ".json")
+    write_fresh_json(target, {"published": True})
+    assert target.read_bytes() == b'{\n  "published": true\n}\n'
+    assert set(tmp_path.iterdir()) == {probe, target}
+
+
 @pytest.mark.skipif(os.name != "posix", reason="file modes depend on POSIX umask")
 @pytest.mark.parametrize("mask, report_mode", [(0o022, 0o644), (0o027, 0o640)])
 def test_write_fresh_json_applies_umask(tmp_path: Path, mask: int, report_mode: int) -> None:

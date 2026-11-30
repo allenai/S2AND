@@ -183,7 +183,7 @@ def write_fresh_json(path: str | Path, payload: Mapping[str, Any], *, private: b
         raise FileExistsError(f"Report output already exists: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     contents = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    staging = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    staging = path.with_name(f".s2and-{uuid4().hex}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     descriptor = os.open(staging, flags, 0o600 if private else 0o666)
     try:

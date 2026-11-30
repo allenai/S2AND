@@ -288,25 +288,18 @@ def verify_production_model_distributions(
         _verify_license_archive(archive, source_root)
 
 
-def main(*, description: str | None = __doc__, licenses_only: bool = False) -> None:
-    parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("--dist-dir", type=Path, default=Path("dist"), required=licenses_only)
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dist-dir", type=Path, default=Path("dist"))
     parser.add_argument("--source-root", type=Path, default=Path("."))
-    if not licenses_only:
-        parser.add_argument("--with-rust-licenses", action="store_true", help="Also verify Rust distribution notices.")
+    parser.add_argument("--with-rust-licenses", action="store_true", help="Also verify Rust distribution notices.")
     args = parser.parse_args()
-    archives = _license_archives(args.dist_dir) if licenses_only or args.with_rust_licenses else []
-    if licenses_only:
-        if not archives:
-            raise ValueError(f"No distributions found in {args.dist_dir}")
-    else:
-        verify_production_model_distributions(
-            dist_dir=args.dist_dir, source_root=args.source_root, license_archives=archives
-        )
-        print("Verified release inventory and content digests in the distributions.")
+    archives = _license_archives(args.dist_dir) if args.with_rust_licenses else []
+    verify_production_model_distributions(
+        dist_dir=args.dist_dir, source_root=args.source_root, license_archives=archives
+    )
+    print("Verified release inventory and content digests in the distributions.")
     for archive in archives:
-        if licenses_only:
-            _verify_license_archive(archive, args.source_root)
         print(f"Verified license notices: {archive}")
 
 

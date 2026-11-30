@@ -104,6 +104,29 @@ def test_seed_restoration_accepts_equal_reverse_supervision(tmp_path: Path, back
         assert {frozenset(group) for group in output.values()} == expected
 
 
+@pytest.mark.parametrize("group_ids", [(7, "7"), (7, 8), ("7", "8")], ids=["collision", "integers", "strings"])
+def test_classic_prediction_distinguishes_seed_groups(tmp_path: Path, group_ids: tuple[int | str, int | str]) -> None:
+    from tests.incremental_test_helpers import _dataset
+
+    dataset = build_arrow_training_dataset(_dataset([("Ada", "", "Smith")] * 2, {}), tmp_path / "arrow")
+    dataset.cluster_seeds_require = dict(zip(["0", "1"], group_ids, strict=True))
+    clusterer = Clusterer(
+        FeaturizationInfo(features_to_use=["year_diff"]),
+        classifier=constant_distance_classifier(0.8, features=1),
+        cluster_model=FastCluster(eps=0.5),
+        dont_merge_cluster_seeds=False,
+        n_jobs=1,
+    )
+    blocks = {"smith": ["0", "1"]}
+    supervision = {("0", "1"): 0.8}
+    if group_ids == (7, "7"):
+        with pytest.raises(ValueError, match="seed group IDs 7 and '7'"):
+            clusterer.predict(blocks, dataset, partial_supervision=supervision)
+    else:
+        clusters, _ = clusterer.predict(blocks, dataset, partial_supervision=supervision)
+        assert list(clusters.values()) == [["0"], ["1"]]
+
+
 @pytest.mark.parametrize("override", ["none", "ignore_seeds", "partial_disallow", "dataset_disallow"])
 def test_batched_prediction_preserves_initial_only_seed_member(
     tmp_path, monkeypatch: pytest.MonkeyPatch, override: str

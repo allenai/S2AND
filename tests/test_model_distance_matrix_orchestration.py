@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,7 +15,7 @@ from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer, bulk, distances
 from s2and.pair_codes import condensed_index, condensed_row_start
 from s2and.prediction_state import PredictionState
-from tests.helpers import build_dummy_dataset
+from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
 from tests.model_helpers import constant_distance_classifier
 
 
@@ -360,6 +361,14 @@ def test_rust_prediction_telemetry_isolated_during_nested_request(
     assert outer_state.telemetry["rust_featurizer_predict"]["make_dists_request_marker"] == "outer"
     assert nested_state.telemetry["rust_featurizer_make_dists"]["request_marker"] == "nested"
     assert vars(clusterer) == original_attributes
+
+
+def test_classic_prediction_keeps_singletons_in_input_block_order(tmp_path: Path) -> None:
+    dataset = build_arrow_training_dataset(build_dummy_dataset("singleton_order"), tmp_path / "arrow")
+    clusterer = _clusterer(cluster_model=model_module.FastCluster(eps=0.5))
+    clusterer.classifier = constant_distance_classifier(0.2, features=6)
+    clusters, _ = clusterer.predict({"first": ["2"], "pair": ["0", "1"], "last": ["3"]}, dataset)
+    assert list(clusters.values()) == [["2"], ["0", "1"], ["3"]]
 
 
 def test_precomputed_prediction_handles_trivial_blocks_and_requires_every_matrix():

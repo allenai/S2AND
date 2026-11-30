@@ -166,6 +166,11 @@ def predict(
     Dict: the predicted clusters
     Optional[Dict]: the predicted distance matrices. This is None when
     prediction builds and consumes the distances.
+
+    Raises
+    ------
+    ValueError: Two distinct required seed group IDs have the same string form
+        when prediction builds the distances.
     """
 
     if batching_threshold is not None:
@@ -458,7 +463,7 @@ def _predict_with_normalized_supervision(
     total_ram_bytes: int | None = None,
     prediction_state: PredictionState | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, np.ndarray] | None]:
-    """Predict using caller distances already validated at a public boundary."""
+    """Predict after validating caller supervision at the entry point."""
     if not use_s2_clusters and any(len(signatures) > 1 for signatures in block_dict.values()):
         self = _clusterer_with_prediction_params(self, cluster_model_params)
     cluster_model_params = _prediction_cluster_model_params(self, cluster_model_params)
@@ -486,7 +491,6 @@ def _predict_with_normalized_supervision(
             dataset,
             dists,
             cluster_model_params=cluster_model_params,
-            partial_supervision=partial_supervision,
             incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
             prediction_state=prediction_state,
         )
@@ -494,6 +498,12 @@ def _predict_with_normalized_supervision(
     require_dataset_name_counts_binding_for_clusterer(self, dataset, context="Clusterer.predict_helper")
     if prediction_state is None:
         prediction_state = _prediction_state_from_dataset(dataset)
+    # The production executor restores memberships using string group IDs.
+    ids_by_string: dict[str, int | str] = {}
+    for group_id in prediction_state.cluster_seeds_require.values():
+        previous = ids_by_string.setdefault(str(group_id), group_id)
+        if previous != group_id:
+            raise ValueError(f"Required seed group IDs {previous!r} and {group_id!r} have the same string form")
     rust_featurizer = _request_rust_featurizer(self, dataset, prediction_state)
     return self._predict_from_rust_featurizer(
         block_dict,

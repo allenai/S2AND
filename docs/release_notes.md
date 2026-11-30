@@ -2,6 +2,12 @@
 
 ## Unreleased (data release 1.5)
 
+- `Clusterer.predict` with generated distances emits singleton clusters in input block
+  order. Its small-block year-gap rule counts the mentions in each requested block, so
+  predicting on part of a surname block can change the clusters. Required seed group
+  IDs are compared as strings, and distinct IDs such as `7` and `"7"` raise an error.
+  Matrices build largest-first and can overlap with linkage. Peak memory and which
+  block reports a memory-budget error can differ.
 - Removed `Clusterer.fit`, `Clusterer.set_params`, and the clustering optimizer
   options. Train pairwise heads with `train_pairwise.py` and choose EPS with
   `release_pairwise.py calibrate-eps`. Supply a configured `FastCluster` to set

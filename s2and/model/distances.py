@@ -133,13 +133,13 @@ def _compute_predict_batch_chunk_plan(
     )
 
 
-def _predict_pair_chunk_plan(
+def _predict_pair_chunk_size(
     self: Clusterer,
     *,
     total_pairs: int,
     total_ram_bytes: int | None,
-) -> tuple[int, memory_budget.RustBatchChunkPlan | None]:
-    """Return the pair chunk size for exact prediction and the RAM plan that bounds it.
+) -> int:
+    """Return the pair chunk size for exact prediction.
 
     The chunk size is ``self.batch_size``, lowered to the plan's ``chunk_pairs`` when a RAM
     budget is given, and at least one.
@@ -155,14 +155,13 @@ def _predict_pair_chunk_plan(
         total_pairs=total_pairs,
         total_ram_bytes=total_ram_bytes,
     )
-    pair_chunk_size = max(
+    return max(
         1,
         min(
             int(self.batch_size),
             int(batch_chunk_plan.chunk_pairs) if batch_chunk_plan is not None else int(self.batch_size),
         ),
     )
-    return pair_chunk_size, batch_chunk_plan
 
 
 def _predict_distance_matrix_bytes(block_size: int) -> int:
@@ -182,10 +181,9 @@ def _guard_predict_block_matrix_allocation(
 ) -> None:
     """Fail fast before exact prediction allocates a block matrix above the RAM budget.
 
-    Linkage works in the matrix, so the matrix is the block's peak. The post-linkage
-    corrections add their one-byte-per-pair copy. A block with profile exclusions also keeps a
-    second matrix for relinking, which this guard does not count. Callers can supply extra
-    allocations through `extra_bytes`.
+    Count the block's matrix and the corrections' one-byte-per-pair copy. The memory
+    snapshot includes other live allocations. Profile exclusions can add a second
+    matrix later for relinking. Callers can include extra allocations in `extra_bytes`.
     """
     if total_ram_bytes is None or block_size <= 1:
         return
@@ -427,9 +425,7 @@ def _make_distance_matrices_from_verified_rust_featurizer(
         else None
     )
     total_pairs = sum(len(signatures) * (len(signatures) - 1) // 2 for signatures in block_dict.values())
-    resolved_pair_chunk_size, _ = _predict_pair_chunk_plan(
-        self, total_pairs=total_pairs, total_ram_bytes=total_ram_bytes
-    )
+    resolved_pair_chunk_size = _predict_pair_chunk_size(self, total_pairs=total_pairs, total_ram_bytes=total_ram_bytes)
     if pair_chunk_size is not None:
         resolved_pair_chunk_size = min(resolved_pair_chunk_size, max(1, int(pair_chunk_size)))
 

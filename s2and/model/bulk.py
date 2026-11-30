@@ -288,13 +288,12 @@ def _cluster_precomputed_blocks(
     dists: dict[str, np.ndarray],
     *,
     cluster_model_params: dict[str, Any] | None,
-    partial_supervision: dict[tuple[str, str], int | float],
     incremental_dont_use_cluster_seeds: bool,
     prediction_state: PredictionState | None,
 ) -> tuple[dict[str, list[str]], dict[str, np.ndarray]]:
     """Cluster caller matrices in input order and keep them reusable by default."""
     disallows = dataset.cluster_seeds_disallow if prediction_state is None else prediction_state.cluster_seeds_disallow
-    disallow_adjacency = seed_disallow_adjacency(disallows, partial_supervision)
+    disallow_adjacency = seed_disallow_adjacency(disallows, {})
     params = dict(cluster_model_params or {})
     params.setdefault("preserve_input", True)
     pred_clusters: defaultdict[str, list[str]] = defaultdict(list)

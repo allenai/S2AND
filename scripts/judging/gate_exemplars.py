@@ -86,7 +86,7 @@ def resolve_gate_exemplars(
     task_manifest_path: Path | None,
     *,
     control_ledger: IdentityLedger | None = None,
-) -> tuple[list[Mapping[str, Any]], dict[str, str]]:
+) -> list[Mapping[str, Any]]:
     """Resolve frozen seed membership and prefer verified control exemplar references."""
     by_block: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for item in items:
@@ -94,7 +94,7 @@ def resolve_gate_exemplars(
         if roles.role_for(block) == "gate_thresh":
             by_block[block].append(item)
     if not by_block:
-        return list(items), {}
+        return list(items)
     if task_manifest_path is None:
         raise ValueError("Ledger-backed gate packets require --linker-task-manifest")
     manifest = read_json_object(task_manifest_path)
@@ -104,7 +104,6 @@ def resolve_gate_exemplars(
     if any(bindings.get(block) != binding for block, binding in roles.bindings_for(by_block).items()):
         raise ValueError("Frozen gate task block provenance does not match the identity ledger")
     resolved: dict[int, Mapping[str, Any]] = {}
-    seed_digests = {}
     for block, block_items in by_block.items():
         spec = blocks[block]
         dataset_dir = Path(spec["arrow_dir"])
@@ -136,5 +135,4 @@ def resolve_gate_exemplars(
                     }
                 )
             resolved[id(item)] = {**item, "candidates": candidates}
-        seed_digests[block] = spec["seeds_sha256"]
-    return [resolved.get(id(item), item) for item in items], seed_digests
+    return [resolved.get(id(item), item) for item in items]

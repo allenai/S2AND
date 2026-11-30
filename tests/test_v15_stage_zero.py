@@ -325,9 +325,7 @@ def test_gate_scorer_rejects_old_votes_for_swapped_query_display(
             review_packets.score_judges(judges, ledger=ledger)
     for _, path, _ in judges:
         _json(path, {**votes, "display_sha256": canonical_json_digest(display)})
-    assert review_packets.score_judges(judges, ledger=ledger)["gate_thresh_labels"] == [
-        {"dataset": block, "query_signature_id": "13-0", "candidate_component_key": "other", "verdict": "same"}
-    ]
+    assert len(review_packets.score_judges(judges, ledger=ledger)["cross_family_agreement"]) == 1
 
 
 @pytest.mark.parametrize("control", [False, True])
@@ -361,7 +359,6 @@ def test_score_gate_key_after_unrelated_control_change(
     block, ledger, task = gate_packet_inputs
     control_block = "a lovelace"
     fit_block = "p dirac"
-    holder = "e noether"
     key = tmp_path / "key.json"
     review_packets.build_blind_linker_packets(
         queries=[
@@ -421,10 +418,8 @@ def test_score_gate_key_after_unrelated_control_change(
         judges.append((family, verdicts, key))
     before = review_packets.score_judges(judges, ledger=replace(ledger, roles=roles))
     assert before["judges"][0]["overall"]["control_requests"] == 1
-    assert len(before["gate_thresh_labels"]) == 1
     changed = replace(roles, evidence_blocks={**roles.evidence_blocks, control_block: "b" * 64})
     after = review_packets.score_judges(judges, ledger=replace(ledger, roles=changed))
-    assert after["gate_thresh_labels"] == before["gate_thresh_labels"]
     assert after["judges"][0]["overall"]["control_requests"] == 0
 
     fit_key = _json(
@@ -442,22 +437,10 @@ def test_score_gate_key_after_unrelated_control_change(
         path.write_bytes(original.read_bytes())
         fit_judges.append((family, path, fit_key))
     combined = review_packets.score_judges([*judges, *fit_judges], ledger=replace(ledger, roles=changed))
-    assert combined["gate_thresh_labels"] == before["gate_thresh_labels"]
     assert [judge["overall"]["control_requests"] for judge in combined["judges"]] == [0, 0, 0, 0]
     changed_fit = replace(changed, evidence_blocks={**changed.evidence_blocks, fit_block: "e" * 64})
     with pytest.raises(ValueError, match="judging key block provenance"):
         review_packets.score_judges([*judges, *fit_judges], ledger=replace(ledger, roles=changed_fit))
-
-    relevant = replace(
-        changed,
-        block_to_role={**changed.block_to_role, holder: "gate_thresh"},
-        source_splits={**changed.source_splits, holder: "development"},
-        evidence_blocks={**changed.evidence_blocks, holder: "c" * 64},
-        block_orcids={**changed.block_orcids, holder: frozenset({HOLDOUT})},
-        gate_block_orcids={**changed.gate_block_orcids, holder: frozenset({HOLDOUT})},
-    )
-    with pytest.raises(ValueError, match="gate judging key block provenance"):
-        review_packets.score_judges(judges, ledger=replace(ledger, roles=relevant))
 
 
 def test_stage_zero_commands_use_one_ledger_and_production_requests(
@@ -809,7 +792,6 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         rebound = {**task_manifest, "linker_input_binding": {**task_manifest["linker_input_binding"], field: "0" * 64}}
         with pytest.raises(ValueError, match=error):
             _validate_frozen_task_bindings(rebound, roles, index_sha256=index_digest)
-    assert report["gate_thresh_audit_coverage"]["audit"]["planned_share"] == 0.5
     vetoed = gate_table.loc[gate_table["candidate_component_key"].isin(vetoed_components)]
     assert set(vetoed["candidate_component_key"]) == vetoed_components
     assert gate_table["candidate_has_vetoed_identity"].equals(
@@ -1013,8 +995,6 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         "--output-json",
         newer_judged,
     )
-    original_labels = json.loads(judged_path.read_text())["gate_thresh_labels"]
-    assert json.loads(newer_judged.read_text())["gate_thresh_labels"] == original_labels
     raised_targets = _json(
         tmp_path / "raised-targets.json",
         {"fit_pool": 2, "eps_cal": 1, "final_test": 3},

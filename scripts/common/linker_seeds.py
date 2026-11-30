@@ -11,7 +11,6 @@ import pyarrow.parquet as pq
 
 from s2and._sha256 import sha256_file
 
-GATE_SEED_DIGESTS = "gate_seed_sha256"
 PRODUCTION_MAX_EXEMPLARS = 4
 
 

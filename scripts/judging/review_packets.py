@@ -32,8 +32,6 @@ from s2and.incremental_linking.contracts import canonical_json_digest  # noqa: E
 from s2and.text import ORCID_DASH_CLASS, ORCID_PATTERN, normalize_orcid  # noqa: E402
 from scripts.common.block_roles import (  # noqa: E402
     BLOCK_BINDINGS_FIELD,
-    GATE_BINDINGS_FIELD,
-    GATE_CANDIDATE_ORCIDS,
     BlockRoles,
     load_block_roles,
     normalize_block_key,
@@ -44,10 +42,8 @@ from scripts.common.identity_ledger import (  # noqa: E402
     BlockEligibility,
     IdentityLedger,
     evidence_identities,
-    gate_veto_identities,
     ledger_for_roles,
 )
-from scripts.common.linker_seeds import GATE_SEED_DIGESTS  # noqa: E402
 from scripts.common.orcid_references import EXCLUDED_ORCID_GROUPS  # noqa: E402
 from scripts.judging.gate_exemplars import frozen_packet_papers, resolve_gate_exemplars  # noqa: E402
 
@@ -397,10 +393,9 @@ def _require_ledger_packet_roles(roles: BlockRoles | None, ledger: IdentityLedge
 
 def _validate_natural_items(
     items: Sequence[Mapping[str, Any]], ledger: IdentityLedger | None, packet_type: str
-) -> dict[str, set[str]]:
-    named: dict[str, set[str]] = defaultdict(set)
+) -> None:
     if ledger is None:
-        return named
+        return
     views: dict[str, BlockEligibility] = {}
     validated: set[tuple[str, str]] = set()
     for item in items:
@@ -411,8 +406,6 @@ def _validate_natural_items(
             papers = [item["paper_a"], item["paper_b"]]
         else:
             papers = [item["query"]]
-            if views[block].role == "gate_thresh":
-                named.setdefault(block, set())
             for candidate in item["candidates"]:
                 exemplars = candidate["exemplars"]
                 if views[block].role != "gate_thresh":
@@ -424,11 +417,9 @@ def _validate_natural_items(
                 for sid in candidate["member_signature_ids"]:
                     if views[block].eligibility(sid).identity_veto:
                         raise ValueError(f"Natural judging item {item['source_id']!r} contains a vetoed identity")
-                    named[block].update(gate_veto_identities(views[block].rows[sid]))
                 validated.add(component)
         if any(not views[block].eligibility(str(paper["signature_id"])).fit_ok for paper in papers):
             raise ValueError(f"Natural judging item {item['source_id']!r} contains an ineligible signature")
-    return named
 
 
 def _scored_controls(
@@ -789,19 +780,18 @@ def build_blind_linker_packets(
     effective_control_seed = seed if control_seed is None else control_seed
     _validate_packet_roles(queries, block_roles, allowed_roles)
     _require_ledger_packet_roles(block_roles, ledger)
-    seed_digests: dict[str, str] = {}
     roles = ledger.roles if ledger is not None else block_roles
     allowed_controls = [
         item for item in control_queries if roles is None or roles.role_for(item["block_key"]) in allowed_roles
     ]
     if ledger is not None:
-        queries, seed_digests = resolve_gate_exemplars(queries, ledger.roles, linker_task_manifest)
-        allowed_controls, _ = resolve_gate_exemplars(
+        queries = resolve_gate_exemplars(queries, ledger.roles, linker_task_manifest)
+        allowed_controls = resolve_gate_exemplars(
             allowed_controls, ledger.roles, linker_task_manifest, control_ledger=ledger
         )
     _validate_linker_membership(queries)
     _validate_linker_membership(allowed_controls)
-    gate_candidates = _validate_natural_items(queries, ledger, "linker")
+    _validate_natural_items(queries, ledger, "linker")
     eligible_controls = _scored_controls(
         allowed_controls, block_roles, packet_type="linker", allowed_roles=allowed_roles, ledger=ledger
     )
@@ -891,18 +881,8 @@ def build_blind_linker_packets(
         if ledger is not None
         else {}
     )
-    gate_bindings = (
-        {
-            GATE_BINDINGS_FIELD: ledger.roles.gate_judgment_bindings(gate_candidates),
-            GATE_CANDIDATE_ORCIDS: {block: sorted(identities) for block, identities in gate_candidates.items()},
-            GATE_SEED_DIGESTS: {block: seed_digests[block] for block in gate_candidates},
-        }
-        if ledger is not None and gate_candidates
-        else {}
-    )
     key_payload = {
         **bindings,
-        **gate_bindings,
         "packet_type": "linker",
         "order_seed": int(seed),
         "control_seed": int(effective_control_seed),
@@ -1148,29 +1128,12 @@ def score_judges(judges: Sequence[tuple[str, Path, Path]], *, ledger: IdentityLe
     verdicts = []
     requests = []
     scored_blocks: set[str] = set()
-    gate_seed_digests: dict[str, str] = {}
-    gate_candidates: dict[str, set[str]] = defaultdict(set)
-    gate_votes: dict[tuple[str, str, str], dict[str, set[str | None]]] = defaultdict(lambda: defaultdict(set))
     for family, (_, verdict_path, key_path) in zip(families, judges, strict=True):
         key = json.loads(key_path.read_text(encoding="utf-8"))
-        gate_blocks: set[str] = set()
         stale_control_blocks: set[str] = set()
         if ledger is not None:
             blocks = {normalize_block_key(item["block_key"]) for item in key["items"]}
             natural_blocks = {normalize_block_key(item["block_key"]) for item in key["items"] if not item["is_control"]}
-            if key["packet_type"] == "linker":
-                gate_blocks = {block for block in natural_blocks if ledger.roles.role_for(block) == "gate_thresh"}
-            if gate_blocks or GATE_BINDINGS_FIELD in key:
-                candidates = key.get(GATE_CANDIDATE_ORCIDS)
-                if (
-                    not gate_blocks
-                    or not isinstance(candidates, dict)
-                    or candidates.keys() != gate_blocks
-                    or key.get(GATE_BINDINGS_FIELD) != ledger.roles.gate_judgment_bindings(candidates)
-                ):
-                    raise ValueError(f"{family} gate judging key block provenance does not match the identity ledger")
-                for block, identities in candidates.items():
-                    gate_candidates[block].update(identities)
             if key["packet_type"] == "linker":
                 # A changed control-only block cannot supply accuracy metrics for the current ledger.
                 saved = key.get(BLOCK_BINDINGS_FIELD)
@@ -1195,20 +1158,6 @@ def score_judges(judges: Sequence[tuple[str, Path, Path]], *, ledger: IdentityLe
         reports.append({"family": family, "verdicts": str(verdict_path), **report})
         verdicts.append(aligned)
         requests.append(natural_requests)
-        if gate_blocks:
-            for item in key["items"]:
-                block = normalize_block_key(item["block_key"])
-                if item["is_control"] or block not in gate_blocks:
-                    continue
-                digest = key.get(GATE_SEED_DIGESTS, {}).get(block)
-                if not is_lowercase_sha256(digest) or gate_seed_digests.setdefault(block, digest) != digest:
-                    raise ValueError("Gate threshold judging keys must use the same frozen seed assignments")
-                signature = item["query_signature_id"]
-                if not isinstance(signature, str) or not signature:
-                    raise ValueError("Gate threshold judging keys must identify each query signature")
-                for candidate in item["slot_to_candidate_key"].values():
-                    _, verdict, _ = aligned["linker", block, item["source_id"], candidate]
-                    gate_votes[block, signature, candidate][family].add(verdict)
     agreement = []
     for i, j in combinations(range(len(judges)), 2):
         if families[i] == families[j]:
@@ -1267,39 +1216,6 @@ def score_judges(judges: Sequence[tuple[str, Path, Path]], *, ledger: IdentityLe
     report = {"judges": reports, "cross_family_agreement": agreement}
     if ledger is not None:
         report[BLOCK_BINDINGS_FIELD] = ledger.roles.bindings_for(scored_blocks)
-    if ledger is not None and gate_votes:
-        primary = tuple(dict.fromkeys(families))[:2]
-        primary_candidates = {key for key, votes in gate_votes.items() if any(family in votes for family in primary)}
-        audit_coverage = {}
-        for family in dict.fromkeys(families):
-            if family in primary:
-                continue
-            planned = [gate_votes[key][family] for key in primary_candidates if family in gate_votes[key]]
-            audit_coverage[family] = {
-                "planned_candidates": len(planned),
-                "planned_share": _fraction(len(planned), len(primary_candidates)),
-                "candidates_with_verdict": sum(bool(votes - {None}) for votes in planned),
-            }
-        labels = []
-        for (block, query, candidate), votes in sorted(gate_votes.items()):
-            consensus = set().union(*votes.values())
-            if not set(primary) <= votes.keys() or len(consensus) != 1 or not consensus <= _DECIDED:
-                continue
-            labels.append(
-                {
-                    "dataset": block,
-                    "query_signature_id": query,
-                    "candidate_component_key": candidate,
-                    "verdict": next(iter(consensus)),
-                }
-            )
-        report[GATE_BINDINGS_FIELD] = ledger.roles.gate_judgment_bindings(gate_candidates)
-        report[GATE_CANDIDATE_ORCIDS] = {block: sorted(identities) for block, identities in gate_candidates.items()}
-        report[GATE_SEED_DIGESTS] = gate_seed_digests
-        report["gate_thresh_labels"] = labels
-        report["gate_thresh_planned_candidates"] = len(primary_candidates)
-        report["gate_thresh_primary_families"] = list(primary)
-        report["gate_thresh_audit_coverage"] = audit_coverage
     return report
 
 

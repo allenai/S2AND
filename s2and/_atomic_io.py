@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import tempfile
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -176,10 +177,16 @@ def write_fresh_json(path: str | Path, payload: Mapping[str, Any]) -> None:
     if path.exists():
         raise FileExistsError(f"Report output already exists: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    staging = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    contents = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    descriptor, staging_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    staging = Path(staging_name)
     try:
-        staging.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(contents)
+            output.flush()
+            os.fsync(output.fileno())
         os.link(staging, path)
+        fsync_directory(path.parent)
     finally:
         staging.unlink(missing_ok=True)
 

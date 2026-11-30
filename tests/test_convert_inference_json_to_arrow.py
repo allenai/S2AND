@@ -18,6 +18,15 @@ from scripts.intake.convert_to_arrow import convert_service_json_to_arrow
 pytestmark = pytest.mark.tooling
 
 
+def test_source_json_replacement_uses_lf(tmp_path: Path) -> None:
+    path = tmp_path / "source.json"
+    path.write_bytes(b"old\r\n")
+    convert_module._write_json(path, {"z": 0, "a": "é"})
+    actual = path.read_bytes()
+    assert b"\r" not in actual
+    assert actual == b'{\n  "a": "\\u00e9",\n  "z": 0\n}\n'
+
+
 def _read_table(path: str) -> pa.Table:
     with pa.memory_map(path, "r") as source:
         return pa.ipc.open_file(source).read_all()

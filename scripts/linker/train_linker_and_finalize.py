@@ -179,7 +179,7 @@ class ArrowRustTablePlan:
 
 def _write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
 
 
 def _require_finite_metric_values(
@@ -805,10 +805,7 @@ def _copy_bundle_support_files(
         map_destination.parent.mkdir(parents=True, exist_ok=True)
         map_destination.write_bytes(map_contents)
         payload[MAP_SHA256_FIELD] = query_sources.sha256
-    (output_bundle_root / "bundle.json").write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    _write_json(output_bundle_root / "bundle.json", payload)
     return payload
 
 
@@ -1231,10 +1228,7 @@ def _finalize_arrow_rust_bundle_metadata(
     classic_model["best_params"] = dict(target["params"])
     classic_model["retrieval_top_k"] = retrieval_top_k
     payload["expected_metrics"] = {"classic": _target_expected_metrics(target)}
-    (output_bundle_root / "bundle.json").write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    _write_json(output_bundle_root / "bundle.json", payload)
     return _bundle_with_promoted_target(load_bundle(output_bundle_root), target)
 
 

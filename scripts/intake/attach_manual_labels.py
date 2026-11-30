@@ -237,7 +237,9 @@ def attach_manual_labels(
             "pair_labels": _write_labels(pairs, staging / "pair_labels.parquet", mentions, pair=True),
             "cluster_changes": _write_labels(changes, staging / "cluster_changes.parquet", mentions, pair=False),
         }
-        (staging / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        (staging / "report.json").write_text(
+            json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+        )
         manifest = {
             "format_version": 1,
             "inputs_sha256": input_digests,

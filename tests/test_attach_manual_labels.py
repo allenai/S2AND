@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pyarrow as pa
@@ -88,6 +89,9 @@ def test_attach_manual_labels_writes_gated_rows_and_provenance(
     )
     output = tmp_path / "attached"
     report = attach_manual_labels(anchors, pairs, changes, snapshot, evidence, output)
+    report_bytes = (output / "report.json").read_bytes()
+    assert b"\r" not in report_bytes
+    assert report_bytes == (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
     remapped_pairs = pq.read_table(output / "pair_labels.parquet")
     remapped_changes = pq.read_table(output / "cluster_changes.parquet")
     assert remapped_pairs["status"].to_pylist() == ["exact", "shifted", "orphaned", "exact"]

@@ -113,6 +113,9 @@ def test_package_preserves_custom_sidecar_and_opens_after_copy(prepared: Path, t
         convert_release_arrow(current, "augmented", arrow, index)
     output = tmp_path / "package"
     result = package_pairwise_inputs(current, output, datasets=("qian",))
+    inputs_bytes = (output / "inputs.json").read_bytes()
+    assert b"\r" not in inputs_bytes
+    assert inputs_bytes == (json.dumps(result, indent=2) + "\n").encode("utf-8")
     portable = tmp_path / "portable"
     shutil.copytree(output, portable)
     for mode, collection in result["arrow"].items():

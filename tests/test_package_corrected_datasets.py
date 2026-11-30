@@ -98,6 +98,10 @@ def test_model_plan_records_the_explicit_precision_tolerance(package_inputs: dic
     _package(package_inputs, precision_f1_tolerance=tolerance)
 
     plan_path = package_inputs["output_root"] / "pairwise" / "model_plan.json"
+    for path in (plan_path, plan_path.with_name("inputs.json")):
+        contents = path.read_bytes()
+        assert b"\r" not in contents
+        assert contents == (json.dumps(json.loads(contents), indent=2) + "\n").encode("utf-8")
     eps = json.loads(plan_path.read_text(encoding="utf-8"))["eps"]
     assert eps["precision_f1_tolerance"] == tolerance
     assert load_model_plan(plan_path).eps.precision_f1_tolerance == tolerance

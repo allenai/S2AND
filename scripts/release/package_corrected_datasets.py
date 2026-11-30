@@ -344,7 +344,9 @@ def package_corrected_datasets(
         linker_source_bundle="..",
         scope="Corrected pairwise inputs and exact evaluation populations",
     )
-    (destination_pairwise / "inputs.json").write_text(json.dumps(inputs, indent=2) + "\n", encoding="utf-8")
+    (destination_pairwise / "inputs.json").write_text(
+        json.dumps(inputs, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
     model_plan = {
         "release_version": version,
         "datasets": {
@@ -358,7 +360,9 @@ def package_corrected_datasets(
             "precision_f1_tolerance": precision_f1_tolerance,
         },
     }
-    (destination_pairwise / "model_plan.json").write_text(json.dumps(model_plan, indent=2) + "\n", encoding="utf-8")
+    (destination_pairwise / "model_plan.json").write_text(
+        json.dumps(model_plan, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
     benchmarks = output / "benchmarks"
     for name, manifest_path in public_manifests.items():
         shutil.copytree(manifest_path.parent, benchmarks / name)

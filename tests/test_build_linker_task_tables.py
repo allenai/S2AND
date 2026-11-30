@@ -247,6 +247,9 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
         identity_evidence=world.evidence_path,
     )
     assert set(manifest["tables"]) == {"fit_pool"}
+    manifest_bytes = (output / TASK_MANIFEST).read_bytes()
+    assert b"\r" not in manifest_bytes
+    assert manifest_bytes == (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
     assert set(manifest["tables"]["fit_pool"]["blocks"]) == set(world.inputs)
     rows = pd.read_parquet(output / "fit_pool.parquet")
     assert not rows.empty

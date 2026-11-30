@@ -270,6 +270,9 @@ def test_calibrate_eps_binds_plan_reuses_matrices_applies_floors_and_smallest_ti
     assert finalizations[0]["new_eps"] == pytest.approx(0.2)
     assert "expected_old_eps" not in finalizations[0]
     assert args.output_bundle.is_dir() and args.output_report.is_file()
+    report_bytes = args.output_report.read_bytes()
+    assert b"\r" not in report_bytes
+    assert report_bytes == (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
 @pytest.mark.parametrize("allow_zero_tolerance", [False, True])

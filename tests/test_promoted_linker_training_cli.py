@@ -20,6 +20,17 @@ from tests.test_linker_source_bundle import _write_arrow_root, _write_linker_inp
 
 pytestmark = pytest.mark.tooling
 
+
+@pytest.mark.parametrize("filename", ["featureization_summary.json", "SMOKE_MODE_DO_NOT_SHIP.json"])
+def test_linker_json_replacement_uses_lf(tmp_path: Path, filename: str) -> None:
+    path = tmp_path / filename
+    path.write_bytes(b"old\r\n")
+    promoted_train._write_json(path, {"z": 0, "a": "é"})
+    actual = path.read_bytes()
+    assert b"\r" not in actual
+    assert actual == b'{\n  "a": "\\u00e9",\n  "z": 0\n}\n'
+
+
 COMMON_TRAINING_ARGS = (
     "--source-bundle-root",
     "source-bundle",
@@ -342,7 +353,10 @@ def test_finalized_arrow_materialization_bundle_loads_all_optional_eval_paths(tm
     assert bundle.models["classic"]["retrieval_top_k"] == retrieval_top_k
     assert bundle.models["classic"]["feature_columns"] == ["f0"]
     assert bundle.models["classic"]["best_params"] == {"n_estimators": 10}
-    persisted = json.loads((output_root / "bundle.json").read_text(encoding="utf-8"))
+    bundle_bytes = (output_root / "bundle.json").read_bytes()
+    persisted = json.loads(bundle_bytes)
+    assert b"\r" not in bundle_bytes
+    assert bundle_bytes == (json.dumps(persisted, indent=2, sort_keys=True) + "\n").encode("utf-8")
     assert persisted["models"]["classic"]["retrieval_top_k"] == retrieval_top_k
     assert source_bundle.models == {"classic": source_classic}
     assert {path: (source_root / path).read_bytes() for path in source_bytes} == source_bytes

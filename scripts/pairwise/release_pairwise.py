@@ -7,9 +7,7 @@ import csv
 import gc
 import json
 import math
-import os
 import sys
-import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -20,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from s2and._atomic_io import fsync_directory  # noqa: E402
+from s2and._atomic_io import write_fresh_json  # noqa: E402
 from s2and._sha256 import is_lowercase_sha256  # noqa: E402
 from s2and._sha256 import sha256_file as _sha256_file  # noqa: E402
 from s2and.arrow_inputs import ArrowDataset  # noqa: E402
@@ -67,27 +65,6 @@ from scripts.pairwise.augmented_leakage import (  # noqa: E402
 
 def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _write_fresh_json(path: Path, payload: Mapping[str, Any]) -> None:
-    """Atomically publish one new JSON file without replacing an existing file."""
-
-    path = Path(path)
-    if path.exists():
-        raise FileExistsError(f"Output already exists: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    contents = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode()
-    descriptor, staging_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    staging_path = Path(staging_name)
-    try:
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(contents)
-            output.flush()
-            os.fsync(output.fileno())
-        os.link(staging_path, path)
-        fsync_directory(path.parent)
-    finally:
-        staging_path.unlink(missing_ok=True)
 
 
 def _reject_nonfinite_json(value: Any, *, label: str) -> None:
@@ -667,7 +644,7 @@ def evaluate_heldout(args: argparse.Namespace) -> dict[str, Any]:
         "cluster": {"datasets": cluster_reports, **_aggregate_b3(b3_metrics)},
     }
     _reject_nonfinite_json(report, label="heldout metrics")
-    _write_fresh_json(output_path, report)
+    write_fresh_json(output_path, report)
     return report
 
 
@@ -882,7 +859,7 @@ def calibrate_eps(args: argparse.Namespace) -> dict[str, Any]:
     else:
         report = _compute_eps_calibration_report(args, source_bundle, plan, config, artifacts)
         if plan.eps.precision_f1_tolerance == 0 and report["selected_close_pair_bonus"] > 0 and not allow_bonus:
-            _write_fresh_json(pending_path, {"inputs": inputs, "report": report})
+            write_fresh_json(pending_path, {"inputs": inputs, "report": report})
             raise ValueError(approval_message)
 
     finalize_pairwise_eps(
@@ -894,7 +871,7 @@ def calibrate_eps(args: argparse.Namespace) -> dict[str, Any]:
         close_pair_distance=report["selected_close_pair_distance"],
         expected_artifact_hashes=artifacts.hashes,
     )
-    _write_fresh_json(output_report, report)
+    write_fresh_json(output_report, report)
     if resuming:
         pending_path.unlink(missing_ok=True)
     return report

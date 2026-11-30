@@ -14,8 +14,36 @@ import pytest
 
 import s2and._atomic_io as atomic_io_module
 import s2and.consts as consts_module
-from s2and._atomic_io import exclusive_file_lock
+from s2and._atomic_io import exclusive_file_lock, write_fresh_json
 from s2and._sha256 import is_lowercase_sha256, sha256_file
+
+
+def test_write_fresh_json_publishes_lf_and_refuses_replacement(tmp_path: Path) -> None:
+    target = tmp_path / "reports" / "report.json"
+    write_fresh_json(target, {"z": 1, "a": "é"})
+    expected = b'{\n  "a": "\\u00e9",\n  "z": 1\n}\n'
+    assert b"\r" not in target.read_bytes()
+    assert target.read_bytes() == expected
+    with pytest.raises(FileExistsError, match="Report output already exists"):
+        write_fresh_json(target, {})
+    assert target.read_bytes() == expected
+    assert list(target.parent.iterdir()) == [target]
+
+
+def test_write_fresh_json_cleans_up_after_concurrent_create(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    link = os.link
+    target = tmp_path / "report.json"
+    winner = b'{"winner": true}\n'
+
+    def create_before_link(staging: Path, destination: Path) -> None:
+        destination.write_bytes(winner)
+        link(staging, destination)
+
+    monkeypatch.setattr(atomic_io_module.os, "link", create_before_link)
+    with pytest.raises(FileExistsError):
+        write_fresh_json(target, {"winner": False})
+    assert target.read_bytes() == winner
+    assert list(tmp_path.iterdir()) == [target]
 
 
 def _hold_lock_until_released(path: Path, ready: Any, release: Any, retry: Any, reacquired: Any) -> None:

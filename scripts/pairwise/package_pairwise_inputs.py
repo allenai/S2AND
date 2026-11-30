@@ -142,7 +142,7 @@ def package_pairwise_inputs(
         "name_counts_index": "name_counts_index",
         "scope": "Pairwise data inputs; final production plans require reviewed evaluation gates",
     }
-    (output / "inputs.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    (output / "inputs.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8", newline="\n")
     return result
 
 

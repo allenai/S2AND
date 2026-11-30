@@ -349,7 +349,9 @@ def build_linker_task_tables(
         "tables": tables,
         **({"gate_label_source": "blind_judging"} if "gate_thresh" in tables else {}),
     }
-    (output_dir / TASK_MANIFEST).write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    (output_dir / TASK_MANIFEST).write_text(
+        json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
     return manifest
 
 

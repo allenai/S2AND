@@ -44,6 +44,7 @@ from scripts.common.identity_ledger import (  # noqa: E402
     evidence_identities,
     ledger_for_roles,
 )
+from scripts.common.linker_seeds import GATE_SEED_DIGESTS  # noqa: E402
 from scripts.common.orcid_references import EXCLUDED_ORCID_GROUPS  # noqa: E402
 from scripts.judging.gate_exemplars import frozen_packet_papers, resolve_gate_exemplars  # noqa: E402
 
@@ -781,12 +782,13 @@ def build_blind_linker_packets(
     _validate_packet_roles(queries, block_roles, allowed_roles)
     _require_ledger_packet_roles(block_roles, ledger)
     roles = ledger.roles if ledger is not None else block_roles
+    seed_digests: dict[str, str] = {}
     allowed_controls = [
         item for item in control_queries if roles is None or roles.role_for(item["block_key"]) in allowed_roles
     ]
     if ledger is not None:
-        queries = resolve_gate_exemplars(queries, ledger.roles, linker_task_manifest)
-        allowed_controls = resolve_gate_exemplars(
+        queries, seed_digests = resolve_gate_exemplars(queries, ledger.roles, linker_task_manifest)
+        allowed_controls, _ = resolve_gate_exemplars(
             allowed_controls, ledger.roles, linker_task_manifest, control_ledger=ledger
         )
     _validate_linker_membership(queries)
@@ -883,6 +885,7 @@ def build_blind_linker_packets(
     )
     key_payload = {
         **bindings,
+        **({GATE_SEED_DIGESTS: seed_digests} if seed_digests else {}),
         "packet_type": "linker",
         "order_seed": int(seed),
         "control_seed": int(effective_control_seed),
@@ -1114,7 +1117,6 @@ def score_judges(judges: Sequence[tuple[str, Path, Path]], *, ledger: IdentityLe
 
     Args:
         judges: Family, verdict file, and private answer key for each judge.
-            List the two primary families first, followed by any audit families.
 
     Returns:
         Per-judge control metrics and agreement on the same source items.
@@ -1128,6 +1130,7 @@ def score_judges(judges: Sequence[tuple[str, Path, Path]], *, ledger: IdentityLe
     verdicts = []
     requests = []
     scored_blocks: set[str] = set()
+    gate_seed_digests: dict[str, str] = {}
     for family, (_, verdict_path, key_path) in zip(families, judges, strict=True):
         key = json.loads(key_path.read_text(encoding="utf-8"))
         stale_control_blocks: set[str] = set()
@@ -1147,6 +1150,13 @@ def score_judges(judges: Sequence[tuple[str, Path, Path]], *, ledger: IdentityLe
                 stale_control_blocks = {
                     block for block in blocks if block not in current or saved[block] != current[block]
                 }
+                # Agreement pairs votes by candidate key, which names the same members only under one seed set.
+                for block in sorted(natural_blocks):
+                    if ledger.roles.role_for(block) != "gate_thresh":
+                        continue
+                    digest = key.get(GATE_SEED_DIGESTS, {}).get(block)
+                    if not is_lowercase_sha256(digest) or gate_seed_digests.setdefault(block, digest) != digest:
+                        raise ValueError("Gate threshold judging keys must use the same frozen seed assignments")
             else:
                 ledger.roles.require_bindings(key, blocks, context=f"{family} judging key")
             scored_blocks.update(blocks - stale_control_blocks)

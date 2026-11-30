@@ -22,6 +22,7 @@ from s2and.incremental_linking.feature_block import write_arrow_ipc_table
 from s2and.production_model import load_production_model
 from scripts.common.block_roles import BLOCK_BINDINGS_FIELD, ROLE_SHA256_FIELD, load_block_roles
 from scripts.common.identity_ledger import IdentityLedger, ledger_for_roles, load_identity_evidence
+from scripts.common.linker_seeds import GATE_SEED_DIGESTS
 from scripts.eps import apply_reviewed_eps, orcid_b3, sweep_eps_on_linking_gold
 from scripts.intake import (
     assign_block_roles,
@@ -326,6 +327,47 @@ def test_gate_scorer_rejects_old_votes_for_swapped_query_display(
     for _, path, _ in judges:
         _json(path, {**votes, "display_sha256": canonical_json_digest(display)})
     assert len(review_packets.score_judges(judges, ledger=ledger)["cross_family_agreement"]) == 1
+
+
+def test_gate_scorer_rejects_keys_from_different_frozen_seeds(
+    tmp_path: Path, gate_packet_inputs: tuple[str, IdentityLedger, Path]
+) -> None:
+    # A candidate key names different members under another seed set, so votes would not be comparable.
+    block, ledger, task = gate_packet_inputs
+    output = tmp_path / "packet"
+    report = review_packets.build_blind_linker_packets(
+        queries=[
+            {
+                "block_key": block,
+                "source_id": "gate",
+                "query": {"signature_id": "13-0"},
+                "candidates": [{"candidate_key": "other"}],
+            }
+        ],
+        block_roles=ledger.roles,
+        ledger=ledger,
+        allowed_roles={"gate_thresh"},
+        linker_task_manifest=task,
+        output_dir=output,
+        control_fraction=0,
+    )
+    key = Path(report["answer_key_path"])
+    payload = json.loads(key.read_text(encoding="utf-8"))
+    assert set(payload[GATE_SEED_DIGESTS]) == {block}
+    other_key = _json(key.with_name("other-key.json"), {**payload, GATE_SEED_DIGESTS: {block: "0" * 64}})
+    display = json.loads((output / report["shards"][0]).read_text(encoding="utf-8"))
+    votes = {
+        "item_id": display["item_id"],
+        "display_sha256": canonical_json_digest(display),
+        "candidate_verdicts": {"C1": "same"},
+    }
+    judges = [
+        ("one", _json(tmp_path / "one.jsonl", votes), key),
+        ("two", _json(tmp_path / "two.jsonl", votes), other_key),
+    ]
+    with pytest.raises(ValueError, match="same frozen seed assignments"):
+        review_packets.score_judges(judges, ledger=ledger)
+    assert len(review_packets.score_judges([*judges[:1], ("two", judges[1][1], key)], ledger=ledger)["judges"]) == 2
 
 
 @pytest.mark.parametrize("control", [False, True])
@@ -797,6 +839,10 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     assert gate_table["candidate_has_vetoed_identity"].equals(
         gate_table["candidate_component_key"].isin(vetoed_components)
     )
+    # Both judged requests reach the frozen table, and both candidates that mix gold identities stay marked.
+    gate_counts = task_manifest["tables"]["gate_thresh"]["blocks"][gate]["counts"]
+    assert gate_counts["requested_queries"] == 2
+    assert int(gate_table["candidate_gold_mixed"].sum()) == gate_counts["mixed_candidate_rows"] == 2
 
     pairs = tmp_path / "pairs.csv"
     _run(

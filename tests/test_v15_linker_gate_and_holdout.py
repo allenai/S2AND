@@ -12,7 +12,12 @@ from s2and.incremental_linking_training.evaluate import (
     _evaluate_logistic_manual_holdout,
     _evaluate_logistic_scored_windows,
 )
-from s2and.incremental_linking_training.gate import cutoff_gate_config
+from s2and.incremental_linking_training.gate import (
+    _apply_logistic_gate_predictions,
+    _summarize_predictions,
+    cutoff_gate_config,
+)
+from s2and.incremental_linking_training.ranker import _score_query_choices
 from scripts.common.block_roles import load_block_roles
 from scripts.eps import apply_reviewed_eps as apply_eps
 from scripts.eps.orcid_b3 import REFERENCE_POLICY_ALL_IDENTITIES
@@ -109,3 +114,27 @@ def test_fixed_ranker_load_checks_bundle_and_requested_hash(tmp_path: Path) -> N
     path.write_text("changed", encoding="utf-8")
     with pytest.raises(ValueError, match="checksum mismatch.*booster"):
         promoted_train._load_fixed_ranker(bundle, digest)
+
+
+def test_gate_metrics_skip_choices_without_a_judged_candidate() -> None:
+    # Frozen production windows label only judged candidates. A query whose chosen candidate
+    # was never judged must not count as an abstention error or a correct decision.
+    rows = pd.DataFrame(
+        {
+            "query_group_id": ["unjudged", "unjudged", "positive", "positive", "negative", "negative"],
+            "dataset": ["gate"] * 6,
+            "query_view": ["full"] * 6,
+            "candidate_component_key": ["first", "second"] * 3,
+            "retrieval_rank": [1, 2] * 3,
+            "label": [0, 0, 0, 1, 0, 0],
+            "candidate_gold_scored": [False, True, True, True, True, True],
+        }
+    )
+    choices = _score_query_choices(
+        rows, np.array([0.5, 0.4] * 3), query_id_column="query_group_id", include_margin=True
+    )
+    assert choices["chosen_candidate_gold_scored"].tolist() == [False, True, True]
+    metrics = _summarize_predictions(_apply_logistic_gate_predictions(choices, np.array([False, False, False])))
+    assert metrics["n_queries"] == 2
+    assert metrics["n_negative_queries"] == 1
+    assert metrics["accuracy"] == 0.5

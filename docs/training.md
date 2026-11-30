@@ -44,7 +44,7 @@ dataset = build_training_anddata_from_arrow(
     train_pairs_size=1000,
     val_pairs_size=200,
     test_pairs_size=200,
-    n_jobs=4,
+    n_jobs=1,
 )
 ```
 
@@ -79,13 +79,15 @@ hosted CI run the script with `--check` to reject stale generated code. Rust is
 the only feature implementation; `tests/test_python_reference_features.py` keeps
 it equal to the values the retired Python featurizer produced.
 
+Set the model path to a complete native bundle for the current feature contract.
+
 ```python
 from s2and.featurizer import featurize
 from s2and.production_model import load_production_model
 
-clusterer = load_production_model()
+clusterer = load_production_model("path/to/complete-model")
 featurization_info = clusterer.featurizer_info
-_, _, test = featurize(dataset, featurization_info, n_jobs=4)
+_, _, test = featurize(dataset, featurization_info, n_jobs=1)
 X_test, y_test, _ = test
 ```
 
@@ -103,6 +105,7 @@ pairwise_metrics = pairwise_eval(
     clusterer.classifier,
     figs_path="figs/",
     title="example",
+    shap_feature_names=featurization_info.get_feature_names(),
     skip_shap=True,
 )
 print(pairwise_metrics)

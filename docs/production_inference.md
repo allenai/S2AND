@@ -262,8 +262,8 @@ at the package default.
 
 Name-conflict repair and year-gap splitting share a one-byte-per-pair copy of
 the distances. The memory guard accounts for that copy when a correction can
-use it. Both steps skip ordinary prediction with precomputed `dists=`, including
-the epsilon (EPS) search in `Clusterer.fit`. The dedicated
+use it. Prediction with supplied `dists=` skips both corrections because an
+impossible distance can express caller supervision. The dedicated
 `predict_eps_grid` and `predict_eps_grid_from_rust_featurizer` methods apply both
 corrections when eligible. Pass them matrices built from the same dataset or
 featurizer, free of caller supervision. See the correction order in

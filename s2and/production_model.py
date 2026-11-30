@@ -726,7 +726,6 @@ def _load_bundle_clusterer(
         featurizer_info=featurizer_info,
         classifier=classifier,
         cluster_model=cluster_model,
-        search_space=None,
         n_jobs=int(clusterer_config["n_jobs"]),
         use_default_constraints_as_supervision=bool(clusterer_config["use_default_constraints_as_supervision"]),
         random_state=int(clusterer_config["random_state"]),

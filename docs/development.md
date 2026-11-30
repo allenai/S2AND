@@ -154,11 +154,8 @@ Hyperopt modules. Pure clustering metrics live in `s2and.metrics` and are also
 importable from `s2and.eval`. Evaluation loads plotting libraries
 when rendering and scopes its plot styling to that operation.
 
-Constructing a `Clusterer` or loading a production bundle does not create an
-optimizer search space or load Hyperopt. With the default `search_space=None`,
-the attribute remains `None` until `Clusterer.fit()` or Arrow validation
-calibration creates the default uniform EPS space. Explicit search spaces are
-used as given. Genie loads only when its subblocking algorithm is used.
+Pairwise hyperparameter search loads Hyperopt on demand. Genie loads only when
+its subblocking algorithm is used.
 
 ### Prediction state ownership
 

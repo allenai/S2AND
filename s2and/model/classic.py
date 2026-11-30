@@ -1,11 +1,10 @@
-"""Fit and predict with classic ANDData inputs."""
+"""Predict with classic ANDData inputs."""
 
 from __future__ import annotations
 
 import time
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -17,15 +16,9 @@ from s2and.corrections.profile_exclusions import (
     validate_profile_exclusions,
 )
 from s2and.corrections.seed_merging import seed_disallow_adjacency
-from s2and.data import ANDData, _resolve_signature_splits
-from s2and.incremental_linking.policy import (
-    NAME_COUNTS_MANIFEST_SHA256_FIELD,
-    clusterer_uses_name_count_features,
-    require_dataset_name_counts_binding_for_clusterer,
-    require_name_counts_manifest_sha256,
-)
-from s2and.metrics import b3_precision_recall_fscore
-from s2and.model_pairwise import clone_cluster_model, intify
+from s2and.data import ANDData
+from s2and.incremental_linking.policy import require_dataset_name_counts_binding_for_clusterer
+from s2and.model_pairwise import clone_cluster_model
 from s2and.prediction_state import PredictionState
 from s2and.runtime import RuntimeContext, build_runtime_context, require_arrow_backed_dataset
 from s2and.supervision import normalize_partial_supervision, validate_seed_group_separations
@@ -80,144 +73,6 @@ def _prediction_state_from_dataset(dataset: ANDData) -> PredictionState:
         cluster_seeds_disallow=set(dataset.cluster_seeds_disallow),
         altered_cluster_signatures=list(_dataset_altered_cluster_signatures(dataset)),
     )
-
-
-def fit(
-    self: Clusterer,
-    datasets: ANDData | list[ANDData],
-    val_dists_precomputed: dict[str, dict[str, np.ndarray]] | None = None,
-    metric_for_hyperopt: str = "b3",
-) -> Clusterer:
-    """
-    Fits the clusterer
-
-    Parameters
-    ----------
-    datasets: List[ANDData]
-        the list of datasets to use for validations
-    val_dists_precomputed: Dict
-        precomputed distance matrices
-    metric_for_hyperopt: string
-        the metric to use for hyperparamter optimization
-
-    Returns
-    -------
-    Clusterer: a fit clusterer, also sets the best params
-    """
-    from hyperopt import Trials, fmin, space_eval, tpe
-
-    from s2and.calibration import default_cluster_search_space
-
-    assert metric_for_hyperopt in {"b3", "ratio"}
-    logger.info("Fitting clusterer")
-    if isinstance(datasets, ANDData):
-        datasets = [datasets]
-    if len(datasets) == 0:
-        raise ValueError("Clusterer.fit requires at least one dataset")
-    if val_dists_precomputed is None:
-        # Reject JSON-built datasets before name-count checks and split construction.
-        for dataset in datasets:
-            require_arrow_backed_dataset(dataset, "Clusterer.fit")
-
-    if self.search_space is None:
-        self.search_space = default_cluster_search_space()
-
-    contract = getattr(self, "feature_contract", None)
-    if not isinstance(contract, dict):
-        contract = {}
-    if clusterer_uses_name_count_features(self):
-        count_bindings = {
-            require_name_counts_manifest_sha256(
-                getattr(dataset, "name_counts_manifest_sha256", None),
-                context=f"Clusterer.fit dataset={getattr(dataset, 'name', '<unnamed>')}",
-            )
-            for dataset in datasets
-        }
-        if len(count_bindings) != 1:
-            raise ValueError(
-                "Clusterer.fit requires one verified name-count generation; "
-                f"observed={sorted(repr(binding) for binding in count_bindings)}"
-            )
-        contract[NAME_COUNTS_MANIFEST_SHA256_FIELD] = next(iter(count_bindings))
-    self.feature_contract = contract
-
-    val_block_dict_list = []
-    val_cluster_to_signatures_list = []
-    val_dists_list = []
-    val_datasets_list: list[ANDData] = []
-    weights: list[float] = []
-    for dataset in datasets:
-        train_block_dict, val_block_dict, _ = _resolve_signature_splits(dataset)
-        # incremental setting uses all the signatures in train and val
-        # block-wise split uses only validation set for building the clustering model
-        if dataset.unit_of_data_split == "time" or dataset.unit_of_data_split == "signatures":
-            for block_key, signatures in train_block_dict.items():
-                if block_key in val_block_dict:
-                    val_block_dict[block_key].extend(signatures)
-
-        # we don't need val blocks with only a single element
-        val_block_dict = self.filter_blocks(val_block_dict, self.val_blocks_size)
-        val_block_dict_list.append(val_block_dict)
-
-        # block ground truth labels: cluster_to_signatures
-        val_cluster_to_signatures = dataset.construct_cluster_to_signatures(val_block_dict)
-        val_cluster_to_signatures_list.append(val_cluster_to_signatures)
-
-        if val_dists_precomputed is None:
-            val_dists = self.make_distance_matrices(val_block_dict, dataset)
-        else:
-            val_dists = val_dists_precomputed[dataset.name]
-        val_dists_list.append(val_dists)
-        val_datasets_list.append(dataset)
-
-        # weights for weighted F1 average: total # of signatures in dataset
-        weights.append(np.sum([len(i) for i in val_block_dict.values()]))
-
-    def obj(params):
-        self.set_params(params)
-        f1s = []
-        ratios = []
-        for val_dataset, val_block_dict, val_cluster_to_signatures, val_dists in zip(
-            val_datasets_list, val_block_dict_list, val_cluster_to_signatures_list, val_dists_list, strict=True
-        ):
-            pred_clusters, _ = self.predict(
-                val_block_dict,
-                dataset=val_dataset,
-                dists=val_dists,
-            )
-            (
-                _,
-                _,
-                f1,
-                _,
-                pred_bigger_ratios,
-                true_bigger_ratios,
-            ) = b3_precision_recall_fscore(val_cluster_to_signatures, pred_clusters)
-            ratios.append(np.mean(pred_bigger_ratios + true_bigger_ratios))
-            f1s.append(f1)
-        if metric_for_hyperopt == "ratio":
-            return np.average(ratios, weights=weights)
-        elif metric_for_hyperopt == "b3":
-            # minimize means we need to negate
-            return -np.average(f1s, weights=weights)
-
-    self.hyperopt_trials_store = Trials()
-    _ = fmin(
-        fn=obj,
-        space=self.search_space,
-        algo=partial(tpe.suggest, n_startup_jobs=5),
-        max_evals=self.n_iter,
-        trials=self.hyperopt_trials_store,
-        rstate=np.random.default_rng(self.random_state),
-    )
-    # hyperopt has some problems with hp.choice so we need to do this:
-    assert isinstance(self.hyperopt_trials_store, Trials)
-    best_params = space_eval(self.search_space, self.hyperopt_trials_store.argmin)
-    self.best_params = {k: intify(v) for k, v in best_params.items()}
-    self.set_params(self.best_params)
-
-    logger.info("Clusterer fit")
-    return self
 
 
 def _predict_subblocked_multiple_letter_groups(
@@ -653,7 +508,6 @@ def _predict_with_normalized_supervision(
     effective_cluster_model_params.setdefault("preserve_input", dists is not None)
 
     if dists is not None:
-        # precomputed dists (hyperopt path) — cluster from existing matrices
         for block_key in block_dict.keys():
             if block_key not in dists:
                 raise KeyError(f"Missing precomputed distance matrix for block '{block_key}'")

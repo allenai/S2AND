@@ -5,13 +5,11 @@ import json
 from pathlib import Path
 from typing import Any, cast
 
-import numpy as np
 import pytest
-from hyperopt import Trials
 
 from s2and.data import ANDData, _resolve_signature_splits
 from s2and.eval import cluster_eval, incremental_cluster_eval
-from s2and.featurizer import FeaturizationInfo, resolve_training_pairs
+from s2and.featurizer import resolve_training_pairs
 from s2and.model import Clusterer
 
 
@@ -41,8 +39,7 @@ def dataset() -> ANDData:
         name_tuples=set(),
         preprocess=False,
     )
-    # These tests stub prediction and distances; mark the dataset Arrow-backed so the
-    # evaluation and fit boundaries, which reject JSON-built datasets, accept it.
+    # Mark the dataset Arrow-backed so evaluation reaches the prediction stub.
     dataset.arrow_dataset = cast(Any, object())
     return dataset
 
@@ -131,38 +128,6 @@ def test_incremental_eval_uses_only_selected_context_and_scored_ids(dataset: AND
     assert dataset.train_signatures == [ids[0]]
     assert dataset.val_signatures == [ids[1]]
     assert dataset.test_signatures == [ids[2]]
-
-
-def test_cluster_fit_calibrates_on_fixed_validation_only(dataset: ANDData, monkeypatch: pytest.MonkeyPatch) -> None:
-    """EPS calibration consumes declared validation matrices, including cached ones."""
-    dataset.train_blocks = [f"b{i}" for i in range(16)]
-    dataset.val_blocks = ["b16", "b17"]
-    dataset.test_blocks = ["b18", "b19"]
-    expected = {key: dataset.get_blocks()[key] for key in dataset.val_blocks}
-    distances = {key: np.array([0.0], dtype=np.float64) for key in expected}
-    originals = {key: value.copy() for key, value in distances.items()}
-    clusterer = Clusterer(FeaturizationInfo(["year_diff"]), classifier=None, n_jobs=1, n_iter=2)
-
-    calls = []
-
-    def make_distances(blocks, supplied_dataset):
-        assert supplied_dataset is dataset
-        assert blocks == expected
-        calls.append(blocks)
-        return distances
-
-    monkeypatch.setattr(clusterer, "make_distance_matrices", make_distances)
-
-    assert clusterer.fit(dataset) is clusterer
-    assert isinstance(clusterer.hyperopt_trials_store, Trials)
-    assert clusterer.hyperopt_trials_store.losses() == [-1.0, -1.0]
-
-    assert clusterer.fit(dataset, val_dists_precomputed={dataset.name: distances}) is clusterer
-    assert calls == [expected]
-    assert isinstance(clusterer.hyperopt_trials_store, Trials)
-    assert clusterer.hyperopt_trials_store.losses() == [-1.0, -1.0]
-    for key, value in distances.items():
-        np.testing.assert_array_equal(value, originals[key])
 
 
 @pytest.mark.parametrize("kind", ["blocks", "signatures"])

@@ -19,7 +19,7 @@ Use [the release process](docs/release.md) for current preparation, fit, evaluat
 | Use corrected research data | The inference bundle and the `dataset` bundle | [Data and models](docs/data.md) |
 | Reproduce the production training process | The `1.3.1` inference bundle and `dataset` bundle | [Reproduce the 1.3.1 model](docs/reproduce.md) |
 | Correct data or release another model | All three S3 bundles and maintained scripts | [Release process](docs/release.md) |
-| Train or evaluate with the API | Manifest-backed dataset and labels | [Training and evaluation](docs/training.md) |
+| Evaluate with the Python API | Manifest-backed dataset and labels | [Training and evaluation](docs/training.md) |
 | Use current name normalization and small alias artifacts | Source checkout; optional count-index download | [Canonical names](docs/canonical_names.md#access-the-current-rules-and-artifacts) |
 | Work on the repository | Source checkout and development environment | [Development](docs/development.md) |
 
@@ -114,7 +114,7 @@ The [inference guide](docs/production_inference.md) describes raw inputs, embedd
 ## Training and evaluation
 
 - Reproduce the production model on published data with the [reproduction guide](docs/reproduce.md) and [production commands](scripts/release/README.md#pairwise-model).
-- Run smaller experiments and inspect metrics through the Python API with the [training and evaluation guide](docs/training.md).
+- Evaluate trained models through the Python API with the [training and evaluation guide](docs/training.md).
 
 ## Runtime and scaling
 

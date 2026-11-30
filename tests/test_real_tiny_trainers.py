@@ -276,11 +276,6 @@ def test_train_pairwise_bundle_runs_real_featurization_and_model_fits(
         return authority
 
     monkeypatch.setattr(train_pairwise, "load_packaged_artifact_authority", load_authority)
-    monkeypatch.setattr(
-        train_pairwise.Clusterer,
-        "fit",
-        lambda *_args, **_kwargs: pytest.fail("Stage 3 must not run clustering calibration"),
-    )
     real_loader = train_pairwise.load_development_dataset
 
     def checked_loader(*loader_args: Any, **kwargs: Any) -> ANDData:

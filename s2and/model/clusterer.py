@@ -6,7 +6,7 @@ import copy
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from types import FunctionType
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 
@@ -20,7 +20,7 @@ from s2and.corrections.profile_exclusions import (
 from s2and.data import ANDData
 from s2and.featurizer import FeaturizationInfo
 from s2and.incremental_linking.feature_block import normalize_cluster_seed_disallow_pairs
-from s2and.model_pairwise import FastCluster, clone_cluster_model, intify
+from s2and.model_pairwise import FastCluster
 from s2and.prediction_state import PredictionState
 from s2and.runtime import RuntimeContext, build_runtime_context
 from s2and.subblocking import GraphSubblockingConfig
@@ -35,9 +35,6 @@ from .constraints import (
     _normalize_cluster_seeds_require,
     _RustFeaturizerPredictDataset,
 )
-
-if TYPE_CHECKING:
-    from hyperopt import Trials
 
 
 def _propagate_n_jobs(estimator: Any, n_jobs: int) -> None:
@@ -104,7 +101,7 @@ def _propagate_n_jobs(estimator: Any, n_jobs: int) -> None:
 
 class Clusterer:
     """
-    A wrapper for learning a clusterer
+    Score author pairs and cluster signatures.
 
     Args:
         featurizer_info: FeaturizationInfo
@@ -112,17 +109,9 @@ class Clusterer:
         classifier: NativeLightGBMBinaryClassifier
             Native LightGBM model whose pair scores fill the distance matrix.
             Scoring a pair with any other classifier raises TypeError.
-        val_blocks_size: int
-            How many blocks to use during hyperparam optimization.
-            Defaults to None, which uses all of them.
         cluster_model: FastCluster
             Clustering model. Any other type raises TypeError.
             Defaults to None, which uses FastCluster with average linking.
-        search_space: Dict
-            Search space for the hyperpamater optimization.
-            Defaults to None; fit creates the FastCluster calibration space.
-        n_iter: int
-            Number of hyperparameter evaluations
         n_jobs: int
             Parallelize each clusterer this many ways
         use_default_constraints_as_supervision: bool
@@ -173,10 +162,7 @@ class Clusterer:
         self,
         featurizer_info: FeaturizationInfo,
         classifier: Any,
-        val_blocks_size: int | None = None,
         cluster_model: FastCluster | None = None,
-        search_space: dict[str, Any] | None = None,
-        n_iter: int = 25,
         n_jobs: int = 16,
         *,
         use_default_constraints_as_supervision: bool = True,
@@ -191,8 +177,6 @@ class Clusterer:
         self.nameless_featurizer_info = nameless_featurizer_info
         self.classifier = copy.deepcopy(classifier)
         self.nameless_classifier = copy.deepcopy(nameless_classifier)
-        self.val_blocks_size = val_blocks_size
-        self.n_iter = n_iter
         self._n_jobs = 1
         self.n_jobs = n_jobs
         self.random_state = random_state
@@ -206,10 +190,7 @@ class Clusterer:
         else:
             raise TypeError(f"cluster_model must be a FastCluster, got {type(cluster_model).__name__}")
 
-        self.search_space = search_space
-
         self.feature_contract: dict[str, str] = {}
-        self.hyperopt_trials_store: Trials | list[Trials] | None = None
         self.best_params: dict[Any, Any] | None = None
         self.batch_size = batch_size
         self.incremental_linker_artifact_dir: Path | None = None
@@ -230,30 +211,9 @@ class Clusterer:
         _propagate_n_jobs(getattr(self, "nameless_classifier", None), n_jobs)
 
     @staticmethod
-    def filter_blocks(block_dict: dict[str, list[str]], num_to_keep: int | None = None) -> dict[str, list[str]]:
-        """
-        Filter out blocks of size 1, as they are not useful or train/val
-
-        Parameters
-        ----------
-        block_dict: Dict
-            the block dictionary
-        num_to_keep: int
-            the number of blocks to keep, keeps all if None
-
-        Returns
-        -------
-        either the loaded json, or the passed in object
-        """
-        out_dict = {}
-        count = 0
-        for block_key, signatures in block_dict.items():
-            if len(signatures) > 1:
-                out_dict[block_key] = signatures
-                count += 1
-                if num_to_keep is not None and count == num_to_keep:
-                    return out_dict
-        return out_dict
+    def filter_blocks(block_dict: dict[str, list[str]]) -> dict[str, list[str]]:
+        """Keep blocks with at least one pair for validation."""
+        return {key: signatures for key, signatures in block_dict.items() if len(signatures) > 1}
 
     make_distance_matrices = distances.make_distance_matrices
 
@@ -482,30 +442,6 @@ class Clusterer:
         return clusters, matrices
 
     _predict_from_arrow_request = bulk._predict_from_arrow_request
-
-    fit = classic.fit
-
-    def set_params(self, params: dict[str, Any] | None, clone_flag: bool = False):
-        """
-        Sets params on the cluster model
-
-        Parameters
-        ----------
-        params: Dict
-            the params to set
-        clone_flag: bool
-            whether to return a clone of the cluster model
-        """
-        if params is None:
-            params = {}
-        else:
-            params = {k: intify(v) for k, v in params.items()}
-        if clone_flag:
-            cluster_model = clone_cluster_model(self.cluster_model)
-            cluster_model.set_params(**params)
-            return cluster_model
-        else:
-            self.cluster_model.set_params(**params)
 
     _subblocking_graph_config = bulk._subblocking_graph_config
 

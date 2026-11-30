@@ -92,8 +92,7 @@ class _StubCalibrationClusterer:
         self.distance_ram: list[int | None] = []
 
     @staticmethod
-    def filter_blocks(blocks: dict[str, list[str]], num_to_keep: int | None = None) -> dict[str, list[str]]:
-        assert num_to_keep is None
+    def filter_blocks(blocks: dict[str, list[str]]) -> dict[str, list[str]]:
         return {key: values for key, values in blocks.items() if len(values) > 1}
 
     def make_distance_matrices_from_rust_featurizer(

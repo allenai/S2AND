@@ -355,7 +355,6 @@ def test_complete_bundle_native_inference_does_not_load_training_libraries(
             {str(output_bundle)!r}, expected_artifact_hashes={_TEST_EXPLICIT_ARTIFACT_HASHES!r}
         )
         assert clusterer.incremental_linker_artifact is not None
-        assert clusterer.search_space is None
         assert "hyperopt" not in sys.modules
         with np.load({str(fixture_path)!r}) as fixture:
             for name, classifier in [("main", clusterer.classifier), ("nameless", clusterer.nameless_classifier)]:
@@ -366,7 +365,6 @@ def test_complete_bundle_native_inference_does_not_load_training_libraries(
         cluster_model = clone_cluster_model(clusterer.cluster_model)
         labels = cluster_model.fit(np.asarray([0.1, 0.9, 0.9], dtype=np.float64)).labels_
         assert labels[0] == labels[1] != labels[2]
-        assert clusterer.search_space is None
         loaded = [name for name in forbidden if name in sys.modules]
         assert not loaded, f"Unexpected import dependencies after inference: {{loaded}}"
         """

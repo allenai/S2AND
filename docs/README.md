@@ -15,7 +15,7 @@ The [project README](../README.md) provides the installation and workflow overvi
 | Correct data, add a dataset, or release another model | [Release process](release.md) |
 | Prepare a new corrected snapshot | [Data preparation commands](../scripts/intake/README.md) |
 | Fit the production model | [Production commands](../scripts/release/README.md) |
-| Run a research API experiment | [Training and evaluation](training.md) |
+| Evaluate a trained model with the Python API | [Training and evaluation](training.md) |
 
 One complete corrected snapshot supports research and the next correction cycle.
 The model, the name-count index, and the data download from public S3 bundles.

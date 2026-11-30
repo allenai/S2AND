@@ -25,16 +25,9 @@ from s2and.supervision import normalize_partial_supervision, validate_seed_group
 from s2and.thread_config import resolve_n_jobs
 
 from ._shared import _clusterer_with_prediction_params, _prediction_cluster_model_params, logger
-from .constraints import (
-    _build_signature_index_by_id,
-    _cluster_seeds_require_from_rust_featurizer,
-    _profile_exclusion_kwargs,
-    _RustFeaturizerPredictDataset,
-)
-from .distances import (
-    _predict_pair_chunk_plan,
-    _request_rust_featurizer,
-)
+from .bulk import _cluster_precomputed_blocks
+from .constraints import _cluster_seeds_require_from_rust_featurizer, _RustFeaturizerPredictDataset
+from .distances import _request_rust_featurizer
 from .incremental import _dataset_altered_cluster_signatures
 
 if TYPE_CHECKING:
@@ -172,7 +165,7 @@ def predict(
     -------
     Dict: the predicted clusters
     Optional[Dict]: the predicted distance matrices. This is None when
-    distances are built and clustered in the fused one-block-at-a-time path.
+    prediction builds and consumes the distances.
     """
 
     if batching_threshold is not None:
@@ -291,14 +284,13 @@ def predict_eps_grid(
     """Cluster every block at each EPS from one linkage per block.
 
     Only the FastCluster cut depends on EPS, so each block is linked once and
-    cut at every EPS. The clusters at an EPS equal those of
-    ``predict(block_dict, dataset)`` with ``cluster_model.eps`` set to it, when
-    ``dists`` are the distances that call builds.
+    cut at every EPS. To compare with ``predict(block_dict, dataset)`` at the
+    same EPS, use the distances and small-block scope of that request.
 
-    Name-conflict repair runs here, unlike in ``predict(..., dists=dists)``. Pass only
-    matrices built from this dataset's rules and seeds. An impossible pair that comes
-    from supervision of the caller's own is read as a name conflict when the names
-    also conflict.
+    Name-conflict repair runs here. Pass only matrices built from this dataset's
+    rules and seeds. Corrections use the dataset's surname-block sizes by default.
+    Pass the prediction request's small-block signatures to reproduce its year-gap
+    bridges on a request that holds only part of a surname block.
 
     Args:
         block_dict: Blocks to cluster.
@@ -428,7 +420,7 @@ def predict_helper(
     -------
     Dict: the predicted clusters
     Optional[Dict]: the predicted distance matrices. This is None when
-    distances are built and clustered in the fused one-block-at-a-time path.
+    prediction builds and consumes the distances.
     """
     partial_supervision = normalize_partial_supervision(partial_supervision)
     _validate_python_seed_separations(
@@ -478,16 +470,8 @@ def _predict_with_normalized_supervision(
             "partial_supervision cannot be used with precomputed dists because override pairs "
             "would not be injected into the distance matrix"
         )
-    if dists is None and not use_s2_clusters:
-        require_dataset_name_counts_binding_for_clusterer(
-            self,
-            dataset,
-            context="Clusterer.predict_helper",
-        )
-
-    pred_clusters = defaultdict(list)
-
     if use_s2_clusters:
+        pred_clusters = defaultdict(list)
         for _, signature_list in block_dict.items():
             for _signature in signature_list:
                 s2_cluster_key = dataset.signatures[_signature].author_id
@@ -495,105 +479,32 @@ def _predict_with_normalized_supervision(
 
         return dict(pred_clusters), dists
 
-    cluster_seeds_disallow = (
-        dataset.cluster_seeds_disallow if prediction_state is None else prediction_state.cluster_seeds_disallow
-    )
-    disallow_adjacency = seed_disallow_adjacency(cluster_seeds_disallow, partial_supervision)
-    # A precomputed matrix can hold impossible pairs from the caller's own supervision, and
-    # nothing here can tell those from name conflicts. Only distances built in this call are repaired.
-    corrections = None if dists is not None else corrections_from_dataset(self, block_dict, dataset)
-
-    effective_cluster_model_params: dict[str, Any] = dict(cluster_model_params or {})
-    # Reused matrices should stay immutable by default; single-use fused path favors lower peak memory.
-    effective_cluster_model_params.setdefault("preserve_input", dists is not None)
-
     if dists is not None:
-        for block_key in block_dict.keys():
-            if block_key not in dists:
-                raise KeyError(f"Missing precomputed distance matrix for block '{block_key}'")
-            labels = self._cluster_one_block_with_logging(
-                block_dict[block_key],
-                dists[block_key],
-                effective_cluster_model_params,
-                dataset,
-                disallow_adjacency,
-                block_key=block_key,
-                incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-                prediction_state=prediction_state,
-                corrections=corrections,
-                **_profile_exclusion_kwargs(prediction_state),
-            )
-            for signature, label in zip(block_dict[block_key], labels, strict=True):
-                pred_clusters[block_key + "_" + str(label)].append(signature)
-        return dict(pred_clusters), dists
-
-    # fused path: build one block's matrix, cluster it, free it, repeat
-    seen_block_keys: set[str] = set()
-    num_pairs = sum(len(sigs) * (len(sigs) - 1) // 2 for sigs in block_dict.values())
-    logger.info("Predict helper: total_pairs=%d", num_pairs)
-    model_predict_seconds = 0.0
-    pair_chunk_size, batch_chunk_plan = _predict_pair_chunk_plan(
-        self, total_pairs=num_pairs, total_ram_bytes=total_ram_bytes
-    )
-    if batch_chunk_plan is not None:
-        logger.info(
-            "Predict memory chunking: total_pairs=%d chunk_pairs=%d total_ram=%d total_ram_source=%s "
-            "rss=%d rss_source=%s available=%d effective_available_fraction=%.3f stage_budget_bytes=%d",
-            num_pairs,
-            pair_chunk_size,
-            int(batch_chunk_plan.total_ram_bytes),
-            str(batch_chunk_plan.total_ram_source),
-            int(batch_chunk_plan.current_rss_bytes),
-            str(batch_chunk_plan.current_rss_source),
-            int(batch_chunk_plan.available_bytes),
-            float(batch_chunk_plan.effective_available_fraction),
-            int(batch_chunk_plan.stage_budget_bytes),
-        )
-    # Rust blocks use the path that builds inference matrices; it returns each block's
-    # finished matrix, already symmetric when square, so blocks cluster without a flush.
-    rust_featurizer = _request_rust_featurizer(self, dataset, prediction_state)
-    signature_index_by_id = _build_signature_index_by_id(rust_featurizer)
-    for block_key, block_signatures in block_dict.items():
-        if len(block_signatures) <= 1:
-            continue
-        seen_block_keys.add(block_key)
-        matrix_start = time.perf_counter()
-        block_matrix = self._make_distance_matrices_from_verified_rust_featurizer(
-            {block_key: block_signatures},
-            rust_featurizer,
+        return _cluster_precomputed_blocks(
+            self,
+            block_dict,
+            dataset,
+            dists,
+            cluster_model_params=cluster_model_params,
             partial_supervision=partial_supervision,
             incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-            runtime_context=runtime_context,
-            pair_chunk_size=pair_chunk_size,
-            total_ram_bytes=total_ram_bytes,
-            signature_index_by_id=signature_index_by_id,
-        )[block_key]
-        model_predict_seconds += time.perf_counter() - matrix_start
-        labels = self._cluster_one_block_with_logging(
-            block_signatures,
-            block_matrix,
-            effective_cluster_model_params,
-            dataset,
-            disallow_adjacency,
-            block_key=block_key,
-            incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
             prediction_state=prediction_state,
-            corrections=corrections,
-            **_profile_exclusion_kwargs(prediction_state),
         )
-        del block_matrix
-        for signature, label in zip(block_signatures, labels, strict=True):
-            pred_clusters[block_key + "_" + str(label)].append(signature)
 
-    # handle singleton blocks (0 or 1 signature — never appeared in generator)
-    for block_key in block_dict.keys():
-        if block_key not in seen_block_keys:
-            for signature in block_dict[block_key]:
-                pred_clusters[block_key + "_0"].append(signature)
-
-    logger.info(
-        "Telemetry stage: stage=model_predict_total seconds=%.3f blocks=%d",
-        model_predict_seconds,
-        len(block_dict),
+    require_dataset_name_counts_binding_for_clusterer(self, dataset, context="Clusterer.predict_helper")
+    if prediction_state is None:
+        prediction_state = _prediction_state_from_dataset(dataset)
+    rust_featurizer = _request_rust_featurizer(self, dataset, prediction_state)
+    return self._predict_from_rust_featurizer(
+        block_dict,
+        rust_featurizer,
+        cluster_model_params=cluster_model_params,
+        partial_supervision=partial_supervision,
+        incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
+        runtime_context=runtime_context,
+        total_ram_bytes=total_ram_bytes,
+        cluster_seeds_disallow=(
+            prediction_state.cluster_seeds_disallow if self.use_default_constraints_as_supervision else None
+        ),
+        prediction_state=prediction_state,
     )
-    return dict(pred_clusters), None

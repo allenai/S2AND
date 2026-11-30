@@ -281,6 +281,43 @@ def _combine_subblocked_predictions(scopes: Mapping[str, dict[str, list[str]]]) 
     return result
 
 
+def _cluster_precomputed_blocks(
+    self: Clusterer,
+    block_dict: dict[str, list[str]],
+    dataset: ANDData,
+    dists: dict[str, np.ndarray],
+    *,
+    cluster_model_params: dict[str, Any] | None,
+    partial_supervision: dict[tuple[str, str], int | float],
+    incremental_dont_use_cluster_seeds: bool,
+    prediction_state: PredictionState | None,
+) -> tuple[dict[str, list[str]], dict[str, np.ndarray]]:
+    """Cluster caller matrices in input order and keep them reusable by default."""
+    disallows = dataset.cluster_seeds_disallow if prediction_state is None else prediction_state.cluster_seeds_disallow
+    disallow_adjacency = seed_disallow_adjacency(disallows, partial_supervision)
+    params = dict(cluster_model_params or {})
+    params.setdefault("preserve_input", True)
+    pred_clusters: defaultdict[str, list[str]] = defaultdict(list)
+    for block_key, signatures in block_dict.items():
+        if block_key not in dists:
+            raise KeyError(f"Missing precomputed distance matrix for block '{block_key}'")
+        # Caller matrices may include impossible pairs unrelated to name conflicts.
+        labels = self._cluster_one_block_with_logging(
+            signatures,
+            dists[block_key],
+            params,
+            dataset,
+            disallow_adjacency,
+            block_key=block_key,
+            incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
+            prediction_state=prediction_state,
+            **_profile_exclusion_kwargs(prediction_state),
+        )
+        for signature, label in zip(signatures, labels, strict=True):
+            pred_clusters[f"{block_key}_{label}"].append(signature)
+    return dict(pred_clusters), dists
+
+
 def _predict_from_prepared_rust_featurizer(
     self: Clusterer,
     block_dict: dict[str, list[str]],

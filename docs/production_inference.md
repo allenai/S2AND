@@ -44,6 +44,10 @@ Every entry point loads the bundled `s2and._s2and_rust` extension and rejects
 a missing binary or a version mismatch.
 Use `predict_incremental_from_arrow` for incremental prediction and
 `predict_from_arrow` with `batching_threshold` for subblocking.
+`Clusterer.predict` with generated distances uses the production full-block
+executor. It can overlap distance generation with linkage and emits singleton
+clusters in the supplied block order. Supplied matrices use the direct
+clustering path without post-linkage repairs.
 `author_info.block` is the sole grouping authority of `ANDData`; keep any other
 partition, such as original benchmark blocks, outside it.
 
@@ -317,9 +321,11 @@ See [`s2and/corrections/orcid_join.py`](../s2and/corrections/orcid_join.py) for 
 
 After linkage and any in-block repair, the split separates dated mentions
 across gaps longer than 50 years. A certainly close pair, a shared ORCID or required seed group,
-or a shared first word of a full first name in a small surname block can bridge
-the gap. Small-block eligibility uses the original surname block and the
-name-count index where available. The years 1601 and 1800 count as undated.
+or a shared first word of a full first name in a small block can bridge the
+gap. `predict` uses the supplied block size for this rule.
+`predict_from_arrow` uses the original surname block size. The name-count
+index rules out common names on either route. The years 1601 and 1800 count
+as undated.
 
 The split requires a cluster model with a close-pair bonus and runs
 independently of name-conflict repair. During altered-profile pre-splitting,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import math
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from types import MappingProxyType
@@ -447,6 +447,8 @@ def rank_linker_candidates(
         if ranks.dtype.kind not in "iu" and (ranks.dtype.kind != "f" or not np.isfinite(ranks).all()):
             ranks = np.fromiter(map(int, ranks), dtype=np.int64, count=len(ranks))
         ranks = np.ascontiguousarray(ranks, dtype=np.int64)
+    if component_keys is not None and len(component_keys) != len(scores):
+        raise ValueError(f"component_keys must have row_count={len(scores)}, got {len(component_keys)}")
     keys = None if component_keys is None else tuple(map(str, component_keys))
     all_rows, eligible_rows, summary, margins = load_s2and_rust_extension().rank_linker_candidates(
         np.ascontiguousarray(query_array, dtype=np.int64),
@@ -709,7 +711,7 @@ def _probability_feature_columns(probs: np.ndarray, feature_names: Sequence[str]
 
 def _validate_selected_feature_sources(
     feature_names: Sequence[str],
-    feature_values: Mapping[str, Any],
+    feature_values: Collection[str],
 ) -> None:
     """Reject selected gate features whose runtime source column is absent."""
 

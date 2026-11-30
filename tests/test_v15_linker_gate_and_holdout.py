@@ -7,7 +7,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from s2and.incremental_linking_training.gate import _apply_logistic_gate_predictions
+from s2and.incremental_linking.logistic_gate import load_logistic_gate_config
+from s2and.incremental_linking_training.evaluate import (
+    _evaluate_logistic_manual_holdout,
+    _evaluate_logistic_scored_windows,
+)
+from s2and.incremental_linking_training.gate import _apply_logistic_gate_predictions, cutoff_gate_config
 from s2and.incremental_linking_training.ranker import _score_query_choices
 from scripts.common.block_roles import load_block_roles
 from scripts.eps import apply_reviewed_eps as apply_eps
@@ -16,6 +21,30 @@ from scripts.linker import train_linker_and_finalize as promoted_train
 from scripts.linker.blind_gate_metrics import summarize_blind_gate_predictions, with_query_gold_scored
 
 pytestmark = pytest.mark.tooling
+
+
+@pytest.mark.parametrize("group_ids,choice_count", [(["g", "g"], 2), ([np.nan, np.nan], 0), ([1, "1"], 2)])
+def test_logistic_evaluation_rejects_ambiguous_or_missing_query_ids(group_ids, choice_count) -> None:
+    rows = pd.DataFrame(
+        {
+            "query_group_id": group_ids,
+            "dataset": "d",
+            "query_view": "full",
+            "label": [0, 1],
+            "retrieval_rank": [1, 2],
+            "candidate_component_key": ["a", "b"],
+        }
+    )
+    scores = np.array([0.85, 0.8])
+    gate = load_logistic_gate_config(cutoff_gate_config(0.5, 0.5))
+    with pytest.raises(ValueError, match=f"logistic gate query matrix mismatch: 1 != {choice_count}"):
+        if group_ids == ["g", "g"]:
+            manual = rows.assign(query_case_id=["one", "two"], review_bucket="test").rename(
+                columns={"label": "binary_safe_link_target"}
+            )
+            _evaluate_logistic_manual_holdout(manual, scores, gate)
+        else:
+            _evaluate_logistic_scored_windows(rows, scores, gate, limits=(2,))
 
 
 def test_smoke_mode_cap_per_source_and_block_disjoint_eps_review_guard(tmp_path: Path) -> None:

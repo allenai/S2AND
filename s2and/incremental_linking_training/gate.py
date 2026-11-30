@@ -318,11 +318,33 @@ def _apply_logistic_gate_predictions(choices: pd.DataFrame, link: np.ndarray) ->
 
 
 def _rank_candidate_frame(
-    rows: pd.DataFrame, probabilities: np.ndarray, query_id_column: str = "query_group_id"
+    rows: pd.DataFrame,
+    probabilities: np.ndarray,
+    query_id_column: str = "query_group_id",
+    *,
+    choice_id_column: str | None = None,
 ) -> _RankedGateRows:
     """Rank the exact candidate rows used for offline choices and gate features."""
+    query_ids = rows[query_id_column]
+    choice_ids = rows[choice_id_column] if choice_id_column is not None else query_ids
+    # The parent compared string gate IDs with pandas groups, which drop missing IDs.
+    matrix_ids = query_ids.astype(str).unique()
+    choice_groups = choice_ids.dropna().drop_duplicates().map(str).to_numpy()
+    if len(matrix_ids) != len(choice_groups):
+        raise ValueError(f"logistic gate query matrix mismatch: {len(matrix_ids)} != {len(choice_groups)}")
+    if query_ids.isna().any() or choice_ids.isna().any():
+        raise ValueError("logistic gate query IDs must not be missing")
+    mismatch_positions = np.flatnonzero(matrix_ids != choice_groups)[:5]
+    if mismatch_positions.size:
+        sample = [
+            {"position": int(pos), "matrix_query_id": str(matrix_ids[pos]), "choice_query_id": str(choice_groups[pos])}
+            for pos in mismatch_positions
+        ]
+        raise ValueError(f"logistic gate query order mismatch between candidate rows and choices: sample={sample}")
+    if choice_id_column is not None and not np.array_equal(query_ids.astype(str), choice_ids.astype(str)):
+        raise ValueError("logistic gate query IDs disagree between candidate rows and choices")
     return _ranked_gate_rows(
-        rows[query_id_column].to_numpy(),
+        query_ids.to_numpy(),
         probabilities,
         retrieval_ranks=rows["retrieval_rank"].to_numpy(),
         component_keys=rows["candidate_component_key"].tolist(),

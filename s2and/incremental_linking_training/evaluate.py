@@ -136,7 +136,9 @@ def _score_gated_candidate_rows(
     rows: pd.DataFrame, probabilities: np.ndarray, gate: NumpyLogisticGate, *, bucket_column: str | None = None
 ) -> pd.DataFrame:
     """Rank once and use the same winner for reporting and gate scoring."""
-    query_rows = _rank_candidate_frame(rows, probabilities)
+    query_rows = _rank_candidate_frame(
+        rows, probabilities, choice_id_column="query_case_id" if bucket_column is not None else None
+    )
     choices = _score_query_choices(
         rows,
         probabilities,

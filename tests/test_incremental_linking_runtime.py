@@ -28,6 +28,7 @@ from s2and.incremental_linking.logistic_gate import (
     build_runtime_logistic_gate_matrix,
     load_logistic_gate_config,
     logistic_gate_config,
+    rank_linker_candidates,
 )
 from s2and.incremental_linking.retrieval import (
     LinkerRetrievalBatch,
@@ -1067,6 +1068,95 @@ def test_compact_builds_one_gate_batch_over_eligible_rows(monkeypatch):
     assert result.decisions[0].score == pytest.approx(0.80)
 
 
+def test_materialized_pairwise_gate_feature_takes_precedence() -> None:
+    name = "pw_max_jaro"
+    batch = _row_only_candidate_batch(
+        row_query_signature_indices=np.array([10, 10], dtype=np.uint32), row_component_keys=("a", "b")
+    )
+    gate = logistic_gate_config(
+        feature_names=(f"top_raw_{name}",),
+        weights=[[0, 0, 12]],
+        bias=[0, 0, -4],
+        missing_values=[0],
+        calibration_mode="test",
+    )
+    result = _predict_incremental_link_or_abstain_compact(
+        StaticArtifact(np.array([0.9, 0.1]), gate),
+        LinkerFeatureMatrix(np.array([[1.0], [0.0]]), (name,), batch, StaticPairwiseStats(2)),
+        row_signals={name: np.zeros(2)},
+        hard_excluded_rows=np.array([False, True]),
+    )
+    assert result.decisions[0].action == "link"
+
+
+@pytest.mark.parametrize("branch", ["gate", "orcid", "required", "all_vetoed"])
+@pytest.mark.parametrize("batch_has_ranks", [False, True])
+def test_retrieval_rank_breaks_ties_in_every_branch(branch: str, batch_has_ranks: bool) -> None:
+    batch = _row_only_candidate_batch(
+        row_query_signature_indices=np.array([10, 10], dtype=np.uint32),
+        row_component_keys=("a", "a" if branch == "required" else "b"),
+        retrieval_ranks=np.array([1, 2]) if batch_has_ranks else None,
+    )
+    signals = {
+        "gate": {},
+        "orcid": {"orcid_match": [1, 1]},
+        "required": {"constraint_require_count": [1, 1]},
+        "all_vetoed": {
+            "constraint_pair_count": [1, 1],
+            "constraint_disallow_count": [1, 1],
+            "constraint_disallow_fraction": [1, 1],
+        },
+    }
+    rankings = []
+    _predict_incremental_link_or_abstain_compact(
+        StaticArtifact(np.array([0.8, 0.8]), _promoted_gate_config()),
+        LinkerFeatureMatrix(np.array([[2], [1]]), ("retrieval_rank",), batch),
+        row_signals=signals[branch],
+        capture_choices=lambda *_args: rankings.append(_args[-1]),
+    )
+    assert rankings[0].best_rows.tolist() == [0 if batch_has_ranks else 1]
+
+
+def test_nan_probabilities_rank_last() -> None:
+    ranking = rank_linker_candidates([0, 0, 0, 0], [np.nan, -np.inf, 0.9, np.inf])
+    assert ranking.all_rows.ranked.tolist() == [3, 2, 1, 0]
+
+
+def test_component_keys_compare_as_strings() -> None:
+    ranking = rank_linker_candidates([0, 0, 0], [0.8, 0.7, 0.6], component_keys=[1, "1", "x"])
+    assert ranking.distinct_alternative_rows.tolist() == [2]
+
+
+def test_rank_rejects_mismatched_component_key_count() -> None:
+    with pytest.raises(ValueError, match="component_keys must have row_count=2, got 1"):
+        rank_linker_candidates([0, 0], [0.8, 0.7], component_keys=["a"])
+
+
+def test_filtered_gate_rejects_malformed_row_signal() -> None:
+    with pytest.raises(ValueError, match=r"row signal 'unused' must be 1D with row_count=2, got \(2, 1\)"):
+        _compact_decisions([0.9, 0.1], row_signals={"unused": [[1], [2]]}, hard_excluded_rows=[False, True])
+
+
+def test_filtered_gate_rejects_selected_stats_only_aggregate() -> None:
+    name = "pw_max_jaro"
+    batch = _row_only_candidate_batch(
+        row_query_signature_indices=np.array([10, 10], dtype=np.uint32), row_component_keys=("a", "b")
+    )
+    gate = logistic_gate_config(
+        feature_names=(f"top_raw_{name}",),
+        weights=[[0, 0, 12]],
+        bias=[0, 0, -4],
+        missing_values=[0],
+        calibration_mode="test",
+    )
+    with pytest.raises(ValueError, match=f"logistic gate selected feature sources are missing: 'top_raw_{name}'"):
+        _predict_incremental_link_or_abstain_compact(
+            StaticArtifact(np.array([0.9, 0.1]), gate),
+            LinkerFeatureMatrix(np.empty((2, 0)), (), batch, StaticPairwiseStats(2)),
+            hard_excluded_rows=np.array([False, True]),
+        )
+
+
 def test_compact_rejects_missing_gate_feature_source() -> None:
     config = logistic_gate_config(
         feature_names=("top_raw_retrieval_score",),
@@ -1686,6 +1776,7 @@ def test_frozen_linker_decisions_match_baseline(batch_index: int) -> None:
         start = ranking.all_rows.offsets[i]
         eligible = ranking.eligible_rows.rows[slice(*ranking.eligible_rows.offsets[i : i + 2])]
         assert (eligible - start).tolist() == group["eligible"], group["case"]
+        # The fixture writer checked this best-row index against the parent's winner before storing it.
         row, runner = ranking.best_rows[i], ranking.runner_up_rows[i]
         actual = [
             decision.action,

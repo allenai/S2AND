@@ -504,9 +504,13 @@ Finalization and load reject a mismatch.
 The incremental linker processes queries in first-seen order. It ranks each query once in Rust
 by descending probability, ascending retrieval rank, and ascending component key. Complete ties
 retain candidate input order.
-After hard exclusions, required links take precedence over ORCID matches. The logistic gate
-scores one feature row per query using its eligible candidates. A hard name conflict can block a
-gate-approved link.
+NaN scores rank last.
+Every branch breaks probability ties with the batch retrieval rank or, if absent, the rank feature.
+Component keys compare as strings.
+For duplicate gate sources, row signals override matrix features except for already materialized
+pairwise aggregates.
+After hard exclusions, required links take precedence over ORCID matches. Only unforced queries
+with eligible candidates reach the logistic gate. A hard name conflict can block a gate-approved link.
 
 For each gate class, multiply feature values by their weights in `f64`. Sum the products left
 to right in feature index order, then add the bias. Multiplication and addition round separately.

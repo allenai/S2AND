@@ -382,14 +382,23 @@ def _predict_incremental_link_or_abstain_compact(
 
     statuses = ranking.statuses
     gate_mask = (statuses == LinkerDecisionStatus.GATE) | (statuses == LinkerDecisionStatus.GATE_NAME_CONFLICT)
-    if row_signals is not None and ranking.eligible_rows is not all_rows:
+    if ranking.eligible_rows is not all_rows:
         if np.any(gate_mask & (ranking.eligible_rows.lengths != all_rows.lengths)):
-            for name, values in row_signals.items():
-                shape = np.shape(values)
+            for name, values in (row_signals or {}).items():
+                shape = np.asarray(values).shape
                 if shape != (candidate_batch.row_count,):
                     raise ValueError(
                         f"row signal {name!r} must be 1D with row_count={candidate_batch.row_count}, got {shape}"
                     )
+            if feature_matrix.pairwise_stats is not None:
+                # The parent validated subsets without the aggregate stats object.
+                sources = set(feature_matrix.feature_columns)
+                sources.update(map(str, row_signals or ()))
+                if candidate_batch.retrieval_scores is not None:
+                    sources.add("retrieval_score")
+                if candidate_batch.retrieval_ranks is not None:
+                    sources.add("retrieval_rank")
+                _validate_selected_feature_sources(gate.feature_names, sources)
     gate_matrix = _build_logistic_gate_matrix(
         gate.feature_names, probabilities, feature_values, ranking.gate_rows(probabilities, gate_mask)
     )

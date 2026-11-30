@@ -443,7 +443,7 @@ def test_fit_manifest_checks_inventory_and_paths(snapshot: Path, tmp_path: Path)
 
 
 @pytest.mark.parametrize("version", ["1.4", "1.4.12", "1.5", "1.6", "1.10", "2.0"])
-def test_fitless_release_version(snapshot: Path, tmp_path: Path, version: str) -> None:
+def test_fitless_release_version(snapshot: Path, version: str) -> None:
     manifest = snapshot / "manifest.json"
     _write(manifest, {**json.loads(manifest.read_bytes()), "release_version": version})
     if version.startswith("1.4"):
@@ -454,10 +454,13 @@ def test_fitless_release_version(snapshot: Path, tmp_path: Path, version: str) -
 
 
 @pytest.mark.parametrize("column", ["label", "judge_notes"])
-def test_fit_manifest_rejects_private_gate_columns(snapshot: Path, column: str) -> None:
-    gate = snapshot / "fit/linker-tasks/gate_thresh.parquet"
+def test_fit_manifest_rejects_private_gate_columns(snapshot: Path, tmp_path: Path, column: str) -> None:
+    output = tmp_path / "bundles"
+    write_release_bundles(snapshot, output, skip_source_bundle=True)
+    root = _user_root(output, tmp_path / "synced")
+    gate = root / "fit/linker-tasks/gate_thresh.parquet"
     gate.parent.mkdir(parents=True)
     pq.write_table(pa.table({column: [1]}), gate)
-    bind_fit_manifest(snapshot)
+    bind_fit_manifest(root)
     with pytest.raises(ValueError, match="judged labels" if column == "label" else "Unexpected columns"):
-        validate_release_root(snapshot)
+        validate_release_root(root)

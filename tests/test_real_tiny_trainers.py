@@ -356,7 +356,9 @@ def test_train_pairwise_bundle_runs_real_featurization_and_model_fits(
     )
     assert training_config["featurization_backend"] == "rust_from_model_plan_arrow"
     assert training_config["unknown_signature_inputs"]["qian"]["signature_count"] == len(unknown_ids)
-    assert training_config["dataset_inputs"]["qian"]["arrow_dir"] == str(plan_dataset.files["arrow"].parent)
+    relative = Path(training_config["dataset_inputs"]["qian"]["arrow_dir"])
+    assert not relative.is_absolute()
+    assert (matrix_work_dir.parent / relative).resolve() == plan_dataset.files["arrow"].parent
     config = json.loads((args.output_dir / "clusterer.json").read_text(encoding="utf-8"))
     assert config["cluster_model"] == {"eps": 0.5, "linkage": "average"}
     assert list(matrix_work_dir.iterdir()) == []

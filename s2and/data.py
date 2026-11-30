@@ -514,6 +514,7 @@ class ANDData:
         train_pairs_size: int = 30000,
         val_pairs_size: int = 5000,
         test_pairs_size: int = 5000,
+        *,
         all_test_pairs_flag: bool = False,
         random_seed: int = 1111,
         name_counts_index: str | os.PathLike[str] | NameCountsIndex | None = NAME_COUNTS_INDEX_PATH,

@@ -16,7 +16,6 @@ from scripts.common.block_roles import ROLE_SHA256_FIELD, BlockRoles, normalize_
 from scripts.common.orcid_references import EXCLUDED_ORCID_GROUPS, excluded_orcid_groups_digest
 
 EVIDENCE_SHA256_FIELD = "identity_evidence_sha256"
-FREEZE_BINDING = ".role_freeze.json"
 FREEZE_SHA256_FIELD = "freeze_assignments_sha256"
 SNAPSHOT_BINDING = "intake_manifest.json"
 INTAKE_SOURCE_RECORD = "request_source.json"
@@ -93,17 +92,10 @@ class IdentityEvidence:
         manifests = generic_dataset_manifests(self.snapshot_root)
         return {block: manifests[self.blocks[block]["dataset"]].parent for block in blocks}
 
-    def assignment_receipts(self) -> set[str]:
-        """Read every saved master assignment hash for this intake."""
-        receipts = {
-            read_json_object(path)["assignments_sha256"]
-            for root in (self.snapshot_root, self.path.parent)
-            if (path := root / FREEZE_BINDING).is_file()
-        }
+    def assignment_receipt(self) -> str | None:
+        """Read the saved master assignment hash for this intake."""
         intake = self.snapshot_root / SNAPSHOT_BINDING
-        if intake.is_file() and (digest := read_json_object(intake).get(FREEZE_SHA256_FIELD)) is not None:
-            receipts.add(digest)
-        return receipts
+        return read_json_object(intake).get(FREEZE_SHA256_FIELD) if intake.is_file() else None
 
     def read_block(self, block: str, *, dataset_dir: Path | None = None) -> dict[str, MentionEvidence]:
         """Return evidence keyed by signature and reject a different dataset generation."""
@@ -263,7 +255,7 @@ def require_evidence_for_roles(evidence: IdentityEvidence, roles: BlockRoles) ->
         or evidence.block_digests() != roles.evidence_blocks
     ):
         raise ValueError("Frozen roles do not match the identity evidence and intake snapshot")
-    if (receipts := evidence.assignment_receipts()) and receipts != {roles.sha256}:
+    if (receipt := evidence.assignment_receipt()) and receipt != roles.sha256:
         raise ValueError("Frozen roles do not match the recorded master block role assignment")
 
 

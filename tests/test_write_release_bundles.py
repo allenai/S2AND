@@ -19,6 +19,7 @@ import pytest
 from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
 from s2and.feature_port import read_arrow_signature_ids
+from s2and.production_bundle_contract import PAIRWISE_ONLY_MANIFEST_FILES, PAIRWISE_REPRODUCIBILITY_MANIFEST_FILES
 from s2and.production_training_contract import load_model_plan, load_packaged_artifact_authority
 from scripts.common.arrow_roots import write_root_manifest
 from scripts.common.email_redaction import hash_feature_email, redact_source_tree
@@ -27,11 +28,12 @@ from scripts.common.plan_datasets import (
     open_plan_arrow,
     plan_unknown_signatures,
 )
-from scripts.common.release_fit_artifacts import bind_fit_manifest
+from scripts.common.release_fit_artifacts import bind_fit_manifest, publish_fit_inputs
 from scripts.common.release_root_checks import validate_release_root
+from scripts.intake.requests_to_datasets import convert_requests
 from scripts.release.write_release_bundles import write_release_bundles
 from tests.fixture_templates import copy_template
-from tests.helpers import write_arrow_tables_bundle
+from tests.helpers import request_bundle, write_arrow_tables_bundle
 from tests.pairwise_release_helpers import convert_release_arrow, write_pairwise_artifacts, write_pairwise_dataset
 
 pytestmark = pytest.mark.tooling
@@ -411,30 +413,96 @@ def test_bundles_support_skip_source_and_plaintext_email_verification(snapshot: 
     assert not out_verify.exists()
 
 
-def test_fit_manifest_checks_inventory_and_paths(snapshot: Path, tmp_path: Path) -> None:
+@pytest.fixture
+def fit_view(snapshot: Path, tmp_path: Path) -> Path:
+    """Stage allowlisted files for validator probes on the pre-1.5 test snapshot."""
     output = tmp_path / "bundles"
     write_release_bundles(snapshot, output, skip_source_bundle=True)
     root = _user_root(output, tmp_path / "synced")
-    table = _write(root / "fit/linker-target.json", {"note": "https://example.org/fit"})
-    bind_fit_manifest(root)
+    stage = tmp_path / "producer"
+    fit = stage / "fit"
+    shutil.copytree(root / "name_counts_index", stage / "name_counts_index")
+    archive = request_bundle(tmp_path / "raw", "a lovelace", [("1", None), ("2", None)])
+    convert_requests(
+        [archive],
+        fit / "requests",
+        stage / "name_counts_index",
+        allowed_papers=frozenset({"1"}),
+        abstract_allowed_papers=frozenset(),
+    )
+    assert "permission_papers" not in json.loads((fit / "requests/intake_manifest.json").read_bytes())
+    request = fit / "requests/datasets/a_lovelace"
+    assert "permission_filtered_papers" not in json.loads((request / "request_source.json").read_bytes())
+    with pa.ipc.open_file(request / "signatures.arrow") as stream:
+        assert stream.read_all()["paper_id"].to_pylist() == ["1"]
+    _write(
+        fit / "evidence/manifest.json",
+        {
+            "snapshot_root": "../requests",
+            "blocks": {"a lovelace": {"dataset": "a_lovelace", "path": "block-000000.parquet"}},
+        },
+    )
+    pq.write_table(pa.table({"signature_id": ["1-0"]}), fit / "evidence/block-000000.parquet")
+    for directory in ("mining-inputs", "linker-inputs"):
+        for name in ("inputs.json", "inputs_binding.json"):
+            _write(fit / directory / name, {})
+    for name in (
+        "freeze/assignments.json",
+        "mined/pairs.csv.manifest.json",
+        "pairwise-model/manifest.json",
+        *(f"pairwise-model/{path}" for path in PAIRWISE_ONLY_MANIFEST_FILES.values()),
+        *(f"pairwise-model/{path}" for path in PAIRWISE_REPRODUCIBILITY_MANIFEST_FILES.values()),
+    ):
+        _write(fit / name, {})
+    _write(fit / "linker-target.json", {"note": "https://example.org/fit"})
+    _write(
+        fit / "linker-tasks/linker_tasks.json",
+        {"tables": {"gate_thresh": {"path": "gate_thresh.parquet", "blocks": {}}}},
+    )
+    pq.write_table(pa.table({"label": pa.nulls(1, type=pa.int8())}), fit / "linker-tasks/gate_thresh.parquet")
+    (fit / "freeze/assignments.csv").write_text("block_key,role\n", encoding="utf-8")
+    (fit / "mined/pairs.csv").write_text("block_key\n", encoding="utf-8")
+    publish_fit_inputs(fit, root, place=_copy_fit_file)
+    assert {path.relative_to(fit): sha256_file(path) for path in fit.rglob("*") if path.is_file()} == {
+        path.relative_to(root / "fit"): sha256_file(path)
+        for path in (root / "fit").rglob("*")
+        if path.is_file() and path != root / "fit/manifest.json"
+    }
+    return root.rename(tmp_path / "relocated")
+
+
+def _copy_fit_file(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+
+
+def test_fit_manifest_checks_inventory_and_paths(fit_view: Path) -> None:
+    root = fit_view
+    table = root / "fit/linker-target.json"
     validate_release_root(root)
 
     extra = _write(root / "fit/private-judgments.json", {})
     with pytest.raises(ValueError, match="Fit manifest inventory mismatch"):
         validate_release_root(root)
+    receipt = root / "fit/manifest.json"
+    receipt.unlink()
+    bind_fit_manifest(root)
+    with pytest.raises(ValueError, match="Fit manifest inventory mismatch"):
+        validate_release_root(root)
     extra.unlink()
+    receipt.unlink()
+    bind_fit_manifest(root)
     _write(table, {"note": r"Trained from D:\Users\example\fit"})
     with pytest.raises(ValueError, match="Fit artifact digest mismatch"):
         validate_release_root(root)
 
-    receipt = root / "fit/manifest.json"
     receipt.unlink()
     bind_fit_manifest(root)
     with pytest.raises(ValueError, match="Machine-local path"):
         validate_release_root(root)
 
     _write(table, {"note": "published fit"})
-    with gzip.open(root / "fit/note.txt.gz", "wt", encoding="utf-8") as stream:
+    with gzip.open(root / "note.txt.gz", "wt", encoding="utf-8") as stream:
         stream.write("Trained from /var/run/fit.")
     receipt.unlink()
     bind_fit_manifest(root)
@@ -453,14 +521,12 @@ def test_fitless_release_version(snapshot: Path, version: str) -> None:
             validate_release_root(snapshot)
 
 
-@pytest.mark.parametrize("column", ["label", "judge_notes"])
-def test_fit_manifest_rejects_private_gate_columns(snapshot: Path, tmp_path: Path, column: str) -> None:
-    output = tmp_path / "bundles"
-    write_release_bundles(snapshot, output, skip_source_bundle=True)
-    root = _user_root(output, tmp_path / "synced")
+@pytest.mark.parametrize("column", ["label", "judge_notes", "query_gold_scored"])
+def test_fit_manifest_rejects_private_gate_columns(fit_view: Path, column: str) -> None:
+    root = fit_view
     gate = root / "fit/linker-tasks/gate_thresh.parquet"
-    gate.parent.mkdir(parents=True)
-    pq.write_table(pa.table({column: [1]}), gate)
+    pq.write_table(pa.table({column: [True]}), gate)
+    (root / "fit/manifest.json").unlink()
     bind_fit_manifest(root)
-    with pytest.raises(ValueError, match="judged labels" if column == "label" else "Unexpected columns"):
+    with pytest.raises(ValueError, match="Unexpected columns" if column == "judge_notes" else "judged labels"):
         validate_release_root(root)

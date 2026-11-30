@@ -125,7 +125,7 @@ s2and/data/
     mining-inputs/  mined/    # seed partitions, query IDs, receipts, and sampled pairs
     linker-inputs/            # calibrated seed partitions, natural gate query IDs, and receipts
     linker-tasks/             # fitting windows, unlabeled gate windows, and manifest
-    pairwise-model/           # calibrated stage metadata; shared boosters live in inference
+    pairwise-model/           # calibrated pairwise bundle, including both boosters
     linker-target.json        # linker features and fit parameters
   corrected_sources/          # source: editable benchmark records
   corrected_replay/           # source: giant-block replay records and vectors

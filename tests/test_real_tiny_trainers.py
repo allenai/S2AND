@@ -145,7 +145,6 @@ def test_pairwise_bundle_adds_mined_pairs_to_both_heads_without_fitting_the_vali
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from s2and.featurizer import resolve_selection_pairs
-    from scripts.common.block_roles import ROLE_SHA256_FIELD
     from tests.stage0_world import build_stage0_world
 
     world = build_stage0_world(tmp_path)
@@ -219,7 +218,7 @@ def test_pairwise_bundle_adds_mined_pairs_to_both_heads_without_fitting_the_vali
         "b crane": {"split": "val", "labeled_pairs": 1, "unscored_pairs": 0},
     }
     config = json.loads((args.output_dir / "reproducibility" / "pairwise_training_config.json").read_text("utf-8"))
-    assert config["mined_pairs"][ROLE_SHA256_FIELD] == world.roles.sha256
+    assert set(config["mined_pairs"]) == {"model_sha256", "sampling", "pairwise_validation_blocks"}
     assert config["mined_pairs"]["pairwise_validation_blocks"] == ["b crane"]
 
     summary_path = args.output_dir / "reproducibility" / "pairwise_training_summary.json"

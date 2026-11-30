@@ -122,7 +122,7 @@ The cases bind the published benchmark files, so evaluation needs only the `data
 Freeze them again after any change to the benchmark Arrow data or the count index.
 
 Write the published bundles with `write_release_bundles.py`.
-For 1.5 supply `--fit-root` with the fit inputs from the permission-gated request snapshot.
+For 1.5 point `--fit-root` at the `fit/` tree written by the stages in the [training runbook](v15_training_design.md).
 Run request intake with the chosen S2AG paper and abstract permissions before building the ledger and freezing roles.
 Reuse that generation for mining, linker input preparation, and linker fitting.
 If permissions change, rebuild those inputs from the newly gated Arrow and record the changed cohort before fitting.
@@ -139,7 +139,7 @@ It opens the staged dataset and inference bundles together with the normal relea
 and checks that every conversion provenance record still describes its tables.
 The `fit_artifacts` entry pins `fit/manifest.json` in the existing dataset manifest format.
 The reader checks the fit file inventory, hashes, local paths, gate label privacy, and linkage to the inference model.
-The writer allowlists the fit files and table columns, and verifies legacy bindings before rebasing paths.
+The writer allowlists the fit files and table columns and copies the stage outputs byte for byte.
 The command builds the release in a sibling staging folder and renames it into place only after every check passes.
 A failure leaves nothing at the output path.
 

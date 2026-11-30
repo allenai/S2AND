@@ -21,6 +21,7 @@ from s2and.incremental_linking.contracts import canonical_json_digest
 from s2and.text import canonicalize_name_parts, normalize_orcid
 from scripts.common.arrow_roots import (
     _replace_json,
+    fit_work_path,
     generic_dataset_manifests,
     read_json_object,
     relative_artifact_path,
@@ -44,7 +45,7 @@ from scripts.intake.prepare_identity_labels import (
     _strict_nonneg_int,
     canonical_gold_block_filter,
 )
-from scripts.intake.requests_to_datasets import INTAKE_LOCK, SNAPSHOT_BINDING, SOURCE_RECORD
+from scripts.intake.requests_to_datasets import INTAKE_LOCK, SNAPSHOT_BINDING, SOURCE_RECORD, _permission_digest
 
 _GOLD_FIELDS = [("orcid", pa.string()), ("scored", pa.bool_()), ("split", pa.string())]
 
@@ -257,7 +258,7 @@ def build_identity_evidence(
 ) -> dict[str, Any]:
     """Write verified evidence partitions for new blocks and preserve existing ones."""
     snapshot, output = snapshot.resolve(), output.resolve()
-    with exclusive_file_lock(snapshot / INTAKE_LOCK):
+    with exclusive_file_lock(fit_work_path(snapshot) / INTAKE_LOCK):
         return _write_evidence(
             snapshot, gold, output, reviewed_errors, max_unmatched_gold, max_absent_from_export, append=append
         )
@@ -326,7 +327,7 @@ def _write_evidence(
         for block, (dataset, path) in new_blocks.items():
             source = path.parent / SOURCE_RECORD
             record = read_json_object(source)
-            filtered = record.get("permission_filtered_papers")
+            filtered = read_json_object(fit_work_path(snapshot) / f"{dataset}.filtered.json").get("papers")
             if not isinstance(filtered, list) or any(not isinstance(paper, str) or not paper for paper in filtered):
                 raise ValueError(
                     f"Intake for {block!r} lacks its permission-filtered papers. Re-intake the raw bundle."
@@ -337,6 +338,7 @@ def _write_evidence(
                 record.get("snapshot_id") != binding["snapshot_id"]
                 or record.get("name_counts_index_sha256") != index_digest
                 or record.get("dataset_manifest_sha256") != sha256_file(path)
+                or record.get("permission_filtered_papers_sha256") != _permission_digest(filtered_papers)
                 or not retained.isdisjoint(filtered_papers)
             ):
                 raise ValueError(f"Intake paper coverage does not match the dataset for {block!r}")

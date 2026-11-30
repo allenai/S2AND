@@ -6,8 +6,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TypedDict
 
-from s2and._sha256 import sha256_file
-from s2and.incremental_linking.contracts import canonical_json_digest
 from scripts.common.identity_ledger import IdentityLedger, require_evidence_for_roles
 from scripts.common.stage0_invariants import JUDGE_ONLY_STRATUM, FitStratum, Fold, pairwise_fold, require_intake_index
 from scripts.pairwise.mine_pairwise_pairs import (
@@ -44,11 +42,7 @@ class TrainingBlock:
 
 
 class TrainingPairsBinding(TypedDict):
-    block_role_assignments_sha256: str
-    identity_evidence_sha256: str
-    inputs_sha256: str
     model_sha256: str
-    receipt_sha256_by_block: dict[str, str]
     sampling: dict[str, int | float]
     pairwise_validation_blocks: list[str]
 
@@ -105,13 +99,7 @@ def training_pairs(
     return TrainValPairs(
         result,
         TrainingPairsBinding(
-            block_role_assignments_sha256=roles.sha256,
-            identity_evidence_sha256=ledger.evidence.sha256,
-            inputs_sha256=sha256_file(inputs_path),
             model_sha256=model,
-            receipt_sha256_by_block={
-                block: canonical_json_digest(receipt) for block, receipt in sorted(receipts.items())
-            },
             sampling=asdict(policy),
             pairwise_validation_blocks=sorted(roles.pairwise_validation_blocks),
         ),

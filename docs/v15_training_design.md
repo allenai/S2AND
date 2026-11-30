@@ -24,25 +24,31 @@ Academic Graph (S2AG) and abstract-sharing allowlists. For `gate_thresh`, export
 `position` rows with `inserted`, `updated`, and `clusterer` from Athena's `content_ext.paper_authors`.
 Interpret timestamps in UTC and use the export window start as the inclusive cutoff.
 
+Use `work/fit` for the publishable inputs. Place the selected count index at `work/name_counts_index`.
+Keep permissions, source archives, Gold, arrivals, and other preparation inputs outside `fit/`.
+Intake and seed builders keep their private work files in `work/.fit-work`.
+
 ~~~sh
+FIT=work/fit
 uv run --offline --no-sync python -m scripts.intake.requests_to_datasets requests/full \
-  --output-root snapshot --name-counts-index inference/name_counts_index \
+  --output-root "$FIT/requests" --name-counts-index work/name_counts_index \
   --allowed-papers s2ag-papers.json --abstract-allowed-papers shareable-abstracts.json
 uv run --offline --no-sync python -m scripts.intake.build_identity_evidence \
-  --snapshot snapshot --gold-parquet gold/labels.parquet --output-dir evidence
+  --snapshot "$FIT/requests" --gold-parquet gold/labels.parquet --output-dir "$FIT/evidence"
 uv run --offline --no-sync python -m scripts.intake.build_freeze_input \
-  --identity-evidence evidence/manifest.json --gold-blocks gold/blocks.parquet \
+  --identity-evidence "$FIT/evidence/manifest.json" --gold-blocks gold/blocks.parquet \
   --surname-origin-csv surname_origin.csv --output blocks.parquet
 uv run --offline --no-sync python -m scripts.intake.assign_block_roles \
-  --blocks blocks.parquet --identity-evidence evidence/manifest.json --targets-json targets.json \
+  --blocks blocks.parquet --identity-evidence "$FIT/evidence/manifest.json" --targets-json targets.json \
   --extra-pins-json reviewed-blocks.json --giant-caps-json giant-caps.json \
-  --pairwise-validation-fraction 0.15 --output-dir freeze
+  --pairwise-validation-fraction 0.15 --output-dir "$FIT/freeze"
 ~~~
 
 Intake filters non-S2AG papers, preserves restricted abstracts as `Has Abstract`, hashes structured
 email, and scrubs plaintext before sampling. The release bundle writer scans for plaintext by default.
 Supply reviewed signature vetoes with `--reviewed-errors-json`. Inspect per-block join and exclusion counts.
-Evidence excludes blocks above 2% join errors or 10% missing export rows by default. Rejected joins veto affected
+Evidence excludes blocks above 2% join errors or 10% missing export rows by default.
+If any block is excluded, re-intake the accepted cohort in a clean fit root before freezing. Rejected joins veto affected
 mentions. Same-paper ambiguities also veto mentions and are counted separately.
 The surname CSV requires `surname` and `broad`. Set role targets in `targets.json` and role caps for blocks
 above 15,000 signatures in `giant-caps.json`. Check freeze shortfalls and cross-role counts.
@@ -65,7 +71,7 @@ uv run --offline --no-sync python -m scripts.intake.build_v14_training_inventory
   --gold-parquet gold/labels.parquet --linker-source-root v14-linker-source \
   --output inventory/v14_training.parquet
 uv run --offline --no-sync python -m scripts.intake.check_v14_training_overlap \
-  --identity-evidence evidence/manifest.json --block-role-assignments freeze/assignments.json \
+  --identity-evidence "$FIT/evidence/manifest.json" --block-role-assignments "$FIT/freeze/assignments.json" \
   --training-parquet inventory/v14_training.parquet
 ~~~
 
@@ -94,31 +100,33 @@ uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --incumbent-parameters incumbents.json --matrix-work-dir matrix-work \
   --random-seed 1111 --n-iter 50 --train-pairs-size 100000 --validation-pairs-size 10000 \
   --output-dir refit-pairwise --n-jobs N --run-full
-cp -R "$FIT/pairwise-model" refit-heads
-for head in main nameless; do
-  if [ ! -f "refit-heads/pairwise/$head.lgb" ]; then
-    cp "$MODEL/pairwise/$head.lgb" refit-heads/pairwise/
-  fi
-done
 uv run --offline --no-sync python -m scripts.linker.train_linker_and_finalize \
   --linker-task-manifest "$FIT/linker-tasks/linker_tasks.json" \
   --block-role-assignments "$FIT/freeze/assignments.json" --target-json "$FIT/linker-target.json" \
-  --pairwise-model-path refit-heads --name-counts-index-root "$ROOT/name_counts_index" \
+  --pairwise-model-path "$FIT/pairwise-model" --name-counts-index-root "$ROOT/name_counts_index" \
   --output-dir refit-linker --gate-cutoffs T_FULL T_INIT --n-jobs N
 ~~~
 
 Read `T_FULL` and `T_INIT` from `gate_config.training_summary` in the released
 `incremental_linker/metadata.json`. Apply the released EPS from `clusterer.json` to
-`refit-linker/refit-heads` with `apply_reviewed_eps`. If you use freshly calibrated heads, rebuild the
+`refit-linker/pairwise-model` with `apply_reviewed_eps`. If you use freshly calibrated heads, rebuild the
 linker seeds and task windows first. The mining inputs support a separate `mine_pairwise_pairs` replay.
 
 ### 1. Seed and fit the pairwise heads
 
 Hold out the queries and hide ORCID while clustering `fit_pool` with the 1.4 pairwise model.
-The current code reads only feature contract 4, and 1.4 uses contract 1. Run `build_linker_inputs` below
-in a checkout of commit `67051bb7`, a pushed commit that loads 1.4, and every later command in the
-current checkout. The `1.0.0b14` wheel predates this script. Later releases seed with the previous
-release model, which loads in the current code until the feature contract changes again.
+The current runtime reads contract 4, and 1.4 uses contract 1. For the historical seed step, use a
+disposable checkout of `67051bb7` with its matching native extension. Apply the current producer's
+portable layout code there, then run the seed-builder command from that checkout with absolute CLI
+paths. Run the rest of the fit from the current checkout. Later releases can use the current runtime
+for the seed step when it supports the previous model's feature contract.
+
+~~~sh
+git diff 67051bb7 HEAD -- s2and/_atomic_io.py scripts/common/arrow_roots.py \
+  scripts/common/identity_ledger.py scripts/linker/build_linker_inputs.py > fit-producer.patch
+git -C "$SEED_CHECKOUT" apply "$PWD/fit-producer.patch"
+~~~
+
 Keep at least half the scored mentions as seeds. The miner writes an optional review report. Training
 samples directly from the same frozen partitions, excludes query endpoints, fits only pairs with two
 ledger scores, and requires mined validation pairs. Judge-only `merged_unlabeled` pairs have a separate budget.
@@ -136,23 +144,23 @@ mkdir pairwise-fit-root matrix-work
 cp -R pairwise-fit-data/dataset/. pairwise-fit-root/
 cp -R pairwise-fit-data/inference/name_counts_index pairwise-fit-root/
 uv run --offline --no-sync python -m scripts.linker.build_linker_inputs \
-  --identity-evidence evidence/manifest.json --block-role-assignments freeze/assignments.json \
+  --identity-evidence "$FIT/evidence/manifest.json" --block-role-assignments "$FIT/freeze/assignments.json" \
   --fit-pool-only --model-path inference/production_model_v1.4 \
-  --output-dir mining-inputs --n-jobs N
+  --output-dir "$FIT/mining-inputs" --n-jobs N
 uv run --offline --no-sync python -m scripts.pairwise.mine_pairwise_pairs \
-  --identity-evidence evidence/manifest.json --block-role-assignments freeze/assignments.json \
-  --block-inputs mining-inputs/inputs.json --pairs-per-block 2000 --verified-pair-fraction 0.05 \
-  --pairs-per-block-floor 100 --output mined/pairs.csv
+  --identity-evidence "$FIT/evidence/manifest.json" --block-role-assignments "$FIT/freeze/assignments.json" \
+  --block-inputs "$FIT/mining-inputs/inputs.json" --pairs-per-block 2000 --verified-pair-fraction 0.05 \
+  --pairs-per-block-floor 100 --output "$FIT/mined/pairs.csv"
 uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --model-plan pairwise-fit-root/pairwise/model_plan.json \
   --name-counts-index-root pairwise-fit-root/name_counts_index \
-  --block-inputs mining-inputs/inputs.json --identity-evidence evidence/manifest.json \
-  --block-role-assignments freeze/assignments.json --matrix-work-dir matrix-work \
+  --block-inputs "$FIT/mining-inputs/inputs.json" --identity-evidence "$FIT/evidence/manifest.json" \
+  --block-role-assignments "$FIT/freeze/assignments.json" --matrix-work-dir matrix-work \
   --pairs-per-block 2000 --verified-pair-fraction 0.05 --pairs-per-block-floor 100 \
-  --output-dir pairwise-model --n-jobs N --run-full
+  --output-dir pending-pairwise --n-jobs N --run-full
 uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate-eps \
-  --source-bundle pairwise-model --model-plan pairwise-fit-root/pairwise/model_plan.json \
-  --output-bundle calibrated-pairwise-1.5 --output-report benchmark-eps.json \
+  --source-bundle pending-pairwise --model-plan pairwise-fit-root/pairwise/model_plan.json \
+  --output-bundle "$FIT/pairwise-model" --output-report benchmark-eps.json \
   --name-counts-index-root pairwise-fit-root/name_counts_index --n-jobs N
 ~~~
 
@@ -166,19 +174,20 @@ Pass only the selected `gate_thresh` incremental archives. A directory argument 
 Pass provisional values to the trainer's required `--gate-cutoffs`.
 
 ~~~sh
+cp linker-target.json "$FIT/linker-target.json"
 uv run --offline --no-sync python -m scripts.linker.build_linker_inputs \
-  --identity-evidence evidence/manifest.json --block-role-assignments freeze/assignments.json \
-  --model-path calibrated-pairwise-1.5 \
+  --identity-evidence "$FIT/evidence/manifest.json" --block-role-assignments "$FIT/freeze/assignments.json" \
+  --model-path "$FIT/pairwise-model" \
   --incremental-requests requests/incremental/GATE_BLOCK_A.arrow.tar.gz requests/incremental/GATE_BLOCK_B.arrow.tar.gz \
   --arrivals arrivals.parquet --since 2026-10-20 --requests-per-block 300 \
-  --output-dir linker-inputs --n-jobs N
+  --output-dir "$FIT/linker-inputs" --n-jobs N
 uv run --offline --no-sync python -m scripts.linker.build_linker_task_tables \
-  --identity-evidence evidence/manifest.json --block-role-assignments freeze/assignments.json \
-  --block-inputs linker-inputs/inputs.json --output-dir linker-tasks --n-jobs N
+  --identity-evidence "$FIT/evidence/manifest.json" --block-role-assignments "$FIT/freeze/assignments.json" \
+  --block-inputs "$FIT/linker-inputs/inputs.json" --output-dir "$FIT/linker-tasks" --n-jobs N
 uv run --offline --no-sync python -m scripts.linker.train_linker_and_finalize \
-  --linker-task-manifest linker-tasks/linker_tasks.json --block-role-assignments freeze/assignments.json \
-  --target-json linker-target.json --pairwise-model-path calibrated-pairwise-1.5 \
-  --name-counts-index-root inference/name_counts_index --output-dir finalized-1.5 \
+  --linker-task-manifest "$FIT/linker-tasks/linker_tasks.json" --block-role-assignments "$FIT/freeze/assignments.json" \
+  --target-json "$FIT/linker-target.json" --pairwise-model-path "$FIT/pairwise-model" \
+  --name-counts-index-root work/name_counts_index --output-dir finalized-1.5 \
   --gate-cutoffs T_FULL T_INIT --n-jobs N
 ~~~
 

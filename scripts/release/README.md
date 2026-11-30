@@ -25,19 +25,17 @@ Write the 1.5 inference and dataset bundles from the snapshot and fit inputs:
 ```powershell
 uv run --no-sync python scripts/release/write_release_bundles.py `
   --snapshot <combined-snapshot> `
-  --fit-root <frozen-fit-root> `
+  --fit-root <work-root>/fit `
   --output-root <new-bundle-root> `
   --model <complete-model-dir> `
   --skip-source-bundle
 ```
 
-Arrange the producer outputs under `--fit-root` as `evidence/`, `freeze/`, `mining-inputs/`, `mined/`,
-`linker-inputs/`, `linker-tasks/`, `pairwise-model/` (calibrated), and `linker-target.json`.
-Keep their producer paths accessible during assembly so the writer can check the original receipts.
-The identity evidence locates the permission-gated snapshot from `requests_to_datasets`.
-The writer takes the request blocks bound by the ledger and checks their paper and abstract permissions against
-the intake receipt. It preserves their Arrow bytes, including source ORCID values.
-The writer checks the published columns and refuses judged gate labels.
+Follow the [fit layout commands](../../docs/v15_training_design.md#freeze-block-roles) to write `requests/`,
+`evidence/`, `freeze/`, `mining-inputs/`, `mined/`, `linker-inputs/`, `linker-tasks/`, the calibrated
+`pairwise-model/`, and `linker-target.json` straight into `fit/`.
+Request intake enforces paper and abstract permissions before writing those Arrow files.
+The writer checks the file and column allowlists and rejects judged gate labels. It copies the checked fit files unchanged.
 `fit_artifacts` binds the inventory and hashes in `fit/manifest.json`.
 Omit `--model` and `--fit-root` to stage pre-fit Arrow inputs. A published release from 1.5 requires both.
 

@@ -27,11 +27,14 @@ from s2and.arrow_inputs import (
 )
 from s2and.arrow_schema import validate_arrow_file_schema
 from s2and.arrow_tables import write_raw_arrow_batch_lookup_indexes
+from s2and.incremental_linking.contracts import canonical_json_digest
 from scripts.common.arrow_conversion_helpers import fill_missing_paper_languages
 from scripts.common.arrow_roots import (
     _replace_json,
+    fit_work_path,
     generic_dataset_manifests,
     read_json_object,
+    relative_artifact_path,
     resolved_manifest_artifact_path,
     write_root_manifest,
 )
@@ -190,6 +193,10 @@ def _permission_digest(papers: frozenset[str]) -> str:
     return hashlib.sha256(json.dumps(sorted(papers), separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def _permission_file(work: Path, hashes: dict[str, str]) -> Path:
+    return work / f"{canonical_json_digest(hashes)}.permissions.json"
+
+
 def convert_requests(
     bundles: Sequence[Path],
     root: Path,
@@ -206,15 +213,17 @@ def convert_requests(
     index_digest = sha256_file(name_counts_index / "manifest.json")
     permissions = {"s2ag": allowed_papers, "abstracts": abstract_allowed_papers}
     permission_sha256 = {key: _permission_digest(papers) for key, papers in permissions.items()}
-    with exclusive_file_lock(root / INTAKE_LOCK):
+    work = fit_work_path(root)
+    with exclusive_file_lock(work / INTAKE_LOCK):
         binding_path = root / SNAPSHOT_BINDING
         prior = {}
         if binding_path.exists() or (root / "manifest.json").exists():
             prior = read_json_object(binding_path)
             if prior.get("name_counts_index_sha256") != index_digest or "snapshot_id" not in prior:
                 raise ValueError("Existing snapshot has different name-counts index or lacks its intake binding")
+            prior_permissions = read_json_object(_permission_file(work, prior["permission_sha256"]))
             for key, papers in permissions.items():
-                prior_papers = frozenset(prior["permission_papers"][key])
+                prior_papers = frozenset(prior_permissions[key])
                 if _permission_digest(prior_papers) != prior["permission_sha256"][key] or not prior_papers <= papers:
                     raise ValueError(f"Existing snapshot requires a superset of its prior {key} paper permissions")
             snapshot_id = prior["snapshot_id"]
@@ -228,19 +237,20 @@ def convert_requests(
             "name_counts_index_sha256": index_digest,
             "permission_sha256": permission_sha256,
         }
-        intake = {**prior, **binding, "permission_papers": {key: sorted(papers) for key, papers in permissions.items()}}
-        results = _convert_datasets(
+        intake = {**prior, **binding}
+        _replace_json(
+            _permission_file(work, permission_sha256), {key: sorted(papers) for key, papers in permissions.items()}
+        )
+        return _convert_datasets(
             by_name,
             root,
             name_counts_index,
             binding,
             allowed_papers,
             abstract_allowed_papers,
-            initial_intake=None if prior else intake,
+            work=work,
+            intake=intake,
         )
-        if prior and prior != intake:
-            _replace_json(binding_path, intake)
-        return results
 
 
 def _convert_datasets(
@@ -251,7 +261,8 @@ def _convert_datasets(
     allowed_papers: frozenset[str],
     abstract_allowed_papers: frozenset[str],
     *,
-    initial_intake: dict[str, Any] | None,
+    work: Path,
+    intake: dict[str, Any],
 ) -> dict[str, IntakeResult]:
     datasets = root / "datasets"
     datasets.mkdir(parents=True, exist_ok=True)
@@ -269,13 +280,17 @@ def _convert_datasets(
             or record.get("dataset_manifest_sha256") != sha256_file(manifest)
         ):
             raise ValueError(f"Existing dataset has different inputs or manifest: {manifest.parent}")
-        index = resolved_manifest_artifact_path(
-            manifest, read_json_object(manifest)["paths"]["name_counts_index"], key="name_counts_index"
-        )
+        paths = read_json_object(manifest)["paths"]
+        index = resolved_manifest_artifact_path(manifest, paths["name_counts_index"], key="name_counts_index")
         if index != name_counts_index:
             raise ValueError(f"Existing dataset uses a different name-counts index: {manifest}")
         _open_dataset(manifest.parent)
         _scan_dataset(manifest.parent)
+        require_request_permissions(
+            {key: resolved_manifest_artifact_path(manifest, paths[key], key=key) for key in DATASET_TABLES},
+            allowed_papers,
+            abstract_allowed_papers,
+        )
         return record
 
     retained = {name: verify_retained(path) for name, path in published.items()}
@@ -295,7 +310,7 @@ def _convert_datasets(
                 if name not in retained and prior["permission_sha256"] != binding["permission_sha256"]:
                     raise ValueError(f"Unpublished dataset has different paper permissions: {target}")
             else:
-                staging = Path(staged.enter_context(tempfile.TemporaryDirectory(dir=datasets, prefix=f".{name}.")))
+                staging = Path(staged.enter_context(tempfile.TemporaryDirectory(dir=work, prefix=f".{name}.")))
                 paths = extract_request_tables(bundle, staging, DATASET_TABLES)
                 _validate_block(Path(paths["signatures"]), name)
                 signatures, filtered_papers = _gate_tables(paths, allowed_papers, abstract_allowed_papers)
@@ -305,17 +320,19 @@ def _convert_datasets(
                 _scan_dataset(staging)
                 paths, _ = write_raw_arrow_batch_lookup_indexes(paths, staging)
                 paths["name_counts_index"] = str(name_counts_index)
-                staged_manifest = write_arrow_artifact_manifest(build_arrow_artifact_manifest(paths, staging), staging)
-                _open_dataset(staging)
+                with ArrowDataset.open_trusted(paths, require_specter=True, require_name_counts_index=True):
+                    pass
+                artifact_manifest = build_arrow_artifact_manifest(paths, staging)
+                artifact_manifest["paths"]["name_counts_index"] = relative_artifact_path(name_counts_index, target)
+                staged_manifest = write_arrow_artifact_manifest(artifact_manifest, staging)
                 record["dataset_manifest_sha256"] = sha256_file(staged_manifest)
-                record["permission_filtered_papers"] = sorted(filtered_papers)
+                record["permission_filtered_papers_sha256"] = _permission_digest(frozenset(filtered_papers))
+                _replace_json(work / f"{name}.filtered.json", {"papers": sorted(filtered_papers)})
                 _replace_json(staging / SOURCE_RECORD, record)
                 pending[staging] = target
             manifests[name] = manifest.relative_to(root).as_posix()
             results[name] = {"source_bundle_sha256": digest, "reused": reused}
-        if initial_intake is not None:
-            # Publish the receipt only once all conversions have succeeded.
-            _replace_json(root / SNAPSHOT_BINDING, initial_intake)
+        _replace_json(root / SNAPSHOT_BINDING, intake)
         for staging, target in pending.items():
             staging.rename(target)
 

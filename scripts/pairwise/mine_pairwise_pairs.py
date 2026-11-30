@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from s2and._sha256 import sha256_file
-from scripts.common.arrow_roots import read_json_object, relative_artifact_path
-from scripts.common.block_roles import BLOCK_BINDINGS_FIELD, ROLE_SHA256_FIELD, load_block_roles, normalize_block_key
+from scripts.common.arrow_roots import read_json_object
+from scripts.common.block_roles import load_block_roles, normalize_block_key
 from scripts.common.identity_ledger import BlockEligibility, IdentityLedger, load_identity_ledger
 from scripts.common.linker_seeds import read_seed_components
 from scripts.common.stage0_invariants import (
@@ -87,13 +87,13 @@ class BlockInput:
     assignments: Path
 
 
-def _read_assignment_partition(path: Path, receipt: Mapping[str, object]) -> tuple[dict[str, str], str]:
+def _read_assignment_partition(path: Path, receipt: Mapping[str, object]) -> dict[str, str]:
     """Verify the frozen assignment file and read its partition."""
     digest = sha256_file(path)
     files = receipt.get("files")
     if not isinstance(files, dict) or files.get(path.name) != digest:
         raise ValueError(f"Assignment digest mismatch: {path}")
-    return read_seed_components(path), digest
+    return read_seed_components(path)
 
 
 @dataclass
@@ -293,7 +293,6 @@ class FrozenMiningBlock:
 
     sample: BlockSample
     gold: dict[str, str]
-    assignments_digest: str
 
 
 def sample_frozen_block(
@@ -304,7 +303,7 @@ def sample_frozen_block(
     queries = read_fit_pool_queries(path.with_name("queries.json"), block, receipt)
     decisions = {sid: view.eligibility(sid) for sid in view.rows}
     eligible = {sid for sid, decision in decisions.items() if decision.fit_ok}
-    clusters, digest = _read_assignment_partition(path, receipt)
+    clusters = _read_assignment_partition(path, receipt)
     require_assignment_coverage(block, clusters.keys(), eligible, queries)
     if ineligible_queries := queries - eligible:
         raise ValueError(f"Ineligible query signatures in {block!r}: {sorted(ineligible_queries)[:5]}")
@@ -313,7 +312,7 @@ def sample_frozen_block(
     sample = select_block_pairs(
         block, identities, gold, clusters, len(view.rows) - len(eligible), policy, excluded_queries=len(queries)
     )
-    return FrozenMiningBlock(sample, gold, digest)
+    return FrozenMiningBlock(sample, gold)
 
 
 def fit_pool_receipts(ledger: IdentityLedger, blocks: Mapping[str, BlockInput]) -> tuple[dict[str, Any], str]:
@@ -365,10 +364,7 @@ def mine_pairs(
         )
         counts[block] = {
             "fold": pairwise_fold(roles, block),
-            "assignments_path": relative_artifact_path(spec.assignments, output_path.parent),
-            "assignment_binding": receipt["binding"],
             **sample.counts,
-            "assignments_sha256": frozen.assignments_digest,
         }
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("x", encoding="utf-8", newline="") as handle:
@@ -378,15 +374,12 @@ def mine_pairs(
     with manifest_path.open("x", encoding="utf-8", newline="\n") as handle:
         json.dump(
             {
-                ROLE_SHA256_FIELD: roles.sha256,
-                BLOCK_BINDINGS_FIELD: roles.bindings_for(normalized.keys()),
                 "index_sha256": ledger.evidence.name_counts_index_sha256,
                 "model_sha256": model_digest,
                 "role": "fit_pool",
                 **asdict(policy),
                 "probability_scope": "within_capped_stratum_frame",
                 "reporting_population": "disjoint capped stratum frames fixed before sampling",
-                "output_sha256": sha256_file(output_path),
                 "blocks": counts,
             },
             handle,

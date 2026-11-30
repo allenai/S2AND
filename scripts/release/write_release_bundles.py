@@ -22,7 +22,7 @@ import shutil
 import sys
 import tempfile
 from collections.abc import Mapping
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -38,7 +38,7 @@ from s2and.feature_port import read_arrow_signature_ids  # noqa: E402
 from s2and.incremental_linking.policy import NAME_COUNTS_MANIFEST_SHA256_FIELD  # noqa: E402
 from s2and.name_counts_index import NameCountsIndex  # noqa: E402
 from s2and.production_bundle_contract import infer_bundle_kind  # noqa: E402
-from s2and.production_training_contract import ModelPlan, load_model_plan  # noqa: E402
+from s2and.production_training_contract import load_model_plan  # noqa: E402
 from scripts.common.email_redaction import (  # noqa: E402
     redact_source_tree,
     scan_tree_for_plaintext_emails,
@@ -46,16 +46,12 @@ from scripts.common.email_redaction import (  # noqa: E402
 from scripts.common.plan_datasets import require_arrow_plan  # noqa: E402
 from scripts.common.release_fit_artifacts import (  # noqa: E402
     FIT_DIRECTORY,
-    PAIRWISE_HEADS,
-    bind_fit_manifest,
     check_digest,
-    mining_binding,
     publish_fit_inputs,
     requires_fit,
 )
 from scripts.common.release_root_checks import validate_arrow_layout, validate_release_root  # noqa: E402
 from scripts.common.unknown_signatures import load_unknown_signatures  # noqa: E402
-from scripts.eps.sweep_eps_on_linking_gold import _hash_directory  # noqa: E402
 
 # The giant-block ORCID B3 sweep reads the ORCID-error list from the data root.
 DATASET_FILES = (
@@ -109,71 +105,15 @@ def _place_tree(source: Path, target: Path) -> int:
     return count
 
 
-def _place_model(source: Path, target: Path, dataset: Path, plan: ModelPlan, fit_root: Path | None) -> None:
-    """Copy the model allowlist and relocate a verified legacy training configuration."""
+def _place_model(source: Path, target: Path) -> None:
+    """Check and copy the model manifest's exact file allowlist."""
     manifest_path = source / "manifest.json"
-    manifest = _read_json(manifest_path)
-    hashes = manifest["sha256"]
+    hashes = _read_json(manifest_path)["sha256"]
     infer_bundle_kind(hashes)
     for name, digest in hashes.items():
         check_digest(source / name, digest)
         _place(source / name, target / name)
-    relative = "reproducibility/pairwise_training_config.json"
     _place(manifest_path, target / manifest_path.name)
-    if fit_root is None:
-        return
-    _require(relative in hashes, "Fit model is missing its recorded training configuration")
-    config_path = target / relative
-    original = _read_json(config_path)
-    _require(
-        original.get("model_plan_content_sha256") == plan.content_sha256,
-        "Model training configuration binds a different model plan",
-    )
-
-    def published_path(original_path: str, actual: Path) -> str:
-        relative_path = actual.relative_to(dataset).as_posix()
-        if not (Path(original_path).is_absolute() or PureWindowsPath(original_path).drive):
-            _require(Path(original_path).as_posix() == relative_path, "Model training path differs from its plan")
-        return relative_path
-
-    config = _read_json(config_path)
-    for name, spec in config.get("dataset_inputs", {}).items():
-        roles = plan.datasets[name].files
-        spec["arrow_dir"] = published_path(spec["arrow_dir"], roles["arrow"].parent)
-        spec["files"] = {role: published_path(path, roles[role]) for role, path in spec["files"].items()}
-    for name, spec in config.get("unknown_signature_inputs", {}).items():
-        if spec["path"] is not None:
-            path = plan.datasets[name].files["unknown_signatures"]
-            _require(sha256_file(path) == spec["sha256"], f"Model unknown-signature list differs for {name}")
-            spec["path"] = published_path(spec["path"], path)
-    if (recipe := config.get("mined_pairs")) is not None:
-        _require(mining_binding(fit_root, recipe["sampling"]) == recipe, "Model used different mining inputs")
-        config["mined_pairs"] = mining_binding(dataset / FIT_DIRECTORY, recipe["sampling"])
-    if config != original:
-        replace_json(config_path, config)
-        hashes[relative] = sha256_file(config_path)
-        replace_json(target / manifest_path.name, manifest)
-
-
-def _place_fit(
-    source: Path, dataset: Path, inference: Path, model: Path | None, plan: ModelPlan, index_digest: str
-) -> None:
-    fit_model = dataset / FIT_DIRECTORY / "pairwise-model"
-    calibrated = source / "pairwise-model"
-    complete = inference / f"production_model_v{plan.release_version}"
-
-    def place_model() -> tuple[str, str]:
-        _place_model(calibrated, fit_model, dataset, plan, source)
-        digests = (_hash_directory(calibrated)[2], _hash_directory(fit_model)[2])
-        if model is not None:
-            _place_model(model.resolve(), complete, dataset, plan, source)
-            for head in PAIRWISE_HEADS:
-                if sha256_file(fit_model / head) == sha256_file(complete / head):
-                    (fit_model / head).unlink()
-        return digests
-
-    publish_fit_inputs(source, dataset, place=_place, index_digest=index_digest, place_model=place_model)
-    bind_fit_manifest(dataset)
 
 
 def _validate_benchmark_training_metadata(arrow_dataset: ArrowDataset) -> None:
@@ -500,10 +440,11 @@ def _assemble_release(
         for entry in provenance["sources"].values():
             entry.pop("path", None)
         replace_json(record, provenance)
+    if model is not None:
+        name = f"production_model_v{version}" if fit_root is not None else model.name
+        _place_model(model.resolve(), inference / name)
     if fit_root is not None:
-        _place_fit(fit_root, dataset, inference, model, published_plan, index.manifest_sha256)
-    elif model is not None:
-        _place_model(model.resolve(), inference / model.name, dataset, published_plan, None)
+        publish_fit_inputs(fit_root, dataset, place=_place)
     # Replay datasets, benchmarks and pairwise data were redacted at intake and are pinned by root
     # manifests and conversion provenance, so here they are only verified: a value redaction would
     # still change means intake must be re-run. The source JSON is redacted before any hash below is

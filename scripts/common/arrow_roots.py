@@ -32,11 +32,14 @@ def read_json_object(path: Path) -> dict[str, Any]:
 
 
 def relative_artifact_path(path: Path, base: Path) -> str:
-    """Use a relative path where the two paths share a volume."""
-    try:
-        return Path(os.path.relpath(path, base)).as_posix()
-    except ValueError:
-        return path.resolve().as_posix()
+    """Record an artifact path relative to its portable root."""
+    return Path(os.path.relpath(path, base)).as_posix()
+
+
+def fit_work_path(stage: Path) -> Path:
+    """Keep preparation files beside the fit tree."""
+    stage = stage.resolve()
+    return stage.parent.with_name(f".{stage.parent.name}-work") / stage.name
 
 
 def generic_dataset_manifests(root: Path) -> dict[str, Path]:

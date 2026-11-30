@@ -26,7 +26,7 @@ from s2and.incremental_linking_training.data_loading import load_clusterer
 from s2and.production_bundle_contract import PAIRWISE_ONLY_BUNDLE_KIND, infer_bundle_kind
 from s2and.production_model import load_production_model
 from s2and.subblocking import _make_subblocks_with_telemetry_arrow_rust
-from scripts.common.arrow_roots import _replace_json, read_json_object, resolved_manifest_artifact_path
+from scripts.common.arrow_roots import _replace_json, fit_work_path, read_json_object, resolved_manifest_artifact_path
 from scripts.common.block_roles import BLOCK_BINDINGS_FIELD, ROLE_SHA256_FIELD, load_block_roles, normalize_block_key
 from scripts.common.identity_ledger import IdentityLedger, MentionEvidence, load_identity_ledger
 from scripts.common.linker_seeds import read_seed_components
@@ -154,6 +154,7 @@ def build_linker_inputs(
     incremental_requests = incremental_requests or {}
     model_digest = _hash_directory(model_path)[2] if model_path.is_dir() else sha256_file(model_path)
     output_dir = output_dir.resolve()
+    work = fit_work_path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     inputs_path = output_dir / "inputs.json"
     model = None
@@ -177,7 +178,7 @@ def build_linker_inputs(
         query_path = target / "queries.json"
         expected_files = [seed_path, query_path]
         with (
-            exclusive_file_lock(output_dir / f".{name}.lock"),
+            exclusive_file_lock(work / f".{name}.lock"),
             ArrowDataset.open(arrow_dir, require_specter=True, require_name_counts_index=True) as arrow,
         ):
             arrow_manifest = arrow_dir / "manifest.json"
@@ -191,7 +192,7 @@ def build_linker_inputs(
             }
             if common_binding["index_sha256"] != ledger.evidence.name_counts_index_sha256:
                 raise ValueError(f"Linker input name-counts index does not match intake for {block!r}")
-            with exclusive_file_lock(output_dir / ".inputs.lock"):
+            with exclusive_file_lock(work / ".inputs.lock"):
                 path = output_dir / "inputs_binding.json"
                 if not path.is_file():
                     _replace_json(path, common_binding)
@@ -276,7 +277,7 @@ def build_linker_inputs(
                             model = load_clusterer(model_path, n_jobs=n_jobs)
                         else:
                             model = load_production_model(model_path, n_jobs=n_jobs)
-                    free = _write_orcid_free_dataset(arrow_dir, output_dir / "orcid_free_arrow" / name)
+                    free = _write_orcid_free_dataset(arrow_dir, work / "orcid_free_arrow" / name)
                     with ArrowDataset.open(free, require_specter=True, require_name_counts_index=True) as hidden:
                         prediction_blocks = {block: remaining}
                         if pairwise_only and len(remaining) > batching_threshold:
@@ -297,7 +298,7 @@ def build_linker_inputs(
                     if sorted(sid for sid, _ in rows) != remaining:
                         raise ValueError(f"Prediction coverage differs from the requested signatures for {block!r}")
                     components = len({cid for _, cid in rows})
-                staging = Path(tempfile.mkdtemp(dir=output_dir, prefix=f".{name}."))
+                staging = Path(tempfile.mkdtemp(dir=work, prefix=f".{name}."))
                 pq.write_table(
                     pa.table(
                         {
@@ -321,7 +322,7 @@ def build_linker_inputs(
                 _replace_json(staging / "manifest.json", record)
                 staging.rename(target)
         counts[block] = record["counts"]
-        with exclusive_file_lock(output_dir / ".inputs.lock"):
+        with exclusive_file_lock(work / ".inputs.lock"):
             entries = read_json_object(inputs_path) if inputs_path.is_file() else {}
             entries[block] = {
                 "input_manifest": (target / "manifest.json").relative_to(output_dir).as_posix(),

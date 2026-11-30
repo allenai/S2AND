@@ -31,7 +31,7 @@ if str(REPO_ROOT) not in sys.path:
 from s2and._atomic_io import exclusive_file_lock  # noqa: E402
 from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.text import normalize_orcid  # noqa: E402
-from scripts.common.arrow_roots import _replace_json, read_json_object  # noqa: E402
+from scripts.common.arrow_roots import _replace_json, fit_work_path, read_json_object  # noqa: E402
 from scripts.common.block_roles import (  # noqa: E402
     FINAL_TEST_ROLE,
     VALID_ROLES,
@@ -43,7 +43,6 @@ from scripts.common.block_roles import (  # noqa: E402
 )
 from scripts.common.identity_ledger import (  # noqa: E402
     EVIDENCE_SHA256_FIELD,
-    FREEZE_BINDING,
     FREEZE_SHA256_FIELD,
     SNAPSHOT_BINDING,
     IdentityLedger,
@@ -632,19 +631,19 @@ def freeze_identity_roles(
     evidence = load_identity_evidence(evidence_path)
     if evidence.snapshot_sha256 != sha256_file(evidence.snapshot_root / "manifest.json"):
         raise ValueError("Snapshot has changed; append its evidence before freezing roles")
-    receipts = evidence.assignment_receipts()
+    receipt = evidence.assignment_receipt()
     if fresh and prior_path is None:
         raise ValueError("--fresh requires the master assignment via --pinned-roles-json")
     if fresh and (
         targets or extra_pins or fit_pool_blocks or giant_caps is not None or pairwise_validation_fraction is not None
     ):
         raise ValueError("--fresh reuses the master assignment and cannot take allocation options")
-    if receipts:
+    if receipt:
         if prior_path is None:
             raise ValueError(
                 "Snapshot or evidence already has a freeze binding; pass the prior manifest even with --fresh"
             )
-        if receipts != {assignment_digest(prior_path)}:
+        if receipt != assignment_digest(prior_path):
             raise ValueError("The prior role manifest does not match the latest freeze binding")
     metadata = pq.read_schema(blocks_path).metadata or {}
     for digest_field, digest in {
@@ -833,7 +832,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--targets-json is required unless --fresh reuses the master assignment")
 
     evidence = load_identity_evidence(args.identity_evidence)
-    with exclusive_file_lock(evidence.snapshot_root / INTAKE_LOCK):
+    with exclusive_file_lock(fit_work_path(evidence.snapshot_root) / INTAKE_LOCK):
         out_json = args.output_dir / "assignments.json"
         if out_json.exists() and not args.overwrite:
             raise FileExistsError(
@@ -870,12 +869,9 @@ def main(argv: list[str] | None = None) -> int:
             writer.writerow(["block_key", "role"])
             for key, role in result["block_to_role"].items():
                 writer.writerow([key, role])
-        receipt = {"assignments_sha256": assignment_digest(out_json)}
         intake_path = evidence.snapshot_root / SNAPSHOT_BINDING
         intake = read_json_object(intake_path)
-        _replace_json(intake_path, {**intake, FREEZE_SHA256_FIELD: receipt["assignments_sha256"]})
-        for root in (evidence.snapshot_root, evidence.path.parent):
-            _replace_json(root / FREEZE_BINDING, receipt)
+        _replace_json(intake_path, {**intake, FREEZE_SHA256_FIELD: assignment_digest(out_json)})
     print(
         json.dumps(
             {

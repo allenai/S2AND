@@ -1118,8 +1118,5 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         "z last": "final_test",
     }
     assert load_block_roles(raised / "assignments.json").pairwise_validation_blocks == {"f aba"}
-    for directory in (snapshot, evidence.parent):
-        receipt = directory / ".role_freeze.json"
-        receipt.rename(receipt.with_suffix(".bak"))
-        with pytest.raises(ValueError, match="prior.*--fresh"):
-            _run(assign_block_roles, *common, "--output-dir", tmp_path / "missing-receipt-freeze")
+    with pytest.raises(ValueError, match="prior.*--fresh"):
+        _run(assign_block_roles, *common, "--output-dir", tmp_path / "missing-prior-freeze")

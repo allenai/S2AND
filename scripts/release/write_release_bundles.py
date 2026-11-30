@@ -108,6 +108,7 @@ def _validate_benchmark_training_metadata(arrow_dataset: ArrowDataset) -> None:
     import pyarrow.ipc as ipc
 
     names = ("paper_id", "author_position", "author_block")
+    context = f"{arrow_dataset.root}: benchmark training signatures"
     with arrow_dataset.use() as lease, lease.open_file("signatures") as source:
         schema = ipc.open_file(source).schema
         validate_arrow_schema(schema, table_name="signatures", columns=names)
@@ -118,13 +119,9 @@ def _validate_benchmark_training_metadata(arrow_dataset: ArrowDataset) -> None:
             for name in names:
                 values = batch.column(name)
                 if values.null_count:
-                    raise ValueError(
-                        f"{arrow_dataset.root}: benchmark training signatures contain null {name} in batch {batch_index}"
-                    )
+                    raise ValueError(f"{context} contain null {name} in batch {batch_index}")
                 if name != "author_position" and pc.any(pc.equal(values, "")).as_py():
-                    raise ValueError(
-                        f"{arrow_dataset.root}: benchmark training signatures contain empty {name} in batch {batch_index}"
-                    )
+                    raise ValueError(f"{context} contain empty {name} in batch {batch_index}")
 
 
 def _require(condition: bool, message: str) -> None:

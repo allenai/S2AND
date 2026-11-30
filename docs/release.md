@@ -202,6 +202,7 @@ Freeze evaluation populations, metrics, thresholds, and representative performan
 Distinguish independent release tests from inherited regression tests.
 Compare old and new models on the same population when a matched comparison is required.
 Do not compare historical rates from different data or split populations as a matched baseline.
+Use the saved signature mask for a historical overlap comparison. Verify the same known signature counts per dataset.
 
 Run `train_linker_and_finalize.py` once against the calibrated model and the synced data root.
 The command requires initial ranker cutoffs. It computes fresh features, fits the ranker, writes a complete sibling, and reloads it.

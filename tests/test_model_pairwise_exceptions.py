@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
-from scipy.spatial.distance import pdist
 from sklearn.base import clone
 
 from s2and.model import FastCluster
+from s2and.model_pairwise import euclidean_condensed
 
 
 def test_fastcluster_rejects_invalid_configuration_and_input():
@@ -30,7 +30,7 @@ def test_fastcluster_transform_raises_not_implemented_error():
 def test_fastcluster_clone_refit_and_input_preservation(observations: bool) -> None:
     """Cloned models retain their linkage and threshold without sharing fitted labels."""
     points = np.asarray([[0.0], [0.2], [0.5], [2.0]])
-    values = points if observations else pdist(points)
+    values = points if observations else euclidean_condensed(points)
     original_values = values.copy()
     source = FastCluster(linkage="complete", eps=0.4, input_as_observation_matrix=observations)
     source_labels = source.fit_transform(values).copy()

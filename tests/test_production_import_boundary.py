@@ -92,3 +92,26 @@ def test_clean_interpreter_import_boundaries() -> None:
     )
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_prediction_imports_skip_scipy() -> None:
+    """Verify prediction modules never load SciPy, which adds about 0.6 s to each new process."""
+    script = textwrap.dedent(
+        """
+        import importlib
+        import sys
+
+        for module_name in (
+            "s2and.production_model",
+            "s2and.model",
+            "s2and.model.bulk",
+            "s2and.model.classic",
+            "s2and.incremental_linking.production",
+        ):
+            importlib.import_module(module_name)
+        loaded = sorted(name for name in sys.modules if name == "scipy" or name.startswith("scipy."))
+        assert not loaded, f"Prediction imported SciPy: {loaded[:5]}"
+        """
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr

@@ -8,6 +8,9 @@
   IDs are compared as strings, and distinct IDs such as `7` and `"7"` raise an error.
   Matrices build largest-first and can overlap with linkage. Peak memory and which
   block reports a memory-budget error can differ.
+- Prediction no longer imports SciPy, so a new process starts about 0.6 s sooner. The extension
+  cuts linkage trees into the same cluster numbers as SciPy's `fcluster`, and `FastCluster` computes
+  observation distances that equal SciPy's `pdist`.
 - Pairwise incumbent fits inherit the search's LightGBM defaults, including the `advanced`
   method for monotone constraints, while honoring explicit recipe values in the incumbent file.
 - Removed `Clusterer.fit`, `Clusterer.set_params`, and the clustering optimizer

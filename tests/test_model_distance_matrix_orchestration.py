@@ -37,13 +37,33 @@ def test_condensed_index_round_trips_at_large_row_boundaries(width: int) -> None
     np.testing.assert_array_equal(condensed_index(width, right, left), offsets)
 
 
-def test_condensed_row_start_widens_int32_before_multiplying() -> None:
-    rows = np.array([0, 49_998], dtype=np.int32)
+@pytest.mark.parametrize("dtype", [np.int8, np.int32, np.int64, np.uint8, np.uint32, np.uint64])
+@pytest.mark.parametrize("width", [3, 4_000_000_000])
+def test_condensed_offsets_match_python_integers(dtype: type[np.integer], width: int) -> None:
+    last = min(width - 1, int(np.iinfo(dtype).max))
+    pairs = [(0, 1), (last // 2, last), (last - 1, last)]
+    left, right = np.array(pairs, dtype=dtype).T
+    expected = [width * row - row * (row + 1) // 2 for row, _ in pairs]
 
-    offsets = condensed_row_start(50_000, rows)
+    starts = condensed_row_start(width, left)
+    assert starts.dtype == (np.uint64 if dtype == np.uint64 else np.int64)
+    assert starts.tolist() == expected
+    offsets = condensed_index(width, right, left)
+    assert np.issubdtype(offsets.dtype, np.integer)
+    assert offsets.tolist() == [start + col - row - 1 for start, (row, col) in zip(expected, pairs, strict=True)]
+    if width == 3:
+        assert np.arange(3)[offsets].tolist() == offsets.tolist()
 
-    assert offsets.dtype == np.int64
-    np.testing.assert_array_equal(offsets, [0, 1_249_974_999])
+
+def test_condensed_offsets_accept_mixed_integer_endpoints() -> None:
+    width = 4_000_000_000
+    left = np.array([width - 2], dtype=np.uint64)
+    right = np.array([width - 1], dtype=np.int64)
+    last_pair = width * (width - 1) // 2 - 1
+    assert condensed_index(width, left, right).tolist() == [last_pair]
+    assert condensed_index(width, int(left[0]), int(right[0])) == last_pair
+    assert condensed_row_start(width, int(left[0])) == last_pair
+    assert condensed_index(width, np.array([0], dtype=np.uint8), width - 1).tolist() == [width - 2]
 
 
 def test_condensed_override_order_and_exclusion_diagonal() -> None:

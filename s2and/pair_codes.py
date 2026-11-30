@@ -73,15 +73,22 @@ def condensed_row_start(width: int, row: np.ndarray) -> np.ndarray: ...
 
 def condensed_row_start(width: int, row: int | np.ndarray) -> int | np.ndarray:
     """Count the pairs before each given row of the upper triangle."""
-    if isinstance(row, np.ndarray):
-        row = np.asarray(row, dtype=np.int64)
-    return width * row - row * (row + 1) // 2
+    if isinstance(row, int):
+        return width * row - row * (row + 1) // 2
+    dtype = np.uint64 if np.issubdtype(row.dtype, np.uint64) else np.int64
+    row = np.asarray(row, dtype=dtype)
+    half = row // 2
+    # Divide before multiplying so each term fits whenever the offset fits.
+    return row * (width - 1 - half) + half * (1 - row % 2)
 
 
 def condensed_index(width: int, left: np.ndarray | int, right: np.ndarray | int) -> np.ndarray:
     """Return the condensed positions of pairs ``(left, right)``, left != right, in either order."""
+    left, right = np.asarray(left), np.asarray(right)
+    dtype = np.uint64 if any(np.issubdtype(a.dtype, np.uint64) for a in (left, right)) else np.int64
+    left, right = left.astype(dtype, copy=False), right.astype(dtype, copy=False)
     low, high = np.minimum(left, right), np.maximum(left, right)
-    return condensed_row_start(width, low) + high - low - 1
+    return condensed_row_start(width, np.asarray(low)) + (high - low - 1)
 
 
 def codes_against(codes: np.ndarray, width: int, mention: int, others: np.ndarray) -> np.ndarray:

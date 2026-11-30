@@ -19,6 +19,7 @@ import pytest
 import s2and.incremental_linking.artifact as incremental_artifact_module
 import s2and.production_bundle as production_bundle_module
 import s2and.production_model as production_model_module
+import s2and.runtime as runtime
 from s2and.consts import LARGE_INTEGER
 from s2and.data import ANDData
 from s2and.incremental_linking.artifact import save_incremental_linking_artifact
@@ -672,6 +673,19 @@ def test_pairwise_manifest_enforces_identity_and_lifecycle(
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         with pytest.raises(ValueError, match=field):
             _load_pairwise_staging_model(bundle_dir)
+
+
+def test_pairwise_staging_model_rejects_a_stale_native_extension(
+    synthetic_pairwise_bundle: tuple[Path, Clusterer],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle_dir, _ = synthetic_pairwise_bundle
+    extension = runtime.load_s2and_rust_extension()
+    monkeypatch.delattr(extension, "PAIRWISE_FEATURE_CONTRACT_VERSION")
+    runtime._load_installed_rust_extension.cache_clear()
+
+    with pytest.raises(RuntimeError, match="pairwise feature contract mismatch.*rebuild"):
+        _load_pairwise_staging_model(bundle_dir)
 
 
 def test_pairwise_model_rejects_changed_column_order_with_equal_width(

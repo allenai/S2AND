@@ -3,6 +3,9 @@ use crate::feature_schema as columns;
 use crate::lightgbm_booster::{RowSpecialization, RustLightGBMBooster};
 use crate::pair_indexing::row_start;
 
+// Keep this in sync with the Python pairwise bundle contract.
+pub(crate) const PAIRWISE_FEATURE_CONTRACT_VERSION: u32 = 4;
+
 #[pyclass]
 #[derive(Clone)]
 pub(crate) struct RustFeaturizer {

@@ -5,9 +5,11 @@ import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING, Any
 
 from s2and import __version__
+from s2and.production_bundle_contract import PAIRWISE_FEATURE_CONTRACT_VERSION
 
 if TYPE_CHECKING:
     from s2and.arrow_inputs import ArrowDataset
@@ -36,9 +38,19 @@ def _python_version_from_cargo(version: object) -> object:
 
 
 def load_s2and_rust_extension(*, import_module: Callable[[str], Any] | None = None) -> Any:
-    """Import the one supported Rust extension version or raise explicitly."""
+    """Return the Rust extension after checking package and feature compatibility."""
+    if import_module is None:
+        return _load_installed_rust_extension()
+    return _load_rust_extension(import_module)
 
-    importer = import_module or importlib.import_module
+
+@cache
+def _load_installed_rust_extension() -> Any:
+    # Validate once because the imported binary stays loaded for the process.
+    return _load_rust_extension(importlib.import_module)
+
+
+def _load_rust_extension(importer: Callable[[str], Any]) -> Any:
     try:
         module = importer("s2and._s2and_rust")
     except ModuleNotFoundError as exc:
@@ -51,6 +63,13 @@ def load_s2and_rust_extension(*, import_module: Callable[[str], Any] | None = No
         raise RuntimeError(
             "Rust was requested, but the installed extension version does not match the Python package: "
             f"required={__version__!r} found={found_version!r}"
+        )
+    found_contract = getattr(module, "PAIRWISE_FEATURE_CONTRACT_VERSION", None)
+    if type(found_contract) is not int or found_contract != PAIRWISE_FEATURE_CONTRACT_VERSION:
+        raise RuntimeError(
+            "Rust extension pairwise feature contract mismatch: "
+            f"required={PAIRWISE_FEATURE_CONTRACT_VERSION!r} found={found_contract!r}. "
+            "Please rebuild the Rust extension."
         )
     return module
 

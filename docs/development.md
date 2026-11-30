@@ -201,7 +201,9 @@ Versioning is centralized in `VERSION`.
 
 This synchronizes the root Python version, Cargo version, and both lockfiles.
 The single `s2and` distribution contains Python and native code.
-The loader rejects a native binary whose version differs from the installed package.
+The loader checks package and pairwise feature contract versions at the first
+native load in each process. Rebuild an editable checkout after a native
+feature contract change, even if the package version stays the same.
 Model/data release `1.3` and public format `1` remain unchanged.
 
 Recommended one-time hook setup:

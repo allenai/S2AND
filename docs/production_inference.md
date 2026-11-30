@@ -40,8 +40,9 @@ inputs:
 Featurizing or predicting a JSON-built `ANDData` raises a `ValueError` that
 names the conversion; `Clusterer.predict` with precomputed `dists` still
 clusters any dataset. Convert JSON records with `scripts/intake/convert_to_arrow.py`.
-Every entry point loads the bundled `s2and._s2and_rust` extension and rejects
-a missing binary or a version mismatch.
+The runtime checks the bundled `s2and._s2and_rust` extension when it first
+loads in a process. Model scoring requires matching package and pairwise
+feature contract versions.
 Use `predict_incremental_from_arrow` for incremental prediction and
 `predict_from_arrow` with `batching_threshold` for subblocking.
 `Clusterer.predict` with generated distances uses the production full-block

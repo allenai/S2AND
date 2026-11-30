@@ -148,6 +148,10 @@ def test_materializer_ranks_match_the_native_labeled_plan(tmp_path: Path) -> Non
         materialized["retrieval_rank"],
         global_plan["retrieval_ranks"],
     )
+    np.testing.assert_allclose(
+        materialized["retrieval_reciprocal_rank"],
+        1.0 / np.asarray(global_plan["retrieval_ranks"], dtype=np.float32),
+    )
 
 
 def test_initial_clone_matches_public_overlay_and_keeps_origin_constraints(tmp_path: Path) -> None:

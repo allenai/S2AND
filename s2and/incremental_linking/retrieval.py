@@ -1,4 +1,4 @@
-"""Rust retrieval-to-candidate-batch bridge for incremental linking."""
+"""Rust candidate-plan bridges for incremental linking."""
 
 from __future__ import annotations
 
@@ -88,7 +88,7 @@ RAW_CANDIDATE_PLAN_PAIR_KEYS: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class LinkerRetrievalBatch:
-    """Retrieved candidate rows, flat pair plan, and compact row-level signals."""
+    """Candidate rows, flat pair plan, and compact row-level signals."""
 
     candidate_batch: LinkerCandidateBatch
     row_signals: dict[str, Any]
@@ -189,29 +189,18 @@ class RawArrowPlanBundle:
         owned_row_component_keys = tuple(str(value) for value in row_component_keys)
         owned_retrieval_scores = _readonly_array(retrieval_scores, dtype=np.float32)
         owned_retrieval_ranks = _readonly_array(retrieval_ranks, dtype=np.uint16)
-        owned_normalized_row_signals = {
-            signal_key: _readonly_array(values) for signal_key, values in normalized_row_signals.items()
-        }
-        row_query_views = _readonly_array(
-            [owned_query_views[int(offset)] for offset in owned_row_query_offsets],
-            dtype=object,
-        )
-        row_query_authors = _readonly_array(
-            [owned_query_authors[int(offset)] for offset in owned_row_query_offsets],
-            dtype=object,
-        )
-        row_signals = {
-            "retrieval_score": owned_retrieval_scores,
-            "retrieval_rank": owned_retrieval_ranks,
-            "candidate_component_key": _readonly_array(owned_row_component_keys, dtype=object),
-            "query_view": row_query_views,
-            "query_author": row_query_authors,
-            "first_name_bucket": _readonly_array(
-                first_name_bucket_array(owned_normalized_row_signals["query_first_token"], row_query_views),
-                dtype=object,
+        row_signals = _linker_row_signals(
+            row_component_keys=owned_row_component_keys,
+            retrieval_scores=owned_retrieval_scores,
+            retrieval_ranks=owned_retrieval_ranks,
+            query_views=np.asarray(
+                [owned_query_views[int(offset)] for offset in owned_row_query_offsets], dtype=object
             ),
-            **owned_normalized_row_signals,
-        }
+            query_authors=np.asarray(
+                [owned_query_authors[int(offset)] for offset in owned_row_query_offsets], dtype=object
+            ),
+            row_signals=normalized_row_signals,
+        )
 
         return cls(
             signature_order=FeatureBlockSignatureOrder(
@@ -243,7 +232,7 @@ class RawArrowPlanBundle:
             row_component_keys=owned_row_component_keys,
             retrieval_scores=owned_retrieval_scores,
             retrieval_ranks=owned_retrieval_ranks,
-            row_signals=MappingProxyType(row_signals),
+            row_signals=MappingProxyType({key: _readonly_array(values) for key, values in row_signals.items()}),
             component_member_counts=component_member_counts,
         )
 
@@ -357,10 +346,6 @@ class RawArrowPlanBundle:
                 "in order of first appearance"
             )
 
-        normalized_row_signals = {
-            signal_key: _raw_plan_array(plan, raw_key, dtype, row_count)
-            for raw_key, signal_key, dtype in RAW_CANDIDATE_PLAN_ROW_SIGNAL_FIELDS
-        }
         return cls._from_normalized_values(
             query_signature_ids=query_signature_ids,
             query_views=query_views,
@@ -376,7 +361,7 @@ class RawArrowPlanBundle:
             row_component_keys=row_component_keys,
             retrieval_scores=retrieval_scores,
             retrieval_ranks=retrieval_ranks,
-            normalized_row_signals=normalized_row_signals,
+            normalized_row_signals=_raw_plan_row_signals(plan, row_count),
             component_member_counts=component_member_counts,
         )
 
@@ -484,6 +469,13 @@ def _raw_plan_retrieval_ranks(plan: Mapping[str, Any], expected_length: int) -> 
     return ranks
 
 
+def _raw_plan_row_signals(plan: Mapping[str, Any], row_count: int) -> dict[str, np.ndarray]:
+    return {
+        signal_key: _raw_plan_array(plan, raw_key, dtype, row_count)
+        for raw_key, signal_key, dtype in RAW_CANDIDATE_PLAN_ROW_SIGNAL_FIELDS
+    }
+
+
 def _in_first_appearance_order(positions: np.ndarray, start: int, stop: int) -> bool:
     """Whether positions from `start` up first appear as start, start + 1, ..., stop - 1.
 
@@ -553,6 +545,119 @@ def _signature_id_to_index_from_order(
     return {str(signature_id): index for index, signature_id in enumerate(signature_order)}
 
 
+def _linker_row_signals(
+    *,
+    row_component_keys: tuple[str, ...],
+    retrieval_scores: np.ndarray,
+    retrieval_ranks: np.ndarray,
+    query_views: np.ndarray,
+    query_authors: np.ndarray,
+    row_signals: Mapping[str, np.ndarray],
+) -> dict[str, np.ndarray]:
+    return {
+        "retrieval_score": retrieval_scores,
+        "retrieval_rank": retrieval_ranks,
+        "candidate_component_key": np.asarray(row_component_keys, dtype=object),
+        "query_view": query_views,
+        "query_author": query_authors,
+        "first_name_bucket": first_name_bucket_array(row_signals["query_first_token"], query_views),
+        **row_signals,
+    }
+
+
+def _candidate_batch_from_plan_indices(
+    *,
+    row_query_indices: np.ndarray,
+    row_group_indices: np.ndarray,
+    right_signature_indices: np.ndarray,
+    pair_row_indices: np.ndarray,
+    row_component_keys: tuple[str, ...],
+    retrieval_scores: np.ndarray,
+    retrieval_ranks: np.ndarray,
+) -> LinkerCandidateBatch:
+    # Gather pair endpoints from signature indices. Historical training can give one signature multiple groups.
+    return LinkerCandidateBatch(
+        row_count=len(row_query_indices),
+        left_signature_indices=row_query_indices[pair_row_indices],
+        right_signature_indices=right_signature_indices,
+        pair_row_indices=pair_row_indices,
+        row_query_signature_indices=row_group_indices,
+        row_component_keys=row_component_keys,
+        retrieval_scores=retrieval_scores,
+        retrieval_ranks=retrieval_ranks,
+    )
+
+
+def build_linker_retrieval_batch_from_labeled_plan(
+    plan: Mapping[str, Any],
+    *,
+    signature_id_to_index: Mapping[str, int],
+    row_group_indices: Sequence[int] | np.ndarray,
+) -> LinkerRetrievalBatch:
+    """Convert a labeled plan while retaining its retrieval scores and ranks.
+
+    Args:
+        plan: Native plan with any frozen retrieval values already restored.
+        signature_id_to_index: Map from signature IDs to featurizer indices.
+        row_group_indices: Query group code for each row in plan order.
+
+    Returns:
+        Candidate batch and row signals in plan order.
+    """
+
+    row_count = _raw_plan_nonnegative_count(plan, "row_count")
+    pair_count = _raw_plan_nonnegative_count(plan, "pair_count")
+    left_count = _raw_plan_sequence_length(plan, "left_signature_ids")
+    if left_count != pair_count:
+        raise ValueError(
+            f"raw labeled plan left_signature_ids length must match pair_count: {left_count} != {pair_count}"
+        )
+    row_query_indices = _signature_indices_from_ids(
+        _required_raw_plan_value(plan, "row_query_signature_ids"),
+        signature_id_to_index,
+        field_name="row_query_signature_ids",
+    )
+    if len(row_query_indices) != row_count:
+        raise ValueError(f"raw labeled plan row_query_signature_ids length must match row_count={row_count}")
+    right_signature_indices = _signature_indices_from_ids(
+        _required_raw_plan_value(plan, "right_signature_ids"), signature_id_to_index, field_name="right_signature_ids"
+    )
+    pair_row_indices = _raw_plan_array(plan, "pair_row_indices", np.uint32, pair_count)
+    _validate_uint32_indices_below(
+        pair_row_indices, key="pair_row_indices", upper_bound=row_count, bound_name="row_count"
+    )
+    row_component_keys = tuple(str(key) for key in _raw_plan_array(plan, "row_component_keys", object, row_count))
+    retrieval_scores = _raw_plan_array(plan, "retrieval_scores", np.float32, row_count)
+    retrieval_ranks = _raw_plan_retrieval_ranks(plan, row_count)
+    batch = _candidate_batch_from_plan_indices(
+        row_query_indices=row_query_indices,
+        row_group_indices=np.asarray(row_group_indices),
+        right_signature_indices=right_signature_indices,
+        pair_row_indices=pair_row_indices,
+        row_component_keys=row_component_keys,
+        retrieval_scores=retrieval_scores,
+        retrieval_ranks=retrieval_ranks,
+    )
+    row_signals = _linker_row_signals(
+        row_component_keys=row_component_keys,
+        retrieval_scores=retrieval_scores,
+        retrieval_ranks=retrieval_ranks.astype(np.float32),
+        query_views=_raw_plan_array(plan, "row_query_views", object, row_count),
+        query_authors=_raw_plan_array(plan, "row_query_authors", object, row_count),
+        row_signals=_raw_plan_row_signals(plan, row_count),
+    )
+    for raw_key, signal_key in (
+        ("row_query_has_specter", "query_has_specter"),
+        ("row_query_has_name_counts", "query_has_name_counts"),
+        ("row_candidate_has_affiliations", "candidate_has_affiliations"),
+        ("row_candidate_has_coauthors", "candidate_has_coauthors"),
+        ("row_candidate_has_specter_exemplars", "candidate_has_specter_exemplars"),
+        ("row_candidate_has_name_counts", "candidate_has_name_counts"),
+    ):
+        row_signals[signal_key] = _raw_plan_array(plan, raw_key, np.float32, row_count)
+    return LinkerRetrievalBatch(candidate_batch=batch, row_signals=row_signals)
+
+
 def build_linker_retrieval_batch_from_raw_plan_bundle(
     bundle: RawArrowPlanBundle,
     *,
@@ -576,16 +681,12 @@ def build_linker_retrieval_batch_from_raw_plan_bundle(
     elif feature_block_signature_order is not None:
         raise ValueError("Pass only one of signature_id_to_index or feature_block_signature_order")
 
-    row_count = bundle.row_count
     query_indices_by_offset = _signature_indices_from_ids(
         bundle.query_signature_ids,
         signature_id_to_index,
         field_name="query_signature_ids",
     )
     row_query_signature_indices = query_indices_by_offset[bundle.row_query_offsets]
-    # Every left signature is its row's query (checked by from_native_mapping), so a
-    # gather replaces one dict lookup per pair.
-    left_signature_indices = row_query_signature_indices[bundle.pair_row_indices]
     # Map each distinct pair signature once, then gather per pair.
     order_ids = bundle.signature_order.signature_ids
     if signature_ids_by_index is not None and tuple(signature_ids_by_index) == order_ids:
@@ -605,12 +706,11 @@ def build_linker_retrieval_batch_from_raw_plan_bundle(
             f"right_signature_ids contains signature_id not present in signature_id_to_index: {missing_id!r}"
         )
     right_signature_indices = as_uint32_1d("right_signature_ids", right_mapped)
-    candidate_batch = LinkerCandidateBatch(
-        row_count=row_count,
-        left_signature_indices=left_signature_indices,
+    candidate_batch = _candidate_batch_from_plan_indices(
+        row_query_indices=row_query_signature_indices,
+        row_group_indices=row_query_signature_indices,
         right_signature_indices=right_signature_indices,
         pair_row_indices=bundle.pair_row_indices,
-        row_query_signature_indices=row_query_signature_indices,
         row_component_keys=bundle.row_component_keys,
         retrieval_scores=bundle.retrieval_scores,
         retrieval_ranks=bundle.retrieval_ranks,

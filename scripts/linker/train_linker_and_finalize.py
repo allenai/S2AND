@@ -43,14 +43,13 @@ from s2and.incremental_linking.feature_block import (  # noqa: E402
     read_cluster_seeds_arrow,
 )
 from s2and.incremental_linking.features import promoted_linker_feature_columns  # noqa: E402
-from s2and.incremental_linking.gate_buckets import first_name_bucket_from_token_view  # noqa: E402
 from s2and.incremental_linking.linker_pairwise import LinkerCandidateBatch  # noqa: E402
 from s2and.incremental_linking.policy import (  # noqa: E402
     NAME_COUNTS_MANIFEST_SHA256_FIELD,
     PROMOTED_LINKER_MODEL_SUPPRESS_ORCID,
     require_arrow_name_counts_index_for_clusterer,
 )
-from s2and.incremental_linking.retrieval import RAW_CANDIDATE_PLAN_ROW_SIGNAL_FIELDS  # noqa: E402
+from s2and.incremental_linking.retrieval import build_linker_retrieval_batch_from_labeled_plan  # noqa: E402
 from s2and.incremental_linking.row_features import build_promoted_non_pairwise_row_features  # noqa: E402
 from s2and.incremental_linking.runtime import compute_candidate_batch_pairwise_model_and_aggregate_stats  # noqa: E402
 from s2and.incremental_linking_training.classic import (  # noqa: E402
@@ -640,22 +639,6 @@ def _dataset_featurizer(
     return featurizer, _signature_id_to_index(featurizer)
 
 
-def _signature_indices_from_plan_ids(
-    signature_ids: Sequence[Any],
-    signature_id_to_index: Mapping[str, int],
-    *,
-    field_name: str,
-) -> np.ndarray:
-    out = np.empty(len(signature_ids), dtype=np.uint32)
-    for index, signature_id in enumerate(signature_ids):
-        key = str(signature_id)
-        try:
-            out[index] = int(signature_id_to_index[key])
-        except KeyError as exc:
-            raise KeyError(f"{field_name} contains signature_id missing from Arrow featurizer: {key}") from exc
-    return out
-
-
 def _row_signal_from_plan(plan: Mapping[str, Any], key: str, dtype: Any, row_count: int) -> np.ndarray:
     values = np.asarray(plan[key], dtype=dtype)
     if values.shape != (row_count,):
@@ -673,70 +656,10 @@ def _arrow_labeled_plan_to_batch_and_row_signals(
     row_count = int(plan["row_count"])
     if row_count != len(rows):
         raise ValueError(f"raw Arrow labeled plan row_count mismatch: {row_count} != {len(rows)}")
-    left = _signature_indices_from_plan_ids(
-        plan.get("left_signature_ids", ()),
-        signature_id_to_index,
-        field_name="left_signature_ids",
+    retrieval_batch = build_linker_retrieval_batch_from_labeled_plan(
+        plan, signature_id_to_index=signature_id_to_index, row_group_indices=row_group_ids
     )
-    right = _signature_indices_from_plan_ids(
-        plan.get("right_signature_ids", ()),
-        signature_id_to_index,
-        field_name="right_signature_ids",
-    )
-    pair_row_indices = np.asarray(plan["pair_row_indices"], dtype=np.uint32)
-    if not (len(left) == len(right) == len(pair_row_indices)):
-        raise ValueError(
-            "raw Arrow labeled plan pair arrays must have equal length: "
-            f"left={len(left)} right={len(right)} rows={len(pair_row_indices)}"
-        )
-    row_component_keys = tuple(str(value) for value in plan["row_component_keys"])
-    if len(row_component_keys) != row_count:
-        raise ValueError(
-            f"raw Arrow labeled plan row_component_keys length mismatch: {len(row_component_keys)} != {row_count}"
-        )
-    retrieval_scores = _row_signal_from_plan(plan, "retrieval_scores", np.float32, row_count)
-    retrieval_ranks = as_retrieval_rank_uint16_1d(
-        "retrieval_ranks",
-        _row_signal_from_plan(plan, "retrieval_ranks", object, row_count),
-    )
-    batch = LinkerCandidateBatch(
-        row_count=row_count,
-        left_signature_indices=left,
-        right_signature_indices=right,
-        pair_row_indices=pair_row_indices,
-        row_query_signature_indices=np.asarray(row_group_ids, dtype=np.uint32),
-        row_component_keys=row_component_keys,
-        retrieval_scores=retrieval_scores,
-        retrieval_ranks=retrieval_ranks,
-    )
-    query_views = np.asarray(plan["row_query_views"], dtype=object)
-    query_first_tokens = _row_signal_from_plan(plan, "row_query_first_tokens", object, row_count)
-    row_signals: dict[str, Any] = {
-        "retrieval_score": retrieval_scores,
-        "retrieval_rank": retrieval_ranks.astype(np.float32, copy=False),
-        "candidate_component_key": np.asarray(row_component_keys, dtype=object),
-        "query_view": query_views,
-        "query_author": np.asarray(plan["row_query_authors"], dtype=object),
-        "first_name_bucket": np.asarray(
-            [
-                first_name_bucket_from_token_view(str(token or ""), str(view or ""))
-                for token, view in zip(query_first_tokens, query_views, strict=True)
-            ],
-            dtype=object,
-        ),
-    }
-    for raw_key, signal_key, dtype in RAW_CANDIDATE_PLAN_ROW_SIGNAL_FIELDS:
-        row_signals[signal_key] = _row_signal_from_plan(plan, raw_key, dtype, row_count)
-    for raw_key, signal_key in (
-        ("row_query_has_specter", "query_has_specter"),
-        ("row_query_has_name_counts", "query_has_name_counts"),
-        ("row_candidate_has_affiliations", "candidate_has_affiliations"),
-        ("row_candidate_has_coauthors", "candidate_has_coauthors"),
-        ("row_candidate_has_specter_exemplars", "candidate_has_specter_exemplars"),
-        ("row_candidate_has_name_counts", "candidate_has_name_counts"),
-    ):
-        row_signals[signal_key] = _row_signal_from_plan(plan, raw_key, np.float32, row_count)
-    return batch, row_signals
+    return retrieval_batch.candidate_batch, retrieval_batch.row_signals
 
 
 def _resolve_arrow_rust_pair_labels(

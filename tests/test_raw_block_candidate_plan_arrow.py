@@ -29,6 +29,7 @@ from s2and.incremental_linking.feature_block_arrow import (
 from s2and.incremental_linking.retrieval import (
     RAW_CANDIDATE_PLAN_ROW_SIGNAL_FIELDS,
     RawArrowPlanBundle,
+    build_linker_retrieval_batch_from_labeled_plan,
     build_linker_retrieval_batch_from_raw_plan_bundle,
 )
 from s2and.incremental_linking.runtime import _seed_map_from_component_members
@@ -1468,6 +1469,13 @@ def test_raw_arrow_labeled_candidate_plan_scores_frozen_rows_without_cluster_see
     assert raw_plan["row_query_views"] == ["full", "full"]
     assert "row_candidate_cluster_max_paper_author_count" in raw_plan
     assert raw_plan["telemetry"]["component_scope"] == "block-local"
+
+    with pytest.raises(ValueError, match=r"left_signature_ids length must match pair_count: 1 != 2"):
+        build_linker_retrieval_batch_from_labeled_plan(
+            {**raw_plan, "left_signature_ids": raw_plan["left_signature_ids"][:1]},
+            signature_id_to_index={signature_id: index for index, signature_id in enumerate(raw_plan["signature_ids"])},
+            row_group_indices=(0, 0),
+        )
 
     component_members = {"c_match": ["s1"], "c_other": ["s2"]}
 

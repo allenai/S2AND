@@ -26,16 +26,17 @@ _MEMORY_BUDGET = 100_000_000
 
 
 @pytest.mark.parametrize(
-    ("seed_holdout", "explicit_disallow"),
+    ("seed_holdout", "explicit_disallow", "frozen_retrieval"),
     [
-        (False, False),
-        (True, False),
-        (True, True),
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        (False, False, True),
     ],
-    ids=["compatible", "seed-holdout", "explicit-disallow"],
+    ids=["compatible", "seed-holdout", "explicit-disallow", "frozen-retrieval"],
 )
 def test_materialized_features_ignore_labels_and_match_runtime(
-    tmp_path: Path, seed_holdout: bool, explicit_disallow: bool
+    tmp_path: Path, seed_holdout: bool, explicit_disallow: bool, frozen_retrieval: bool
 ) -> None:
     """Real planner, constraints, and all 53 features agree after label flips/removal."""
     source = build_dummy_dataset("label_independence", mode="train")
@@ -80,6 +81,9 @@ def test_materialized_features_ignore_labels_and_match_runtime(
             },
         ]
     )
+    if frozen_retrieval:
+        # Tie the scores so the feature order depends on the stored ranks.
+        rows = rows.assign(retrieval_rank=[2, 1], retrieval_score=[0.125, 0.125])
     try:
         results = []
         for label in (None, [1, 0]):
@@ -95,6 +99,7 @@ def test_materialized_features_ignore_labels_and_match_runtime(
                 max_exemplars=1,
                 pairwise_model_nan_value=np.nan,
                 pairwise_aggregate_nan_value=0.0,
+                frozen_retrieval=frozen_retrieval,
             )
             np.testing.assert_array_equal(selected, [0, 1])
             assert summary["pair_operation_count"] == 2
@@ -120,6 +125,12 @@ def test_materialized_features_ignore_labels_and_match_runtime(
         assert plan["row_count"] == 2
         assert list(plan["left_signature_ids"]) == ["0", "0"]
         assert list(plan["right_signature_ids"]) == ["1", "2"]
+        if frozen_retrieval:
+            assert list(plan["retrieval_ranks"]) != rows["retrieval_rank"].tolist()
+            plan.update(
+                retrieval_ranks=rows["retrieval_rank"].to_numpy(),
+                retrieval_scores=rows["retrieval_score"].to_numpy(),
+            )
         featurizer = feature_port.build_rust_featurizer_from_arrow_dataset(
             arrow,
             signature_ids=tuple(plan["signature_ids"]),
@@ -139,6 +150,11 @@ def test_materialized_features_ignore_labels_and_match_runtime(
             signature_id_to_index={str(value): index for index, value in enumerate(signature_ids)},
             row_group_ids=(0, 0),
         )
+        if frozen_retrieval:
+            np.testing.assert_array_equal(batch.retrieval_ranks, rows["retrieval_rank"])
+            np.testing.assert_array_equal(batch.retrieval_scores, rows["retrieval_score"])
+            np.testing.assert_array_equal(signals["retrieval_rank"], rows["retrieval_rank"])
+            np.testing.assert_array_equal(signals["retrieval_score"], rows["retrieval_score"])
         labels, _ = runtime._resolve_candidate_batch_pair_labels_rust(
             candidate_batch=batch,
             signature_ids_by_index=signature_ids,
@@ -169,6 +185,8 @@ def test_materialized_features_ignore_labels_and_match_runtime(
             featurizer=featurizer,
         )
         np.testing.assert_array_equal(results[0], runtime_features.matrix)
+        if frozen_retrieval:
+            np.testing.assert_array_equal(results[0][:, columns.index("retrieval_rank")], [2.0, 1.0])
         expected_distance = LARGE_DISTANCE if explicit_disallow else 0.2
         assert results[0][0, columns.index("min_distance")] == pytest.approx(expected_distance)
         assert results[0][1, columns.index("min_distance")] == pytest.approx(0.2)

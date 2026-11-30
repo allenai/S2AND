@@ -32,7 +32,8 @@ if str(REPO_ROOT) not in sys.path:
 from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.arrow_inputs import ArrowDataset, read_arrow_collection_root  # noqa: E402
 from s2and.arrow_provenance import PROVENANCE_FILENAME, verify_conversion_provenance  # noqa: E402
-from s2and.arrow_training import load_signatures_from_arrow  # noqa: E402
+from s2and.arrow_schema import validate_arrow_schema  # noqa: E402
+from s2and.feature_port import read_arrow_signature_ids  # noqa: E402
 from s2and.incremental_linking.policy import NAME_COUNTS_MANIFEST_SHA256_FIELD  # noqa: E402
 from s2and.name_counts_index import NameCountsIndex  # noqa: E402
 from s2and.production_training_contract import load_model_plan  # noqa: E402
@@ -101,10 +102,29 @@ def _place_tree(source: Path, target: Path) -> int:
     return count
 
 
-def _arrow_signature_ids(dataset_dir: Path) -> set[str]:
-    with ArrowDataset.open(dataset_dir) as arrow_dataset:
-        with arrow_dataset.use() as lease, lease.open_file("signatures") as source:
-            return set(load_signatures_from_arrow(source))
+def _validate_benchmark_training_metadata(arrow_dataset: ArrowDataset) -> None:
+    """Require the paper, position, and block metadata used to build training data."""
+    import pyarrow.compute as pc
+    import pyarrow.ipc as ipc
+
+    names = ("paper_id", "author_position", "author_block")
+    with arrow_dataset.use() as lease, lease.open_file("signatures") as source:
+        schema = ipc.open_file(source).schema
+        validate_arrow_schema(schema, table_name="signatures", columns=names)
+        columns = [schema.get_field_index(name) for name in names]
+        reader = ipc.open_file(source, options=ipc.IpcReadOptions(included_fields=columns))
+        for batch_index in range(reader.num_record_batches):
+            batch = reader.get_batch(batch_index)
+            for name in names:
+                values = batch.column(name)
+                if values.null_count:
+                    raise ValueError(
+                        f"{arrow_dataset.root}: benchmark training signatures contain null {name} in batch {batch_index}"
+                    )
+                if name != "author_position" and pc.any(pc.equal(values, "")).as_py():
+                    raise ValueError(
+                        f"{arrow_dataset.root}: benchmark training signatures contain empty {name} in batch {batch_index}"
+                    )
 
 
 def _require(condition: bool, message: str) -> None:
@@ -130,7 +150,10 @@ def _random_block_roles(
     evaluation_ids = set(_read_json(evaluation["signatures"]))
     blocks = _read_json(evaluation["blocks"])
     block_ids = {str(member) for members in blocks.values() for member in members}
-    complete = _arrow_signature_ids(snapshot_benchmark)
+    with ArrowDataset.open(snapshot_benchmark) as arrow_dataset:
+        complete = read_arrow_signature_ids(arrow_dataset)
+        _require(bool(complete), f"{name}: benchmark Arrow signatures table has no rows")
+        _validate_benchmark_training_metadata(arrow_dataset)
     _require(not model_ids & evaluation_ids, f"{name}: development and outer-test signatures overlap")
     _require(block_ids == evaluation_ids, f"{name}: held-out blocks differ from the outer-test signatures")
     _require(model_ids | evaluation_ids <= complete, f"{name}: prepared signatures are missing from the benchmark")

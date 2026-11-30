@@ -15,6 +15,8 @@ import pyarrow as pa
 import pytest
 
 from s2and._sha256 import sha256_file
+from s2and.arrow_inputs import ArrowDataset
+from s2and.feature_port import read_arrow_signature_ids
 from s2and.production_training_contract import load_model_plan, load_packaged_artifact_authority
 from scripts.common.arrow_roots import write_root_manifest
 from scripts.common.email_redaction import hash_feature_email, redact_source_tree
@@ -25,6 +27,7 @@ from scripts.common.plan_datasets import (
 )
 from scripts.release.write_release_bundles import write_release_bundles
 from tests.fixture_templates import copy_template
+from tests.helpers import write_arrow_tables_bundle
 from tests.pairwise_release_helpers import convert_release_arrow, write_pairwise_artifacts, write_pairwise_dataset
 
 pytestmark = pytest.mark.tooling
@@ -289,6 +292,32 @@ def test_bundles_reject_a_snapshot_that_arrow_cannot_rebuild(
 def _assert_nothing_published(output: Path) -> None:
     assert not output.exists()
     assert not list(output.parent.glob(f".{output.name}.staging-*"))
+
+
+@pytest.mark.parametrize(("block", "problem"), [(None, "null"), ("", "empty")])
+def test_bundles_validate_training_blocks_separately_from_signature_ids(
+    snapshot: Path, tmp_path: Path, block: str | None, problem: str
+) -> None:
+    benchmark = snapshot / "benchmarks/qian"
+    original = benchmark.rename(tmp_path / "original_benchmark")
+    tables = {}
+    for name in ("signatures", "papers", "paper_authors"):
+        with pa.memory_map(str(original / f"{name}.arrow"), "r") as source:
+            tables[name] = pa.ipc.open_file(source).read_all()
+    signatures = tables["signatures"]
+    field = signatures.schema.get_field_index("author_block")
+    blocks = signatures.column(field).to_pylist()
+    blocks[0] = block
+    tables["signatures"] = signatures.set_column(field, signatures.schema.field(field), pa.array(blocks))
+    write_arrow_tables_bundle(benchmark, tables)
+
+    with ArrowDataset.open(benchmark) as arrow_dataset:
+        assert read_arrow_signature_ids(arrow_dataset) == set(signatures["signature_id"].to_pylist())
+
+    output = tmp_path / "bundles"
+    with pytest.raises(ValueError, match=f"benchmark training signatures contain {problem} author_block"):
+        write_release_bundles(snapshot, output)
+    _assert_nothing_published(output)
 
 
 @pytest.mark.parametrize("tree", ["benchmarks", "datasets"])

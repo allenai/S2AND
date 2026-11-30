@@ -324,9 +324,9 @@ def build_linker_inputs(
         with exclusive_file_lock(output_dir / ".inputs.lock"):
             entries = read_json_object(inputs_path) if inputs_path.is_file() else {}
             entries[block] = {
-                "input_manifest": str(target / "manifest.json"),
-                "seeds": str(seed_path),
-                "queries": str(query_path),
+                "input_manifest": (target / "manifest.json").relative_to(output_dir).as_posix(),
+                "seeds": seed_path.relative_to(output_dir).as_posix(),
+                "queries": query_path.relative_to(output_dir).as_posix(),
             }
             _replace_json(inputs_path, entries)
     return counts

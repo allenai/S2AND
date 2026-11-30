@@ -131,6 +131,7 @@ def _preflight_plan(args: Any, datasets: dict[str, ModelDataset], work_dir: Path
         release_version="9.9",
         dataset_names=tuple(name for name in datasets if name != "augmented"),
         datasets=datasets,
+        release_root=work_dir.parent,
         model_plan_sha256="0" * 64,
         model_plan_content_sha256="1" * 64,
         arrow_dirs={name: dataset.files["arrow"].parent for name, dataset in datasets.items() if name != "augmented"},

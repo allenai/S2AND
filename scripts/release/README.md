@@ -37,9 +37,9 @@ Keep their producer paths accessible during assembly so the writer can check the
 The identity evidence locates the permission-gated snapshot from `requests_to_datasets`.
 The writer takes the request blocks bound by the ledger and checks their paper and abstract permissions against
 the intake receipt. It preserves their Arrow bytes, including source ORCID values.
-It validates every frozen ledger partition, task, and seed against the published request population.
-The root manifest binds the fit manifests through `fit_artifacts`, using the existing format version.
-For a pre-fit dataset bootstrap or a release through 1.4, omit `--fit-root`.
+The writer checks the published columns and refuses judged gate labels.
+`fit_artifacts` binds the inventory and hashes in `fit/manifest.json`.
+Omit `--model` and `--fit-root` to stage pre-fit Arrow inputs. A published release from 1.5 requires both.
 
 It hashes and scrubs emails in the source tree and verifies that intake already redacted the replay, benchmark, and pairwise trees.
 Then it scans every staged file and fails on any remaining address, retired email token, or unreadable content.
@@ -48,7 +48,6 @@ It refuses leftover `.<name>.staging-*` and `.<name>.previous-*` conversion fold
 It builds the release in a sibling staging folder and renames it into place only after every check passes.
 The command writes `inference`, `dataset`, and optionally `source` under the output root.
 Each bundle mirrors one S3 prefix.
-`--model` is optional, because the dataset bundle exists before the final model.
 Files are hardlinked on the snapshot's volume and copied across volumes.
 
 The [data guide](../../docs/data.md#folder-layout) defines the roles in the dataset model plan, `pairwise/model_plan.json`.

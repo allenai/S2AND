@@ -18,7 +18,7 @@ from s2and.arrow_inputs import (
     read_arrow_collection_root,
     require_name_counts_index_artifact,
 )
-from scripts.common.release_fit_artifacts import FIT_DIRECTORY, validate_fit_artifacts
+from scripts.common.release_fit_artifacts import FIT_DIRECTORY, requires_fit, validate_fit_artifacts
 
 ROOT_HELPER_FILES = ("LICENSE.txt",)
 
@@ -123,8 +123,8 @@ def _validate_replay_bundles(
     return validated
 
 
-def validate_release_root(release_root: Path) -> dict[str, Any]:
-    """Return validation metrics for a local Arrow release root.
+def validate_arrow_layout(release_root: Path) -> dict[str, Any]:
+    """Validate the shared Arrow layout for a release or a pre-fit snapshot.
 
     Raises:
         ValueError: If the release root has missing or inconsistent local artifacts.
@@ -164,19 +164,25 @@ def validate_release_root(release_root: Path) -> dict[str, Any]:
 
     if errors:
         raise ValueError("\n".join(errors))
-    metrics = {
+    return {
         "release_root": str(resolved_root),
         "dataset_manifest_count": validated_datasets,
         "replay_dataset_manifest_count": validated_replay_datasets,
         "name_counts_index": str(resolved_root / "name_counts_index"),
         "network_access": False,
     }
-    root_manifest = _load_json_object(root_manifest_path)
+
+
+def validate_release_root(release_root: Path) -> dict[str, Any]:
+    """Validate the Arrow layout and required fit inputs of a published release."""
+    resolved_root = release_root.resolve()
+    metrics = validate_arrow_layout(resolved_root)
+    root_manifest = _load_json_object(resolved_root / "manifest.json")
     if FIT_ARTIFACTS_FIELD in root_manifest:
         try:
-            metrics["fit_coverage"] = validate_fit_artifacts(resolved_root, root_manifest[FIT_ARTIFACTS_FIELD])
+            validate_fit_artifacts(resolved_root, root_manifest["release_version"], root_manifest[FIT_ARTIFACTS_FIELD])
         except (OSError, KeyError, TypeError) as exc:
             raise ValueError(f"Invalid published fit inputs: {exc}") from exc
-    elif (resolved_root / FIT_DIRECTORY).exists():
-        raise ValueError("Release root does not bind its fit directory")
+    elif requires_fit(root_manifest["release_version"]) or (resolved_root / FIT_DIRECTORY).exists():
+        raise ValueError("Release root must bind its fit directory")
     return metrics

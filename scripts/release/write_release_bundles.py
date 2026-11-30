@@ -22,7 +22,7 @@ import shutil
 import sys
 import tempfile
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -37,7 +37,8 @@ from s2and.arrow_schema import validate_arrow_schema  # noqa: E402
 from s2and.feature_port import read_arrow_signature_ids  # noqa: E402
 from s2and.incremental_linking.policy import NAME_COUNTS_MANIFEST_SHA256_FIELD  # noqa: E402
 from s2and.name_counts_index import NameCountsIndex  # noqa: E402
-from s2and.production_training_contract import load_model_plan  # noqa: E402
+from s2and.production_bundle_contract import infer_bundle_kind  # noqa: E402
+from s2and.production_training_contract import ModelPlan, load_model_plan  # noqa: E402
 from scripts.common.email_redaction import (  # noqa: E402
     redact_source_tree,
     scan_tree_for_plaintext_emails,
@@ -45,12 +46,16 @@ from scripts.common.email_redaction import (  # noqa: E402
 from scripts.common.plan_datasets import require_arrow_plan  # noqa: E402
 from scripts.common.release_fit_artifacts import (  # noqa: E402
     FIT_DIRECTORY,
+    PAIRWISE_HEADS,
+    bind_fit_manifest,
+    check_digest,
     mining_binding,
-    publish_fit_artifacts,
-    require_portable_metadata,
+    publish_fit_inputs,
+    requires_fit,
 )
-from scripts.common.release_root_checks import validate_release_root  # noqa: E402
+from scripts.common.release_root_checks import validate_arrow_layout, validate_release_root  # noqa: E402
 from scripts.common.unknown_signatures import load_unknown_signatures  # noqa: E402
+from scripts.eps.sweep_eps_on_linking_gold import _hash_directory  # noqa: E402
 
 # The giant-block ORCID B3 sweep reads the ORCID-error list from the data root.
 DATASET_FILES = (
@@ -104,34 +109,71 @@ def _place_tree(source: Path, target: Path) -> int:
     return count
 
 
-def _place_model(
-    source: Path, target: Path, dataset: Path, plan_roles: Mapping[str, Mapping[str, Path]], fit_root: Path | None
-) -> None:
-    """Replace machine-local training paths and refresh their model manifest hash."""
-    _place_tree(source, target)
+def _place_model(source: Path, target: Path, dataset: Path, plan: ModelPlan, fit_root: Path | None) -> None:
+    """Copy the model allowlist and relocate a verified legacy training configuration."""
+    manifest_path = source / "manifest.json"
+    manifest = _read_json(manifest_path)
+    hashes = manifest["sha256"]
+    infer_bundle_kind(hashes)
+    for name, digest in hashes.items():
+        check_digest(source / name, digest)
+        _place(source / name, target / name)
     relative = "reproducibility/pairwise_training_config.json"
-    config_path = target / relative
-    if not config_path.is_file():
+    _place(manifest_path, target / manifest_path.name)
+    if fit_root is None:
         return
+    _require(relative in hashes, "Fit model is missing its recorded training configuration")
+    config_path = target / relative
+    original = _read_json(config_path)
+    _require(
+        original.get("model_plan_content_sha256") == plan.content_sha256,
+        "Model training configuration binds a different model plan",
+    )
+
+    def published_path(original_path: str, actual: Path) -> str:
+        relative_path = actual.relative_to(dataset).as_posix()
+        if not (Path(original_path).is_absolute() or PureWindowsPath(original_path).drive):
+            _require(Path(original_path).as_posix() == relative_path, "Model training path differs from its plan")
+        return relative_path
+
     config = _read_json(config_path)
     for name, spec in config.get("dataset_inputs", {}).items():
-        roles = plan_roles[name]
-        spec["arrow_dir"] = roles["arrow"].parent.relative_to(dataset).as_posix()
-        spec["files"] = {role: roles[role].relative_to(dataset).as_posix() for role in spec["files"]}
+        roles = plan.datasets[name].files
+        spec["arrow_dir"] = published_path(spec["arrow_dir"], roles["arrow"].parent)
+        spec["files"] = {role: published_path(path, roles[role]) for role, path in spec["files"].items()}
     for name, spec in config.get("unknown_signature_inputs", {}).items():
         if spec["path"] is not None:
-            path = plan_roles[name]["unknown_signatures"]
+            path = plan.datasets[name].files["unknown_signatures"]
             _require(sha256_file(path) == spec["sha256"], f"Model unknown-signature list differs for {name}")
-            spec["path"] = path.relative_to(dataset).as_posix()
-    if fit_root is not None and (recipe := config.get("mined_pairs")) is not None:
+            spec["path"] = published_path(spec["path"], path)
+    if (recipe := config.get("mined_pairs")) is not None:
         _require(mining_binding(fit_root, recipe["sampling"]) == recipe, "Model used different mining inputs")
         config["mined_pairs"] = mining_binding(dataset / FIT_DIRECTORY, recipe["sampling"])
-    manifest_path = target / "manifest.json"
-    manifest = _read_json(manifest_path)
-    _require(manifest["sha256"][relative] == sha256_file(config_path), "Model training configuration digest mismatch")
-    replace_json(config_path, config)
-    manifest["sha256"][relative] = sha256_file(config_path)
-    replace_json(manifest_path, manifest)
+    if config != original:
+        replace_json(config_path, config)
+        hashes[relative] = sha256_file(config_path)
+        replace_json(target / manifest_path.name, manifest)
+
+
+def _place_fit(
+    source: Path, dataset: Path, inference: Path, model: Path | None, plan: ModelPlan, index_digest: str
+) -> None:
+    fit_model = dataset / FIT_DIRECTORY / "pairwise-model"
+    calibrated = source / "pairwise-model"
+    complete = inference / f"production_model_v{plan.release_version}"
+
+    def place_model() -> tuple[str, str]:
+        _place_model(calibrated, fit_model, dataset, plan, source)
+        digests = (_hash_directory(calibrated)[2], _hash_directory(fit_model)[2])
+        if model is not None:
+            _place_model(model.resolve(), complete, dataset, plan, source)
+            for head in PAIRWISE_HEADS:
+                if sha256_file(fit_model / head) == sha256_file(complete / head):
+                    (fit_model / head).unlink()
+        return digests
+
+    publish_fit_inputs(source, dataset, place=_place, index_digest=index_digest, place_model=place_model)
+    bind_fit_manifest(dataset)
 
 
 def _validate_benchmark_training_metadata(arrow_dataset: ArrowDataset) -> None:
@@ -323,9 +365,7 @@ def write_release_bundles(
             scrub_free_text_emails=scrub_free_text_emails,
             verify_no_plaintext_emails=verify_no_plaintext_emails,
         )
-        fit_coverage = _verify_user_root(output_root).get("fit_coverage")
-        if fit_coverage is not None:
-            result["fit_coverage"] = fit_coverage
+        _verify_user_root(output_root, publishing=model is not None or fit_root is not None)
         if final_root.exists():
             raise FileExistsError(final_root)
         output_root.replace(final_root)
@@ -335,7 +375,7 @@ def write_release_bundles(
     return {**result, "output_root": str(final_root)}
 
 
-def _verify_user_root(output_root: Path) -> dict[str, Any]:
+def _verify_user_root(output_root: Path, *, publishing: bool) -> None:
     """Open the staged bundles as a user does after syncing ``inference`` and ``dataset`` into one root.
 
     Every dataset that the root and replay manifests bind must pass the normal release-root reader,
@@ -346,14 +386,21 @@ def _verify_user_root(output_root: Path) -> dict[str, Any]:
     try:
         # Links, not copies: the view costs no disk space and is removed afterwards.
         _place_tree(output_root / "dataset", view)
-        _place_tree(output_root / "inference" / "name_counts_index", view / "name_counts_index")
-        metrics = validate_release_root(view)
+        inference = output_root / "inference"
+        _place_tree(inference / "name_counts_index", view / "name_counts_index")
+        for model in inference.iterdir():
+            if model.is_dir() and model.name != "name_counts_index":
+                for name in ("manifest.json", *_read_json(model / "manifest.json")["sha256"]):
+                    _place(model / name, view / model.name / name)
+        if publishing:
+            validate_release_root(view)
+        else:
+            validate_arrow_layout(view)
         for record in sorted(view.rglob(PROVENANCE_FILENAME)):
             verify_conversion_provenance(record.parent, expected_source_sha256={})
         benchmarks, _, _ = read_arrow_collection_root(view / "manifest.json")
         missing = sorted(name for name, path in benchmarks.items() if not (path.parent / PROVENANCE_FILENAME).is_file())
         _require(not missing, f"Benchmark datasets have no conversion provenance: {missing}")
-        return metrics
     finally:
         shutil.rmtree(view, ignore_errors=True)
 
@@ -369,9 +416,11 @@ def _assemble_release(
     verify_no_plaintext_emails: bool,
 ) -> dict[str, Any]:
     old_plan = _read_json(snapshot / "pairwise" / "model_plan.json")
-    version = old_plan["release_version"].split(".")
-    if model is not None and fit_root is None and version[0:2] == ["1", "5"]:
+    version = old_plan["release_version"]
+    if model is not None and fit_root is None and requires_fit(version):
         raise ValueError("Publishing a complete 1.5 or later model requires --fit-root")
+    if fit_root is not None and model is None and requires_fit(version):
+        raise ValueError("Publishing 1.5 or later fit inputs requires --model")
     inputs, files = _resolve_inputs(snapshot)
     inference, dataset, source = (output_root / name for name in ("inference", "dataset", "source"))
 
@@ -444,25 +493,17 @@ def _assemble_release(
     }
     plan_path = pairwise / "model_plan.json"
     write_fresh_json(plan_path, plan, sort_keys=False)
-    require_arrow_plan(load_model_plan(plan_path).datasets)
+    published_plan = load_model_plan(plan_path)
+    require_arrow_plan(published_plan.datasets)
     for record in sorted(dataset.rglob(PROVENANCE_FILENAME)):
         provenance = _read_json(record)
         for entry in provenance["sources"].values():
             entry.pop("path", None)
         replace_json(record, provenance)
     if fit_root is not None:
-        publish_fit_artifacts(
-            fit_root,
-            dataset,
-            place=_place,
-            place_model=lambda original, published: _place_model(original, published, dataset, plan_roles, fit_root),
-            index_digest=index.manifest_sha256,
-        )
-    if model is not None:
-        target = inference / model.name
-        _place_model(model.resolve(), target, dataset, plan_roles, fit_root)
-        if fit_root is not None:
-            require_portable_metadata(target)
+        _place_fit(fit_root, dataset, inference, model, published_plan, index.manifest_sha256)
+    elif model is not None:
+        _place_model(model.resolve(), inference / model.name, dataset, published_plan, None)
     # Replay datasets, benchmarks and pairwise data were redacted at intake and are pinned by root
     # manifests and conversion provenance, so here they are only verified: a value redaction would
     # still change means intake must be re-run. The source JSON is redacted before any hash below is

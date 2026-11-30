@@ -99,7 +99,8 @@ def test_preflight_loads_only_declared_arrow_datasets(tmp_path: Path) -> None:
     assert config["featurization_backend"] == "rust_from_model_plan_arrow"
     assert "chunk_size" not in config
     for name, spec in config["dataset_inputs"].items():
-        assert spec["arrow_dir"] == str((tmp_path / "planned_inputs" / name).resolve())
+        assert (plan.release_root / spec["arrow_dir"]).resolve() == tmp_path / "planned_inputs" / name
+        assert not Path(spec["arrow_dir"]).is_absolute()
         assert set(spec) == {"arrow_dir", "files", "split_mode"}
     assert list(plan.matrix_work_dir.iterdir()) == []
 
@@ -182,6 +183,7 @@ def test_augmented_dataset_contract_is_checked_before_featurization(
         release_version=full_plan.release_version,
         dataset_names=("augmented",),
         datasets={"augmented": full_plan.datasets["augmented"]},
+        release_root=full_plan.release_root,
         model_plan_sha256=full_plan.model_plan_sha256,
         model_plan_content_sha256=full_plan.model_plan_content_sha256,
         arrow_dirs={"augmented": full_plan.arrow_dirs["augmented"]},

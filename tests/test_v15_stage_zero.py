@@ -670,13 +670,13 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     built = json.loads((inputs / "inputs.json").read_text())
     fit_inputs = built["a lovelace"]
     fit_assignments = {
-        row["signature_id"]: row["component_key"] for row in pq.read_table(fit_inputs["seeds"]).to_pylist()
+        row["signature_id"]: row["component_key"] for row in pq.read_table(inputs / fit_inputs["seeds"]).to_pylist()
     }
-    fit_queries = set(json.loads(Path(fit_inputs["queries"]).read_text(encoding="utf-8")))
+    fit_queries = set(json.loads((inputs / fit_inputs["queries"]).read_text(encoding="utf-8")))
     assert fit_queries == {"106-0"}
     assert fit_assignments.keys() == {"102-0", "104-0", "107-0"}
-    assert json.loads(Path(built[gate]["queries"]).read_text()) == ["532-0", "531-0"]
-    seed_map = build_linker_task_tables.read_seed_components(Path(built[gate]["seeds"]))
+    assert json.loads((inputs / built[gate]["queries"]).read_text()) == ["532-0", "531-0"]
+    seed_map = build_linker_task_tables.read_seed_components(inputs / built[gate]["seeds"])
     assert seed_map["500-0"] == seed_map["501-0"] == "mixed"
     assert seed_map.keys().isdisjoint({"531-0", "532-0"})
     tasks = tmp_path / "tasks"

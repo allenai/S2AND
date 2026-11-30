@@ -77,45 +77,39 @@ features, linker windows, and EPS distances when their package or distance-polic
 
 ### Refit from the published bundles
 
-Sync `inference/` and `dataset/` into one directory, `release-root`. Run validation there before fitting.
-Use the released training configuration for the pairwise seed, pair counts, sampler, and search settings.
-Use the same incumbent parameters when repeating a search. They are in the configuration's
-`incumbent_parameters` field. For a fixed-parameter refit, use the selected parameters in the training summary.
-Create a fresh `matrix-work` directory and substitute the recorded sampling values for the defaults below.
+Sync `inference/` and `dataset/` into `release-root`. Save the `incumbent_parameters` object from the released
+`reproducibility/pairwise_training_config.json` as `incumbents.json`. The 1.5 pairwise fit used both incumbents
+and benchmark and augmentation pairs.
 
 ~~~sh
 ROOT=release-root
 FIT="$ROOT/fit"
+MODEL="$ROOT/production_model_v1.5"
 uv run --offline --no-sync python -m scripts.release.verification.validate_local_arrow_release \
   --release-root "$ROOT"
+mkdir matrix-work
 uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --model-plan "$ROOT/pairwise/model_plan.json" --name-counts-index-root "$ROOT/name_counts_index" \
-  --identity-evidence "$FIT/evidence/manifest.json" --block-role-assignments "$FIT/freeze/assignments.json" \
-  --block-inputs "$FIT/mining-inputs/inputs.json" --matrix-work-dir matrix-work \
-  --pairs-per-block 2000 --verified-pair-fraction 0.05 --pairs-per-block-floor 100 \
+  --incumbent-parameters incumbents.json --matrix-work-dir matrix-work \
+  --random-seed 1111 --n-iter 50 --train-pairs-size 100000 --validation-pairs-size 10000 \
   --output-dir refit-pairwise --n-jobs N --run-full
-uv run --offline --no-sync python -m scripts.linker.build_linker_task_tables \
-  --identity-evidence "$FIT/evidence/manifest.json" --block-role-assignments "$FIT/freeze/assignments.json" \
-  --block-inputs "$FIT/linker-inputs/inputs.json" --output-dir rebuilt-linker-tasks --n-jobs N
+cp -R "$FIT/pairwise-model" refit-heads
+for head in main nameless; do
+  if [ ! -f "refit-heads/pairwise/$head.lgb" ]; then
+    cp "$MODEL/pairwise/$head.lgb" refit-heads/pairwise/
+  fi
+done
 uv run --offline --no-sync python -m scripts.linker.train_linker_and_finalize \
   --linker-task-manifest "$FIT/linker-tasks/linker_tasks.json" \
   --block-role-assignments "$FIT/freeze/assignments.json" --target-json "$FIT/linker-target.json" \
-  --pairwise-model-path "$FIT/pairwise-model" --name-counts-index-root "$ROOT/name_counts_index" \
+  --pairwise-model-path refit-heads --name-counts-index-root "$ROOT/name_counts_index" \
   --output-dir refit-linker --gate-cutoffs T_FULL T_INIT --n-jobs N
 ~~~
 
-Use the published calibrated pairwise stage to reproduce the released linker fit.
-The linker verifies its exact seed-model digest. To train a linker on newly calibrated heads, regenerate its fit seeds
-and task windows with those heads. The existing gate query and seed lists replay the natural gate requests.
-Read `t_full` and `t_init` from `gate_config.training_summary` in the published
-`incremental_linker/metadata.json`. Pass `refit-linker/pairwise-model` to
-`apply_reviewed_eps` with the production EPS from the published `clusterer.json`.
-For production EPS diagnostics, pass `--arrow-root "$FIT/requests"` to `sweep_eps_on_linking_gold`.
-Use the published ledger and assignments and select an `eps_cal` block with `--allow-all-reference-identities`.
-
-Run `mine_pairwise_pairs` with the same evidence, assignments and mining inputs to regenerate the pairs CSV.
-The pairwise trainer samples from the same frozen partitions. The CSV records the sampled pairs for audit.
-The commands below prepare new release inputs from the producer snapshots.
+Read `T_FULL` and `T_INIT` from `gate_config.training_summary` in the released
+`incremental_linker/metadata.json`. Apply the released EPS from `clusterer.json` to
+`refit-linker/pairwise-model` with `apply_reviewed_eps`. If you use freshly calibrated heads, rebuild the
+linker seeds and task windows first. The mining inputs support a separate `mine_pairwise_pairs` replay.
 
 ### 1. Seed and fit the pairwise heads
 

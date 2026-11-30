@@ -117,14 +117,14 @@ s2and/data/
   evaluation_inputs/          # dataset: frozen identity-gold cases
   incremental_patent_tasks/   # dataset: initial-query source map
   fit/                        # dataset: present from 1.5
-    manifest.json             # checksums of the frozen fit manifests and target
+    manifest.json             # path and SHA-256 for each published fit file
     requests/datasets/<block>/  # permission-gated signatures, papers, authors, vectors and lookup indexes
     evidence/                 # identity ledger partitions and manifest
     freeze/                   # assignments.json and assignments.csv
     mining-inputs/  mined/    # seed partitions, query IDs, receipts, and sampled pairs
     linker-inputs/            # calibrated seed partitions, natural gate query IDs, and receipts
-    linker-tasks/             # fit_pool.parquet, gate_thresh.parquet, and their manifest
-    pairwise-model/           # benchmark-calibrated pairwise stage for linker refits
+    linker-tasks/             # fitting windows, unlabeled gate windows, and manifest
+    pairwise-model/           # calibrated stage metadata; shared boosters live in inference
     linker-target.json        # linker features and fit parameters
   corrected_sources/          # source: editable benchmark records
   corrected_replay/           # source: giant-block replay records and vectors

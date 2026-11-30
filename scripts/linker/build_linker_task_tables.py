@@ -26,7 +26,7 @@ from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.arrow_inputs import ArrowDataset  # noqa: E402
 from s2and.incremental_linking.contracts import DEFAULT_RETRIEVAL_TOP_K  # noqa: E402
 from s2and.incremental_linking.feature_block_arrow import temporary_cluster_seed_sidecars  # noqa: E402
-from scripts.common.arrow_roots import read_json_object  # noqa: E402
+from scripts.common.arrow_roots import read_json_object, relative_artifact_path  # noqa: E402
 from scripts.common.block_roles import (  # noqa: E402
     BLOCK_BINDINGS_FIELD,
     ROLE_SHA256_FIELD,
@@ -41,7 +41,7 @@ from scripts.common.stage0_invariants import require_linker_input_binding, requi
 TASK_ROLES = ("fit_pool", "gate_thresh")
 TASK_MANIFEST = "linker_tasks.json"
 _PLAN_BATCH_SIZE = 128
-_TASK_COLUMNS = (
+TASK_COLUMNS = (
     "dataset",
     "query_group_id",
     "query_signature_id",
@@ -224,7 +224,7 @@ def _freeze_block_rows(
                             )
             finally:
                 planner.release()
-    frame = pd.DataFrame(rows, columns=pd.Index(_TASK_COLUMNS))
+    frame = pd.DataFrame(rows, columns=pd.Index(TASK_COLUMNS))
     if role == "gate_thresh":
         mixed_components = {component for component, ids in identities_by_component.items() if len(ids) > 1}
         frame["label"] = pd.Series(pd.NA, index=frame.index, dtype="Int8")
@@ -319,11 +319,11 @@ def build_linker_task_tables(
                         n_jobs=n_jobs,
                     )
                     block_records[block] = {
-                        "arrow_dir": str(arrow_dir),
+                        "arrow_dir": relative_artifact_path(arrow_dir, output_dir),
                         "arrow_generation_id": arrow.generation_id,
-                        "seeds": str(seed_path),
+                        "seeds": relative_artifact_path(seed_path, output_dir),
                         "seeds_sha256": seed_digest,
-                        "input_manifest": str(receipt_path),
+                        "input_manifest": relative_artifact_path(receipt_path, output_dir),
                         "counts": counts,
                     }
                 if not frame.empty:

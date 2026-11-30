@@ -31,6 +31,14 @@ def read_json_object(path: Path) -> dict[str, Any]:
     return payload
 
 
+def relative_artifact_path(path: Path, base: Path) -> str:
+    """Use a relative path where the two paths share a volume."""
+    try:
+        return Path(os.path.relpath(path, base)).as_posix()
+    except ValueError:
+        return path.resolve().as_posix()
+
+
 def generic_dataset_manifests(root: Path) -> dict[str, Path]:
     """Return the dataset manifests of a generic Arrow collection without replay bundles."""
     dataset_manifests, replay_bundles, release_version = read_arrow_collection_root(root / "manifest.json")

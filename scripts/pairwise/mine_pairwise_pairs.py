@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from s2and._sha256 import sha256_file
-from scripts.common.arrow_roots import read_json_object
+from scripts.common.arrow_roots import read_json_object, relative_artifact_path
 from scripts.common.block_roles import BLOCK_BINDINGS_FIELD, ROLE_SHA256_FIELD, load_block_roles, normalize_block_key
 from scripts.common.identity_ledger import BlockEligibility, IdentityLedger, load_identity_ledger
 from scripts.common.linker_seeds import read_seed_components
@@ -365,7 +365,7 @@ def mine_pairs(
         )
         counts[block] = {
             "fold": pairwise_fold(roles, block),
-            "assignments_path": str(spec.assignments.resolve()),
+            "assignments_path": relative_artifact_path(spec.assignments, output_path.parent),
             "assignment_binding": receipt["binding"],
             **sample.counts,
             "assignments_sha256": frozen.assignments_digest,

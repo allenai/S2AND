@@ -23,6 +23,7 @@ from scripts.common.arrow_roots import (
     _replace_json,
     generic_dataset_manifests,
     read_json_object,
+    relative_artifact_path,
     resolved_manifest_artifact_path,
 )
 from scripts.common.block_roles import normalize_block_key
@@ -389,7 +390,7 @@ def _write_evidence(
             "snapshot_sha256": snapshot_digest,
             "intake_sha256": intake_digest,
             "name_counts_index_sha256": index_digest,
-            "snapshot_root": str(snapshot),
+            "snapshot_root": relative_artifact_path(snapshot, output),
             "gold_sha256": gold_digest,
             "blocks": metadata,
             "audit": audits,

@@ -53,7 +53,8 @@ def _apply_blind_gate_labels(
     manifest_dir: Path = Path("."),
 ) -> pd.DataFrame:
     """Attach agreed blind outcomes to the matching frozen production window."""
-    if not rows["label"].isna().all() or rows["query_gold_scored"].any() or rows["candidate_gold_scored"].any():
+    has_labels = "label" in rows and rows["label"].notna().any()
+    if has_labels or rows["query_gold_scored"].any() or rows["candidate_gold_scored"].any():
         raise ValueError("Frozen production requests must have no pre-existing labels")
     vetoes = rows.get("candidate_has_vetoed_identity")
     if vetoes is None or not pd.api.types.is_bool_dtype(vetoes) or vetoes.isna().any():

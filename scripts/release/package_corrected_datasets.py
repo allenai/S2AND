@@ -37,7 +37,7 @@ from scripts.common.arrow_roots import (  # noqa: E402
     validate_root_name_counts_binding,
     write_root_manifest,  # noqa: E402
 )
-from scripts.common.release_root_checks import validate_release_root  # noqa: E402
+from scripts.common.release_root_checks import validate_arrow_layout  # noqa: E402
 from scripts.common.unknown_signatures import load_unknown_signatures, resolve_unknown_signature_sidecar  # noqa: E402
 from scripts.linker.linker_source_bundle import (  # noqa: E402
     validate_bundle_paths,
@@ -153,7 +153,7 @@ def validate_corrected_datasets(root: Path) -> dict[str, Any]:
     index_dirs = [path for path in root.rglob("name_counts_index") if path.is_dir()]
     if index_dirs != [index]:
         raise ValueError(f"Require one shared name_counts_index directory: {index_dirs}")
-    public = validate_release_root(root)
+    public = validate_arrow_layout(root)
     incremental = validate_portable_source_bundle(root)
     pairwise = root / "pairwise"
     inputs = read_json_object(pairwise / "inputs.json")

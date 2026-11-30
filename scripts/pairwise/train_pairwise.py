@@ -58,6 +58,7 @@ from s2and.production_training_contract import (  # noqa: E402
     load_model_plan,
     load_packaged_artifact_authority,
 )
+from scripts.common.arrow_roots import relative_artifact_path  # noqa: E402
 from scripts.common.block_roles import load_block_roles  # noqa: E402
 from scripts.common.identity_ledger import load_identity_ledger  # noqa: E402
 from scripts.common.plan_datasets import (  # noqa: E402
@@ -106,6 +107,7 @@ class PairwisePreflightPlan:
     release_version: str
     dataset_names: tuple[str, ...]
     datasets: Mapping[str, ModelDataset]
+    release_root: Path
     model_plan_sha256: str
     model_plan_content_sha256: str
     arrow_dirs: Mapping[str, Path]
@@ -182,7 +184,8 @@ def _preflight_pairwise(args: argparse.Namespace) -> PairwisePreflightPlan:
 
     if args.model_plan is None:
         raise SystemExit("production training requires --model-plan")
-    model_plan = load_model_plan(Path(args.model_plan).resolve())
+    model_plan_path = Path(args.model_plan).resolve()
+    model_plan = load_model_plan(model_plan_path)
     try:
         require_arrow_plan(model_plan.datasets)
     except ValueError as error:
@@ -201,6 +204,7 @@ def _preflight_pairwise(args: argparse.Namespace) -> PairwisePreflightPlan:
         release_version=model_plan.release_version,
         dataset_names=dataset_names,
         datasets=model_plan.datasets,
+        release_root=model_plan_path.parent.parent,
         model_plan_sha256=model_plan.sha256,
         model_plan_content_sha256=model_plan.content_sha256,
         arrow_dirs=arrow_dirs,
@@ -219,8 +223,11 @@ def _training_config(
     return {
         "dataset_inputs": {
             name: {
-                "arrow_dir": str(plan.arrow_dirs[name]),
-                "files": {role: str(path) for role, path in plan.datasets[name].files.items()},
+                "arrow_dir": relative_artifact_path(plan.arrow_dirs[name], plan.release_root),
+                "files": {
+                    role: relative_artifact_path(path, plan.release_root)
+                    for role, path in plan.datasets[name].files.items()
+                },
                 "split_mode": plan.datasets[name].split_mode,
             }
             for name in plan.dataset_names
@@ -623,7 +630,13 @@ def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
         plan,
         artifact_hashes=artifact_hashes,
     )
-    training_config["unknown_signature_inputs"] = {name: source.binding() for name, source in unknown_inputs.items()}
+    training_config["unknown_signature_inputs"] = {
+        name: {
+            **source.binding(),
+            "path": relative_artifact_path(source.path, plan.release_root) if source.path else None,
+        }
+        for name, source in unknown_inputs.items()
+    }
     training_config["unknown_signature_policy"] = "exclude_pair_endpoints; retain_eps_inputs; score_known_members_only"
     training_config["incumbent_parameters"] = incumbents
     training_config["fixed_parameters"] = fixed_parameters

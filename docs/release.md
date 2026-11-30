@@ -135,13 +135,11 @@ Last, it scans every staged file, including file names, gzip members, UTF-16 and
 binary columns, and schema and field metadata.
 It fails on any remaining address or retired email token, on undecodable text, and on any file type or Arrow column type
 the scan cannot read.
-It then opens the dataset bundle with the normal release-root reader, merged with the count index the way users sync it,
+It opens the staged dataset and inference bundles together with the normal release-root reader
 and checks that every conversion provenance record still describes its tables.
 The `fit_artifacts` entry pins `fit/manifest.json` in the existing dataset manifest format.
-The reader checks receipt hashes, the frozen model and index, and the evidence and task populations against the published
-request tables.
-The writer drops original source paths and rebinds fit metadata to bundle-relative files.
-Digests of private raw exports, Gold inputs, and the previous seed model remain provenance receipts.
+The reader checks the fit file inventory, hashes, local paths, gate label privacy, and linkage to the inference model.
+The writer allowlists the fit files and table columns, and verifies legacy bindings before rebasing paths.
 The command builds the release in a sibling staging folder and renames it into place only after every check passes.
 A failure leaves nothing at the output path.
 

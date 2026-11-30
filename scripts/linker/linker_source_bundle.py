@@ -38,7 +38,7 @@ from scripts.common.arrow_roots import (  # noqa: E402
     validate_root_name_counts_binding,
     write_root_manifest,  # noqa: E402
 )
-from scripts.common.release_root_checks import validate_release_root  # noqa: E402
+from scripts.common.release_root_checks import validate_arrow_layout  # noqa: E402
 
 _RESERVED_SUPPORT_ROOT_NAMES = frozenset({"LICENSE.txt", "datasets", "manifest.json", "name_counts_index"})
 
@@ -235,7 +235,7 @@ def assemble_source_bundle(
     )
 
     source_report = validate_portable_source_bundle(output_source_bundle)
-    validate_release_root(output_data_root)
+    validate_arrow_layout(output_data_root)
     return {
         "data_root": str(output_data_root),
         "name_counts_manifest_sha256": authoritative_manifest_sha256,

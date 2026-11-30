@@ -50,17 +50,16 @@ def _infos() -> tuple[FeaturizationInfo, FeaturizationInfo]:
     return main, nameless
 
 
-# The frozen reference took the other signature's count when one count was missing, treated an
-# undetected ("un") title language as a value, and compared SPECTER for undetected titles. The model
-# contract now keeps all of these missing, as LightGBM handles NaN natively. The missing inputs are
-# frozen in current_contract_missing.json, so a detector or name-key change fails this test.
+# Use the frozen Python SPECTER values, including for undetected titles.
+# Apply current missing-value rules to the name and language columns.
+# Freeze the inputs so a detector or name-key change fails this test.
 _COUNT_KEY_BY_COLUMN = {
     "first_name_count_min": "first",
     "last_first_name_count_min": "first_last",
     "last_name_count_min": "last",
     "last_first_initial_count_min": "last_first_initial",
 }
-_LANGUAGE_COLUMNS = ("english_count", "same_language", "language_reliability_min", "specter_cosine_sim")
+_LANGUAGE_COLUMNS = ("english_count", "same_language", "language_reliability_min")
 
 
 def _signature_inputs() -> dict[str, dict[str, Any]]:

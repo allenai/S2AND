@@ -8,9 +8,8 @@ from typing import Literal, cast
 PRODUCTION_MODEL_KIND = "s2and_model"
 PRODUCTION_MODEL_FORMAT_VERSION = 1
 # Feature semantics require a new contract version even when column names stay equal.
-# Version 3 keeps every missing feature input as NaN. Versions 1 and 2 filled some missing
-# inputs, so their models load only in s2and 1.0.0b14 and earlier.
-PAIRWISE_FEATURE_CONTRACT_VERSION = 3
+# Version 4 restores SPECTER for undetected languages and keeps missing inputs as NaN.
+PAIRWISE_FEATURE_CONTRACT_VERSION = 4
 PAIRWISE_PREDICTION_FIXTURE_TOLERANCE = 1e-10
 
 BundleKind = Literal["pairwise_only", "complete"]

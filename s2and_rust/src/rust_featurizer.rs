@@ -674,23 +674,19 @@ impl<'a> PairNameMemo<'a> {
     }
 }
 
-/// The SPECTER cosine feature of one pair, plus one; NaN unless both papers
-/// are English or unknown and have nonzero vectors.
+/// Return cosine plus one when both papers have code "en" or "un" and nonzero vectors.
+/// Return NaN otherwise.
 fn specter_pair_feature(p1: &PaperData, p2: &PaperData) -> f64 {
-    // SPECTER is compared only between English papers; an undetected ("un") or absent
-    // language leaves that unknown, so the feature is missing.
-    let english = |paper: &PaperData| paper.predicted_language.as_deref() == Some("en");
-    if !(english(p1) && english(p2)) {
+    // Retain the signal from vectors whose title language went undetected.
+    let eligible =
+        |paper: &PaperData| matches!(paper.predicted_language.as_deref(), Some("en" | "un"));
+    if !(eligible(p1) && eligible(p2)) {
         return f64::NAN;
     }
     let (Some(specter_a), Some(specter_b)) = (p1.specter.as_ref(), p2.specter.as_ref()) else {
         return f64::NAN;
     };
-    // Match s2and.featurizer._specter_vector_or_none: all-zero SPECTER
-    // vectors are treated as missing, yielding NaN.
-    // The Arrow ingest path keeps all-zero rows as real vectors, so the
-    // missing-vector check has to live here instead of at the ingest
-    // boundary.
+    // Reject zero vectors here because Arrow ingestion keeps their rows.
     let a_zero = p1
         .specter_norm
         .map_or_else(|| specter_a.iter().all(|v| *v == 0.0), |norm| norm == 0.0);
@@ -707,6 +703,28 @@ fn specter_pair_feature(p1: &PaperData, p2: &PaperData) -> f64 {
         _ => cosine_sim_vec_f32(specter_a, specter_b),
     };
     score + 1.0
+}
+
+#[cfg(test)]
+#[test]
+fn specter_distinguishes_undetected_language_from_an_absent_code() {
+    let mut paper = PaperData {
+        venue_ngrams: None,
+        title_words: None,
+        title_chars: None,
+        year: None,
+        has_abstract: false,
+        predicted_language: Some("un".into()),
+        language_reliability: 0.0,
+        journal_ngrams: None,
+        coauthors: PaperCoauthors::default(),
+        specter: Some(vec![1.0, 0.0].into()),
+        specter_norm: Some(1.0),
+    };
+    let undetected = paper.clone();
+    assert_eq!(specter_pair_feature(&undetected, &paper), 2.0);
+    paper.predicted_language = None;
+    assert!(specter_pair_feature(&undetected, &paper).is_nan());
 }
 
 /// Pairs featurized and scored per pool task in fused scoring. Tiles of 64

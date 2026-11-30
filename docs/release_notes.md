@@ -57,8 +57,8 @@
   Before the rename it opens the dataset bundle, merged with the count index as users sync it, with
   the normal release-root reader, and checks every conversion provenance record.
 - LightGBM inputs keep missing values as NaN; nothing fills them. The pairwise and linker feature
-  contracts move to version 3, and loaders refuse versions 1 and 2: 1.5 models must be trained on
-  this code, and 1.4 and earlier models stay on `1.0.0b14`. The contract-1 raw paper-year rule is
+  contracts move to version 4. Retrain both heads and the linker because the linker aggregates the
+  pairwise SPECTER feature. Use `1.0.0b14` for 1.4 and earlier models. The contract-1 raw paper-year rule is
   removed: `RustFeaturizer.with_legacy_paper_years`, the planners' and row builder's
   `legacy_paper_years` options, and `FeaturizationInfo.legacy_paper_years`. Fixed rankers must come
   from a current-contract bundle.
@@ -67,8 +67,9 @@
   - Pairwise name-count minima are NaN when either signature's count is missing. They used to take
     the other signature's count.
   - `english_count`, `same_language` and `language_reliability_min` are NaN unless both papers have
-    a detected language; an undetected title (`"un"`) counts as missing. `specter_cosine_sim` needs
-    two titles detected as English, so it is NaN when either is undetected. `single_char_first` is NaN
+    a detected language. The `specter_cosine_sim` feature computes cosine plus one when each paper
+    has a nonzero vector and a language code of `en` or `un`. It uses the code regardless of detector
+    reliability. `single_char_first` is NaN
     when a first name is missing and neither name is a single character.
   - Component summaries skip all-zero and non-finite SPECTER vectors, so they no longer take exemplar
     slots or poison the centroid.
@@ -99,7 +100,7 @@
 
 - Model and data release `1.4` is published under `s3://ai2-s2-research-public/s2and/1.4/`
   (`inference/` and `dataset/`; no `source/` bundle). Load `production_model_v1.4` with
-  `s2and` `1.0.0b14`; releases after it read only feature contract 3. See [data](data.md).
+  `s2and` `1.0.0b14`. See [data](data.md).
 - `1.4` retrains both pairwise heads and the incremental linker on corrected labels and
   November giant-block ORCID data, with a refreshed name-count index and ORCID counts.
   EPS is `0.38`; see [the EPS decisions](eps_calibration.md#recorded-release-decisions).

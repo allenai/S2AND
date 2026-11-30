@@ -317,7 +317,7 @@ def _validate_manifest(
     if type(feature_version) is not int or feature_version != PAIRWISE_FEATURE_CONTRACT_VERSION:
         raise ValueError(
             f"Unsupported production model bundle feature_contract_version: {feature_version!r}; this release "
-            f"reads version {PAIRWISE_FEATURE_CONTRACT_VERSION}. Use s2and 1.0.0b14 for older models."
+            f"reads version {PAIRWISE_FEATURE_CONTRACT_VERSION}. Use s2and 1.0.0b14 for contract 1 models."
         )
 
     expected_hashes = manifest["sha256"]

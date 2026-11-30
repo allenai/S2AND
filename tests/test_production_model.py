@@ -634,7 +634,7 @@ def test_pairwise_manifest_enforces_identity_and_lifecycle(
     }
     assert original_manifest["kind"] == PRODUCTION_MODEL_KIND
     assert original_manifest["format_version"] == PRODUCTION_MODEL_FORMAT_VERSION
-    assert original_manifest["feature_contract_version"] == PAIRWISE_FEATURE_CONTRACT_VERSION
+    assert original_manifest["feature_contract_version"] == PAIRWISE_FEATURE_CONTRACT_VERSION == 4
     assert original_manifest["release_version"] == "9.9"
 
     incomplete = copy.deepcopy(original_manifest)
@@ -665,7 +665,7 @@ def test_pairwise_manifest_enforces_identity_and_lifecycle(
     (bundle_dir / "pairwise" / "main.lgb").unlink()
     for field, value in (
         ("format_version", True),
-        ("feature_contract_version", PAIRWISE_FEATURE_CONTRACT_VERSION - 1),
+        ("feature_contract_version", 3),
         ("feature_contract_version", PAIRWISE_FEATURE_CONTRACT_VERSION + 1),
     ):
         manifest = {**original_manifest, field: value}

@@ -7,7 +7,7 @@ This branch prepares Python/Rust runtime `1.0.0`, model release `1.4`, and data 
 
 > **Update at v1.3 release:** Runtime `1.0.0` is not on PyPI yet, and the release tag does not exist yet.
 > Use the `canonical-v2-migration` branch or the `1.0.0b14` beta. The `1.4` model and the `1.4` data are published on S3.
-> The branch now reads only feature contract 3; run `1.4` with `1.0.0b14` or commit `67051bb7`.
+> Run the `1.4` model with the `1.0.0b14` wheel. This branch reads only feature contract 3 and targets `1.5`.
 
 Use [the release process](docs/release.md) for current preparation, fit, evaluation, and publication steps.
 
@@ -63,10 +63,9 @@ Git ignores the downloaded files.
 
 ## Quick start
 
-> **Update at v1.5 release:** This branch reads feature contract 3 only, so it cannot load the published
-> `1.4` model (contract 1). To run these examples with `1.4`, check out commit `67051bb7` and run
-> `uv sync` there to build its matching extension. Point the examples at the `1.5` model once it is
-> published.
+> **Update at v1.5 release:** These examples run this branch, which reads feature contract 3 only and
+> targets the unpublished `1.5` model. The published `1.4` model (contract 1) runs on the `1.0.0b14`
+> wheel from PyPI.
 
 After you [download](#download-data) the inference bundle and the `dataset` bundle, cluster every block of a released benchmark.
 For `qian` the model puts 6,379 signatures into 1,283 clusters:

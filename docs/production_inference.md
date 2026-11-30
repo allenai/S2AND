@@ -12,9 +12,8 @@ The loader does not select a default model.
 The public loader accepts one format: an explicit, complete, canonical native
 bundle.
 
-> **Update at v1.5 release:** This release reads feature contract 3 only. Model `1.4` uses contract 1:
-> load it from an environment with the `1.0.0b14` wheel, or check out commit `67051bb7` and run `uv sync`
-> there to build its matching extension. Use the `1.5` model path here once it is published.
+> **Update at v1.5 release:** This release reads feature contract 3 only. Model `1.4` uses contract 1
+> and runs on the `1.0.0b14` wheel. Use the `1.5` model path here once it is published.
 
 ```python
 from s2and.production_model import load_production_model

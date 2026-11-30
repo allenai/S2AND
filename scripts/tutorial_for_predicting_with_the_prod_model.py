@@ -1,8 +1,8 @@
 """Predict author clusters with a complete S2AND production model.
 
 Download the `inference` and `dataset` bundles into `s2and/data/` first; see docs/data.md.
-Update at v1.5 release: this code loads feature contract 3 only. To run the contract-1 model 1.4,
-check out commit 67051bb7 and run `uv sync` there, so this script imports matching code.
+Update at v1.5 release: this script runs the current checkout, which loads feature contract 3 only.
+The published model 1.4 (contract 1) runs on the s2and 1.0.0b14 wheel from PyPI.
 The Arrow route runs in Rust through `Clusterer.predict_from_arrow` and clusters every block:
 
   uv run python scripts/tutorial_for_predicting_with_the_prod_model.py \

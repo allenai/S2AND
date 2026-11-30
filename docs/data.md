@@ -28,8 +28,7 @@ Release preparation needs all three bundles.
 
 Models `1.4` and earlier use feature contract 1. Unreleased source commits briefly wrote contract 2; no
 published model uses it. Releases after `1.0.0b14` read only feature contract 3, which keeps every
-missing feature value as NaN. Load `1.4` with the `1.0.0b14` wheel, or check out commit `67051bb7` and
-run `uv sync` there to build its matching extension.
+missing feature value as NaN. Load `1.4` with the `1.0.0b14` wheel.
 
 Small canonical name tuples and ORCID prefix counts remain in normal Git and the Python wheel.
 Starting with `1.0.0b14`, the wheel ships the original `1.3.x` ORCID counts and the refreshed

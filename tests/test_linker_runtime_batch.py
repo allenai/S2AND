@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -9,9 +12,9 @@ from s2and.incremental_linking.row_features import (
     build_promoted_non_pairwise_row_features_with_telemetry,
 )
 from s2and.runtime import load_s2and_rust_extension
-from tests.linker_row_feature_reference import build_promoted_non_pairwise_row_features_python_reference
 
 s2and_rust = load_s2and_rust_extension()
+FROZEN_ROW_FEATURES = Path(__file__).parent / "fixtures" / "linker_row_features_reference.json"
 
 
 def _base_row_signals(row_count: int) -> dict[str, object]:
@@ -75,7 +78,24 @@ def test_promoted_non_pairwise_row_features_use_current_score_order_for_rank_fea
     np.testing.assert_allclose(features["sparse_relative_winner_score"], [0.0, 0.248, 0.0], rtol=1e-6)
 
 
-def test_rust_promoted_non_pairwise_row_features_match_python_reference() -> None:
+def _frozen_reference(case: str) -> dict[str, np.ndarray]:
+    """Load the retired Python reference's row features for one test case.
+
+    The retired row-wise Python reference computed these values at ad2e4952, where Rust matched it.
+    Values are stored as float64; null marks NaN.
+    """
+    stored = json.loads(FROZEN_ROW_FEATURES.read_text(encoding="utf-8"))[case]
+    return {column: np.asarray([np.nan if v is None else v for v in values]) for column, values in stored.items()}
+
+
+def _assert_matches_frozen_reference(case: str, rust_features: dict[str, np.ndarray]) -> None:
+    expected = _frozen_reference(case)
+    assert rust_features.keys() == expected.keys()
+    for column in rust_features:
+        np.testing.assert_allclose(rust_features[column], expected[column], rtol=1e-6, atol=1e-6, err_msg=column)
+
+
+def _accented_names_case() -> tuple[LinkerCandidateBatch, dict[str, object]]:
     candidate_batch = LinkerCandidateBatch(
         row_count=3,
         left_signature_indices=np.asarray([10, 10, 11], dtype=np.uint32),
@@ -90,19 +110,10 @@ def test_rust_promoted_non_pairwise_row_features_match_python_reference() -> Non
     row_signals["family_id"] = np.asarray(["alice", "alice", "alice"], dtype=object)
     row_signals["query_first_token"] = np.asarray(["Él", "El", "Zoë"], dtype=object)
     row_signals["dominant_first_name"] = np.asarray(["Élodie", "Elodie", "Zoe"], dtype=object)
-
-    rust_features = build_promoted_non_pairwise_row_features(candidate_batch, row_signals)
-    python_features = build_promoted_non_pairwise_row_features_python_reference(candidate_batch, row_signals)
-
-    assert rust_features.keys() == python_features.keys()
-    assert "retrieval_rank_fraction" not in rust_features
-    assert "retrieval_score_gap_vs_best_competitor" not in rust_features
-    for column in rust_features:
-        np.testing.assert_allclose(rust_features[column], python_features[column], rtol=1e-6, atol=1e-6)
+    return candidate_batch, row_signals
 
 
-def test_missing_row_evidence_stays_missing_in_rust_and_python_reference() -> None:
-    """LightGBM handles NaN natively, so missing evidence must reach it as NaN, never as a number."""
+def _missing_evidence_case() -> tuple[LinkerCandidateBatch, dict[str, object]]:
     queries = [10, 10, 10, 11, 12, 12]
     candidate_batch = LinkerCandidateBatch(
         row_count=6,
@@ -133,12 +144,23 @@ def test_missing_row_evidence_stays_missing_in_rust_and_python_reference() -> No
     signals["candidate_year_range_missing"][3] = 1.0
     signals["query_has_affiliations"][3] = 0.0
     signals["query_first_token"][3] = ""
+    return candidate_batch, signals
 
+
+def test_rust_promoted_non_pairwise_row_features_match_frozen_reference() -> None:
+    rust_features = build_promoted_non_pairwise_row_features(*_accented_names_case())
+
+    assert "retrieval_rank_fraction" not in rust_features
+    assert "retrieval_score_gap_vs_best_competitor" not in rust_features
+    _assert_matches_frozen_reference("accented_names", rust_features)
+
+
+def test_missing_row_evidence_stays_missing() -> None:
+    """LightGBM handles NaN natively, so missing evidence must reach it as NaN, never as a number."""
+    candidate_batch, signals = _missing_evidence_case()
     rust = build_promoted_non_pairwise_row_features(candidate_batch, signals)
-    python = build_promoted_non_pairwise_row_features_python_reference(candidate_batch, signals)
 
-    for column in rust:
-        np.testing.assert_allclose(rust[column], python[column], rtol=1e-6, atol=1e-6, err_msg=column)
+    _assert_matches_frozen_reference("missing_evidence", rust)
     missing = {
         "min_distance": [1, 4, 5],
         "top5_mean_distance": [1, 4, 5],

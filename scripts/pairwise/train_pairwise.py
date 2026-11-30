@@ -494,6 +494,8 @@ def _fit_pairwise_model(
         validation_roc_auc = _finite_validation_roc_auc(roc_auc_score(y_val, model.predict_proba(X_val)[:, 1]))
         gc.collect()
         return model, validation_roc_auc, {"selected_source": "fixed", "fixed_validation_roc_auc": validation_roc_auc}
+    # Capture the shared settings before the search adds trial parameters.
+    search_defaults = model.estimator.get_params() if incumbent is not None else {}
     # Named fits write feature names into the saved boosters, as in the released 1.3 model.
     model.fit(X_train, y_train, X_val, y_val, feature_names=feature_names)
     _validate_native_lightgbm_model(model, role)
@@ -514,13 +516,14 @@ def _fit_pairwise_model(
     if incumbent is not None:
         # A known configuration competes on the same train and validation rows; it wins ties,
         # so the search must improve on it to replace it.
-        parameters = {
-            **incumbent,
-            "n_jobs": int(args.n_jobs),
-            "random_state": 42,
-            "monotone_constraints": monotone_constraints,
+        # Use the run's thread budget, random state, and feature constraints for both candidates.
+        overrides = {
+            key: value
+            for key, value in incumbent.items()
+            if key not in {"n_jobs", "random_state", "monotone_constraints"}
         }
-        classifier = LGBMClassifier().set_params(**parameters).fit(X_train, y_train, feature_name=feature_names)
+        applied = search_defaults | overrides
+        classifier = LGBMClassifier(**applied).fit(X_train, y_train, feature_name=feature_names)
         _validate_native_lightgbm_model(classifier, role)
         # A named classifier warns on bare arrays; the checked path names the columns.
         probabilities = np.asarray(
@@ -530,7 +533,7 @@ def _fit_pairwise_model(
         selection["incumbent_validation_roc_auc"] = incumbent_roc_auc
         if incumbent_roc_auc >= validation_roc_auc:
             model.classifier = classifier
-            model.best_params = dict(incumbent)
+            model.best_params = applied
             validation_roc_auc = incumbent_roc_auc
             selection["selected_source"] = "incumbent"
     gc.collect()

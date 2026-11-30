@@ -376,8 +376,9 @@ class PairwiseModeler:
 
         self.monotone_constraints = monotone_constraints
         if self.monotone_constraints is not None and isinstance(self.estimator, LGBMClassifier):
-            self.estimator.set_params(monotone_constraints=self.monotone_constraints)
-            self.estimator.set_params(monotone_constraints_method="advanced")
+            self.estimator.set_params(
+                monotone_constraints=self.monotone_constraints, monotone_constraints_method="advanced"
+            )
             self.search_space["monotone_penalty"] = hp.uniform("monotone_penalty", 0, 5)
 
         self.n_iter = n_iter

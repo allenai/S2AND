@@ -112,6 +112,7 @@ def test_artifact_lifecycle_preserves_predictions_and_immutable_identity(tmp_pat
         "target_spec_digest",
     }
     assert metadata["kind"] == INCREMENTAL_LINKER_KIND
+    assert metadata["feature_contract_version"] == INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION == 4
     assert metadata["pairwise_bundle_binding_digest"] == canonical_json_digest(binding)
     assert metadata["target_spec_digest"] == canonical_json_digest(_TEST_TARGET_SPEC)
 
@@ -250,7 +251,11 @@ def test_load_rejects_wrong_kind_before_booster_io(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("format_version", True), ("feature_contract_version", INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION + 1)],
+    [
+        ("format_version", True),
+        ("feature_contract_version", 3),
+        ("feature_contract_version", INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION + 1),
+    ],
 )
 def test_load_rejects_unsupported_contract_before_booster_io(tmp_path: Path, field: str, value: object) -> None:
     artifact_dir = _write_fake_artifact(tmp_path / "artifact")

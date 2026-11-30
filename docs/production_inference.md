@@ -9,14 +9,14 @@ The loader does not select a default model.
 
 ## Load a production model
 
-This checkout loads complete canonical native bundles with feature contract 3.
+This checkout loads complete canonical native bundles with feature contract 4.
 The published model `1.4` uses contract 1. Install the published `s2and==1.0.0b14`
-wheel to run model `1.4`. Use a contract 3 bundle with this checkout.
+wheel to run model `1.4`. Use a contract 4 bundle with this checkout.
 
 ```python
 from s2and.production_model import load_production_model
 
-clusterer = load_production_model("/path/to/contract-3-model", n_jobs=8)
+clusterer = load_production_model("/path/to/contract-4-model", n_jobs=8)
 ```
 
 Without `n_jobs`, a loaded bundle keeps its stored `n_jobs=1` and scores
@@ -40,10 +40,19 @@ inputs:
 Featurizing or predicting a JSON-built `ANDData` raises a `ValueError` that
 names the conversion; `Clusterer.predict` with precomputed `dists` still
 clusters any dataset. Convert JSON records with `scripts/intake/convert_to_arrow.py`.
-Every entry point loads the bundled `s2and._s2and_rust` extension and rejects
-a missing binary or a version mismatch.
+The runtime checks the bundled `s2and._s2and_rust` extension when it first
+loads in a process. Model scoring requires matching package and pairwise
+feature contract versions.
 Use `predict_incremental_from_arrow` for incremental prediction and
 `predict_from_arrow` with `batching_threshold` for subblocking.
+`Clusterer.predict` with generated distances uses the production full-block
+executor and emits singleton clusters in input block order. It converts integer
+and string seed group IDs to UTF-8 strings before building distances and restoring
+seed memberships. It raises `ValueError` for unsupported IDs or distinct IDs with
+the same string form. It ignores seed disallows from a signature to itself.
+It builds matrices largest-first and can overlap distance generation with
+linkage, which can change peak memory and which block reports a memory-budget
+error. Supplied matrices use the direct clustering path without post-linkage repairs.
 `author_info.block` is the sole grouping authority of `ANDData`; keep any other
 partition, such as original benchmark blocks, outside it.
 
@@ -317,9 +326,12 @@ See [`s2and/corrections/orcid_join.py`](../s2and/corrections/orcid_join.py) for 
 
 After linkage and any in-block repair, the split separates dated mentions
 across gaps longer than 50 years. A certainly close pair, a shared ORCID or required seed group,
-or a shared first word of a full first name in a small surname block can bridge
-the gap. Small-block eligibility uses the original surname block and the
-name-count index where available. The years 1601 and 1800 count as undated.
+or a shared first word of a full first name in a small block can bridge the
+gap. `predict` counts the mentions in each requested block, so predicting on part
+of a surname block can change the clusters.
+`predict_from_arrow` uses the original surname block size. The name-count
+index rules out common names on either route. The years 1601 and 1800 count
+as undated.
 
 The split requires a cluster model with a close-pair bonus and runs
 independently of name-conflict repair. During altered-profile pre-splitting,
@@ -472,12 +484,13 @@ production_model_vX.Y/
     pairwise_training_summary.json
 ```
 
-The root manifest contains `kind: "s2and_model"`, `format_version: 1`, and `feature_contract_version: 3`.
+The root manifest contains `kind: "s2and_model"`, `format_version: 1`, and `feature_contract_version: 4`.
 It also contains `feature_names`, `release_version`, `eps_calibration`, and `sha256`.
 `feature_names` declares the exact main and nameless column order.
-The loader accepts only feature contract 3 and checks the feature names. Contract 3 keeps every
-missing feature value as NaN for LightGBM. Models `1.4` and earlier use contract 1 and
-load only with `s2and` `1.0.0b14` and earlier.
+The loader accepts only feature contract 4 and checks the feature names. Missing feature values
+remain NaN for LightGBM. The SPECTER feature is cosine plus one when both papers have nonzero
+vectors and each language code is English (`en`) or undetected (`un`). Detection reliability
+does not affect this feature. Models `1.4` and earlier use contract 1 and load with `s2and` `1.0.0b14`.
 The bundle does not record the producer package version, so the loader does not compare it.
 The installed Python and Rust packages still require matched versions for their internal interfaces.
 
@@ -496,7 +509,9 @@ default. The ORCID prefix-count hash must match an
 [installed count set](#name-count-and-reuse-boundaries). The exact name-count
 manifest and complete ordered feature contract also bind the model and linker.
 
-The linker metadata records `kind: "s2and_incremental_linker"`, format and feature-contract versions, ordered feature names, retrieval top-k, gate configuration, and binding digests.
+Linker metadata records `kind: "s2and_incremental_linker"`, format version 1, feature contract 4,
+ordered feature names, retrieval top-k, gate configuration, and binding digests.
+The linker aggregates the shared pairwise SPECTER feature and requires a fit for contract 4.
 Its checksums bind the booster, pairwise bundle, and complete target JSON.
 The complete model retains the target at `reproducibility/incremental_linker_training_target.json`.
 Finalization and load reject a mismatch.

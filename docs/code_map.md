@@ -9,6 +9,7 @@
 | Check the request's name-count index against the bundle | [`incremental_linking/policy.py`](../s2and/incremental_linking/policy.py) (`require_arrow_name_counts_index_for_clusterer`) |
 | Bulk · Split oversized blocks | [`subblocking.py`](../s2and/subblocking.py) |
 | Bulk · Score pairs and cluster by average linkage | [`model/distances.py`](../s2and/model/distances.py) |
+| Classic · Predict from Arrow-backed `ANDData` | [`model/classic.py`](../s2and/model/classic.py) hands generated-distance requests to [`model/bulk.py`](../s2and/model/bulk.py), which returns singleton clusters in input block order. See [classic prediction behavior](production_inference.md#explicit-execution-routes). |
 | Bulk · Apply enabled cluster corrections inside each block | [`corrections/block_corrections.py`](../s2and/corrections/block_corrections.py) |
 | Bulk · Reunite no-middle-name pieces across subblocks | [`model/bulk.py`](../s2and/model/bulk.py) (`_reunite_no_middle_dead_ends`) |
 | Bulk · Attach initial-only groups | [`model/bulk.py`](../s2and/model/bulk.py) |

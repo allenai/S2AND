@@ -3,6 +3,7 @@ import math
 import os
 import random
 from collections import defaultdict
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -340,6 +341,56 @@ def test_language_reliability_min_is_pair_order_invariant(tmp_path):
     assert all(equalish(float(value), 0.25) for value in observed), observed
     for left, right in ((signature_id_1, signature_id_2), (signature_id_2, signature_id_1)):
         assert _constraint_indexed_rust(arrow_dataset, left, right) is None
+
+
+@pytest.mark.parametrize(
+    ("right_code", "right_vector", "expected"),
+    [
+        pytest.param("en", (3.0, 4.0), 1.6, id="undetected-english"),
+        pytest.param("un", (3.0, 4.0), 1.6, id="both-undetected"),
+        pytest.param("fr", (3.0, 4.0), np.nan, id="non-english"),
+        pytest.param("en", None, np.nan, id="missing-vector"),
+        pytest.param("en", (0.0, 0.0), np.nan, id="zero-vector"),
+    ],
+)
+def test_pairwise_specter_uses_undetected_language(
+    tmp_path: Path, right_code: str, right_vector: tuple[float, float] | None, expected: float
+) -> None:
+    data_dir = os.path.join(PROJECT_ROOT_PATH, "tests", "dummy")
+    dataset = _load_dataset_from_dir(data_dir, "specter_language")
+    left, right = "0", "2"
+    left_id, right_id = (str(dataset.signatures[sid].paper_id) for sid in (left, right))
+    for paper_id, code in ((left_id, "un"), (right_id, right_code)):
+        dataset.papers[paper_id] = dataset.papers[paper_id]._replace(
+            predicted_language=code, is_reliable=False, language_reliability=0.0
+        )
+    dataset.specter_embeddings = {left_id: np.array([1.0, 0.0], dtype=np.float32)}
+    if right_vector is not None:
+        dataset.specter_embeddings[right_id] = np.asarray(right_vector, dtype=np.float32)
+    arrow_dataset = build_arrow_training_dataset(dataset, tmp_path)
+
+    names = featurizer_mod.FeaturizationInfo().get_feature_names()
+    cosine = names.index("specter_cosine_sim")
+    language = [names.index(name) for name in ("english_count", "same_language", "language_reliability_min")]
+    for first, second in ((left, right), (right, left)):
+        values = _featurize_pair_indexed_rust(arrow_dataset, first, second)
+        np.testing.assert_allclose(values[cosine], expected, equal_nan=True)
+        assert np.isnan(values[language]).all()
+
+    native = _get_rust_featurizer(arrow_dataset)
+    index = {sid: pos for pos, sid in enumerate(native.signature_ids())}
+    counts, valid, sums, mins, _ = native.linker_pair_index_arrays_and_aggregate_stats(
+        np.array([index[left]], dtype=np.uint32),
+        np.array([index[right]], dtype=np.uint32),
+        np.array([0], dtype=np.uint32),
+        1,
+        [cosine],
+        1,
+    )
+    np.testing.assert_array_equal(counts, [1])
+    np.testing.assert_array_equal(valid, [[int(np.isfinite(expected))]])
+    np.testing.assert_allclose(sums, [[0.0 if np.isnan(expected) else expected]])
+    np.testing.assert_allclose(mins, [[np.inf if np.isnan(expected) else expected]])
 
 
 @pytest.mark.parametrize(

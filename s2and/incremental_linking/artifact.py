@@ -66,7 +66,7 @@ def _validated_metadata(payload: Any) -> tuple[dict[str, Any], NumpyLogisticGate
     if type(feature_version) is not int or feature_version != INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION:
         raise ValueError(
             f"Unsupported incremental linker artifact feature_contract_version: {feature_version!r}; this release "
-            f"reads version {INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION}. Use s2and 1.0.0b14 for older linkers."
+            f"reads version {INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION}. Use s2and 1.0.0b14 for contract 1 linkers."
         )
     if payload["feature_names"] != list(promoted_linker_feature_columns()):
         raise ValueError("Incremental linker artifact feature_names must match the runtime ordered feature names")

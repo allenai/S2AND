@@ -1,7 +1,7 @@
 """Predict author clusters with a complete S2AND production model.
 
 Download the `inference` and `dataset` bundles into `s2and/data/` first; see docs/data.md.
-Update at v1.5 release: this script runs the current checkout, which loads feature contract 3 only.
+Update at v1.5 release: this script runs the current checkout, which loads feature contract 4 only.
 The published model 1.4 (contract 1) runs on the s2and 1.0.0b14 wheel from PyPI.
 The Arrow route runs in Rust through `Clusterer.predict_from_arrow` and clusters every block:
 

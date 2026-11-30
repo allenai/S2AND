@@ -71,9 +71,10 @@ uv run --offline --no-sync python -m scripts.intake.check_v14_training_overlap \
 
 ## Run the fitting passes
 
-Use fresh output directories and set `N` to the approved thread allocation. Feature contract 3 treats
-1601 and 1800 as missing publication years and keeps every missing feature value as NaN. Rebuild
-features, linker windows, and EPS distances when their package or distance-policy binding changes.
+Use fresh output directories and set `N` to the approved thread allocation. Feature contract 4 treats
+1601 and 1800 as missing publication years and keeps every missing feature value as NaN.
+Fit both heads and the linker with the restored pairwise SPECTER feature for undetected languages.
+Rebuild features, linker windows, and EPS distances when their package or distance-policy binding changes.
 
 ### Refit from the published bundles
 
@@ -114,7 +115,7 @@ linker seeds and task windows first. The mining inputs support a separate `mine_
 ### 1. Seed and fit the pairwise heads
 
 Hold out the queries and hide ORCID while clustering `fit_pool` with the 1.4 pairwise model.
-The current code reads only feature contract 3, and 1.4 uses contract 1. Run `build_linker_inputs` below
+The current code reads only feature contract 4, and 1.4 uses contract 1. Run `build_linker_inputs` below
 in a checkout of commit `67051bb7`, a pushed commit that loads 1.4, and every later command in the
 current checkout. The `1.0.0b14` wheel predates this script. Later releases seed with the previous
 release model, which loads in the current code until the feature contract changes again.

@@ -359,29 +359,24 @@ def test_short_spans_skip_the_split() -> None:
 
 
 @pytest.mark.parametrize("other_smiths", [0, 6])
-def test_bulk_routes_bridge_only_in_a_small_surname_block(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, other_smiths: int
-) -> None:
-    # Five mentions requested; with six more Smiths in the dataset, they are part of a larger block.
-    seen: list[dict[str, str]] = []
-    original = Clusterer._cluster_one_block
-
-    def spy(self: Clusterer, *args: Any, **kwargs: Any) -> Any:
-        corrections = kwargs.get("corrections")
-        seen.append(dict(corrections.first_names) if corrections is not None else {})
-        return original(self, *args, **kwargs)
-
-    monkeypatch.setattr(Clusterer, "_cluster_one_block", spy)
+def test_bulk_routes_bridge_only_in_a_small_surname_block(tmp_path: Path, other_smiths: int) -> None:
+    # Request five same-name mentions across a 71-year gap from a surname block of five or eleven.
     dataset = _dataset([("Ada", "", "Smith")] * 5 + [("Bo", "", "Smith")] * other_smiths, {})
+    for index, year in enumerate([1928, 1930, 2001, 2010, 2020]):
+        paper_id = str(100 + index)
+        dataset.papers[paper_id] = dataset.papers[paper_id]._replace(year=year)
     arrow_backed = build_arrow_training_dataset(dataset, tmp_path / "arrow")
     arrow_dataset = arrow_backed.arrow_dataset
     assert arrow_dataset is not None
-    blocks = {"profile": [str(i) for i in range(5)]}
+    ids = [str(i) for i in range(5)]
+    blocks = {"profile": ids}
     model = _model(8.0)
-    model.predict_from_arrow(blocks, arrow_dataset, name_tuples=frozenset())
-    model.predict(blocks, arrow_backed)
-    expected = {} if other_smiths else dict.fromkeys(blocks["profile"], "ada")
-    assert seen == [expected, expected]
+    arrow_clusters, _ = model.predict_from_arrow(blocks, arrow_dataset, name_tuples=frozenset())
+    classic_clusters, _ = model.predict(blocks, arrow_backed)
+    whole = {frozenset(ids)}
+    split = {frozenset(ids[:2]), frozenset(ids[2:])}
+    assert {frozenset(members) for members in arrow_clusters.values()} == (split if other_smiths else whole)
+    assert {frozenset(members) for members in classic_clusters.values()} == whole
 
 
 @pytest.mark.parametrize("others", [0, 6])

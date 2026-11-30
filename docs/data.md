@@ -27,9 +27,10 @@ Release preparation uses the internal intake and correction sources.
 | `1.4` | `s2and/1.4/inference/` | `s2and/1.4/dataset/` | none | Retrained model (EPS `0.38`) on corrected labels and November giant-block ORCID data, a refreshed name-count index and ORCID counts. Every published paper is in the 2026-11-17 Semantic Scholar Academic Graph (S2AG) snapshot; abstracts appear only where sharing is permitted, and emails are hashed. Use `s2and` `1.0.0b14`; earlier wheels lack the `1.4` ORCID counts. |
 | `1.5` (planned) | `s2and/1.5/inference/` | `s2and/1.5/dataset/` | none | Adds the permission-gated request Arrow and frozen inputs for refitting the two stages. |
 
-Models `1.4` and earlier use feature contract 1. Unreleased source commits briefly wrote contract 2; no
-published model uses it. Releases after `1.0.0b14` read only feature contract 3, which keeps every
-missing feature value as NaN. Load `1.4` with the `1.0.0b14` wheel.
+Models `1.4` and earlier use feature contract 1. Load `1.4` with the `1.0.0b14` wheel.
+Unreleased builds wrote contracts 2 and 3. The current checkout reads only contract 4.
+It keeps missing features as NaN and computes the pairwise SPECTER feature for English
+and undetected title languages when both vectors are usable.
 
 Small canonical name tuples and ORCID prefix counts remain in normal Git and the Python wheel.
 Starting with `1.0.0b14`, the wheel ships the original `1.3.x` ORCID counts and the refreshed

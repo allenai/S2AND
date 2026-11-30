@@ -147,6 +147,14 @@ def lightgbm_booster(model: Any) -> Booster:
     raise TypeError(f"Expected a fitted LightGBM model, got {type(model)!r}")
 
 
+def _validate_native_lightgbm_model(model: Any, role: str) -> None:
+    """Validate the fitted booster before it enters the native scoring path."""
+    from s2and.runtime import load_s2and_rust_extension
+
+    model_text = lightgbm_booster(model).model_to_string()
+    load_s2and_rust_extension().RustLightGBMBooster._validate_model_text(model_text, role)
+
+
 def _validated_classifier_features(
     classifier: Any,
     features: Any,

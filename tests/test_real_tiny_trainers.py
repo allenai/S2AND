@@ -11,6 +11,7 @@ import pytest
 from s2and._sha256 import sha256_file
 from s2and.data import ANDData
 from s2and.incremental_linking_training.classic import fit_classic
+from s2and.incremental_linking_training.fit import fit_linker
 from s2and.incremental_linking_training.gate import cutoff_gate_config
 from s2and.production_training_contract import (
     ModelDataset,
@@ -37,6 +38,14 @@ def test_fit_classic_fits_real_booster(tmp_path: Path) -> None:
     assert fitted.model.n_features_in_ == 1
     assert fitted.training_summary["rows"] == 22
     assert fitted.training_summary["rows_removed_above_retrieval_top_k"] == 12
+
+
+def test_linker_fit_rejects_nonfinite_leaves(tmp_path: Path) -> None:
+    bundle = write_classic_tiny_bundle(tmp_path / "classic-bundle")
+    bundle.models["classic"]["best_params"].update(learning_rate=1.75e308, boost_from_average=False)
+
+    with pytest.raises(ValueError, match=r"linker ranker: tree 0: leaf \d+ has non-finite value"):
+        fit_linker(bundle, gate_config=cutoff_gate_config(0.7, 0.72), n_jobs=1)
 
 
 def _arrow_plan_dataset(

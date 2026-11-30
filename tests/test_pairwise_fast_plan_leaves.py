@@ -111,6 +111,29 @@ def test_fixed_parameters_fit_both_heads_without_search(tmp_path: Path) -> None:
     assert auc > 0.9
 
 
+@pytest.mark.parametrize(("prefix", "role"), [("", "main"), ("nameless_", "nameless")])
+def test_fixed_pairwise_fit_rejects_nonfinite_leaves(tmp_path: Path, prefix: str, role: str) -> None:
+    arrays = {
+        f"{prefix}X_train": tmp_path / "X_train.npy",
+        f"{prefix}X_val": tmp_path / "X_val.npy",
+        "y_train": tmp_path / "y_train.npy",
+        "y_val": tmp_path / "y_val.npy",
+    }
+    for key, path in arrays.items():
+        values = np.repeat([0, 1], 32)
+        np.save(path, values.reshape(-1, 1) if "X_" in key else values)
+
+    with pytest.raises(ValueError, match=rf"{role} pairwise head: tree 0: leaf 0 has non-finite value"):
+        train_pairwise._fit_pairwise_model(
+            argparse.Namespace(n_iter=1, n_jobs=1),
+            arrays,
+            feature_prefix=prefix,
+            monotone_constraints=None,
+            feature_names=["score"],
+            fixed={"learning_rate": 1.75e308, "n_estimators": 2, "num_leaves": 2},
+        )
+
+
 @pytest.mark.parametrize(
     "payload", [{"main": {"num_leaves": 7}}, {"main": {"num_leaves": 7}, "nameless": {"num_leaves": 300}}]
 )

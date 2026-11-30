@@ -513,6 +513,33 @@ def test_dense_zero_window_precedes_one_split_missing_semantics() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_file_load_rejects_nonfinite_leaf(tmp_path: Path, value: str) -> None:
+    path = tmp_path / "main.lgb"
+    path.write_text(
+        ONE_SPLIT_INTERIOR_ZERO_MODEL.replace("leaf_value=-0.2 0.2", f"leaf_value=-0.2 {value}"),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=r"main\.lgb: tree 0: leaf 1 has non-finite value") as error:
+        RustLightGBMBooster(str(path))
+    assert str(path) in str(error.value)
+
+
+def test_trained_infinite_missing_split_threshold_loads(tmp_path: Path) -> None:
+    features = np.repeat([1.0, 2.0, np.nan], 25).reshape(-1, 1)
+    labels = np.repeat([0, 0, 1], 25)
+    booster = lgb.train(
+        {"objective": "binary", "verbosity": -1, "num_threads": 1},
+        lgb.Dataset(features, label=labels),
+        num_boost_round=1,
+    )
+    assert "threshold=inf\n" in booster.model_to_string()
+    path = tmp_path / "missing_split.lgb"
+    booster.save_model(str(path))
+    _assert_parity(booster, RustLightGBMBooster(str(path)), features)
+
+
 def test_realistic_booster_matches_lightgbm_and_release_probabilities() -> None:
     assert REALISTIC_MODEL_PATH.is_file()
     lgb_booster = lgb.Booster(model_file=str(REALISTIC_MODEL_PATH))

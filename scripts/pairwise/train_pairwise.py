@@ -48,7 +48,7 @@ from s2and.featurizer import (  # noqa: E402
     resolve_selection_pairs,
 )
 from s2and.model import Clusterer, FastCluster, PairwiseModeler  # noqa: E402
-from s2and.model_pairwise import _validated_classifier_features  # noqa: E402
+from s2and.model_pairwise import _validate_native_lightgbm_model, _validated_classifier_features  # noqa: E402
 from s2and.production_bundle import write_pairwise_production_bundle  # noqa: E402
 from s2and.production_bundle_contract import PENDING_EPS_CALIBRATION, PENDING_PAIRWISE_EPS  # noqa: E402
 from s2and.production_training_contract import (  # noqa: E402
@@ -459,6 +459,7 @@ def _fit_pairwise_model(
     incumbent: Mapping[str, Any] | None = None,
     fixed: Mapping[str, Any] | None = None,
 ) -> tuple[PairwiseModeler, float, dict[str, Any]]:
+    role = "nameless pairwise head" if feature_prefix else "main pairwise head"
     model = PairwiseModeler(
         n_iter=int(args.n_iter),
         n_jobs=int(args.n_jobs),
@@ -480,6 +481,7 @@ def _fit_pairwise_model(
             applied["monotone_constraints"] = monotone_constraints
         model.estimator.set_params(**applied)
         model.fit(X_train, y_train, X_val, y_val, feature_names=feature_names)
+        _validate_native_lightgbm_model(model, role)
         # Record what the booster used, so the summary can seed a later refit unchanged.
         model.best_params = applied
         validation_roc_auc = _finite_validation_roc_auc(roc_auc_score(y_val, model.predict_proba(X_val)[:, 1]))
@@ -487,6 +489,7 @@ def _fit_pairwise_model(
         return model, validation_roc_auc, {"selected_source": "fixed", "fixed_validation_roc_auc": validation_roc_auc}
     # Named fits write feature names into the saved boosters, as in the released 1.3 model.
     model.fit(X_train, y_train, X_val, y_val, feature_names=feature_names)
+    _validate_native_lightgbm_model(model, role)
     validation_roc_auc = _finite_validation_roc_auc(roc_auc_score(y_val, model.predict_proba(X_val)[:, 1]))
     selection: dict[str, Any] = {
         "selected_source": "search",
@@ -511,6 +514,7 @@ def _fit_pairwise_model(
             "monotone_constraints": monotone_constraints,
         }
         classifier = LGBMClassifier().set_params(**parameters).fit(X_train, y_train, feature_name=feature_names)
+        _validate_native_lightgbm_model(classifier, role)
         # A named classifier warns on bare arrays; the checked path names the columns.
         probabilities = np.asarray(
             classifier.predict_proba(_validated_classifier_features(classifier, X_val)), dtype=np.float64

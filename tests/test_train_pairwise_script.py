@@ -377,6 +377,7 @@ def test_incumbent_parameters_compete_with_the_search_winner(
         train_pairwise, "PairwiseModeler", lambda **kwargs: searches.append(_StubSearch(**kwargs)) or searches[-1]
     )
     monkeypatch.setattr(train_pairwise, "roc_auc_score", lambda *_args: next(scores))
+    monkeypatch.setattr(train_pairwise, "_validate_native_lightgbm_model", lambda *_args: None)
     monkeypatch.setattr(train_pairwise, "LGBMClassifier", lambda: built.append(_StubLightGBM()) or built[-1])
     args = _args(tmp_path, n_iter=3, n_jobs=5)
 

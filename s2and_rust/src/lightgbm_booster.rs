@@ -291,6 +291,13 @@ fn parse_tree(
             leaf_value.len()
         )));
     }
+    for (leaf_index, value) in leaf_value.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(describe(format!(
+                "leaf {leaf_index} has non-finite value {value}"
+            )));
+        }
+    }
 
     if num_leaves == 1 {
         return Ok(LgbTree {
@@ -628,8 +635,8 @@ pub(crate) struct RustLightGBMBooster {
 }
 
 impl RustLightGBMBooster {
-    fn from_model_text(model_text: &str) -> PyResult<Self> {
-        let model = parse_model(model_text).map_err(model_error)?;
+    fn from_model_text(model_text: &str) -> Result<Self, String> {
+        let model = parse_model(model_text)?;
         let fast_plan = FastPlan::build(&model);
         Ok(Self { model, fast_plan })
     }
@@ -750,11 +757,20 @@ impl RustLightGBMBooster {
         let model_text = std::fs::read_to_string(model_path)
             .map_err(|err| model_error(format!("could not read {model_path:?}: {err}")))?;
         Self::from_model_text(&model_text)
+            .map_err(|err| model_error(format!("{model_path}: {err}")))
     }
 
     #[staticmethod]
     fn from_string(model_text: &str) -> PyResult<Self> {
         Self::from_model_text(model_text)
+            .map_err(|err| model_error(format!("in-memory model: {err}")))
+    }
+
+    #[staticmethod]
+    fn _validate_model_text(model_text: &str, role: &str) -> PyResult<()> {
+        parse_model(model_text)
+            .map(|_| ())
+            .map_err(|err| model_error(format!("{role}: {err}")))
     }
 
     fn num_features(&self) -> usize {

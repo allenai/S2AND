@@ -504,7 +504,8 @@ Finalization and load reject a mismatch.
 The incremental linker processes queries in first-seen order. It ranks each query once in Rust
 by descending probability, ascending retrieval rank, and ascending component key. Complete ties
 retain candidate input order.
-NaN scores rank last.
+NaN scores rank last to keep the sort total. Bundle loading rejects LightGBM models with non-finite
+leaf values, so valid bundles cannot produce NaN scores from non-finite leaves.
 Every branch breaks probability ties with the batch retrieval rank or, if absent, the rank feature.
 Component keys compare as strings.
 For duplicate gate sources, row signals override matrix features except for already materialized

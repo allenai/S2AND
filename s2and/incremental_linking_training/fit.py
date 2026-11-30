@@ -11,6 +11,7 @@ import pandas as pd
 from lightgbm import Booster, LGBMClassifier
 
 from s2and.incremental_linking.contracts import DEFAULT_RETRIEVAL_TOP_K
+from s2and.model_pairwise import _validate_native_lightgbm_model
 
 from .gate import _summarize_training_gate_buckets
 from .ranker import (
@@ -151,6 +152,7 @@ def fit_linker(
 
         training_summary["ranker_refit"] = True
 
+    _validate_native_lightgbm_model(model, "linker ranker")
     return CalibratedClassicModel(
         model=model,
         gate_config=gate_config,

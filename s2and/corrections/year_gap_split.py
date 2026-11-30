@@ -20,7 +20,7 @@ seed group or a bridging first name move as one group. A group follows the part 
 one with it, else the part with the lowest average code. A group that shares one with two
 parts keeps them together.
 
-The split runs after name-conflict repair (``s2and.block_corrections``) on the same pair codes,
+The split runs after name-conflict repair (``s2and.corrections.block_corrections``) on the same pair codes,
 ORCIDs and seed groups, so the repair cannot undo it.
 
 ``PLACEHOLDER_YEARS`` count as undated. The corpus stamps 1601 and 1800 on modern papers

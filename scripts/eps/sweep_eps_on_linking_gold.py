@@ -38,7 +38,7 @@ import pyarrow.ipc as ipc
 
 from s2and._sha256 import sha256_file as _hash_file
 from s2and.arrow_inputs import ArrowDataset
-from s2and.block_corrections import arrow_small_block_signatures, year_gap_split_enabled
+from s2and.corrections.block_corrections import arrow_small_block_signatures, year_gap_split_enabled
 from s2and.incremental_linking.attach_reuse import AttachReuse
 from scripts.common.initial_query_sources import MAP_SHA256_FIELD, load_initial_query_sources
 from scripts.eps.sweep_curves import (

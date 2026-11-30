@@ -1505,7 +1505,7 @@ def _cluster_one_block(
 
     Profile exclusions, when the block holds one of their anchors, evict
     excluded mentions from the anchor's cluster and relink the block. The
-    post-linkage corrections (``s2and.block_corrections``) then run.
+    post-linkage corrections (``s2and.corrections.block_corrections``) then run.
     """
     if len(block_signatures) == 0:
         return []

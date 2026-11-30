@@ -598,13 +598,13 @@ def convert_service_json_to_arrow(
 ) -> dict[str, Any]:
     """Write one service-shaped inference request as an Arrow dataset."""
 
+    from s2and.corrections.profile_exclusions import normalize_profile_exclusions, validate_profile_exclusions
     from s2and.data import ANDData
     from s2and.incremental_linking.feature_block import (
         write_arrow_ipc_table,
         write_profile_exclusions_arrow,
         write_raw_arrow_batch_lookup_indexes,
     )
-    from s2and.profile_exclusions import normalize_profile_exclusions, validate_profile_exclusions
     from scripts.common.arrow_conversion_helpers import write_raw_planner_arrow_from_anddata
 
     output_dir = output_root / dataset_name

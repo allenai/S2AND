@@ -15,7 +15,8 @@ from typing import Any
 import numpy as np
 
 from s2and._sha256 import sha256_file as _sha256_file
-from s2and.block_corrections import correction_fingerprint
+from s2and.corrections.block_corrections import correction_fingerprint
+from s2and.corrections.name_conflict_repair import DEFAULT_MAX_AVERAGE_DISTANCE
 from s2and.featurizer import FeaturizationInfo
 from s2and.incremental_linking.contracts import canonical_json_digest
 from s2and.model import (
@@ -25,7 +26,6 @@ from s2and.model import (
     _selected_feature_indices,
 )
 from s2and.model_pairwise import _validated_classifier_features, lightgbm_booster
-from s2and.name_conflict_repair import DEFAULT_MAX_AVERAGE_DISTANCE
 from s2and.production_bundle_contract import (
     CALIBRATED_EPS_CALIBRATION,
     CLOSE_PAIR_FIELDS,

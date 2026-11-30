@@ -86,6 +86,9 @@
   and validating indexes is unchanged, and index files are byte-identical. The writer now hashes
   and sorts keys in the extension, so a request with 4.2 million `paper_authors` rows indexes
   faster.
+- The modules `s2and.block_corrections`, `s2and.name_conflict_repair`, `s2and.orcid_join`,
+  `s2and.profile_exclusions`, `s2and.seed_merging`, and `s2and.year_gap_split` are removed. Import
+  from the module of the same name under `s2and.corrections` instead.
 - The extension's `linker_pair_index_arrays_and_aggregate_stats` no longer returns a
   pair-feature matrix. It takes `(left, right, rows, row_count, aggregate_indices,
   num_threads, aggregate_nan_value)` and returns the five aggregate arrays.

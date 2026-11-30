@@ -10,9 +10,11 @@ import numpy as np
 import pytest
 from scipy.spatial.distance import squareform
 
-import s2and.block_corrections as block_corrections
-from s2and import pair_codes, year_gap_split
+import s2and.corrections.block_corrections as block_corrections
+from s2and import pair_codes
 from s2and.consts import YEAR_DIFF_CAP
+from s2and.corrections import year_gap_split
+from s2and.corrections.year_gap_split import split_year_gaps, split_years
 from s2and.data import ANDData
 from s2and.feature_port import build_rust_featurizer_from_arrow_dataset
 from s2and.featurizer import FeaturizationInfo
@@ -20,7 +22,6 @@ from s2and.model import Clusterer
 from s2and.model_pairwise import FastCluster
 from s2and.pair_codes import quantize_distances
 from s2and.text import canonical_name_count_keys, canonicalize_name_parts
-from s2and.year_gap_split import split_year_gaps, split_years
 from tests.helpers import build_arrow_training_dataset
 from tests.incremental_test_helpers import _dataset
 from tests.model_helpers import constant_distance_classifier
@@ -388,7 +389,7 @@ def test_cached_grid_takes_small_surname_blocks_from_the_original_block(tmp_path
     # Five Ada Smiths across a 71-year gap. With six Bo Smiths the surname block has 11 mentions,
     # so the shared first name must not bridge the gap, though the five arrive as one subblock.
     from s2and.arrow_inputs import ArrowDataset
-    from s2and.block_corrections import arrow_small_block_signatures
+    from s2and.corrections.block_corrections import arrow_small_block_signatures
     from s2and.feature_port import build_rust_featurizer_from_arrow_dataset
     from tests.incremental_test_helpers import _dataset, prepare_seed_arrow_bundle
 

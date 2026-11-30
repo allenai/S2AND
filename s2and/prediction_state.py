@@ -19,7 +19,7 @@ class PredictionState:
     # A join honors explicit disallows even when caller distances override them.
     orcid_join_disallows: set[tuple[str, str]] = field(default_factory=set)
     altered_cluster_signatures: list[str] = field(default_factory=list)
-    # Excluded mentions per anchor; see s2and.profile_exclusions.
+    # Excluded mentions per anchor; see s2and.corrections.profile_exclusions.
     profile_exclusions: dict[str, frozenset[str]] = field(default_factory=dict)
     # Signatures whose surname block in the request's dataset has under MIN_BLOCK_SIZE mentions.
     # The year-gap split's first-name bridge reads it; None treats each request block as whole.

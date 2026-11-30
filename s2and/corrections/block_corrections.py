@@ -8,7 +8,7 @@ Every route that clusters a block from a distance matrix runs the same sequence:
 3. the corrections in this module, which are heuristics shipped on judged evidence:
    name-conflict repair, then the year-gap split. The merge comes first, so it cannot undo a
    split. Subblocked Arrow prediction then joins final clusters that share an ORCID across
-   subblocks (``s2and.orcid_join``).
+   subblocks (``s2and.corrections.orcid_join``).
 
 The corrections read the same evidence, a one-byte copy of the block's model distances
 (``s2and.pair_codes``) taken before linkage overwrites the matrix, and the same facts per
@@ -60,9 +60,6 @@ class BlockCodes:
     codes: np.ndarray
     repair: bool
     split: bool
-
-
-BlockCodes.__module__ = "s2and.block_corrections"
 
 
 @dataclass(frozen=True)
@@ -167,9 +164,6 @@ class BlockCorrections:
         return labels
 
 
-BlockCorrections.__module__ = "s2and.block_corrections"
-
-
 def orcid_join_enabled(clusterer: Any) -> bool:
     """Return whether the clusterer permits guarded ORCID joins."""
     return bool(getattr(clusterer, "orcid_join", True)) and not getattr(clusterer, "suppress_orcid", False)
@@ -248,7 +242,7 @@ def _repair_settings(clusterer: Any) -> dict[str, Any] | None:
     if removed:
         raise ValueError(
             f"{', '.join(removed)} no longer exist: the repair uses fixed settings since 1.0.0b14 "
-            "(see s2and.name_conflict_repair). Delete the attribute; set name_conflict_repair_max_distance "
+            "(see s2and.corrections.name_conflict_repair). Delete the attribute; set name_conflict_repair_max_distance "
             "to None to turn the repair off."
         )
     max_average_distance = getattr(clusterer, "name_conflict_repair_max_distance", None)

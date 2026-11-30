@@ -99,7 +99,7 @@ def test_native_cross_subblock_join_stays_in_original_block(tmp_path: Path) -> N
 
 @pytest.mark.parametrize(("size", "joined"), [(40, True), (41, False)])
 def test_cross_subblock_join_requires_orcid_coverage(size: int, joined: bool) -> None:
-    from s2and.orcid_join import join_orcids_across_subblocks
+    from s2and.corrections.orcid_join import join_orcids_across_subblocks
 
     clusters = {"left": [f"l{i}" for i in range(size)], "right": ["r0", "r1", "r2"]}
     orcids = dict.fromkeys(("l0", "l1", "r0", "r1"), ORCID)
@@ -126,7 +126,7 @@ def test_cross_subblock_join_requires_orcid_coverage(size: int, joined: bool) ->
 def test_cross_subblock_join_refuses_clusters_the_name_rule_keeps_apart(
     left_name: tuple[str, str], right_name: tuple[str, str]
 ) -> None:
-    from s2and.orcid_join import join_orcids_across_subblocks
+    from s2and.corrections.orcid_join import join_orcids_across_subblocks
 
     clusters = {"left": ["l0", "l1", "l2"], "right": ["r0", "r1", "r2"]}
     orcids = dict.fromkeys(("l0", "l1", "r0", "r1"), ORCID)
@@ -180,7 +180,7 @@ def test_same_orcid_mentions_of_one_block_end_in_one_cluster(tmp_path) -> None:
 
 
 def _join(clusters, orcids, names, subblocks=None, single_letter=frozenset()):
-    from s2and.orcid_join import join_orcids_across_subblocks
+    from s2and.corrections.orcid_join import join_orcids_across_subblocks
 
     return join_orcids_across_subblocks(
         clusters,

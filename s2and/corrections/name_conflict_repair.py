@@ -61,7 +61,7 @@ them, and the odd-mention tests above apply. Pair verdicts do not change.
 ``Clusterer.name_conflict_repair_max_distance`` sets the distance for every route
 that clusters blocks; ``None`` turns the repair off.
 
-The repair reads the one-byte pair codes of ``s2and.pair_codes``. ``s2and.block_corrections``
+The repair reads the one-byte pair codes of ``s2and.pair_codes``. ``s2and.corrections.block_corrections``
 runs it after linkage and before the year-gap split.
 """
 
@@ -212,9 +212,6 @@ class NameConflictRepair:
             or self.bonus_min_side_mentions < 1
         ):
             raise ValueError("bonus_min_side_mentions must be an integer of at least 1")
-
-
-NameConflictRepair.__module__ = "s2and.name_conflict_repair"
 
 
 def has_full_first_name(first: str | None) -> bool:
@@ -379,9 +376,6 @@ class _AsideRule:
         )
 
 
-_AsideRule.__module__ = "s2and.name_conflict_repair"
-
-
 @dataclass
 class _PairEvidence:
     """Codes between two clusters, summed per row and per column over possible pairs."""
@@ -401,9 +395,6 @@ class _PairEvidence:
     def set_aside(self) -> int:
         """Return the number of set-aside cells."""
         return int(self.row_aside.sum())
-
-
-_PairEvidence.__module__ = "s2and.name_conflict_repair"
 
 
 def _pair_evidence(

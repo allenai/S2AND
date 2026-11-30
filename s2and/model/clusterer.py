@@ -147,13 +147,13 @@ class Clusterer:
 
     # Average model distance below which name-conflict repair merges two
     # clusters; None turns the repair off. A class attribute, so models loaded
-    # from older pickles get it too. See s2and.name_conflict_repair.
+    # from older pickles get it too. See s2and.corrections.name_conflict_repair.
     name_conflict_repair_max_distance: float | None = DEFAULT_MAX_AVERAGE_DISTANCE
 
     # Whether a block's clusters are split, after name-conflict repair, at empty stretches of
     # more than YEAR_DIFF_CAP years that no close pair, ORCID or seed group bridges. It needs
     # the cluster model's close-pair distance and is independent of the repair. A class
-    # attribute, like the repair distance. See s2and.year_gap_split and s2and.block_corrections.
+    # attribute, like the repair distance. See s2and.corrections.year_gap_split and s2and.corrections.block_corrections.
     year_gap_split: bool = True
 
     # Join same-ORCID clusters with enough evidence after bulk linkage.

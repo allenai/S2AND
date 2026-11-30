@@ -39,17 +39,32 @@ from tqdm import tqdm as tqdm
 from s2and import memory_budget as memory_budget
 from s2and.arrow_inputs import ArrowDataset as ArrowDataset
 from s2and.arrow_inputs import arrow_string_array as arrow_string_array
-from s2and.block_corrections import BlockCorrections as BlockCorrections
-from s2and.block_corrections import arrow_small_block_signatures as arrow_small_block_signatures
-from s2and.block_corrections import average_linkage_cut as average_linkage_cut
-from s2and.block_corrections import correction_fingerprint as correction_fingerprint
-from s2and.block_corrections import corrections_copy_codes as corrections_copy_codes
-from s2and.block_corrections import corrections_from_dataset as corrections_from_dataset
-from s2and.block_corrections import corrections_from_rust_featurizer as corrections_from_rust_featurizer
-from s2and.block_corrections import orcid_join_enabled as orcid_join_enabled
-from s2and.block_corrections import year_gap_split_enabled as year_gap_split_enabled
 from s2and.consts import LARGE_DISTANCE as LARGE_DISTANCE
 from s2and.consts import LARGE_INTEGER as LARGE_INTEGER
+from s2and.corrections.block_corrections import BlockCorrections as BlockCorrections
+from s2and.corrections.block_corrections import arrow_small_block_signatures as arrow_small_block_signatures
+from s2and.corrections.block_corrections import average_linkage_cut as average_linkage_cut
+from s2and.corrections.block_corrections import correction_fingerprint as correction_fingerprint
+from s2and.corrections.block_corrections import corrections_copy_codes as corrections_copy_codes
+from s2and.corrections.block_corrections import corrections_from_dataset as corrections_from_dataset
+from s2and.corrections.block_corrections import corrections_from_rust_featurizer as corrections_from_rust_featurizer
+from s2and.corrections.block_corrections import orcid_join_enabled as orcid_join_enabled
+from s2and.corrections.block_corrections import year_gap_split_enabled as year_gap_split_enabled
+from s2and.corrections.name_conflict_repair import DEFAULT_MAX_AVERAGE_DISTANCE as DEFAULT_MAX_AVERAGE_DISTANCE
+from s2and.corrections.orcid_join import join_orcids_across_subblocks as join_orcids_across_subblocks
+from s2and.corrections.profile_exclusions import (
+    enforce_profile_exclusions_in_block as enforce_profile_exclusions_in_block,
+)
+from s2and.corrections.profile_exclusions import (
+    evict_profile_exclusion_violations as evict_profile_exclusion_violations,
+)
+from s2and.corrections.profile_exclusions import normalize_profile_exclusions as normalize_profile_exclusions
+from s2and.corrections.profile_exclusions import validate_profile_exclusions as validate_profile_exclusions
+from s2and.corrections.seed_merging import filter_generated_seed_negatives as filter_generated_seed_negatives
+from s2and.corrections.seed_merging import merge_seed_labels as merge_seed_labels
+from s2and.corrections.seed_merging import pack_seed_components as pack_seed_components
+from s2and.corrections.seed_merging import restore_seed_membership as restore_seed_membership
+from s2and.corrections.seed_merging import seed_disallow_adjacency as seed_disallow_adjacency
 from s2and.data import ANDData as ANDData
 from s2and.data import _resolve_signature_splits as _resolve_signature_splits
 from s2and.feature_port import RESIDUAL_FEATURIZER as RESIDUAL_FEATURIZER
@@ -93,27 +108,16 @@ from s2and.model_pairwise import PairwiseModeler as PairwiseModeler
 from s2and.model_pairwise import clone_cluster_model as clone_cluster_model
 from s2and.model_pairwise import intify as intify
 from s2and.model_pairwise import native_pairwise_scorers as native_pairwise_scorers
-from s2and.name_conflict_repair import DEFAULT_MAX_AVERAGE_DISTANCE as DEFAULT_MAX_AVERAGE_DISTANCE
-from s2and.orcid_join import join_orcids_across_subblocks as join_orcids_across_subblocks
 from s2and.orcid_prefix_counts import DEFAULT_ORCID_PREFIX_COUNTS_DATA_SHA256 as DEFAULT_ORCID_PREFIX_COUNTS_DATA_SHA256
 from s2and.orcid_prefix_counts import ORCID_PREFIX_COUNTS_DATA_SHA256_FIELD as ORCID_PREFIX_COUNTS_DATA_SHA256_FIELD
 from s2and.orcid_prefix_counts import load_packaged_orcid_prefix_counts as load_packaged_orcid_prefix_counts
 from s2and.prediction_state import PredictionState as PredictionState
-from s2and.profile_exclusions import enforce_profile_exclusions_in_block as enforce_profile_exclusions_in_block
-from s2and.profile_exclusions import evict_profile_exclusion_violations as evict_profile_exclusion_violations
-from s2and.profile_exclusions import normalize_profile_exclusions as normalize_profile_exclusions
-from s2and.profile_exclusions import validate_profile_exclusions as validate_profile_exclusions
 from s2and.runtime import RuntimeContext as RuntimeContext
 from s2and.runtime import build_runtime_context as build_runtime_context
 from s2and.rust_calls import (
     _get_constraint_labels_block_upper_triangle_indexed_rust,  # noqa: F401
 )
 from s2and.rust_calls import get_constraints_matrix_indexed_rust as get_constraints_matrix_indexed_rust
-from s2and.seed_merging import filter_generated_seed_negatives as filter_generated_seed_negatives
-from s2and.seed_merging import merge_seed_labels as merge_seed_labels
-from s2and.seed_merging import pack_seed_components as pack_seed_components
-from s2and.seed_merging import restore_seed_membership as restore_seed_membership
-from s2and.seed_merging import seed_disallow_adjacency as seed_disallow_adjacency
 from s2and.subblocking import GraphSubblockingConfig as GraphSubblockingConfig
 from s2and.subblocking import _make_subblocks_with_telemetry_arrow_rust as _make_subblocks_with_telemetry_arrow_rust
 from s2and.subblocking import _resolve_graph_subblocking_config as _resolve_graph_subblocking_config

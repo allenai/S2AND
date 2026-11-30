@@ -9,17 +9,17 @@ import pytest
 from scipy.spatial.distance import squareform
 
 from s2and.consts import LARGE_DISTANCE
-from s2and.featurizer import FeaturizationInfo
-from s2and.incremental_linking.feature_block import read_profile_exclusions_arrow, write_profile_exclusions_arrow
-from s2and.model import Clusterer, classic
-from s2and.model import clusterer as clusterer_module
-from s2and.model_pairwise import FastCluster
-from s2and.profile_exclusions import (
+from s2and.corrections.profile_exclusions import (
     enforce_profile_exclusions_in_block,
     evict_profile_exclusion_violations,
     normalize_profile_exclusions,
     validate_profile_exclusions,
 )
+from s2and.featurizer import FeaturizationInfo
+from s2and.incremental_linking.feature_block import read_profile_exclusions_arrow, write_profile_exclusions_arrow
+from s2and.model import Clusterer, classic
+from s2and.model import clusterer as clusterer_module
+from s2and.model_pairwise import FastCluster
 from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
 from tests.model_helpers import constant_distance_classifier
 

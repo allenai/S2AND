@@ -12,21 +12,21 @@ import numpy as np
 import pytest
 from scipy.spatial.distance import squareform
 
-import s2and.name_conflict_repair as name_conflict_repair_module
+import s2and.corrections.name_conflict_repair as name_conflict_repair_module
 from s2and.arrow_inputs import ArrowDataset
 from s2and.consts import LARGE_DISTANCE
 from s2and.corrections import block_corrections
-from s2and.data import ANDData
-from s2and.feature_port import build_rust_featurizer_from_arrow_dataset
-from s2and.featurizer import FeaturizationInfo
-from s2and.model import Clusterer, _RustFeaturizerPredictDataset
-from s2and.model_pairwise import FastCluster
-from s2and.name_conflict_repair import (
+from s2and.corrections.name_conflict_repair import (
     REPAIR_ROUNDS,
     NameConflictRepair,
     has_full_first_name,
     repair_name_conflicts_in_block,
 )
+from s2and.data import ANDData
+from s2and.feature_port import build_rust_featurizer_from_arrow_dataset
+from s2and.featurizer import FeaturizationInfo
+from s2and.model import Clusterer, _RustFeaturizerPredictDataset
+from s2and.model_pairwise import FastCluster
 from s2and.pair_codes import quantize_distances
 from s2and.prediction_state import PredictionState
 from tests.helpers import build_arrow_training_dataset, build_dummy_dataset

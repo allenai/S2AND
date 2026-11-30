@@ -16,7 +16,7 @@ from tests.model_helpers import constant_distance_classifier
 
 
 def test_seed_packing_prefers_full_names_and_keeps_native_representatives() -> None:
-    from s2and.seed_merging import pack_seed_components
+    from s2and.corrections.seed_merging import pack_seed_components
 
     subblocks = {"a": ["i0", "i1"], "ada": ["f0", "f1"], "amy": ["g0"]}
     components = {"first": ["i0", "f0"], "second": ["i1", "g0"]}
@@ -168,7 +168,7 @@ def test_batched_prediction_preserves_initial_only_seed_member(
 
 def test_cannot_link_survives_indirect_seed_unions_and_keeps_other_requires():
     """Indirect unions carry prohibitions while unrelated requires still merge."""
-    from s2and.seed_merging import merge_seed_labels, seed_disallow_adjacency
+    from s2and.corrections.seed_merging import merge_seed_labels, seed_disallow_adjacency
 
     ids = ["a", "b", "c", "d", "x", "y", "e", "f", "g", "h", "i"]
     # Block an indirect union through ordinary occupants x and y.
@@ -185,7 +185,7 @@ def test_cannot_link_survives_indirect_seed_unions_and_keeps_other_requires():
 
 def test_no_disallows_merge_transitive_seed_components():
     """Unconstrained transitive unions retain the smallest original label."""
-    from s2and.seed_merging import merge_seed_labels
+    from s2and.corrections.seed_merging import merge_seed_labels
 
     ids = ["a", "b", "c", "d", "e", "f", "g"]
     labels = np.array([1, 2, 0, 1, 2, 2, 3])
@@ -195,7 +195,7 @@ def test_no_disallows_merge_transitive_seed_components():
 
 def test_directional_precedence_is_scoped_to_evaluated_blocks() -> None:
     """Do not impose a matrix orientation on cross-block or unscored pairs."""
-    from s2and.seed_merging import seed_disallow_adjacency
+    from s2and.corrections.seed_merging import seed_disallow_adjacency
 
     partial = {("a", "b"): 0.2, ("b", "a"): 10000.0}
     hard = {"a": {"b"}, "b": {"a"}}
@@ -208,7 +208,7 @@ def test_directional_precedence_is_scoped_to_evaluated_blocks() -> None:
 
 
 def test_missing_seed_restoration_respects_ordinary_occupants_and_reserved_ids() -> None:
-    from s2and.seed_merging import restore_seed_membership, seed_disallow_adjacency
+    from s2and.corrections.seed_merging import restore_seed_membership, seed_disallow_adjacency
 
     clusters = {"existing": ["a", "occupant"], "collision": ["other"], "allowed": ["d"]}
     seeds = {

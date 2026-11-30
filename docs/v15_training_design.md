@@ -149,6 +149,8 @@ Freeze native top-25 windows with real names and native first tokens. Hold out w
 retrieval for constructed fitting abstentions. Check purity across all gold-labeled seed members.
 Keep all `fit_pool` tasks and input receipts. The trainer checks the seed model, count index, and seed
 digests and writes `linker_training_report.json`. Ship the validated fit without pooling train and validation.
+For a diagnostic fit, `--max-query-groups-per-table` writes `smoke_model_DO_NOT_SHIP`.
+Use the full frozen task tables for the candidate bundle consumed by release assembly.
 
 ### 3. Review production EPS
 

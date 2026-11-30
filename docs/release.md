@@ -110,6 +110,7 @@ Retain the declared encoder model, adapter, tokenizer, pooling, and truncation r
 
 Package the corrected records, pairwise inputs, benchmark projections, and complete incremental inputs with `package_corrected_datasets.py`.
 The producer writes an internal snapshot with portable paths to one shared count index.
+It copies the corrected unknown-signature lists beside the benchmark labels without changing their bytes.
 Validate the assembled snapshot after relocation.
 Check record counts, gold coverage, masks, pair endpoints, split assignments, and native Arrow opens.
 See [the preparation commands](../scripts/intake/README.md).

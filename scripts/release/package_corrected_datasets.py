@@ -38,7 +38,7 @@ from scripts.common.arrow_roots import (  # noqa: E402
     write_root_manifest,  # noqa: E402
 )
 from scripts.common.release_root_checks import validate_release_root  # noqa: E402
-from scripts.common.unknown_signatures import load_unknown_signatures  # noqa: E402
+from scripts.common.unknown_signatures import load_unknown_signatures, resolve_unknown_signature_sidecar  # noqa: E402
 from scripts.linker.linker_source_bundle import (  # noqa: E402
     validate_bundle_paths,
     validate_label_replay_datasets,
@@ -365,7 +365,15 @@ def package_corrected_datasets(
     )
     benchmarks = output / "benchmarks"
     for name, manifest_path in public_manifests.items():
-        shutil.copytree(manifest_path.parent, benchmarks / name)
+        benchmark = benchmarks / name
+        shutil.copytree(manifest_path.parent, benchmark)
+        unknown = resolve_unknown_signature_sidecar(output / "corrected_sources" / name)
+        if unknown is not None:
+            # Gold cases and the public model plan bind the same corrected label exclusions.
+            existing = resolve_unknown_signature_sidecar(benchmark)
+            if existing is not None and existing.name != unknown.name:
+                raise ValueError(f"Benchmark unknown-signature filename differs from the corrected source: {name}")
+            _copy_file(unknown, benchmark / unknown.name)
     write_root_manifest(benchmarks, dataset_manifests={name: f"{name}/manifest.json" for name in public_manifests})
     rebind_dataset_manifests(benchmarks, name_counts_index=output / "name_counts_index")
     write_root_manifest(

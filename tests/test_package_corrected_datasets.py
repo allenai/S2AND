@@ -161,6 +161,9 @@ def test_complete_snapshot_preserves_current_sources_and_uses_one_index(
     index_directories = sorted(path.relative_to(root).as_posix() for path in root.rglob("name_counts_index"))
     assert index_directories == ["name_counts_index"]
     source = package_inputs["corrected_source_root"]
+    unknown = load_unknown_signatures({"clusters": source / "qian" / "qian_clusters.json"})
+    assert unknown.path is not None
+    assert (root / "benchmarks" / "qian" / unknown.path.name).read_bytes() == unknown.path.read_bytes()
     for name in ("qian", "patents"):
         for file in (source / name).iterdir():
             if file.name.startswith("preparation_report"):

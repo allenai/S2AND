@@ -75,6 +75,48 @@ Use fresh output directories and set `N` to the approved thread allocation. Feat
 1601 and 1800 as missing publication years and keeps every missing feature value as NaN. Rebuild
 features, linker windows, and EPS distances when their package or distance-policy binding changes.
 
+### Refit from the published bundles
+
+Sync `inference/` and `dataset/` into one directory, `release-root`. Run validation there before fitting.
+Use the released training configuration for the pairwise seed, pair counts, sampler, and search settings.
+Use the same incumbent parameters when repeating a search. They are in the configuration's
+`incumbent_parameters` field. For a fixed-parameter refit, use the selected parameters in the training summary.
+Create a fresh `matrix-work` directory and substitute the recorded sampling values for the defaults below.
+
+~~~sh
+ROOT=release-root
+FIT="$ROOT/fit"
+uv run --offline --no-sync python -m scripts.release.verification.validate_local_arrow_release \
+  --release-root "$ROOT"
+uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
+  --model-plan "$ROOT/pairwise/model_plan.json" --name-counts-index-root "$ROOT/name_counts_index" \
+  --identity-evidence "$FIT/evidence/manifest.json" --block-role-assignments "$FIT/freeze/assignments.json" \
+  --block-inputs "$FIT/mining-inputs/inputs.json" --matrix-work-dir matrix-work \
+  --pairs-per-block 2000 --verified-pair-fraction 0.05 --pairs-per-block-floor 100 \
+  --output-dir refit-pairwise --n-jobs N --run-full
+uv run --offline --no-sync python -m scripts.linker.build_linker_task_tables \
+  --identity-evidence "$FIT/evidence/manifest.json" --block-role-assignments "$FIT/freeze/assignments.json" \
+  --block-inputs "$FIT/linker-inputs/inputs.json" --output-dir rebuilt-linker-tasks --n-jobs N
+uv run --offline --no-sync python -m scripts.linker.train_linker_and_finalize \
+  --linker-task-manifest "$FIT/linker-tasks/linker_tasks.json" \
+  --block-role-assignments "$FIT/freeze/assignments.json" --target-json "$FIT/linker-target.json" \
+  --pairwise-model-path "$FIT/pairwise-model" --name-counts-index-root "$ROOT/name_counts_index" \
+  --output-dir refit-linker --gate-cutoffs T_FULL T_INIT --n-jobs N
+~~~
+
+Use the published calibrated pairwise stage to reproduce the released linker fit.
+The linker verifies its exact seed-model digest. To train a linker on newly calibrated heads, regenerate its fit seeds
+and task windows with those heads. The existing gate query and seed lists replay the natural gate requests.
+Read `t_full` and `t_init` from `gate_config.training_summary` in the published
+`incremental_linker/metadata.json`. Pass `refit-linker/pairwise-model` to
+`apply_reviewed_eps` with the production EPS from the published `clusterer.json`.
+For production EPS diagnostics, pass `--arrow-root "$FIT/requests"` to `sweep_eps_on_linking_gold`.
+Use the published ledger and assignments and select an `eps_cal` block with `--allow-all-reference-identities`.
+
+Run `mine_pairwise_pairs` with the same evidence, assignments and mining inputs to regenerate the pairs CSV.
+The pairwise trainer samples from the same frozen partitions. The CSV records the sampled pairs for audit.
+The commands below prepare new release inputs from the producer snapshots.
+
 ### 1. Seed and fit the pairwise heads
 
 Hold out the queries and hide ORCID while clustering `fit_pool` with the 1.4 pairwise model.
@@ -184,8 +226,8 @@ where the curve reaches 0.80. Give undecided items half credit and report both s
 
 1. Run `sweep_eps_on_linking_gold --capture-dir` with the production route and one explicit `--eps-values` value.
    It records attachments initiated by bulk subblocking. With frozen block roles, the sweep accepts only
-   `eps_cal` blocks. Replay the natural `gate_thresh` incremental archives separately at the reviewed EPS
-   with the same [decision recorder](../scripts/judging/decision_capture.py).
+   `eps_cal` blocks. Replay natural `gate_thresh` requests from the frozen query lists and seed partitions at the
+   reviewed EPS with the same [decision recorder](../scripts/judging/decision_capture.py).
 2. Run `judged_bank build-package --captured`. Reserve 10–15% for planted same-person and different-person
    controls, including same-name different-person pairs. The bank matches query and block, then requires
    all previously shown signatures to remain and form a [strict majority of the evidence](judged_bank.md#build-a-package).

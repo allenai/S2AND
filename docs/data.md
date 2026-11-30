@@ -1,6 +1,6 @@
 # Data and Models
 
-S2AND publishes each release as three bundles.
+S2AND publishes inference and dataset bundles. Release `1.3` also published a source bundle.
 Each bundle is one S3 folder.
 Sync the bundles that you need into one local folder; each bundle adds files beside the others.
 The `source` bundle contains the final output of all accepted additions and corrections.
@@ -12,12 +12,12 @@ Historical correction archives are not required.
 | Bundle | Use | Contents | Size |
 | --- | --- | --- | --- |
 | `inference/` | Run the production model | Complete production model and binary name-count index | 3.0 GB (`1.4`) |
-| `dataset/` | Train, tune, and evaluate models | Benchmark Arrow data with labels, held-out test blocks and pairs, augmented pairs, the model plan, and incremental linker tasks | 12.3 GB (`1.4`) |
+| `dataset/` | Train, tune, and evaluate models | Benchmark and replay Arrow, labels, fixed pairs, the model plan, and from `1.5` the frozen fit inputs under `fit/` | 12.3 GB (`1.4`) |
 | `source/` | Correct records and prepare the next release | Editable JSON records with full paper text, SPECTER2 pickles, and giant-block replay records | 25.6 GB (`1.3` only) |
 
 Inference needs `inference/` only.
 Training and evaluation need `inference/` and `dataset/`.
-Release preparation needs all three bundles.
+Release preparation uses the internal intake and correction sources.
 
 | Release | `inference/` | `dataset/` | `source/` | Change |
 | --- | --- | --- | --- | --- |
@@ -25,6 +25,7 @@ Release preparation needs all three bundles.
 | `1.3.1` | `s2and/1.3.1/inference/` | `s2and/1.3.1/dataset/` | `s2and/1.3/source/` | Changes only the model's linkage settings. The dataset changes only `pairwise/model_plan.json`. |
 | `1.3.2` | `s2and/1.3.2/inference/` | `s2and/1.3.1/dataset/` | `s2and/1.3/source/` | Binds the `1.3.1` model to an index rebuilt with the `1.0.0b11` Georgian and Armenian name rules. Requires `s2and` `1.0.0b11` or later. |
 | `1.4` | `s2and/1.4/inference/` | `s2and/1.4/dataset/` | none | Retrained model (EPS `0.38`) on corrected labels and November giant-block ORCID data, a refreshed name-count index and ORCID counts. Every published paper is in the 2026-11-17 Semantic Scholar Academic Graph (S2AG) snapshot; abstracts appear only where sharing is permitted, and emails are hashed. Use `s2and` `1.0.0b14`; earlier wheels lack the `1.4` ORCID counts. |
+| `1.5` (planned) | `s2and/1.5/inference/` | `s2and/1.5/dataset/` | none | Adds the permission-gated request Arrow and frozen inputs for refitting the two stages. |
 
 Models `1.4` and earlier use feature contract 1. Unreleased source commits briefly wrote contract 2; no
 published model uses it. Releases after `1.0.0b14` read only feature contract 3, which keeps every
@@ -76,7 +77,8 @@ The model and the index bind their files through these manifests:
 | `production_model_v1.4/manifest.json` | `7b8fc77341a0061eac3b4b24805d55e84a47b1f47cb0e7bef0738bcc9461db2b` |
 | `name_counts_index/manifest.json` | `d3ff6450a6b58a10a9c403871564f87cf1cb785aaced6118159b2551b802704c` |
 
-The [reproduction guide](reproduce.md) runs the full training process on the synced folder.
+The [1.5 refit guide](v15_training_design.md#refit-from-the-published-bundles) runs the frozen fit on the synced folder.
+Use the [reproduction guide](reproduce.md) for earlier releases.
 Release `1.3` excludes patent data.
 Its pairwise data contains eight sources: seven non-patent benchmarks and the existing non-patent augmented dataset.
 Its incremental data contains the 13 inherited non-patent datasets.
@@ -114,6 +116,16 @@ s2and/data/
   labels/  components/  splits/   # dataset: incremental tasks
   evaluation_inputs/          # dataset: frozen identity-gold cases
   incremental_patent_tasks/   # dataset: initial-query source map
+  fit/                        # dataset: present from 1.5
+    manifest.json             # checksums of the frozen fit manifests and target
+    requests/datasets/<block>/  # permission-gated signatures, papers, authors, vectors and lookup indexes
+    evidence/                 # identity ledger partitions and manifest
+    freeze/                   # assignments.json and assignments.csv
+    mining-inputs/  mined/    # seed partitions, query IDs, receipts, and sampled pairs
+    linker-inputs/            # calibrated seed partitions, natural gate query IDs, and receipts
+    linker-tasks/             # fit_pool.parquet, gate_thresh.parquet, and their manifest
+    pairwise-model/           # benchmark-calibrated pairwise stage for linker refits
+    linker-target.json        # linker features and fit parameters
   corrected_sources/          # source: editable benchmark records
   corrected_replay/           # source: giant-block replay records and vectors
   augmented/                  # source: editable augmented records
@@ -148,7 +160,8 @@ Publish full abstract text only when the S2AG abstract-sharing gate permits it.
 Use the nonempty `Has Abstract` marker for a present abstract whose text cannot be shared.
 Preserve empty or missing abstracts and the existing SPECTER2 vectors.
 Apply this rule to abstract correction-history fields too.
-Runtime Arrow paper tables retain abstract presence rather than full abstract text.
+Benchmark and replay runtime Arrow paper tables retain abstract presence.
+Request Arrow uses the same publication permissions and may retain shareable abstract text.
 Pairwise and incremental features need abstract presence and the vectors, not abstract text.
 Regenerating vectors for restricted abstracts requires authorized internal text sources.
 
@@ -193,6 +206,8 @@ Equal addresses keep equal hashes, so pairwise email equality and incremental em
 Malformed emails remain missing feature evidence after hashing.
 From `1.5`, email addresses in free text (titles, abstracts, venues, author names, and affiliations)
 are replaced with the letterless marker `[***]`. Text normalization removes the marker, so it adds no text features.
+The signature tables keep the source's `author_orcid` values. The frozen ledger and role assignments
+retain their ORCID evidence as well.
 Releases up to `1.4` left contact strings in metadata other than email fields unchanged.
 Incremental support uses Parquet, JSON, and CSV where those formats form the current contract.
 Cluster labels remain JSON; fixed pairs and some split assignments remain CSV.

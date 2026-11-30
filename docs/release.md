@@ -122,17 +122,26 @@ The cases bind the published benchmark files, so evaluation needs only the `data
 Freeze them again after any change to the benchmark Arrow data or the count index.
 
 Write the published bundles with `write_release_bundles.py`.
+For 1.5 supply `--fit-root` with the fit inputs from the permission-gated request snapshot.
+Run request intake with the chosen S2AG paper and abstract permissions before building the ledger and freezing roles.
+Reuse that generation for mining, linker input preparation, and linker fitting.
+If permissions change, rebuild those inputs from the newly gated Arrow and record the changed cohort before fitting.
 The command proves that the benchmark Arrow data rebuilds the snapshot's prepared populations.
 It hashes and scrubs emails in the source tree, then writes the dataset model plan.
-It only verifies the replay, benchmark, and pairwise trees, because intake redacted them and manifests pin their hashes.
+It verifies intake redaction in the replay, benchmark, pairwise, and request Arrow trees whose manifests pin their hashes.
 If a value there still needs redaction, re-run intake and repackage the snapshot.
 It refuses `.<name>.staging-*` and `.<name>.previous-*` folders that an interrupted conversion left in the snapshot.
 Last, it scans every staged file, including file names, gzip members, UTF-16 and UTF-32 text, Arrow and Parquet text and
 binary columns, and schema and field metadata.
-It fails on any remaining address, on undecodable text, and on any file type or Arrow column type
+It fails on any remaining address or retired email token, on undecodable text, and on any file type or Arrow column type
 the scan cannot read.
 It then opens the dataset bundle with the normal release-root reader, merged with the count index the way users sync it,
 and checks that every conversion provenance record still describes its tables.
+The `fit_artifacts` entry pins `fit/manifest.json` in the existing dataset manifest format.
+The reader checks receipt hashes, the frozen model and index, and the evidence and task populations against the published
+request tables.
+The writer drops original source paths and rebinds fit metadata to bundle-relative files.
+Digests of private raw exports, Gold inputs, and the previous seed model remain provenance receipts.
 The command builds the release in a sibling staging folder and renames it into place only after every check passes.
 A failure leaves nothing at the output path.
 
@@ -150,6 +159,7 @@ Training and external evaluation must satisfy the declared identity overlap rule
 ## Stage 3: train the pairwise model
 
 Sync the `inference` and `dataset` bundles into one root.
+For 1.5 follow the [bundle refit commands](v15_training_design.md#refit-from-the-published-bundles).
 Run `train_pairwise.py` with that root's model plan and common index.
 Use a separate run output and matrix workspace.
 Search main and nameless models on the declared development data.

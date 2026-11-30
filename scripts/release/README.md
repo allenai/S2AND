@@ -20,21 +20,33 @@ See [snapshot packaging](../intake/README.md#package-the-current-inputs) for the
 
 ## Release bundles
 
-Write the three published bundles from the snapshot:
+Write the 1.5 inference and dataset bundles from the snapshot and fit inputs:
 
 ```powershell
 uv run --no-sync python scripts/release/write_release_bundles.py `
   --snapshot <combined-snapshot> `
+  --fit-root <frozen-fit-root> `
   --output-root <new-bundle-root> `
-  --model <complete-model-dir>
+  --model <complete-model-dir> `
+  --skip-source-bundle
 ```
 
+Arrange the producer outputs under `--fit-root` as `evidence/`, `freeze/`, `mining-inputs/`, `mined/`,
+`linker-inputs/`, `linker-tasks/`, `pairwise-model/` (calibrated), and `linker-target.json`.
+Keep their producer paths accessible during assembly so the writer can check the original receipts.
+The identity evidence locates the permission-gated snapshot from `requests_to_datasets`.
+The writer takes the request blocks bound by the ledger and checks their paper and abstract permissions against
+the intake receipt. It preserves their Arrow bytes, including source ORCID values.
+It validates every frozen ledger partition, task, and seed against the published request population.
+The root manifest binds the fit manifests through `fit_artifacts`, using the existing format version.
+For a pre-fit dataset bootstrap or a release through 1.4, omit `--fit-root`.
+
 It hashes and scrubs emails in the source tree and verifies that intake already redacted the replay, benchmark, and pairwise trees.
-Then it scans every staged file and fails on any remaining address or unreadable content.
+Then it scans every staged file and fails on any remaining address, retired email token, or unreadable content.
 Last, it opens the dataset bundle with the normal release-root reader and checks every conversion provenance record.
 It refuses leftover `.<name>.staging-*` and `.<name>.previous-*` conversion folders in the snapshot.
 It builds the release in a sibling staging folder and renames it into place only after every check passes.
-The command writes `inference`, `dataset`, and `source` under the output root.
+The command writes `inference`, `dataset`, and optionally `source` under the output root.
 Each bundle mirrors one S3 prefix.
 `--model` is optional, because the dataset bundle exists before the final model.
 Files are hardlinked on the snapshot's volume and copied across volumes.
@@ -47,6 +59,7 @@ The pre-cut pairwise copies, correction ledgers, and audit records stay in the i
 
 Sync `inference` and `dataset` into one folder to train or evaluate.
 The examples below call that folder `$Root`.
+Use the [1.5 refit commands](../../docs/v15_training_design.md#refit-from-the-published-bundles) for the frozen fit.
 
 ## Pairwise model
 
@@ -125,6 +138,10 @@ An EPS-only change does not invalidate incremental features.
 A booster or feature-contract change requires new incremental features and a fresh linker fit.
 
 ## Complete model and linker evaluation
+
+For 1.5, use `$Root/fit/linker-tasks/linker_tasks.json`, `$Root/fit/freeze/assignments.json`,
+`$Root/fit/linker-target.json`, and the calibrated `$Root/fit/pairwise-model` as shown in the refit commands.
+The legacy command below uses the incremental replay source and evaluates its declared linker test split.
 
 Freeze incremental task labels, assignments, target, and evaluation policy before the fit:
 Use the index path that the root's Arrow manifests resolve.

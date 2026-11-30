@@ -9,6 +9,7 @@ corrected fixed grid of validation blocks. The incremental linker has its own
 [training stage](../scripts/release/README.md#complete-model-and-linker-evaluation).
 Follow the [reproduction guide](reproduce.md) for commands and published inputs
 and the [release process](release.md) for model acceptance and publication.
+To refit 1.5, use the [frozen inputs and commands](v15_training_design.md#refit-from-the-published-bundles).
 Install the `train` extra for pairwise hyperparameter search and the `plots`
 extra for evaluation plots (`uv sync --extra train --extra plots`).
 

@@ -145,16 +145,12 @@ def test_json_route_converts_to_arrow_and_predicts_its_blocks(tmp_path: Path, mo
     assert predictions == [(conversions[0]["output_dir"], 17)]
 
 
-def test_json_route_converts_private_data_without_the_email_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_json_route_converts_private_data_without_redaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import pyarrow as pa
 
-    from scripts.common.email_redaction import EMAIL_HMAC_KEY_ENV
     from tests.pairwise_release_helpers import write_pairwise_artifacts, write_pairwise_dataset
 
-    # Private conversions keep the caller's data as it is, so they must not need the release key.
-    monkeypatch.delenv(EMAIL_HMAC_KEY_ENV, raising=False)
+    # Private conversions keep the caller's data as it is.
     _, counts, _ = write_pairwise_artifacts(tmp_path)
     files = write_pairwise_dataset(tmp_path / "sources")
     records = tmp_path / "records"

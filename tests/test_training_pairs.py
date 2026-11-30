@@ -15,7 +15,7 @@ from scripts.pairwise.training_pairs import FitPair, TrainValPairs, training_pai
 from tests.stage0_world import Stage0World, build_stage0_world
 
 # These publish datasets, which needs the release email key.
-pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
+pytestmark = pytest.mark.tooling
 
 
 def _load(

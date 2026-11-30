@@ -22,7 +22,7 @@ from scripts.intake.convert_to_arrow import RuntimeDatasetSources
 from tests.helpers import tiny_name_counts_tuple, write_test_arrow_artifact_manifest
 
 # These publish datasets, which needs the release email key.
-pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
+pytestmark = pytest.mark.tooling
 
 
 def _fake_sources(tmp_path: Path, dataset: str) -> RuntimeDatasetSources:
@@ -878,15 +878,6 @@ def test_runtime_conversion_leaves_nothing_when_the_scan_fails(tmp_path: Path, m
         _convert_raw(tmp_path, _raw_text_sources(tmp_path))
     assert not (tmp_path / "out" / "dummy").exists()
     assert not list((tmp_path / "out").glob(".*staging*"))
-
-
-def test_runtime_conversion_requires_the_email_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from scripts.common.email_redaction import EMAIL_HMAC_KEY_ENV, EmailHmacKeyError
-
-    monkeypatch.delenv(EMAIL_HMAC_KEY_ENV)
-    with pytest.raises(EmailHmacKeyError):
-        _convert_raw(tmp_path, _raw_text_sources(tmp_path))
-    assert not (tmp_path / "out" / "dummy").exists()
 
 
 def test_overwrite_keeps_operator_files_and_drops_leftovers(tmp_path: Path) -> None:

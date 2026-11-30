@@ -4,9 +4,10 @@ Published datasets keep raw text; the only change is email obfuscation:
 
 - Free text (affiliations, names, titles, abstracts, venues): each detected address becomes
   ``EMAIL_REDACTED_TOKEN``, a marker with no letters or digits, so text features ignore it.
-- Dedicated email fields (``email``, ``emails``, ``author_email``): HMAC-SHA256 with a
-  release-wide secret key, of the normalized local part and of the normalized domain
-  separately, so pair email features still compare prefixes and suffixes.
+- Dedicated email fields (``email``, ``emails``, ``author_email``): SHA-256 of the
+  normalized local part and of the normalized domain separately (the 1.4 format), so pair
+  email features still compare prefixes and suffixes. Addresses in publications are public;
+  this is privacy hygiene, not secrecy.
 
 Two detectors with different implementations guard publication: the scrubber's regular
 expression and an independent token scanner. The final scan fails on a finding from either.
@@ -15,13 +16,10 @@ expression and an independent token scanner. The final scan fails on a finding f
 from __future__ import annotations
 
 import codecs
-import contextvars
 import gzip
 import hashlib
-import hmac
 import io
 import json
-import os
 import pickle
 import re
 import tempfile
@@ -48,9 +46,7 @@ from s2and.text import email_prefix_suffix
 # discovers datasets dynamically from replay_manifest.json and dataset directories.
 # No letters or digits: text normalization removes it, so it adds no shared tokens or n-grams.
 EMAIL_REDACTED_TOKEN = "[***]"
-EMAIL_HMAC_KEY_ENV = "S2AND_EMAIL_HMAC_KEY"
-_MIN_EMAIL_HMAC_KEY_CHARS = 32
-_HASHED_EMAIL = re.compile(r"(?:s2e1:[0-9a-f]{8}:)?[0-9a-f]{64}@[0-9a-f]{64}|(?:s2e1:[0-9a-f]{8}|sha256):[0-9a-f]{64}")
+_HASHED_EMAIL = re.compile(r"[0-9a-f]{64}@[0-9a-f]{64}|(?:hmac-sha256|sha256):[0-9a-f]{64}")
 
 # Top-level labels accepted after a space when an address lost its dots ("user@uni edu").
 # Two-letter country codes that are also common short words are left out.
@@ -102,107 +98,22 @@ _TEXT_SCAN_OVERLAP_CHARS = 512
 _AT_MARKER_HINT = re.compile(r"[@＠]|[\[({<][ \t]*(?i:at)[ \t]*[\])}>]")
 
 
-class EmailHmacKeyError(RuntimeError):
-    """Raised when email obfuscation needs the release HMAC key and none is configured."""
-
-
-def configure_email_hmac_key(key_file: Path | None) -> None:
-    """Load the release email HMAC key from ``key_file`` into this process, if given.
-
-    Without a file, the key comes from the ``S2AND_EMAIL_HMAC_KEY`` environment variable.
-    The key is never logged or written.
-    """
-    if key_file is None:
-        return
-    try:
-        # utf-8-sig: a byte-order mark (Notepad, PowerShell) must not become part of the key.
-        value = Path(key_file).read_text(encoding="utf-8-sig").strip()
-    except UnicodeDecodeError as error:
-        raise EmailHmacKeyError("Email HMAC key file must be UTF-8 text") from error
-    if len(value) < _MIN_EMAIL_HMAC_KEY_CHARS:
-        raise EmailHmacKeyError(f"Email HMAC key file holds fewer than {_MIN_EMAIL_HMAC_KEY_CHARS} characters")
-    os.environ[EMAIL_HMAC_KEY_ENV] = value
-
-
-def _email_hmac_key() -> bytes:
-    value = (os.environ.get(EMAIL_HMAC_KEY_ENV) or "").strip()
-    if len(value) < _MIN_EMAIL_HMAC_KEY_CHARS:
-        raise EmailHmacKeyError(
-            "Email obfuscation needs the release HMAC key: set S2AND_EMAIL_HMAC_KEY or pass "
-            f"--email-hmac-key-file (at least {_MIN_EMAIL_HMAC_KEY_CHARS} characters, kept secret, the same for "
-            "every intake run of one release)."
-        )
-    return value.encode("utf-8")
-
-
-def require_email_hmac_key() -> None:
-    """Fail before any publication work starts when the release HMAC key is missing."""
-    _email_hmac_key()
-
-
-def _hmac_hex(key: bytes, text: str) -> str:
-    return hmac.new(key, text.encode("utf-8"), hashlib.sha256).hexdigest()
-
-
-def _sha256_hex(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def email_key_id() -> str:
-    """Return the short public id of the configured release key (never the key itself)."""
-    return _hmac_hex(_email_hmac_key(), "s2and-email-key-id")[:8]
-
-
-# Keyed form: ``s2e1:<key id>:<keyed local>@<keyed domain>``, or ``s2e1:<key id>:<keyed value>``
-# for a malformed address. Each part is HMAC(key, sha256(part)), so a legacy unkeyed hash
-# (sha256 of the same normalized part, as 1.4 published) re-keys to the same value.
-_KEYED_EMAIL = re.compile(r"s2e1:([0-9a-f]{8}):[0-9a-f]{64}(?:@[0-9a-f]{64})?")
-_LEGACY_PAIR_EMAIL = re.compile(r"([0-9a-f]{64})@([0-9a-f]{64})")
-_LEGACY_WHOLE_EMAIL = re.compile(r"sha256:([0-9a-f]{64})")
-
-
 def hash_feature_email(value: str | None) -> str | None:
-    """Obfuscate one dedicated email field with the release HMAC key.
-
-    The normalized local part and domain (``email_prefix_suffix``) are keyed separately and
-    joined by ``@``, so pair email features still compare prefixes and suffixes. A malformed
-    value becomes one keyed hash and stays missing evidence (it has no ``@``). Legacy unkeyed
-    hashes (``<sha256>@<sha256>``, ``sha256:<hex>``) are re-keyed to the value the plaintext would
-    get, so they are no longer reversible by dictionary and equalities still hold. Values keyed
-    with the configured key pass through.
+    """Preserve normalized email equality and malformed-value missingness (the 1.4 format).
 
     Args:
-        value: A raw email, a legacy or keyed hash, or a missing value.
+        value: A raw email, an existing component hash, or a missing value.
 
     Returns:
-        ``s2e1:<key id>:<keyed local>@<keyed domain>``, ``s2e1:<key id>:<keyed value>`` for
-        malformed input, or ``value`` unchanged when missing or keyed with this key.
-
-    Raises:
-        EmailHmacKeyError: If no release key is configured, or ``value`` was keyed with another key.
+        ``<sha256 of local part>@<sha256 of domain>``, ``sha256:<hash>`` of the whole value for
+        malformed input, or ``value`` unchanged when missing or already hashed.
     """
-    if not value:
+    if not value or _HASHED_EMAIL.fullmatch(value):
         return value
-    key = _email_hmac_key()
-    key_id = email_key_id()
-    keyed = _KEYED_EMAIL.fullmatch(value)
-    if keyed is not None:
-        if keyed.group(1) != key_id:
-            raise EmailHmacKeyError(
-                f"An email field was keyed with another release key (id {keyed.group(1)}, configured {key_id}); "
-                "re-run intake from the raw sources with one key."
-            )
-        return value
-    legacy = _LEGACY_PAIR_EMAIL.fullmatch(value)
-    if legacy is not None:
-        return f"s2e1:{key_id}:{_hmac_hex(key, legacy.group(1))}@{_hmac_hex(key, legacy.group(2))}"
-    legacy_whole = _LEGACY_WHOLE_EMAIL.fullmatch(value)
-    if legacy_whole is not None:
-        return f"s2e1:{key_id}:{_hmac_hex(key, legacy_whole.group(1))}"
     local, domain = email_prefix_suffix(value)
     if local is None or domain is None:
-        return f"s2e1:{key_id}:{_hmac_hex(key, _sha256_hex(value))}"
-    return f"s2e1:{key_id}:{_hmac_hex(key, _sha256_hex(local))}@{_hmac_hex(key, _sha256_hex(domain))}"
+        return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return "@".join(hashlib.sha256(part.encode("utf-8")).hexdigest() for part in (local, domain))
 
 
 def _is_real_plaintext_email(token: str) -> bool:
@@ -719,38 +630,9 @@ def _type_contains_text(ftype: pa.DataType) -> bool:
     return False
 
 
-# Set for the duration of one tree scan: the release key to look for (decoded content and file
-# names), whether strict hash checks run, and the configured key id they compare against.
-_SCAN_SECRET: contextvars.ContextVar[str | None] = contextvars.ContextVar("scan_secret", default=None)
-_SCAN_EMAILS: contextvars.ContextVar[bool] = contextvars.ContextVar("scan_emails", default=True)
-_SCAN_STRICT: contextvars.ContextVar[bool] = contextvars.ContextVar("scan_strict", default=False)
-_SCAN_KEY_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar("scan_key_id", default=None)
-# Unkeyed hashes as 1.4 published them, and keyed values: found anywhere, not only in email fields.
-_LEGACY_PAIR_ANYWHERE = re.compile(r"(?<![0-9a-f:])[0-9a-f]{64}@[0-9a-f]{64}(?![0-9a-f])")
-_LEGACY_WHOLE_ANYWHERE = re.compile(r"(?<![0-9A-Za-z_])sha256:[0-9a-f]{64}(?![0-9a-f])")
-_KEYED_ANYWHERE = re.compile(r"(?<![0-9A-Za-z_])s2e1:([0-9a-f]{8}):")
-_RELEASE_KEY = "release key"
-
-
 def _scan_tokens(text: str) -> list[tuple[str, str]]:
-    """Return ``(kind, token)`` for every problem in ``text`` under the current scan settings."""
-    tokens: list[tuple[str, str]] = []
-    if _SCAN_EMAILS.get():
-        tokens += [("email", token) for token in text_email_findings(text)]
-        if _SCAN_STRICT.get():
-            tokens += [("legacy email hash", match.group(0)) for match in _LEGACY_PAIR_ANYWHERE.finditer(text)]
-            tokens += [("legacy email hash", match.group(0)) for match in _LEGACY_WHOLE_ANYWHERE.finditer(text)]
-            key_id = _SCAN_KEY_ID.get()
-            if key_id is not None:
-                tokens += [
-                    ("email hash with another key", match.group(0))
-                    for match in _KEYED_ANYWHERE.finditer(text)
-                    if match.group(1) != key_id
-                ]
-    secret = _SCAN_SECRET.get()
-    if secret and secret in text:
-        tokens.append((_RELEASE_KEY, ""))
-    return tokens
+    """Return ``(kind, token)`` for every plaintext email in ``text``."""
+    return [("email", token) for token in text_email_findings(text)]
 
 
 def _unreadable_arrow_type(ftype: pa.DataType) -> bool:
@@ -771,10 +653,7 @@ def _unreadable_arrow_type(ftype: pa.DataType) -> bool:
 
 
 def _masked(text: str) -> str:
-    """Return ``text`` (a path or location) with any address or the release key replaced, for safe reporting."""
-    secret = _SCAN_SECRET.get()
-    if secret:
-        text = text.replace(secret, "[key]")
+    """Return ``text`` (a path or location) with any address replaced, for safe reporting."""
     return scrub_text_emails(text) or text
 
 
@@ -794,8 +673,8 @@ def _add_findings(
             {
                 "path": _masked(rel_path),
                 "location": masked_location if kind == "email" else f"{masked_location} ({kind})",
-                # Never a digest of the key; a short digest of an address or hash identifies the match.
-                "match_sha256": "" if kind == _RELEASE_KEY else hashlib.sha256(token.encode("utf-8")).hexdigest()[:12],
+                # A short digest identifies the match without printing the address.
+                "match_sha256": hashlib.sha256(token.encode("utf-8")).hexdigest()[:12],
             }
         )
 
@@ -914,7 +793,7 @@ def _scan_text_stream(
     """Scan text in overlapping windows with both detectors."""
     tail = ""
     seen: set[tuple[str, str]] = set()
-    overlap = max(_TEXT_SCAN_OVERLAP_CHARS, len(_SCAN_SECRET.get() or ""))
+    overlap = _TEXT_SCAN_OVERLAP_CHARS
     for chunk_index, chunk in enumerate(chunks):
         if len(findings) >= max_findings:
             return
@@ -1157,8 +1036,6 @@ def scan_tree_for_plaintext_emails(
     *,
     max_findings: int = 20,
     strict: bool = False,
-    secret: str | None = None,
-    detect_emails: bool = True,
 ) -> list[dict[str, str]]:
     """Scan every file under ``root`` for plaintext emails with both detectors.
 
@@ -1167,35 +1044,17 @@ def scan_tree_for_plaintext_emails(
     LightGBM text models, the strings and text arrays stored in pickles, and the name blob of name-count
     indexes (Arrow lookup indexes hold no text). With ``strict``, any file type outside that
     inventory, undecodable text, and Arrow column types the walk cannot read are findings, so
-    publication cannot ship unread content; strict mode also reports unkeyed (1.4) email hashes and
-    hashes keyed with another release key anywhere in the tree. ``secret`` (the release key) is
-    looked for in file names and all decoded content. ``detect_emails=False`` checks only the secret.
-    Findings carry a short hash of the match, never the address or the key.
+    publication cannot ship unread content. Findings carry a short hash of the match, never the address.
     """
     root = root.resolve()
     findings: list[dict[str, str]] = []
-    key_id: str | None = None
-    if strict and detect_emails:
-        try:
-            key_id = email_key_id()
-        except EmailHmacKeyError:
-            key_id = None
-
-    def scan() -> None:
-        # Runs in a copied context, so the settings vanish when the scan ends, even on error.
-        _SCAN_SECRET.set(secret or None)
-        _SCAN_EMAILS.set(detect_emails)
-        _SCAN_STRICT.set(strict)
-        _SCAN_KEY_ID.set(key_id)
-        for path in sorted(root.rglob("*")):
-            if len(findings) >= max_findings:
-                break
-            rel_path = path.relative_to(root).as_posix()
-            _add_findings(
-                findings, _scan_tokens(rel_path), rel_path=rel_path, location="file name", max_findings=max_findings
-            )
-            if path.is_file():
-                _scan_file(path, rel_path, findings, max_findings, strict=strict)
-
-    contextvars.copy_context().run(scan)
+    for path in sorted(root.rglob("*")):
+        if len(findings) >= max_findings:
+            break
+        rel_path = path.relative_to(root).as_posix()
+        _add_findings(
+            findings, _scan_tokens(rel_path), rel_path=rel_path, location="file name", max_findings=max_findings
+        )
+        if path.is_file():
+            _scan_file(path, rel_path, findings, max_findings, strict=strict)
     return findings

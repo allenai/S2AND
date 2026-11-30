@@ -16,10 +16,6 @@ import pytest  # noqa: E402
 
 from tests.rust_build_freshness import duplicate_package_metadata_message, stale_rust_extension_message  # noqa: E402
 
-# No email key is set globally: private conversions must work without one. Tests of publication
-# paths request the ``email_hmac_key`` fixture.
-TEST_EMAIL_HMAC_KEY = "test-only-email-hmac-key-0123456789abcdef"
-
 
 def pytest_configure(config: pytest.Config) -> None:
     """Register the marker here: a pyproject.toml edit would make uv rebuild the extension."""
@@ -34,13 +30,6 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     message = duplicate_package_metadata_message() or stale_rust_extension_message()
     if message is not None:
         pytest.exit(message, returncode=pytest.ExitCode.USAGE_ERROR)
-
-
-@pytest.fixture
-def email_hmac_key(monkeypatch: pytest.MonkeyPatch) -> str:
-    """Configure the test-only release email key for a publication-path test."""
-    monkeypatch.setenv("S2AND_EMAIL_HMAC_KEY", TEST_EMAIL_HMAC_KEY)
-    return TEST_EMAIL_HMAC_KEY
 
 
 @pytest.fixture(autouse=True)

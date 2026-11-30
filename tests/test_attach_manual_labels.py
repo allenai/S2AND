@@ -9,7 +9,7 @@ from tests.test_identity_ledger import FIXTURE_UNMATCHED_LIMIT
 from tests.test_identity_ledger import evidence_inputs as evidence_inputs
 
 # These publish datasets, which needs the release email key.
-pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
+pytestmark = pytest.mark.tooling
 
 
 @pytest.mark.parametrize(

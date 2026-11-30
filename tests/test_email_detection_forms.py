@@ -9,10 +9,7 @@ import pyarrow as pa
 import pytest
 
 from scripts.common.email_redaction import (
-    EMAIL_HMAC_KEY_ENV,
     EMAIL_REDACTED_TOKEN,
-    EmailHmacKeyError,
-    configure_email_hmac_key,
     find_plaintext_emails,
     hash_feature_email,
     independent_email_findings,
@@ -73,21 +70,10 @@ def test_marker_adds_no_text_features() -> None:
     assert normalize_text(f"Lab {EMAIL_REDACTED_TOKEN} Seoul") == "lab seoul"
 
 
-def test_hashing_requires_the_release_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    # setenv first, so teardown also removes the key configure_email_hmac_key writes below.
-    monkeypatch.setenv(EMAIL_HMAC_KEY_ENV, "placeholder")
-    monkeypatch.delenv(EMAIL_HMAC_KEY_ENV)
-    with pytest.raises(EmailHmacKeyError):
-        hash_feature_email("a@b.org")
-    key_file = tmp_path / "key"
-    key_file.write_text("k" * 40, encoding="utf-8")
-    configure_email_hmac_key(key_file)
-    keyed = hash_feature_email("A@B.org")
-    assert keyed == hash_feature_email("a@b.org")  # normalized parts, so equality survives
-    assert keyed is not None and keyed.count("@") == 1
-    key_file.write_text("short", encoding="utf-8")
-    with pytest.raises(EmailHmacKeyError):
-        configure_email_hmac_key(key_file)
+def test_hashing_needs_no_key() -> None:
+    hashed = hash_feature_email("A@B.org")
+    assert hashed == hash_feature_email("a@b.org")  # normalized parts, so equality survives
+    assert hashed is not None and hashed.count("@") == 1
 
 
 def test_strict_scan_reads_every_container_and_rejects_unknown_files(tmp_path: Path) -> None:
@@ -231,36 +217,6 @@ def _write_arrow(path: Path, table: pa.Table) -> None:
         writer.write_table(table)
 
 
-def test_key_file_ignores_a_byte_order_mark_and_whitespace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    key = "k" * 40
-    monkeypatch.setenv(EMAIL_HMAC_KEY_ENV, key)
-    from scripts.common.email_redaction import email_key_id
-
-    expected = email_key_id()
-    key_file = tmp_path / "email.key"
-    key_file.write_bytes(b"\xef\xbb\xbf" + key.encode() + b"\r\n")
-    monkeypatch.delenv(EMAIL_HMAC_KEY_ENV)
-    configure_email_hmac_key(key_file)
-    assert email_key_id() == expected
-    key_file.write_bytes(key.encode("utf-16"))
-    with pytest.raises(EmailHmacKeyError, match="UTF-8"):
-        configure_email_hmac_key(key_file)
-
-
-def test_scan_finds_the_key_in_decoded_content_and_file_names(tmp_path: Path) -> None:
-    secret = "s" * 40
-    (tmp_path / "model.json.gz").write_bytes(gzip.compress(f'{{"note": "{secret}"}}'.encode()))
-    (tmp_path / "notes.txt").write_text(f"key {secret}", encoding="utf-16")
-    _write_arrow(tmp_path / "t.arrow", pa.table({"note": [secret]}))
-    (tmp_path / f"{secret}.json").write_text("{}", encoding="utf-8")
-
-    findings = scan_tree_for_plaintext_emails(tmp_path, secret=secret, detect_emails=False)
-
-    assert {item["path"] for item in findings} == {"model.json.gz", "notes.txt", "t.arrow", "[key].json"}
-    assert all("release key" in item["location"] and item["match_sha256"] == "" for item in findings)
-    assert secret not in repr(findings)
-
-
 @pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le"])
 def test_scan_decodes_wide_text(tmp_path: Path, encoding: str) -> None:
     (tmp_path / "notes.txt").write_text("contact jsmith@uni.edu for data", encoding=encoding)
@@ -276,32 +232,16 @@ def test_strict_scan_rejects_undecodable_text(tmp_path: Path) -> None:
     assert scan_tree_for_plaintext_emails(tmp_path) == []
 
 
-def test_strict_scan_flags_unkeyed_and_other_key_hashes_anywhere(tmp_path: Path, email_hmac_key: str) -> None:
-    import hashlib
-
+def test_strict_scan_passes_email_hashes_anywhere(tmp_path: Path) -> None:
     import pyarrow.parquet as pq
 
-    pair = "@".join(hashlib.sha256(part.encode()).hexdigest() for part in ("j.smith", "mit.edu"))
-    whole = "sha256:" + hashlib.sha256(b"a@b@c").hexdigest()
-    other = "s2e1:" + "0" * 8 + ":" + "c" * 64 + "@" + "d" * 64
+    pair = hash_feature_email("J.Smith@MIT.edu")
+    whole = hash_feature_email("a@b@c")
     (tmp_path / "rows.jsonl").write_text(f'{{"contact": "{pair}"}}\n', encoding="utf-8")
     (tmp_path / "rows.csv").write_text(f"id,contact\n1,{whole}\n", encoding="utf-8")
-    pq.write_table(pa.table({"contact": [other]}), tmp_path / "rows.parquet")
-    current = hash_feature_email("J.Smith@MIT.edu")
-    (tmp_path / "current.json").write_text(f'{{"email": "{current}"}}', encoding="utf-8")
+    pq.write_table(pa.table({"contact": [pair]}), tmp_path / "rows.parquet")
 
-    findings = scan_tree_for_plaintext_emails(tmp_path, strict=True)
-
-    from scripts.common.email_redaction import email_key_id
-
-    if email_key_id() == "0" * 8:
-        pytest.skip("test key id collides with the planted id")
-    kinds = {item["path"]: item["location"] for item in findings}
-    assert set(kinds) == {"rows.jsonl", "rows.csv", "rows.parquet"}
-    assert "legacy email hash" in kinds["rows.jsonl"] and "legacy email hash" in kinds["rows.csv"]
-    assert "another key" in kinds["rows.parquet"]
-    # Outside strict mode hashes are not findings.
-    assert scan_tree_for_plaintext_emails(tmp_path) == []
+    assert scan_tree_for_plaintext_emails(tmp_path, strict=True) == []
 
 
 @pytest.mark.parametrize("kind", ["union", "run_end", "list_view"])

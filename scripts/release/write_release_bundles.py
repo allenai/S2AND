@@ -37,10 +37,7 @@ from s2and.incremental_linking.policy import NAME_COUNTS_MANIFEST_SHA256_FIELD  
 from s2and.name_counts_index import NameCountsIndex  # noqa: E402
 from s2and.production_training_contract import load_model_plan  # noqa: E402
 from scripts.common.email_redaction import (  # noqa: E402
-    EMAIL_HMAC_KEY_ENV,
-    configure_email_hmac_key,
     redact_source_tree,
-    require_email_hmac_key,
     scan_tree_for_plaintext_emails,
 )
 from scripts.common.plan_datasets import require_arrow_plan  # noqa: E402
@@ -228,7 +225,6 @@ def write_release_bundles(
     skip_source_bundle: bool = False,
     scrub_free_text_emails: bool = True,
     verify_no_plaintext_emails: bool = True,
-    email_hmac_key_file: Path | None = None,
 ) -> dict[str, Any]:
     """Write ``inference``, ``dataset``, and optionally ``source`` under ``output_root``.
 
@@ -241,10 +237,7 @@ def write_release_bundles(
             to hashing structured email columns (default on).
         verify_no_plaintext_emails: Scan every staged file with both email detectors, reject
             file types, text encodings and Arrow column types the scan cannot read, and fail if any
-            plaintext email, unkeyed (1.4) hash or hash keyed with another key remains (default on).
-        email_hmac_key_file: The key file the caller loaded, if any; it must lie outside every
-            copied input tree. Any staged file containing the key, in raw bytes or in decoded
-            content such as a gzip member, fails the release.
+            plaintext email remains (default on).
 
     Returns:
         File counts, byte counts, the dataset model-plan digest, and email redaction counts per tree.
@@ -262,16 +255,6 @@ def write_release_bundles(
     final_root = output_root.resolve()
     if final_root.exists():
         raise FileExistsError(final_root)
-    require_email_hmac_key()
-    copied_inputs = [snapshot, *([] if model is None else [model.resolve()])]
-    if email_hmac_key_file is not None:
-        key_path = Path(email_hmac_key_file).resolve()
-        for tree in copied_inputs:
-            if key_path == tree or tree in key_path.parents:
-                raise ValueError(
-                    "The email key file sits inside an input tree the release copies; move it outside "
-                    f"{tree.name}/ so it cannot be published"
-                )
     # Assemble and verify in a private sibling directory; only a finished, verified release is
     # renamed to output_root, and any failure removes the staging tree.
     final_root.parent.mkdir(parents=True, exist_ok=True)
@@ -285,7 +268,6 @@ def write_release_bundles(
             scrub_free_text_emails=scrub_free_text_emails,
             verify_no_plaintext_emails=verify_no_plaintext_emails,
         )
-        _reject_published_key(output_root, decoded=not verify_no_plaintext_emails)
         _verify_user_root(output_root)
         if final_root.exists():
             raise FileExistsError(final_root)
@@ -294,37 +276,6 @@ def write_release_bundles(
         shutil.rmtree(output_root, ignore_errors=True)
         raise
     return {**result, "output_root": str(final_root)}
-
-
-def _release_key() -> str:
-    return os.environ.get(EMAIL_HMAC_KEY_ENV, "").strip()
-
-
-def _reject_published_key(root: Path, *, decoded: bool) -> None:
-    """Fail when any staged file contains the release email key (the key itself is never printed).
-
-    Raw bytes cover every file. With ``decoded``, the key is also looked for in decoded content
-    (gzip members, UTF-16 text, Arrow and Parquet values); the strict email scan does this itself.
-    """
-    text = _release_key()
-    if not text:
-        return
-    if decoded:
-        findings = scan_tree_for_plaintext_emails(root, max_findings=1, secret=text, detect_emails=False)
-        if findings:
-            raise ValueError(f"A staged release file contains the email key: {findings[0]['path']}")
-    key = text.encode("utf-8")
-    overlap = len(key) - 1
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
-        tail = b""
-        with path.open("rb") as handle:
-            while chunk := handle.read(8 * 1024 * 1024):
-                window = tail + chunk
-                if key in window:
-                    raise ValueError(f"A staged release file contains the email key: {path.relative_to(root)}")
-                tail = window[-overlap:] if overlap else b""
 
 
 def _verify_user_root(output_root: Path) -> None:
@@ -431,8 +382,8 @@ def _assemble_release(
         pending = redact_source_tree(tree, scrub_free_text=scrub_free_text_emails, check_only=True)
         if any(pending.values()):
             raise ValueError(
-                f"{tree.name}/ holds emails intake did not redact with this key ({pending}); re-run intake "
-                "(scripts/intake/convert_to_arrow.py) with the release key, then repackage the snapshot"
+                f"{tree.name}/ holds emails intake did not redact ({pending}); re-run intake "
+                "(scripts/intake/convert_to_arrow.py), then repackage the snapshot"
             )
         email_redaction[tree.name] = pending
     if source.is_dir():
@@ -452,7 +403,7 @@ def _assemble_release(
     _write_json(plan_path, plan)
     require_arrow_plan(load_model_plan(plan_path).datasets)
     if verify_no_plaintext_emails:
-        findings = scan_tree_for_plaintext_emails(output_root, strict=True, secret=_release_key())
+        findings = scan_tree_for_plaintext_emails(output_root, strict=True)
         if findings:
             # Paths and locations are masked by the scanner; the matched text is never printed.
             sample = ", ".join(f"{item['path']} ({item['location']})" for item in findings[:5])
@@ -482,12 +433,6 @@ def main(argv: list[str] | None = None) -> None:
         help="Only hash email fields; leave free-text email mentions (not for public releases).",
     )
     parser.add_argument(
-        "--email-hmac-key-file",
-        type=Path,
-        default=None,
-        help="File holding the release email HMAC key (default: the S2AND_EMAIL_HMAC_KEY environment variable).",
-    )
-    parser.add_argument(
         "--no-verify-no-plaintext-emails",
         dest="verify_no_plaintext_emails",
         action="store_false",
@@ -495,7 +440,6 @@ def main(argv: list[str] | None = None) -> None:
         help="Skip the default plaintext-email scan on staged bundles (not recommended for public releases).",
     )
     args = parser.parse_args(argv)
-    configure_email_hmac_key(args.email_hmac_key_file)
     print(
         json.dumps(
             write_release_bundles(
@@ -505,7 +449,6 @@ def main(argv: list[str] | None = None) -> None:
                 skip_source_bundle=args.skip_source_bundle,
                 scrub_free_text_emails=args.scrub_free_text_emails,
                 verify_no_plaintext_emails=args.verify_no_plaintext_emails,
-                email_hmac_key_file=args.email_hmac_key_file,
             ),
             indent=2,
         )

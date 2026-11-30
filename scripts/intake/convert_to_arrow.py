@@ -836,24 +836,19 @@ def convert_runtime_dataset_to_arrow(
 
     Text is written exactly as the sources hold it. ``redact_emails`` must be chosen explicitly:
     publication intake passes True, so the only change is email obfuscation (free-text addresses
-    become a letterless marker, email fields are HMAC-keyed; see
-    ``scripts/common/email_redaction.py``) and the release key must be configured. Private
-    conversions for local prediction pass False and need no key.
+    become a letterless marker, email fields become plain SHA-256 of the local part and of the
+    domain; see ``scripts/common/email_redaction.py``). Private conversions for local prediction
+    pass False.
     """
-    from scripts.common.email_redaction import (
-        redact_source_tree,
-        require_email_hmac_key,
-        scan_tree_for_plaintext_emails,
-    )
-
-    if redact_emails:
-        require_email_hmac_key()
-
     from s2and.data import ANDData
     from s2and.incremental_linking.feature_block import (
         write_raw_arrow_batch_lookup_indexes,
     )
     from scripts.common.arrow_conversion_helpers import write_raw_planner_arrow_from_anddata
+    from scripts.common.email_redaction import (
+        redact_source_tree,
+        scan_tree_for_plaintext_emails,
+    )
 
     dataset_name = sources.dataset
     if selected_embedding not in {"specter", "specter2"}:
@@ -1330,9 +1325,6 @@ def _selected_runtime_dataset_names(
 
 
 def _run_benchmark(args: argparse.Namespace) -> None:
-    from scripts.common.email_redaction import configure_email_hmac_key
-
-    configure_email_hmac_key(getattr(args, "email_hmac_key_file", None))
     output_root = args.output_root
     output_root.mkdir(parents=True, exist_ok=True)
     dataset_names = _selected_runtime_dataset_names(
@@ -1363,9 +1355,6 @@ def _run_benchmark(args: argparse.Namespace) -> None:
 
 
 def _run_linker_replay(args: argparse.Namespace) -> None:
-    from scripts.common.email_redaction import configure_email_hmac_key
-
-    configure_email_hmac_key(getattr(args, "email_hmac_key_file", None))
     output_root = args.output_root
     datasets_root = output_root / "datasets"
     datasets_root.mkdir(parents=True, exist_ok=True)
@@ -1418,13 +1407,6 @@ def _add_common_runtime_args(parser: argparse.ArgumentParser, *, default_n_jobs:
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--skip-name-counts-index", action="store_true")
     parser.add_argument("--skip-validation", action="store_true")
-    parser.add_argument(
-        "--email-hmac-key-file",
-        type=Path,
-        default=None,
-        help="File holding the release email HMAC key (default: the S2AND_EMAIL_HMAC_KEY environment variable). "
-        "Publication conversions (benchmark, linker-replay) refuse to run without a key.",
-    )
 
 
 def _add_runtime_dataset_selection_args(parser: argparse.ArgumentParser) -> None:

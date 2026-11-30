@@ -37,10 +37,7 @@ from scripts.common.arrow_roots import (
 )
 from scripts.common.block_roles import normalize_block_key
 from scripts.common.email_redaction import (
-    configure_email_hmac_key,
-    email_key_id,
     redact_source_tree,
-    require_email_hmac_key,
     scan_tree_for_plaintext_emails,
 )
 from scripts.common.identity_ledger import SNAPSHOT_BINDING as SNAPSHOT_BINDING
@@ -170,13 +167,7 @@ def convert_requests(
     allowed_papers: frozenset[str],
     abstract_allowed_papers: frozenset[str],
 ) -> dict[str, IntakeResult]:
-    """Validate and publish a collection of request datasets, reusing completed blocks.
-
-    Publication always needs the release email key, even for blocks without email text, and a
-    reused block must have been redacted with the same key (its id is part of the binding).
-    """
-    require_email_hmac_key()
-    key_id = email_key_id()
+    """Validate and publish a collection of request datasets, reusing completed blocks."""
     by_name = {request_dataset_name(bundle): bundle for bundle in bundles}
     if not by_name or len(by_name) != len(bundles):
         raise ValueError("Supply at least one request bundle and no duplicate block names")
@@ -191,8 +182,6 @@ def convert_requests(
             prior = read_json_object(binding_path)
             if prior.get("name_counts_index_sha256") != index_digest or "snapshot_id" not in prior:
                 raise ValueError("Existing snapshot has different name-counts index or lacks its intake binding")
-            if prior.get("email_key_id") != key_id:
-                raise ValueError("Existing snapshot was redacted with another email key, or before keyed redaction")
             for key, papers in permissions.items():
                 prior_papers = frozenset(prior["permission_papers"][key])
                 if _permission_digest(prior_papers) != prior["permission_sha256"][key] or not prior_papers <= papers:
@@ -207,7 +196,6 @@ def convert_requests(
             "snapshot_id": snapshot_id,
             "name_counts_index_sha256": index_digest,
             "permission_sha256": permission_sha256,
-            "email_key_id": key_id,
         }
         intake = {**prior, **binding, "permission_papers": {key: sorted(papers) for key, papers in permissions.items()}}
         results = _convert_datasets(
@@ -245,7 +233,6 @@ def _convert_datasets(
         if (
             record.get("snapshot_id") != binding["snapshot_id"]
             or record.get("name_counts_index_sha256") != binding["name_counts_index_sha256"]
-            or record.get("email_key_id") != binding["email_key_id"]
             or permissions.keys() != binding["permission_sha256"].keys()
             or not all(is_lowercase_sha256(digest) for digest in permissions.values())
             or record.get("dataset_manifest_sha256") != sha256_file(manifest)
@@ -313,15 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--name-counts-index", required=True, type=Path)
     parser.add_argument("--allowed-papers", required=True, type=Path)
     parser.add_argument("--abstract-allowed-papers", required=True, type=Path)
-    parser.add_argument(
-        "--email-hmac-key-file",
-        type=Path,
-        default=None,
-        help="File holding the release email HMAC key (default: the S2AND_EMAIL_HMAC_KEY environment variable).",
-    )
     args = parser.parse_args(argv)
-    configure_email_hmac_key(args.email_hmac_key_file)
-    require_email_hmac_key()
     bundles = args.requests
     if len(bundles) == 1 and bundles[0].is_dir():
         bundles = sorted(bundles[0].glob(f"*{REQUEST_SUFFIX}"))

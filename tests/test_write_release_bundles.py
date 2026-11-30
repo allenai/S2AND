@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import copy
-import gzip
-import hashlib
 import json
 import os
 import shutil
@@ -19,24 +17,17 @@ import pytest
 from s2and._sha256 import sha256_file
 from s2and.production_training_contract import load_model_plan, load_packaged_artifact_authority
 from scripts.common.arrow_roots import write_root_manifest
-from scripts.common.email_redaction import (
-    EMAIL_HMAC_KEY_ENV,
-    EmailHmacKeyError,
-    hash_feature_email,
-    redact_source_tree,
-)
+from scripts.common.email_redaction import hash_feature_email, redact_source_tree
 from scripts.common.plan_datasets import (
     load_development_dataset,
     open_plan_arrow,
     plan_unknown_signatures,
 )
 from scripts.release.write_release_bundles import write_release_bundles
-from tests.conftest import TEST_EMAIL_HMAC_KEY
 from tests.fixture_templates import copy_template
 from tests.pairwise_release_helpers import convert_release_arrow, write_pairwise_artifacts, write_pairwise_dataset
 
-# These publish datasets, which needs the release email key.
-pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
+pytestmark = pytest.mark.tooling
 
 
 def _write(path: Path, payload: Any) -> Path:
@@ -170,10 +161,7 @@ def _write_snapshot(tmp_path: Path) -> Path:
 @pytest.fixture(scope="module")
 def _snapshot_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     root = tmp_path_factory.mktemp("release_bundles")
-    # The module-scoped template is built before the function-scoped key fixture runs.
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv(EMAIL_HMAC_KEY_ENV, TEST_EMAIL_HMAC_KEY)
-        _write_snapshot(root)
+    _write_snapshot(root)
     return root
 
 
@@ -254,7 +242,7 @@ def test_bundles_rebuild_the_prepared_training_population(snapshot: Path, tmp_pa
     excluded = plan.datasets["qian"].files["excluded_signatures"]
     assert json.loads(excluded.read_text(encoding="utf-8")) == [reserved]
 
-    # Intake keyed the replay emails; the release only verifies them and publishes the same file.
+    # Intake hashed the replay emails; the release only verifies them and publishes the same file.
     assert sha256_file(output / "dataset/datasets/a_khan/signatures.arrow") == original_sha
     assert any(original_emails) and all(value == hash_feature_email(value) for value in original_emails)
     assert not any(summary["email_redaction"]["datasets"].values())
@@ -304,30 +292,15 @@ def _assert_nothing_published(output: Path) -> None:
 
 
 @pytest.mark.parametrize("tree", ["benchmarks", "datasets"])
-@pytest.mark.parametrize("form", ["plaintext", "legacy", "other_key"])
-def test_bundles_only_verify_intake_redaction(
-    snapshot: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, form: str, tree: str
-) -> None:
-    # Reconvert a benchmark or replay dataset as intake would not for this release, so its real
-    # root manifest and provenance pin emails that the release may not rewrite.
-    sources = snapshot.parent / "sources"
-    if form == "legacy":
-        path = sources / "qian" / "qian_signatures.json"
-        signatures = json.loads(path.read_text(encoding="utf-8"))
-        for signature in signatures.values():
-            local, _, domain = signature["author_info"]["email"].partition("@")
-            legacy = "@".join(hashlib.sha256(part.encode()).hexdigest() for part in (local, domain))
-            signature["author_info"]["email"] = legacy
-        _write(path, signatures)
-    with monkeypatch.context() as patch:
-        if form == "other_key":
-            patch.setenv(EMAIL_HMAC_KEY_ENV, "another-release-key-0123456789abcdef")
-        convert_release_arrow(
-            sources, "qian", snapshot / tree, snapshot / "name_counts_index", redact_emails=form == "other_key"
-        )
+def test_bundles_only_verify_intake_redaction(snapshot: Path, tmp_path: Path, tree: str) -> None:
+    # Reconvert a benchmark or replay dataset without intake redaction, so its real root manifest
+    # and provenance pin plaintext emails that the release may not rewrite.
+    convert_release_arrow(
+        snapshot.parent / "sources", "qian", snapshot / tree, snapshot / "name_counts_index", redact_emails=False
+    )
     output = tmp_path / "bundles"
 
-    with pytest.raises((ValueError, EmailHmacKeyError), match="re-run intake|another release key") as caught:
+    with pytest.raises(ValueError, match="re-run intake") as caught:
         write_release_bundles(snapshot, output)
 
     assert "example.org" not in str(caught.value)
@@ -364,44 +337,6 @@ def test_bundles_refuse_a_dataset_root_the_reader_rejects(snapshot: Path, tmp_pa
     _assert_nothing_published(output)
 
 
-def test_bundles_reject_a_key_file_inside_the_model(snapshot: Path, tmp_path: Path) -> None:
-    model = tmp_path / "production_model"
-    key_file = model / "email.key"
-    _write(key_file, TEST_EMAIL_HMAC_KEY)
-    output = tmp_path / "bundles"
-
-    with pytest.raises(ValueError, match="inside an input tree"):
-        write_release_bundles(snapshot, output, model=model, email_hmac_key_file=key_file)
-    _assert_nothing_published(output)
-
-
-def test_bundles_fail_when_a_copied_file_holds_the_key(snapshot: Path, tmp_path: Path) -> None:
-    key_file = tmp_path / "outside" / "email.key"
-    _write(key_file, TEST_EMAIL_HMAC_KEY)
-    _write(snapshot / "datasets" / "placeholder.json", {"note": TEST_EMAIL_HMAC_KEY})
-    output = tmp_path / "bundles"
-
-    with pytest.raises(ValueError, match="release key") as caught:
-        write_release_bundles(snapshot, output, skip_source_bundle=True, email_hmac_key_file=key_file)
-
-    assert TEST_EMAIL_HMAC_KEY not in str(caught.value)
-    _assert_nothing_published(output)
-
-
-@pytest.mark.parametrize("verify", [True, False])
-def test_bundles_fail_when_a_gzip_member_holds_the_key(snapshot: Path, tmp_path: Path, verify: bool) -> None:
-    model = tmp_path / "production_model"
-    _write(model / "clusterer.json", {"feature_contract": {}})
-    (model / "notes.json.gz").write_bytes(gzip.compress(json.dumps({"note": TEST_EMAIL_HMAC_KEY}).encode()))
-    output = tmp_path / "bundles"
-
-    with pytest.raises(ValueError, match="release key|contains the email key") as caught:
-        write_release_bundles(snapshot, output, model=model, skip_source_bundle=True, verify_no_plaintext_emails=verify)
-
-    assert TEST_EMAIL_HMAC_KEY not in str(caught.value)
-    _assert_nothing_published(output)
-
-
 def test_bundles_leave_nothing_after_a_corrupt_gzip(snapshot: Path, tmp_path: Path) -> None:
     (snapshot / "datasets" / "broken.json.gz").write_bytes(b"\x1f\x8b\x08\x00not a gzip stream")
     output = tmp_path / "bundles"
@@ -427,7 +362,7 @@ def test_bundles_support_skip_source_and_plaintext_email_verification(snapshot: 
     assert set(summary["files"]) == {"inference", "dataset"}
     assert not (out_skip / "source").exists()
 
-    # The intake already keyed the benchmark emails, so the release keeps them as they are.
+    # The intake already hashed the benchmark emails, so the release keeps them as they are.
     with pa.memory_map(str(out_skip / "dataset/benchmarks/qian/signatures.arrow"), "r") as stream:
         emails = [value for value in pa.ipc.open_file(stream).read_all()["author_email"].to_pylist() if value]
     assert emails and all(value == hash_feature_email(value) for value in emails)

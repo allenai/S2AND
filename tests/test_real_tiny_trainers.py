@@ -23,7 +23,7 @@ from tests.pairwise_release_helpers import convert_release_arrow, write_pairwise
 from tests.training_helpers import write_classic_tiny_bundle
 
 # These publish datasets, which needs the release email key.
-pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
+pytestmark = pytest.mark.tooling
 
 
 def test_fit_classic_fits_real_booster(tmp_path: Path) -> None:

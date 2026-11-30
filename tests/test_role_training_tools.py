@@ -15,7 +15,7 @@ from scripts.intake.assign_block_roles import BlockSpec, assign_block_roles
 from tests.test_build_linker_task_tables import _ORCIDS, _OUTSIDE_HOME, _block_inputs
 
 # These publish datasets, which needs the release email key.
-pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
+pytestmark = pytest.mark.tooling
 
 
 def test_role_b3_masks_shared_orcids_and_rejects_other_roles(tmp_path: Path) -> None:

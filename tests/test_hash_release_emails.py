@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import os
 from itertools import product
@@ -21,8 +20,6 @@ from s2and.incremental_linking.feature_block_arrow import write_arrow_batch_look
 from s2and.text import email_prefix_suffix
 from scripts.common.email_redaction import (
     EMAIL_REDACTED_TOKEN,
-    EmailHmacKeyError,
-    email_key_id,
     find_plaintext_emails,
     hash_feature_email,
     redact_source_tree,
@@ -31,51 +28,44 @@ from scripts.common.email_redaction import (
 )
 from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
 
-# These publish datasets, which needs the release email key.
-pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
+pytestmark = pytest.mark.tooling
 
 
-@pytest.mark.parametrize(
-    "value",
-    [None, "J.Smith@MIT.EDU.", "a@b@c", "a @b"],
+# Outputs of hash_feature_email at 9963fad3 (the 1.4 release), so 1.5 email features match 1.4.
+_SMITH = (
+    "b33a535a92bdbf0b47e95d7c2a6fbd491f9d14d784a7fd483e993d59a2945a65"
+    "@a38eecc02c530ad991047394d6bcc1286617130c0240c126dcce710b2e1cde32"
 )
-def test_hashing_preserves_normalized_email_components(value: str | None) -> None:
-    result = hash_feature_email(value)
-    before = email_prefix_suffix(value) if value else (None, None)
-    after = email_prefix_suffix(result) if result else (None, None)
+V14_HASHES = {
+    "John.Doe@Example.org": (
+        "30f69670bba25e88a97e749a67b8b93db6541ebd309094e5ad0e3c56e7cc3961"
+        "@bfabc37432958b063360d3ad6461c9c4735ae7f8edd46592a5e0f01452b2e4b5"
+    ),
+    "J.Smith@MIT.EDU.": _SMITH,
+    ".j.smith@mit.edu": _SMITH,
+    "a@b@c": "sha256:2b5ed2699e7f0e07e3b715fdea81efc57d48f2176fdaaf274e16b4d8c982661c",
+    "a @b": "sha256:5f514000021ccfa171c9e9d9ecf007436ea21322f9979573fcb837845fc7e4f7",
+    "": "",
+    None: None,
+}
+
+
+@pytest.mark.parametrize(("value", "expected"), V14_HASHES.items())
+def test_hashing_matches_the_1_4_release(value: str | None, expected: str | None) -> None:
+    assert hash_feature_email(value) == expected
+    # Hashed values, including 1.4 hashes in older inputs, pass through unchanged.
+    assert hash_feature_email(expected) == expected
+
+
+@pytest.mark.parametrize("value", ["J.Smith@MIT.EDU.", "a@b@c", "a @b"])
+def test_hashing_preserves_normalized_email_components(value: str) -> None:
+    before = email_prefix_suffix(value)
+    after = email_prefix_suffix(hash_feature_email(value))
     if before[0] is None:
         assert after == (None, None)
     else:
-        assert before[1] is not None
-        key = os.environ["S2AND_EMAIL_HMAC_KEY"].encode()
-
-        def keyed(part: str) -> str:
-            return hmac.new(key, hashlib.sha256(part.encode()).hexdigest().encode(), hashlib.sha256).hexdigest()
-
-        # The local part and the domain are keyed separately, so prefix and suffix equality survive.
-        assert after == (f"s2e1:{email_key_id()}:{keyed(before[0])}", keyed(before[1]))
-    assert hash_feature_email(result) == result
-
-
-def test_legacy_unkeyed_hashes_are_rekeyed_to_the_plaintext_value() -> None:
-    local, domain = "j.smith", "mit.edu"
-    legacy_pair = "@".join(hashlib.sha256(part.encode()).hexdigest() for part in (local, domain))
-    rekeyed = hash_feature_email(legacy_pair)
-    # Re-keying keeps equality with the same address arriving as plaintext.
-    assert rekeyed == hash_feature_email("J.Smith@MIT.edu")
-    assert rekeyed.startswith(f"s2e1:{email_key_id()}:")
-    malformed = "a@b@c"
-    legacy_whole = "sha256:" + hashlib.sha256(malformed.encode()).hexdigest()
-    assert hash_feature_email(legacy_whole) == hash_feature_email(malformed)
-    assert "@" not in hash_feature_email(malformed)
-
-
-def test_values_keyed_with_another_key_are_rejected() -> None:
-    other = "s2e1:" + "0" * 8 + ":" + "c" * 64 + "@" + "d" * 64
-    if email_key_id() == "0" * 8:
-        pytest.skip("test key id collides with the planted id")
-    with pytest.raises(EmailHmacKeyError, match="another release key"):
-        hash_feature_email(other)
+        # The local part and the domain are hashed separately, so prefix and suffix equality survive.
+        assert after == tuple(hashlib.sha256(part.encode()).hexdigest() for part in before)
 
 
 def test_redaction_refreshes_indexes_and_manifests_without_mutating_inputs(tmp_path: Path) -> None:

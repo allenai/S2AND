@@ -147,7 +147,7 @@ def convert_release_arrow(
 ) -> Path:
     """Convert one JSON dataset with the production converter, bound to ``name_counts_path``.
 
-    Pass ``redact_emails`` to key emails as release intake does; that needs the release key.
+    Pass ``redact_emails`` to hash and scrub emails as release intake does.
     """
 
     convert_runtime_dataset_to_arrow(

@@ -41,7 +41,7 @@ from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
 from tests.stage0_world import build_stage0_world
 
 # These publish datasets, which needs the release email key.
-pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
+pytestmark = pytest.mark.tooling
 
 _OUTSIDE_HOME = "0000-0002-1694-233X"
 _ORCIDS = ("0000-0001-5000-0007", "0000-0002-9079-593X", "0000-0002-1825-0855")

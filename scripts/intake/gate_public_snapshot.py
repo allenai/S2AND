@@ -32,12 +32,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from s2and._sha256 import sha256_file  # noqa: E402
-from scripts.common.email_redaction import (  # noqa: E402
-    configure_email_hmac_key,
-    hash_feature_email,
-    require_email_hmac_key,
-    scrub_text_emails,
-)
+from scripts.common.email_redaction import hash_feature_email, scrub_text_emails  # noqa: E402
 
 REDACTED_ABSTRACT_MARKER = "Has Abstract"
 
@@ -495,15 +490,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--no-scrub-emails", action="store_true")
-    parser.add_argument(
-        "--email-hmac-key-file",
-        type=Path,
-        default=None,
-        help="File holding the release email HMAC key (default: the S2AND_EMAIL_HMAC_KEY environment variable).",
-    )
     args = parser.parse_args(argv)
-    configure_email_hmac_key(args.email_hmac_key_file)
-    require_email_hmac_key()
     report = gate_public_dataset(
         dataset_name=args.dataset,
         signatures_json=args.signatures_json,

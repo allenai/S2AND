@@ -16,7 +16,7 @@ from scripts.intake.requests_to_datasets import convert_requests
 from tests.helpers import request_bundle
 
 # These publish datasets, which needs the release email key.
-pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
+pytestmark = pytest.mark.tooling
 
 
 @pytest.mark.parametrize(

@@ -10,7 +10,7 @@ from s2and.arrow_tables import write_name_counts_index
 from tests.helpers import request_bundle
 
 # These publish datasets, which needs the release email key.
-pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
+pytestmark = pytest.mark.tooling
 GOLD = "0000-0002-1694-233X"
 DEPOSITED = "0000-0001-5109-3700"
 HOLDOUT = "0000-0003-3808-2083"

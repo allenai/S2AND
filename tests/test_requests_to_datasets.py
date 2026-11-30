@@ -8,15 +8,13 @@ from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset, read_arrow_collection_root
 from s2and.arrow_tables import write_name_counts_index
 from s2and.incremental_linking.feature_block import write_arrow_ipc_table
-from scripts.common.email_redaction import EMAIL_HMAC_KEY_ENV, EmailHmacKeyError
-from tests.conftest import TEST_EMAIL_HMAC_KEY
+from scripts.common.email_redaction import hash_feature_email
 from tests.helpers import write_minimal_arrow_prediction_bundle
 
-# These publish datasets, which needs the release email key.
-pytestmark = [pytest.mark.tooling, pytest.mark.usefixtures("email_hmac_key")]
+pytestmark = pytest.mark.tooling
 
 
-def test_intake_publishes_and_resumes_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_intake_publishes_and_resumes_snapshot(tmp_path: Path) -> None:
     from scripts.intake.requests_to_datasets import convert_requests
 
     source = tmp_path / "source"
@@ -66,7 +64,7 @@ def test_intake_publishes_and_resumes_snapshot(tmp_path: Path, monkeypatch: pyte
         pass
     assert not any(root.rglob("unrelated"))
     signatures = pa.ipc.open_file(str(dataset / "signatures.arrow")).read_all()
-    assert signatures["author_email"][0].as_py() != "ada@example.org"
+    assert signatures["author_email"][0].as_py() == hash_feature_email("ada@example.org")
     assert signatures["author_affiliations"][0].as_py() == ["Write to [***] or [***]"]
     papers = pa.ipc.open_file(str(dataset / "papers.arrow")).read_all()
     assert papers["paper_id"].to_pylist() == ["p0"]
@@ -78,33 +76,9 @@ def test_intake_publishes_and_resumes_snapshot(tmp_path: Path, monkeypatch: pyte
     assert convert_requests([bundle], root, Path(index), **permissions)["a_lovelace"]["reused"]
     with pytest.raises(ValueError, match="superset"):
         convert_requests([bundle], root, Path(index), **{**permissions, "allowed_papers": frozenset()})
-    # A snapshot keyed with one release key cannot be extended under another.
-    monkeypatch.setenv(EMAIL_HMAC_KEY_ENV, "another-test-only-email-key-" + "0" * 32)
-    with pytest.raises(ValueError, match="another email key"):
-        convert_requests([bundle], root, Path(index), **permissions)
-    monkeypatch.setenv(EMAIL_HMAC_KEY_ENV, TEST_EMAIL_HMAC_KEY)
     (dataset / "papers.arrow").write_bytes(b"damaged")
     with pytest.raises(ValueError, match="papers"):
         convert_requests([bundle], root, Path(index), **permissions)
-
-
-def test_intake_requires_the_email_key_even_without_emails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from scripts.intake.requests_to_datasets import convert_requests
-
-    source = tmp_path / "source"
-    write_minimal_arrow_prediction_bundle(source, include_specter=True)
-    bundle = tmp_path / "a_lovelace.arrow.tar.gz"
-    with tarfile.open(bundle, "w:gz") as archive:
-        for path in source.glob("*.arrow"):
-            archive.add(path, arcname=path.name)
-    index, _ = write_name_counts_index(tmp_path, ({}, {}, {}, {}))
-    monkeypatch.delenv(EMAIL_HMAC_KEY_ENV)
-    root = tmp_path / "snapshot"
-    with pytest.raises(EmailHmacKeyError):
-        convert_requests(
-            [bundle], root, Path(index), allowed_papers=frozenset({"p0"}), abstract_allowed_papers=frozenset()
-        )
-    assert not root.exists()
 
 
 def test_failed_intake_append_preserves_prior_permissions(tmp_path: Path) -> None:

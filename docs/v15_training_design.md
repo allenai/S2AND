@@ -84,12 +84,17 @@ samples directly from the same frozen partitions, excludes query endpoints, fits
 ledger scores, and requires mined validation pairs. Judge-only `merged_unlabeled` pairs have a separate budget.
 
 The trainer requires an existing Arrow-backed model plan. Run `scripts.release.write_release_bundles`
-on the prepared snapshot with `--model` omitted to write
-`dataset/pairwise/model_plan.json` in the new output root.
+on the prepared snapshot with `--model` omitted. Copy the contents of the `dataset` bundle and the
+`inference/name_counts_index` directory into one fresh root. The dataset manifests resolve the index
+relative to that combined root. Use its plan and index for both training and calibration.
+Create a fresh, empty `matrix-work` directory before training.
 
 ~~~sh
 uv run --offline --no-sync python -m scripts.release.write_release_bundles \
   --snapshot prepared-snapshot --output-root pairwise-fit-data --skip-source-bundle
+mkdir pairwise-fit-root matrix-work
+cp -R pairwise-fit-data/dataset/. pairwise-fit-root/
+cp -R pairwise-fit-data/inference/name_counts_index pairwise-fit-root/
 uv run --offline --no-sync python -m scripts.linker.build_linker_inputs \
   --identity-evidence evidence/manifest.json --block-role-assignments freeze/assignments.json \
   --fit-pool-only --model-path inference/production_model_v1.4 \
@@ -99,16 +104,16 @@ uv run --offline --no-sync python -m scripts.pairwise.mine_pairwise_pairs \
   --block-inputs mining-inputs/inputs.json --pairs-per-block 2000 --verified-pair-fraction 0.05 \
   --pairs-per-block-floor 100 --output mined/pairs.csv
 uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
-  --model-plan pairwise-fit-data/dataset/pairwise/model_plan.json \
-  --name-counts-index-root inference/name_counts_index \
+  --model-plan pairwise-fit-root/pairwise/model_plan.json \
+  --name-counts-index-root pairwise-fit-root/name_counts_index \
   --block-inputs mining-inputs/inputs.json --identity-evidence evidence/manifest.json \
   --block-role-assignments freeze/assignments.json --matrix-work-dir matrix-work \
   --pairs-per-block 2000 --verified-pair-fraction 0.05 --pairs-per-block-floor 100 \
   --output-dir pairwise-model --n-jobs N --run-full
 uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate-eps \
-  --source-bundle pairwise-model --model-plan pairwise-fit-data/dataset/pairwise/model_plan.json \
+  --source-bundle pairwise-model --model-plan pairwise-fit-root/pairwise/model_plan.json \
   --output-bundle calibrated-pairwise-1.5 --output-report benchmark-eps.json \
-  --name-counts-index-root inference/name_counts_index --n-jobs N
+  --name-counts-index-root pairwise-fit-root/name_counts_index --n-jobs N
 ~~~
 
 ### 2. Reseed, freeze tasks, and fit the linker

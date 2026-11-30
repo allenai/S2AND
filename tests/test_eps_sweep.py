@@ -289,6 +289,25 @@ def test_eps_sweep_uses_production_native_planner(monkeypatch, raw_config, neigh
     assert telemetry[0]["subblocking_telemetry"]["graph_fallback_native"] is True
 
 
+def test_eps_sweep_keeps_real_block_named_like_a_generated_subblock(monkeypatch):
+    """A real block named like a generated subblock keeps every member, as in production."""
+    monkeypatch.setattr(
+        subblocking, "_make_subblocks_with_telemetry_arrow_rust", lambda *a, **k: ({"x": ["s1"], "y": ["s2"]}, {}, {})
+    )
+    blocks, _ = sweep_eps_on_linking_gold._build_arrow_subblocked_block_dict(
+        args=argparse.Namespace(batching_threshold=1, use_orcid_subblocking=False),
+        clusterer=SimpleNamespace(_subblocking_prefix_counts=dict),
+        block_dict={"a": ["s1", "s2"], "a|subblock=x": ["other"]},
+        target_signature_ids={"s1", "other"},
+        arrow_dataset=cast(ArrowDataset, object()),
+    )
+    assert blocks == {
+        "a|subblock=x|collision=0001": ["s1"],
+        "a|subblock=y": ["s2"],
+        "a|subblock=x": ["other"],
+    }
+
+
 @pytest.mark.parametrize(
     "result",
     [{"a": ["1", "2"], "b": ["2", "3"]}, {"a": ["1", "2", "3"]}],

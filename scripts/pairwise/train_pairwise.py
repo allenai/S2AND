@@ -573,8 +573,10 @@ def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
         ):
             if role not in plan.datasets["augmented"].files:
                 continue
+            # Read IDs as text like the trainer, so the guard checks the IDs that train.
             pair_frame = _map_fixed_pair_labels(
-                pd.read_csv(plan.datasets["augmented"].files[role]), f"augmented {population}"
+                cast(pd.DataFrame, ANDData.maybe_load_dataframe(str(plan.datasets["augmented"].files[role]))),
+                f"augmented {population}",
             )
             members.update(
                 source_members(

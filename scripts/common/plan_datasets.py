@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from typing import cast
 
 import pandas as pd
 
@@ -198,7 +199,9 @@ def development_split_members(name: str, dataset: ModelDataset, *, random_seed: 
     if dataset.split_mode == "fixed_pairs":
         members: list[set[str]] = []
         for role in ("train_pairs", "val_pairs"):
-            pairs = _map_fixed_pair_labels(pd.read_csv(dataset.files[role]), f"{name} {role}")
+            # Read IDs as text like the trainer, so "001" and "NA" keep their identity.
+            frame = cast(pd.DataFrame, ANDData.maybe_load_dataframe(str(dataset.files[role])))
+            pairs = _map_fixed_pair_labels(frame, f"{name} {role}")
             members.append(
                 {str(value) for pair in pairs.iloc[:, :2].itertuples(index=False, name=None) for value in pair}
             )

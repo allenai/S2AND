@@ -305,6 +305,7 @@ def _build_arrow_subblocked_block_dict(
 ) -> tuple[dict[str, list[str]], list[dict[str, Any]]]:
     """Subblock target-bearing blocks with the production native planner."""
 
+    from s2and.model.bulk import _allocate_subblock_key
     from s2and.subblocking import _make_subblocks_with_telemetry_arrow_rust, _resolve_graph_subblocking_config
 
     config = _resolve_graph_subblocking_config(getattr(clusterer, "subblocking_graph_config", None))
@@ -340,7 +341,13 @@ def _build_arrow_subblocked_block_dict(
                     f"Arrow subblocking produced oversized subblock {block_key}|subblock={subblock_key}: "
                     f"{len(subblock_signatures)} > {threshold}"
                 )
-            subblocked[f"{block_key}|subblock={subblock_key}"] = subblock_signatures
+            # A real block may already use a generated name; production's allocator keeps both.
+            generated_key = _allocate_subblock_key(
+                f"{block_key}|subblock={subblock_key}",
+                original_block_keys=block_dict.keys(),
+                emitted_block_keys=subblocked.keys(),
+            )
+            subblocked[generated_key] = subblock_signatures
 
         telemetry_rows.append(
             {

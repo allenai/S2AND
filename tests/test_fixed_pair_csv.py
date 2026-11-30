@@ -101,3 +101,43 @@ def test_fixed_pairs_reject_ambiguous_or_missing_named_columns(columns: list[str
 
     with pytest.raises(ValueError, match="fixed-pair columns in train"):
         dataset.fixed_train_val_pairs()
+
+
+def test_split_membership_check_reads_text_identifiers(tmp_path: Path) -> None:
+    """The split guard reads the IDs that training reads: "001" stays text and "NA" stays present."""
+    from s2and.production_training_contract import ModelDataset
+    from scripts.common.plan_datasets import development_split_members
+
+    header = "signature_id_1,signature_id_2,label\n"
+    (tmp_path / "train_pairs.csv").write_text(header + "001,NA,1\n002,003,0\n", encoding="utf-8")
+    (tmp_path / "val_pairs.csv").write_text(header + "004,None,1\n", encoding="utf-8")
+    dataset = ModelDataset(
+        files={role: tmp_path / f"{role}.csv" for role in ("train_pairs", "val_pairs", "heldout_pairs")}
+        | {"arrow": tmp_path},
+        sha256={},
+    )
+
+    training, validation = development_split_members("source", dataset, random_seed=0)
+
+    assert training == {"001", "NA", "002", "003"}
+    assert validation == {"004", "None"}
+
+
+def test_medline_pair_splits_read_text_identifiers_and_split_by_seed(tmp_path: Path) -> None:
+    """Preparation and finalization share one seeded Medline split over text IDs."""
+    from scripts.pairwise._pairwise_augmentation import medline_pair_splits
+
+    header = "signature_id_1,signature_id_2,label\n"
+    train_rows = "001,NA,1\n002,003,0\n006,NULL,1\n"
+    (tmp_path / "train_pairs.csv").write_text(header + train_rows, encoding="utf-8")
+    (tmp_path / "test_pairs.csv").write_text(header + "005,nan,0\n", encoding="utf-8")
+
+    # Seed 4 draws the mask [False, True, False], so train and validation are both nonempty.
+    splits = medline_pair_splits(tmp_path, seed=4)
+
+    rows = {split: [tuple(row) for row in frame.itertuples(index=False, name=None)] for split, frame in splits.items()}
+    assert rows == {
+        "train": [("002", "003", 0)],
+        "val": [("001", "NA", 1), ("006", "NULL", 1)],
+        "test": [("005", "nan", 0)],
+    }

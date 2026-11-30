@@ -180,6 +180,14 @@ def test_pairwise_bundle_adds_mined_pairs_to_both_heads_without_fitting_the_vali
     mined_labels = {"train": [1, 0, 0, 0, 0, 1], "val": [1]}
     fit = train_pairwise._fit_pairwise_model
     heads = []
+    winning_params: dict[str, dict[str, Any]] = {}
+    incumbent = {"num_leaves": 7, "n_estimators": 5, "random_state": 7, "n_jobs": 20, "monotone_constraints": "0"}
+    args.incumbent_parameters = tmp_path / "incumbent.json"
+    args.incumbent_parameters.write_text(
+        json.dumps({"main": incumbent, "nameless": incumbent}), encoding="utf-8", newline="\n"
+    )
+    # Force ties so both fits select and record an incumbent.
+    monkeypatch.setattr(train_pairwise, "roc_auc_score", lambda *_args: 0.5)
 
     def confirm_union(*fit_args: Any, **kwargs: Any) -> Any:
         heads.append(kwargs["feature_prefix"])
@@ -187,7 +195,16 @@ def test_pairwise_bundle_adds_mined_pairs_to_both_heads_without_fitting_the_vali
             np.testing.assert_array_equal(
                 np.load(fit_args[1][f"y_{split}"])[len(benchmark_pairs) :], mined_labels[split]
             )
-        return fit(*fit_args, **kwargs)
+        model, auc, selection = fit(*fit_args, **kwargs)
+        params = model.classifier.get_params()
+        prefix = kwargs["feature_prefix"]
+        if kwargs["fixed"] is None:
+            assert selection["selected_source"] == "incumbent"
+            winning_params[prefix] = params
+        else:
+            assert selection["selected_source"] == "fixed"
+            assert params == winning_params[prefix]
+        return model, auc, selection
 
     monkeypatch.setattr(train_pairwise, "_fit_pairwise_model", confirm_union)
     result = train_pairwise.train_pairwise_bundle(args)
@@ -203,6 +220,19 @@ def test_pairwise_bundle_adds_mined_pairs_to_both_heads_without_fitting_the_vali
     config = json.loads((args.output_dir / "reproducibility" / "pairwise_training_config.json").read_text("utf-8"))
     assert config["mined_pairs"][ROLE_SHA256_FIELD] == world.roles.sha256
     assert config["mined_pairs"]["pairwise_validation_blocks"] == ["b crane"]
+
+    summary_path = args.output_dir / "reproducibility" / "pairwise_training_summary.json"
+    saved_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    args.fixed_parameters = tmp_path / "fixed.json"
+    args.fixed_parameters.write_text(
+        json.dumps({head: saved_summary[f"{head}_pairwise_best_params"] for head in ("main", "nameless")}),
+        encoding="utf-8",
+        newline="\n",
+    )
+    args.incumbent_parameters = None
+    args.output_dir = tmp_path / "replayed-pairwise"
+    train_pairwise.train_pairwise_bundle(args)
+    assert heads == ["", "nameless_", "", "nameless_"]
 
 
 @pytest.mark.parametrize(

@@ -394,7 +394,7 @@ def test_incumbent_parameters_compete_with_the_search_winner(
     assert auc == max(search_auc, incumbent_auc)
     if selected == "incumbent":
         assert model.classifier is candidate
-        assert model.best_params == incumbent
+        assert model.best_params == incumbent_params
     else:
         assert model.classifier is refit
         assert model.best_params == searched

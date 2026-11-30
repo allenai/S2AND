@@ -515,7 +515,8 @@ def _fit_pairwise_model(
             for key, value in incumbent.items()
             if key not in {"n_jobs", "random_state", "monotone_constraints"}
         }
-        classifier = LGBMClassifier(**(search_defaults | overrides)).fit(X_train, y_train, feature_name=feature_names)
+        applied = search_defaults | overrides
+        classifier = LGBMClassifier(**applied).fit(X_train, y_train, feature_name=feature_names)
         _validate_native_lightgbm_model(classifier, role)
         # A named classifier warns on bare arrays; the checked path names the columns.
         probabilities = np.asarray(
@@ -525,7 +526,7 @@ def _fit_pairwise_model(
         selection["incumbent_validation_roc_auc"] = incumbent_roc_auc
         if incumbent_roc_auc >= validation_roc_auc:
             model.classifier = classifier
-            model.best_params = dict(incumbent)
+            model.best_params = applied
             validation_roc_auc = incumbent_roc_auc
             selection["selected_source"] = "incumbent"
     gc.collect()

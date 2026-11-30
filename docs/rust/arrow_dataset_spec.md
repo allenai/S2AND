@@ -280,7 +280,7 @@ omitted; when present, they must have the listed type.
 | `author_affiliations` | `list<string>` | yes | Author affiliations; prefer empty list over null |
 | `author_orcid` | `string` | yes | Optional column containing ORCID evidence when available |
 | `author_position` | `int64` | no | Author position on the paper |
-| `author_block` | `string` | yes | Optional column containing the S2 block key; needed for block reconstruction/eval |
+| `author_block` | `string` | yes | S2 block key. Membership readers group null and empty under `""` and preserve literal names such as `"None"`. The training reader requires a nonempty key. |
 | `author_email` | `string` | yes | Optional column containing author email |
 | `source_author_ids` | `list<string>` | yes | Optional column containing upstream author ids |
 

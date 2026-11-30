@@ -30,7 +30,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from s2and import __version__, feature_port  # noqa: E402
 from s2and._sha256 import sha256_file  # noqa: E402
-from s2and.arrow_inputs import ArrowDataset  # noqa: E402
+from s2and.arrow_inputs import ArrowDataset, arrow_block_name  # noqa: E402
 from s2and.incremental_linking.array_validation import as_retrieval_rank_uint16_1d  # noqa: E402
 from s2and.incremental_linking.artifact import (  # noqa: E402
     save_incremental_linking_artifact,
@@ -482,7 +482,7 @@ def _load_arrow_signature_blocks(
                 blocks = batch.column(1).to_pylist()
                 out.update(
                     {
-                        str(signature_id): str(block or "")
+                        str(signature_id): arrow_block_name(block)
                         for signature_id, block in zip(signature_ids, blocks, strict=True)
                         if signature_id is not None
                     }

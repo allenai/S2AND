@@ -49,7 +49,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from s2and.arrow_inputs import ArrowDataset  # noqa: E402
+from s2and.arrow_inputs import ArrowDataset, arrow_block_name  # noqa: E402
 from s2and.consts import normalize_paper_year  # noqa: E402
 
 
@@ -69,7 +69,7 @@ def arrow_blocks(arrow_dataset: ArrowDataset) -> dict[str, list[str]]:
     signature_ids = table.column("signature_id").to_pylist()
     author_blocks = table.column("author_block").to_pylist()
     for signature_id, author_block in zip(signature_ids, author_blocks, strict=True):
-        blocks[str(author_block)].append(str(signature_id))
+        blocks[arrow_block_name(author_block)].append(str(signature_id))
     return dict(blocks)
 
 

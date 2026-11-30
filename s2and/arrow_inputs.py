@@ -379,6 +379,11 @@ def normalize_arrow_paths(paths: Mapping[Any, Any], *, omit_none: bool = False) 
     return normalized
 
 
+def arrow_block_name(value: str | None) -> str:
+    """Return the membership key for a nullable Arrow author block."""
+    return "" if value is None else value
+
+
 def arrow_string_array(values: Sequence[str]) -> Any:
     """Build an Arrow string array of non-null strings from its UTF-8 bytes and offsets.
 

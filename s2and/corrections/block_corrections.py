@@ -390,6 +390,7 @@ def arrow_small_block_signatures(arrow_lease: Any, block_dict: Mapping[str, Sequ
                     strict=True,
                 ):
                     candidates[str(signature_id)] = block
+        # Missing dataset blocks use request size for correction eligibility.
         needed = {block for block in candidates.values() if block is not None}
         if needed:
             # Request partitions can differ from author_block, so its counts

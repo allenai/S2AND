@@ -1,6 +1,7 @@
 """Exercise the prediction tutorial's block grouping, routes, and output."""
 
 import json
+from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +12,39 @@ from scripts import tutorial_for_predicting_with_the_prod_model as tutorial
 from tests.helpers import write_minimal_arrow_prediction_bundle
 
 pytestmark = pytest.mark.tooling
+
+
+def test_arrow_membership_readers_agree_on_missing_block_names(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    from s2and.incremental_linking.feature_block import write_arrow_batch_lookup_index, write_arrow_ipc_table
+    from scripts.eps.sweep_eps_on_linking_gold import _read_target_blocks
+    from scripts.linker.train_linker_and_finalize import _load_arrow_signature_blocks
+    from scripts.release.verification.profile_promoted_incremental_arrow import read_signature_blocks
+    from tests.helpers import write_test_arrow_artifact_manifest
+
+    paths = write_minimal_arrow_prediction_bundle(tmp_path, include_specter=True)
+    path = Path(paths["signatures"])
+    with pa.OSFile(str(path), "rb") as source:
+        signatures = pa.ipc.open_file(source).read_all().slice(0, 3)
+    field = signatures.schema.field("author_block")
+    signatures = signatures.set_column(
+        signatures.schema.get_field_index(field.name), field, [pa.array([None, "", "None"], type=field.type)]
+    )
+    # Rewrite the table and build its lookup index for the real dataset handle.
+    write_arrow_ipc_table(signatures, path)
+    write_arrow_batch_lookup_index(
+        path, paths["signatures_batch_index"], key_column="signature_id", table_name="signatures"
+    )
+    write_test_arrow_artifact_manifest(tmp_path, paths)
+    first, second, third = signatures["signature_id"].to_pylist()
+    expected = {"": [first, second], "None": [third]}
+    with ArrowDataset.open(tmp_path) as arrow:
+        assert tutorial.arrow_blocks(arrow) == expected
+        assert _read_target_blocks(Namespace(), arrow, {first, third}) == expected
+        assert _load_arrow_signature_blocks(arrow) == {first: "", second: "", third: "None"}
+        with arrow.use() as lease, lease.open_file("signatures") as source:
+            assert read_signature_blocks(source) == expected
 
 
 def _load(monkeypatch: pytest.MonkeyPatch, clusterer: object) -> list[tuple[Path, int]]:

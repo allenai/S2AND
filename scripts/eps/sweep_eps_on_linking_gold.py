@@ -37,7 +37,7 @@ import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 
 from s2and._sha256 import sha256_file as _hash_file
-from s2and.arrow_inputs import ArrowDataset
+from s2and.arrow_inputs import ArrowDataset, arrow_block_name
 from s2and.corrections.block_corrections import arrow_small_block_signatures, year_gap_split_enabled
 from s2and.incremental_linking.attach_reuse import AttachReuse
 from scripts.common.initial_query_sources import MAP_SHA256_FIELD, load_initial_query_sources
@@ -218,14 +218,6 @@ def _output_dir(args: argparse.Namespace) -> Path:
     return DEFAULT_OUTPUT_ROOT / args.dataset
 
 
-def _optional_str(value: Any) -> str | None:
-    """Return a string or None for nullable Arrow/Pandas scalar values."""
-
-    if value is None or pd.isna(value):
-        return None
-    return str(value)
-
-
 def _read_target_blocks(
     args: argparse.Namespace,
     arrow_dataset: ArrowDataset,
@@ -256,13 +248,13 @@ def _read_target_blocks(
     if missing_target_ids:
         raise ValueError(f"Arrow signatures table is missing target signature ids: {missing_target_ids[:10]}")
 
-    target_blocks = sorted({_optional_str(block_key) or "" for block_key in target_table["author_block"].to_pylist()})
-    block_column = pc.fill_null(table["author_block"], "")
+    target_blocks = sorted({arrow_block_name(block_key) for block_key in target_table["author_block"].to_pylist()})
+    block_column = pc.fill_null(table["author_block"], arrow_block_name(None))
     block_values = pa.array(target_blocks, type=block_column.type)
     data = table.filter(pc_any.is_in(block_column, value_set=block_values)).to_pydict()
     block_dict: dict[str, list[str]] = defaultdict(list)
     for signature_id, block_key in zip(data["signature_id"], data["author_block"], strict=True):
-        block_dict[_optional_str(block_key) or ""].append(str(signature_id))
+        block_dict[arrow_block_name(block_key)].append(str(signature_id))
     return dict(block_dict)
 
 

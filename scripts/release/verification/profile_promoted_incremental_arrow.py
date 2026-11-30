@@ -22,7 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from s2and._atomic_io import write_fresh_json  # noqa: E402
 from s2and._sha256 import sha256_file as _sha256_file  # noqa: E402
-from s2and.arrow_inputs import ArrowDataset, read_arrow_collection_root  # noqa: E402
+from s2and.arrow_inputs import ArrowDataset, arrow_block_name, read_arrow_collection_root  # noqa: E402
 
 RUNNER = "promoted_incremental_arrow_profile"
 MAX_BOUNDED_QUERIES = 400
@@ -156,7 +156,7 @@ def read_signature_blocks(source_file: BinaryIO) -> dict[str, list[str]]:
         rows = pa.ipc.open_file(source).read_all().select(["signature_id", "author_block"]).to_pylist()
     blocks: dict[str, list[str]] = {}
     for row in rows:
-        blocks.setdefault(str(row["author_block"] or ""), []).append(str(row["signature_id"]))
+        blocks.setdefault(arrow_block_name(row["author_block"]), []).append(str(row["signature_id"]))
     return blocks
 
 

@@ -102,6 +102,7 @@ def load_signatures_from_arrow(
         if signature_id in signatures:
             raise ValueError(f"signatures Arrow contains duplicate signature_id={signature_id!r}")
         paper_id = _required_id_value(row.get("paper_id"), "signatures", "paper_id", row_index)
+        # Training requires an explicit block to construct ANDData.
         author_block = _required_id_value(row.get("author_block"), "signatures", "author_block", row_index)
         orcid = row.get("author_orcid")
         signatures[signature_id] = Signature(

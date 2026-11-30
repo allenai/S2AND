@@ -207,14 +207,10 @@ uv run --no-project --python 3.11 --with 'maturin==1.14.1' maturin build `
 uv run --no-project python `
   scripts/release/verification/verify_production_model_distributions.py `
   --dist-dir $DistRoot `
-  --source-root .
-uv run --no-project python `
-  scripts/release/verification/verify_rust_distribution_licenses.py `
-  --dist-dir $DistRoot
+  --source-root . --with-rust-licenses
 ```
 
-The inventory verifier checks declared runtime assets and rejects packaged model paths and default model declarations.
-The license verifier checks both archives for the required notices.
+The verifier checks runtime assets and license notice bytes, and rejects packaged model paths and default model declarations.
 
 For a bounded local Arrow layout check:
 

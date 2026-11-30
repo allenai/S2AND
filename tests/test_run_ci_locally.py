@@ -19,8 +19,10 @@ from s2and.production_bundle import _write_json
 from scripts.dev import run_ci_locally as run_ci
 from scripts.dev import sync_feature_schema, sync_version
 from scripts.eps.sweep_curves import write_json
-from scripts.release.verification.verify_production_model_distributions import verify_production_model_distributions
-from scripts.release.verification.verify_rust_distribution_licenses import LICENSE_PATHS, verify_archive
+from scripts.release.verification.verify_production_model_distributions import (
+    LICENSE_PATHS,
+    verify_production_model_distributions,
+)
 from tests import shell_helpers
 from tests.shell_helpers import run_bash
 
@@ -53,8 +55,16 @@ RELEASE_MEMBERS = {
     ORCID_V1_4_MANIFEST_PATH: b"{}\n",
     GENERIC_MEMBER_PATH: b"{}\n",
 }
-SOURCE_MEMBERS = {**RELEASE_MEMBERS, MODULE_PATH: b""}
-WHEEL_MEMBERS = {**SOURCE_MEMBERS, NATIVE_PATH: b"native", METADATA_PATH: b"Name: s2and\n"}
+LICENSE_MEMBERS = {path: f"license text: {path}".encode() for path in LICENSE_PATHS}
+WHEEL_LICENSE_MEMBERS = {f"s2and-0.0.0.dist-info/licenses/{path}": data for path, data in LICENSE_MEMBERS.items()}
+SOURCE_MEMBERS = {**RELEASE_MEMBERS, **LICENSE_MEMBERS, MODULE_PATH: b""}
+WHEEL_MEMBERS = {
+    **RELEASE_MEMBERS,
+    **WHEEL_LICENSE_MEMBERS,
+    MODULE_PATH: b"",
+    NATIVE_PATH: b"native",
+    METADATA_PATH: b"Name: s2and\n",
+}
 
 
 def test_local_ci_runner_lifecycle_and_gates(
@@ -442,56 +452,38 @@ def _write_distribution_fixture(
 
 
 def test_distribution_and_license_archive_verifiers(tmp_path: Path, subtests: pytest.Subtests) -> None:
-    # 1. Rust license notice verifier (wheel & sdist valid + missing + tampered)
-    source = tmp_path / "license_source"
-    base_notices = {path: f"license text: {path}".encode() for path in LICENSE_PATHS}
-    for path, payload in base_notices.items():
-        target = source / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(payload)
-
-    for idx, (kind, damage) in enumerate(
-        (("wheel", None), ("sdist", None), ("wheel", "missing"), ("sdist", "missing"), ("sdist", "changed"))
+    for idx, (kind, override) in enumerate(
+        (("wheel", None), ("sdist", None), ("wheel", b"truncated notice"), ("sdist", b"truncated notice"))
     ):
-        with subtests.test(license_kind=kind, damage=damage):
-            notices = dict(base_notices)
-            if damage == "missing":
-                del notices[LICENSE_PATHS[-1]]
-            elif damage == "changed":
-                notices[LICENSE_PATHS[-1]] = b"truncated notice"
-            archive = tmp_path / (f"lic_{idx}.whl" if kind == "wheel" else f"lic_{idx}.tar.gz")
+        with subtests.test(license_kind=kind, override=override):
+            dist_dir, source_root = _write_distribution_fixture(
+                tmp_path / f"notice_{idx}",
+                wheel_overrides={next(iter(WHEEL_LICENSE_MEMBERS)): override} if kind == "wheel" else None,
+                sdist_overrides={LICENSE_PATHS[0]: override} if kind == "sdist" else None,
+            )
             if kind == "wheel":
-                with zipfile.ZipFile(archive, "w") as wheel:
-                    wheel.writestr("s2and_rust-1.0.dist-info/METADATA", "Name: s2and-rust\n")
-                    for path, payload in notices.items():
-                        wheel.writestr(f"s2and_rust-1.0.dist-info/licenses/{path}", payload)
-            else:
-                with tarfile.open(archive, "w:gz") as sdist:
-                    for path, payload in notices.items():
-                        member = tarfile.TarInfo(f"s2and_rust-1.0/{path}")
-                        member.size = len(payload)
-                        sdist.addfile(member, io.BytesIO(payload))
-            if damage:
-                with pytest.raises(ValueError, match="license notice"):
-                    verify_archive(archive, source)
-            else:
-                verify_archive(archive, source)
+                wheel_path = next(dist_dir.glob("*.whl"))
+                wheel_path.rename(wheel_path.with_name(f"other-{wheel_path.name}"))
+            verify_production_model_distributions(dist_dir=dist_dir, source_root=source_root)
+            with pytest.raises(ValueError, match="license notice"):
+                verify_production_model_distributions(
+                    dist_dir=dist_dir, source_root=source_root, license_archives=sorted(dist_dir.iterdir())
+                )
 
-    # 2. Production model distribution verifier: valid maturin layouts & rejection guards
     with subtests.test("valid-maturin-wheel-and-sdist-layouts"):
         dist_dir, source_root = _write_distribution_fixture(tmp_path / "valid_dist")
-        licensed = {
-            "s2and-0.0.0.dist-info/licenses/LICENSE": b"license\n",
-            "s2and-0.0.0.dist-info/sboms/s2and_rust.cyclonedx.json": b"{}\n",
-        }
-        with zipfile.ZipFile(dist_dir / "s2and-0.0.0-cp313-cp313-musllinux_1_2_x86_64.whl", "w") as wheel:
-            for path, payload in {**WHEEL_MEMBERS, **licensed}.items():
+        wheel_path = dist_dir / "s2and-0.0.0-cp313-cp313-musllinux_1_2_x86_64.whl"
+        with zipfile.ZipFile(wheel_path, "w") as wheel:
+            for path, payload in WHEEL_MEMBERS.items():
                 if path != NATIVE_PATH:
                     wheel.writestr(path, payload)
+            wheel.writestr("s2and-0.0.0.dist-info/sboms/s2and_rust.cyclonedx.json", b"{}\n")
             wheel.writestr("s2and/_s2and_rust.cpython-313-x86_64-linux-musl.so", b"native")
             wheel.writestr("s2and.libs/libgcc_s-f685abf1.so.1", b"runtime")
             wheel.writestr("s2and.libs/libstdc++-1b2c0963.so.6", b"runtime")
-        verify_production_model_distributions(dist_dir=dist_dir, source_root=source_root)
+        verify_production_model_distributions(
+            dist_dir=dist_dir, source_root=source_root, license_archives=sorted(dist_dir.iterdir())
+        )
 
     for archive_kind, replacement, message in (
         ("sdist", None, "missing required distribution files"),

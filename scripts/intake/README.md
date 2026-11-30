@@ -59,6 +59,26 @@ Preserve raw name parts; the runtime owns canonical normalization.
 A second normalization pass can change compound first names.
 Preserve record order and exact split identities unless the new release deliberately replaces them.
 
+Check every benchmark against this release's S2AG and abstract-sharing lists, even when its records did
+not change, because papers leave S2AG between releases. Use the lists that request intake uses. Gate each
+dataset into a fresh directory, and prepare benchmarks from the gated root:
+
+```powershell
+uv run --no-sync python -m scripts.intake.gate_public_snapshot --dataset qian `
+  --signatures-json <corrected-source-root>/qian/qian_signatures.json `
+  --papers-json <corrected-source-root>/qian/qian_papers.json `
+  --clusters-json <corrected-source-root>/qian/qian_clusters.json `
+  --specter-pickle <corrected-source-root>/qian/qian_specter2.pkl `
+  --unknown-signatures-json <qian-unknown-signature-list> --pair-file <each-qian-fixed-pair-file> `
+  --allowed-papers s2ag-papers.json --abstract-allowed-papers shareable-abstracts.json `
+  --output-dir <gated-source-root>/qian
+```
+
+The gate drops papers outside S2AG with their signatures, clusters, vectors and pairs, writes `Has Abstract`
+for restricted abstracts, and hashes emails. It reads only the files it is given; carry other sidecars across
+yourself and check them against `preparation_report.public_gate.json`. When it removes records a released
+model was fit on, publish `population_corrections.json` as [Stage 0](../../docs/release.md#stage-0-choose-the-input-snapshot) describes.
+
 Prepare benchmark populations from the corrected records:
 
 ```powershell

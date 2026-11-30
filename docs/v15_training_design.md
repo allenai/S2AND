@@ -40,7 +40,8 @@ uv run --offline --no-sync python -m scripts.intake.assign_block_roles \
 ~~~
 
 Intake filters non-S2AG papers, preserves restricted abstracts as `Has Abstract`, hashes structured
-email, and scrubs plaintext before sampling. The release bundle writer scans for plaintext by default.
+email, and scrubs plaintext before sampling. Gate the seven JSON benchmarks against the same lists every
+release, even unchanged ones, before preparing them ([benchmark gate](../scripts/intake/README.md#prepare-the-next-data-update)). The release bundle writer scans for plaintext by default.
 Supply reviewed signature vetoes with `--reviewed-errors-json`. Inspect per-block join and exclusion counts.
 Evidence excludes blocks above 2% join errors or 10% missing export rows by default. Rejected joins veto affected
 mentions. Same-paper ambiguities also veto mentions and are counted separately.

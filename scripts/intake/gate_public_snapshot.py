@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import ijson
+import numpy as np
 import pyarrow.parquet as pq
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -403,11 +404,24 @@ def gate_public_dataset(
     if specter_pickle is not None:
         with specter_pickle.open("rb") as inp:
             raw_specter = pickle.load(inp)
-        if not isinstance(raw_specter, dict):
-            raise ValueError(f"Expected dict in SPECTER2 pickle: {specter_pickle}")
-        specter_before = len(raw_specter)
-        kept_specter = {str(pid): vec for pid, vec in raw_specter.items() if str(pid) in kept_paper_ids}
-        specter_after = len(kept_specter)
+        # Corrected sources store (matrix, paper ids); older ones store a dict. Write back the form that was read.
+        kept_specter: dict[str, Any] | tuple[Any, Any]
+        if isinstance(raw_specter, dict):
+            specter_before = len(raw_specter)
+            kept_specter = {str(pid): vec for pid, vec in raw_specter.items() if str(pid) in kept_paper_ids}
+            specter_after = len(kept_specter)
+        elif isinstance(raw_specter, tuple) and len(raw_specter) == 2:
+            matrix, paper_ids = raw_specter
+            if len(matrix) != len(paper_ids):
+                raise ValueError(
+                    f"SPECTER2 pickle has {len(matrix)} vectors for {len(paper_ids)} ids: {specter_pickle}"
+                )
+            keep = [index for index, pid in enumerate(paper_ids) if str(pid) in kept_paper_ids]
+            specter_before = len(paper_ids)
+            kept_specter = (np.asarray(matrix)[keep], np.asarray(paper_ids)[keep])
+            specter_after = len(keep)
+        else:
+            raise ValueError(f"Expected a dict or a (matrix, paper ids) pair in SPECTER2 pickle: {specter_pickle}")
         out_specter = output_dir / specter_pickle.name
         tmp_pkl = Path(
             tempfile.NamedTemporaryFile(dir=output_dir, prefix=".specter.", suffix=".tmp", delete=False).name

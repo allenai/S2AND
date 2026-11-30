@@ -29,7 +29,8 @@ pub(crate) fn upper_triangle_range_len(
 }
 
 /// Pairs before row `row` of the upper triangle of a block of `block_size`.
-fn row_start(block_size: usize, row: usize) -> usize {
+#[inline]
+pub(crate) fn row_start(block_size: usize, row: usize) -> usize {
     row * block_size - row * (row + 1) / 2
 }
 
@@ -124,7 +125,7 @@ mod tests {
             }
         }
         // Large blocks, near row boundaries where rounding could slip.
-        for block_size in [100_003usize, 1_000_000, 3_000_017] {
+        for block_size in [65_536usize, 65_537, 100_003, 1_000_000, 3_000_017] {
             let total = upper_triangle_total_pairs(block_size);
             for row in [
                 0usize,
@@ -136,13 +137,18 @@ mod tests {
                 block_size - 2,
             ] {
                 let start = row_start(block_size, row);
-                for offset in [start.saturating_sub(1), start, start + 1] {
-                    if offset < total {
-                        let (left, right) = upper_triangle_pair_at(block_size, offset);
-                        assert!(row_start(block_size, left) <= offset);
-                        assert_eq!(right, left + 1 + offset - row_start(block_size, left));
-                        assert!(right < block_size);
-                    }
+                let remaining = block_size - row;
+                assert_eq!(start, total - remaining * (remaining - 1) / 2);
+                assert_eq!(upper_triangle_pair_at(block_size, start), (row, row + 1));
+                assert_eq!(
+                    upper_triangle_pair_at(block_size, row_start(block_size, row + 1) - 1),
+                    (row, block_size - 1)
+                );
+                if row > 0 {
+                    assert_eq!(
+                        upper_triangle_pair_at(block_size, start - 1),
+                        (row - 1, block_size - 1)
+                    );
                 }
             }
             assert_eq!(

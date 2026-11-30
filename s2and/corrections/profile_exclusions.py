@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 
 from s2and.consts import LARGE_DISTANCE
+from s2and.pair_codes import condensed_index
 
 logger = logging.getLogger("s2and")
 
@@ -124,11 +125,8 @@ def _violating_pairs(
 
 def _set_condensed_pairs(condensed: np.ndarray, n: int, rows: np.ndarray, cols: np.ndarray, value: float) -> None:
     """Set condensed-matrix entries for every (row, col) pair with row != col."""
-    i = np.minimum(rows, cols).astype(np.int64)
-    j = np.maximum(rows, cols).astype(np.int64)
-    keep = i != j
-    i, j = i[keep], j[keep]
-    condensed[n * i - i * (i + 1) // 2 + j - i - 1] = value
+    keep = rows != cols
+    condensed[condensed_index(n, rows[keep].astype(np.int64), cols[keep].astype(np.int64))] = value
 
 
 def _required_groups(

@@ -23,6 +23,7 @@ from s2and.incremental_linking.policy import (
     require_rust_featurizer_name_counts_binding_for_clusterer,
 )
 from s2and.model_pairwise import native_pairwise_scorers
+from s2and.pair_codes import condensed_row_start
 from s2and.prediction_state import PredictionState
 from s2and.runtime import RuntimeContext, build_runtime_context, require_arrow_backed_dataset
 from s2and.rust_calls import _get_constraint_labels_block_upper_triangle_indexed_rust
@@ -60,7 +61,7 @@ def _selected_feature_indices(featurizer_info: FeaturizationInfo) -> list[int]:
 def _condensed_pair_index(block_size: int, left: int, right: int) -> int:
     if left >= right:
         raise ValueError(f"Expected left < right; got left={left} right={right}")
-    return int(block_size * left - (left * (left + 1) // 2) + (right - left - 1))
+    return condensed_row_start(block_size, left) + (right - left - 1)
 
 
 def _build_partial_supervision_offset_maps_for_block(

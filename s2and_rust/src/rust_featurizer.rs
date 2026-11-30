@@ -1,6 +1,7 @@
 use super::*;
 use crate::feature_schema as columns;
 use crate::lightgbm_booster::{RowSpecialization, RustLightGBMBooster};
+use crate::pair_indexing::row_start;
 
 #[pyclass]
 #[derive(Clone)]
@@ -3579,7 +3580,7 @@ impl RustFeaturizer {
                                     continue;
                                 }
                                 // offset(left, right) = row_base + right.
-                                let row_base = left * block_size - left * (left + 1) / 2 - left - 1;
+                                let row_base = row_start(block_size, left) - left - 1;
                                 let first_offset = (row_base + first_right) as i64;
                                 let mut next_override = override_offsets
                                     .partition_point(|offset| *offset < first_offset);

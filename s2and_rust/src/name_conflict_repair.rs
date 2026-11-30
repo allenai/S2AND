@@ -7,6 +7,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
+use crate::pair_indexing::row_start;
 use crate::rayon_pool::install_with_optional_rayon_pool;
 
 /// Code of an impossible pair.
@@ -89,11 +90,6 @@ pub(crate) fn quantize_block_distances<'py>(
         saw & SAW_OTHER == 0
     };
     Ok(usable.then(|| codes.into_pyarray(py)))
-}
-
-/// Start of row `i` in a condensed matrix of `n` items: the pair (i, i + 1).
-fn row_start(n: usize, i: usize) -> usize {
-    n * i - i * (i + 1) / 2
 }
 
 /// Code of the pair (i, j), i != j.

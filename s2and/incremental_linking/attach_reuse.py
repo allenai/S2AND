@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Generic, TypeVar
 import numpy as np
 
 from s2and.arrow_inputs import ArrowDataset
+from s2and.pair_codes import condensed_row_start
 
 if TYPE_CHECKING:
     from s2and.model.bulk import _AttachmentSubblocks
@@ -70,10 +71,11 @@ class ResidualModelDistances:
         offsets = np.empty(len(positions) * (len(positions) - 1) // 2, dtype=np.intp)
         offset = 0
         size = len(self.positions)
-        for row, left in enumerate(positions[:-1]):
+        for row, position in enumerate(positions[:-1]):
+            left = int(position)
             right = positions[row + 1 :]
             end = offset + len(right)
-            start = left * (2 * size - left - 1) // 2 - left - 1
+            start = condensed_row_start(size, left) - left - 1
             offsets[offset:end] = start + right
             offset = end
         return offsets

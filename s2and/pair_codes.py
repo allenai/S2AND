@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
+from typing import overload
 
 import numpy as np
 
@@ -62,10 +63,23 @@ def quantize_distances(
     )
 
 
+@overload
+def condensed_row_start(width: int, row: int) -> int: ...
+
+
+@overload
+def condensed_row_start(width: int, row: np.ndarray) -> np.ndarray: ...
+
+
+def condensed_row_start(width: int, row: int | np.ndarray) -> int | np.ndarray:
+    """Count the pairs before each given row of the upper triangle."""
+    return width * row - row * (row + 1) // 2
+
+
 def condensed_index(width: int, left: np.ndarray | int, right: np.ndarray | int) -> np.ndarray:
     """Return the condensed positions of pairs ``(left, right)``, left != right, in either order."""
     low, high = np.minimum(left, right), np.maximum(left, right)
-    return width * low - low * (low + 1) // 2 + high - low - 1
+    return condensed_row_start(width, low) + high - low - 1
 
 
 def codes_against(codes: np.ndarray, width: int, mention: int, others: np.ndarray) -> np.ndarray:

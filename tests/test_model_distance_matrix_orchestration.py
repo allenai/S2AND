@@ -8,11 +8,42 @@ import pytest
 
 import s2and.model as model_module
 from s2and.consts import LARGE_DISTANCE
+from s2and.corrections.profile_exclusions import _set_condensed_pairs
+from s2and.data import _upper_triangle_pair_indices
 from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer, bulk, distances
+from s2and.pair_codes import condensed_index, condensed_row_start
 from s2and.prediction_state import PredictionState
 from tests.helpers import build_dummy_dataset
 from tests.model_helpers import constant_distance_classifier
+
+
+@pytest.mark.parametrize("width", [2, 5, 65_536, 65_537, 3_000_017])
+def test_condensed_index_round_trips_at_large_row_boundaries(width: int) -> None:
+    total = width * (width - 1) // 2
+    pairs: list[tuple[int, int]] = []
+    offsets: list[int] = []
+    for row in sorted({0, width // 2, width - 2} - {width - 1}):
+        remaining = width - row
+        start = total - remaining * (remaining - 1) // 2
+        assert condensed_row_start(width, row) == start
+        for col, offset in ((row + 1, start), (width - 1, start + remaining - 2)):
+            assert _upper_triangle_pair_indices(width, offset) == (row, col)
+            assert distances._condensed_pair_index(width, row, col) == offset
+            pairs.append((row, col))
+            offsets.append(offset)
+    left, right = np.asarray(pairs, dtype=np.int64).T
+    np.testing.assert_array_equal(condensed_index(width, left, right), offsets)
+    np.testing.assert_array_equal(condensed_index(width, right, left), offsets)
+
+
+def test_condensed_override_order_and_exclusion_diagonal() -> None:
+    for left, right in ((1, 0), (1, 1)):
+        with pytest.raises(ValueError, match="Expected left < right"):
+            distances._condensed_pair_index(3, left, right)
+    distances_out = np.zeros(3)
+    _set_condensed_pairs(distances_out, 3, np.array([2, 0, 1]), np.array([0, 0, 1]), 1.0)
+    np.testing.assert_array_equal(distances_out, [0.0, 1.0, 0.0])
 
 
 def _clusterer(

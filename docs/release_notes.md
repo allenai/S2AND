@@ -8,6 +8,8 @@
   IDs are compared as strings, and distinct IDs such as `7` and `"7"` raise an error.
   Matrices build largest-first and can overlap with linkage. Peak memory and which
   block reports a memory-budget error can differ.
+- Pairwise incumbent fits inherit the search's LightGBM defaults, including the `advanced`
+  method for monotone constraints, while honoring explicit recipe values in the incumbent file.
 - Removed `Clusterer.fit`, `Clusterer.set_params`, and the clustering optimizer
   options. Train pairwise heads with `train_pairwise.py` and choose EPS with
   `release_pairwise.py calibrate-eps`. Supply a configured `FastCluster` to set

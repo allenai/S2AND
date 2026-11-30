@@ -9,10 +9,13 @@ from typing import Any
 
 import numpy as np
 import pytest
+from hyperopt import hp
+from lightgbm import LGBMClassifier
 
 from s2and import production_training_contract
 from s2and._sha256 import sha256_file
 from s2and.consts import _PACKAGE_DATA_DIR
+from s2and.model_pairwise import PairwiseModeler
 from s2and.orcid_prefix_counts import ORCID_PREFIX_DATA_FILENAME
 from scripts.pairwise import train_pairwise
 from tests.helpers import pairwise_training_args as _args
@@ -318,68 +321,50 @@ def test_selected_validation_roc_auc_must_be_finite() -> None:
             train_pairwise._finite_validation_roc_auc(value)
 
 
-class _StubSearch:
-    def __init__(self, **kwargs: Any) -> None:
-        self.init = kwargs
-        self.classifier = "search-classifier"
-        self.best_params = {"num_leaves": 7}
-        self.fit_kwargs: dict[str, Any] = {}
-
-    def fit(self, *_args: Any, **kwargs: Any) -> None:
-        self.fit_kwargs = kwargs
-
-    def predict_proba(self, X: Any) -> np.ndarray:
-        return np.full((len(X), 2), 0.5)
-
-
-class _StubLightGBM:
-    def __init__(self) -> None:
-        self.params: dict[str, Any] = {}
-        self.fit_kwargs: dict[str, Any] = {}
-
-    def set_params(self, **params: Any) -> _StubLightGBM:
-        self.params = params
-        return self
-
-    def fit(self, *_args: Any, **kwargs: Any) -> _StubLightGBM:
-        self.fit_kwargs = kwargs
-        return self
-
-    def predict_proba(self, X: Any) -> np.ndarray:
-        return np.full((len(X), 2), 0.5)
-
-
 @pytest.mark.parametrize(
-    ("search_auc", "incumbent_auc", "selected"),
-    [(0.9, 0.9, "incumbent"), (0.9, 0.8, "search")],
-    ids=["tie-keeps-incumbent", "search-better"],
+    ("incumbent_auc", "overrides", "selected"),
+    [(0.9, {}, "incumbent"), (0.8, {}, "search"), (0.9, {"monotone_constraints_method": "basic"}, "incumbent")],
+    ids=["tie-keeps-incumbent", "search-better", "explicit-method"],
 )
 def test_incumbent_parameters_compete_with_the_search_winner(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    search_auc: float,
     incumbent_auc: float,
+    overrides: dict[str, str],
     selected: str,
 ) -> None:
+    rng = np.random.default_rng(0)
     arrays = {}
-    for role, values in (
-        ("X_train", np.ones((4, 2))),
-        ("y_train", np.array([0, 1, 0, 1])),
-        ("X_val", np.ones((2, 2))),
-        ("y_val", np.array([0, 1])),
-    ):
-        arrays[role] = tmp_path / f"{role}.npy"
-        np.save(arrays[role], values)
+    for split in ("train", "val"):
+        features = rng.normal(size=(64, 2))
+        for key, values in ((f"X_{split}", features), (f"y_{split}", (features[:, 0] > 0).astype(np.int8))):
+            arrays[key] = tmp_path / f"{key}.npy"
+            np.save(arrays[key], values)
+    searched = {"num_leaves": 7, "n_estimators": 5, "monotone_penalty": 1, "min_child_samples": 5}
+
+    def one_trial(**kwargs: Any) -> PairwiseModeler:
+        assert kwargs["max_leaves"] == train_pairwise.DEFAULT_SEARCH_MAX_LEAVES
+        assert kwargs["auc_tie_break_tolerance"] == train_pairwise.DEFAULT_AUC_TIE_BREAK_TOLERANCE
+        modeler = PairwiseModeler(**kwargs)
+        modeler.search_space = {**searched, "num_leaves": hp.choice("num_leaves", [searched["num_leaves"]])}
+        return modeler
+
+    fits: list[tuple[LGBMClassifier, dict[str, Any], dict[str, Any]]] = []
+    fit = LGBMClassifier.fit
+
+    def record_fit(estimator: LGBMClassifier, *args: Any, **kwargs: Any) -> LGBMClassifier:
+        fits.append((estimator, estimator.get_params(), kwargs))
+        return fit(estimator, *args, **kwargs)
+
+    incumbent_file = tmp_path / "incumbent.json"
+    incumbent = {**searched, **overrides, "n_jobs": 20, "random_state": 7, "monotone_constraints": "0,0"}
+    incumbent_file.write_text(json.dumps({"main": incumbent}), encoding="utf-8", newline="\n")
+    search_auc = 0.9
     scores = iter([search_auc, incumbent_auc])
-    built: list[_StubLightGBM] = []
-    searches: list[_StubSearch] = []
-    monkeypatch.setattr(
-        train_pairwise, "PairwiseModeler", lambda **kwargs: searches.append(_StubSearch(**kwargs)) or searches[-1]
-    )
+    monkeypatch.setattr(train_pairwise, "PairwiseModeler", one_trial)
     monkeypatch.setattr(train_pairwise, "roc_auc_score", lambda *_args: next(scores))
-    monkeypatch.setattr(train_pairwise, "_validate_native_lightgbm_model", lambda *_args: None)
-    monkeypatch.setattr(train_pairwise, "LGBMClassifier", lambda: built.append(_StubLightGBM()) or built[-1])
-    args = _args(tmp_path, n_iter=3, n_jobs=5)
+    monkeypatch.setattr(LGBMClassifier, "fit", record_fit)
+    args = _args(tmp_path, n_iter=1, n_jobs=1)
 
     model, auc, selection = train_pairwise._fit_pairwise_model(
         args,
@@ -387,28 +372,32 @@ def test_incumbent_parameters_compete_with_the_search_winner(
         feature_prefix="",
         monotone_constraints="1,0",
         feature_names=["left", "right"],
-        incumbent={"num_leaves": 99, "n_jobs": 20, "random_state": 7},
+        incumbent=train_pairwise._load_incumbent_parameters(incumbent_file)["main"],
     )
 
-    [incumbent] = built
-    [search] = searches
-    assert search.init["max_leaves"] == train_pairwise.DEFAULT_SEARCH_MAX_LEAVES
-    assert search.init["auc_tie_break_tolerance"] == train_pairwise.DEFAULT_AUC_TIE_BREAK_TOLERANCE
-    assert incumbent.params == {"num_leaves": 99, "n_jobs": 5, "random_state": 42, "monotone_constraints": "1,0"}
-    # Both candidates name their features, so the saved booster matches the released 1.3 files.
-    assert search.fit_kwargs == {"feature_names": ["left", "right"]}
-    assert incumbent.fit_kwargs == {"feature_name": ["left", "right"]}
-    assert selection == {
-        "selected_source": selected,
-        "search_validation_roc_auc": search_auc,
-        "incumbent_validation_roc_auc": incumbent_auc,
-    }
+    (_, trial_params, trial_fit), (refit, refit_params, refit_fit), (candidate, incumbent_params, incumbent_fit) = fits
+    assert trial_params == refit_params
+    # Only an explicit monotone_constraints_method can differ in this fixture.
+    assert incumbent_params == {**trial_params, **overrides}
+    assert (incumbent_params["n_jobs"], incumbent_params["random_state"], incumbent_params["monotone_constraints"]) == (
+        1,
+        42,
+        "1,0",
+    )
+    method = overrides.get("monotone_constraints_method", "advanced")
+    assert f"[monotone_constraints_method: {method}]" in candidate.booster_.model_to_string()
+    assert trial_fit == {}
+    assert refit_fit == incumbent_fit == {"feature_name": ["left", "right"]}
+    assert selection["selected_source"] == selected
+    assert selection["search_validation_roc_auc"] == search_auc
+    assert selection["incumbent_validation_roc_auc"] == incumbent_auc
     assert auc == max(search_auc, incumbent_auc)
     if selected == "incumbent":
-        assert model.classifier is incumbent
-        assert model.best_params == {"num_leaves": 99, "n_jobs": 20, "random_state": 7}
+        assert model.classifier is candidate
+        assert model.best_params == incumbent
     else:
-        assert model.classifier == "search-classifier"
+        assert model.classifier is refit
+        assert model.best_params == searched
 
 
 def test_incumbent_parameters_require_named_heads(tmp_path: Path) -> None:

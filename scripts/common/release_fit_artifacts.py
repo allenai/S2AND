@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import json
 import re
 from collections.abc import Callable
@@ -71,14 +72,18 @@ def _local_path_in(value: Any) -> bool:
 
 
 def _check_text(path: Path) -> None:
-    if path.suffix.lower() == ".json":
-        found = _local_path_in(json.loads(path.read_bytes()))
-    else:
-        with path.open(encoding="utf-8") as stream:
-            if path.suffix.lower() == ".jsonl":
-                found = any(_local_path_in(json.loads(line)) for line in stream if line.strip())
-            else:
-                found = any(_LOCAL_PATH.search(line) for line in stream)
+    compressed = path.suffix.lower() == ".gz"
+    suffix = (path.with_suffix("") if compressed else path).suffix.lower()
+    if suffix not in _TEXT_SUFFIXES:
+        return
+    open_text = gzip.open if compressed else Path.open
+    with open_text(path, "rt", encoding="utf-8") as stream:
+        if suffix == ".json":
+            found = _local_path_in(json.load(stream))
+        elif suffix == ".jsonl":
+            found = any(_local_path_in(json.loads(line)) for line in stream if line.strip())
+        else:
+            found = any(_LOCAL_PATH.search(line) for line in stream)
     if found:
         raise ValueError(f"Machine-local path in {path.name}")
 
@@ -90,7 +95,11 @@ def _check_columns(path: Path, columns: list[str], allowed: set[str]) -> None:
 
 def _check_csv(path: Path, allowed: set[str]) -> None:
     with path.open(encoding="utf-8", newline="") as stream:
-        _check_columns(path, next(csv.reader(stream)), allowed)
+        reader = csv.reader(stream)
+        columns = next(reader, [])
+        _check_columns(path, columns, allowed)
+        if not columns or any(len(row) != len(columns) for row in reader):
+            raise ValueError(f"Inconsistent columns in {path.name}")
 
 
 def _check_gate(path: Path) -> None:
@@ -421,7 +430,7 @@ def validate_fit_artifacts(root: Path, version: str, binding: Any) -> None:
             raise ValueError(f"Fit artifact escapes the fit directory: {name}")
         check_digest(path, manifest[name])
     for path in root.rglob("*"):
-        if path.is_file() and path.suffix.lower() in _TEXT_SUFFIXES:
+        if path.is_file():
             _check_text(path)
     if (gate := fit / "linker-tasks/gate_thresh.parquet").is_file():
         _check_gate(gate)

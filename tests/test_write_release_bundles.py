@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import gzip
 import json
 import os
 import shutil
@@ -430,6 +431,14 @@ def test_fit_manifest_checks_inventory_and_paths(snapshot: Path, tmp_path: Path)
     receipt.unlink()
     bind_fit_manifest(root)
     with pytest.raises(ValueError, match="Machine-local path"):
+        validate_release_root(root)
+
+    _write(table, {"note": "published fit"})
+    with gzip.open(root / "fit/note.txt.gz", "wt", encoding="utf-8") as stream:
+        stream.write("Trained from /var/run/fit.")
+    receipt.unlink()
+    bind_fit_manifest(root)
+    with pytest.raises(ValueError, match="Machine-local path in note.txt.gz"):
         validate_release_root(root)
 
 

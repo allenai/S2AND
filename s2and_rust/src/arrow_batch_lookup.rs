@@ -1,4 +1,6 @@
 use crate::HashSet;
+use arrow::datatypes::Schema;
+use arrow::error::ArrowError;
 use arrow::ipc::reader::FileReader as ArrowFileReader;
 use arrow::record_batch::RecordBatch;
 use memmap2::Mmap;
@@ -7,14 +9,19 @@ use rayon::prelude::*;
 
 use crate::arrow_dataset::{MappedArrowFile, RetainedFile};
 use crate::fnv64;
-use crate::raw_arrow::arrow_io::{arrow_error_to_py, io_error_to_py};
+use crate::raw_arrow::arrow_io::{arrow_error_to_py, io_error_to_py, ArrowStringColumn};
 
 pub(crate) const MAGIC: &[u8; 8] = b"S2ABI003";
 const HEADER_LEN: usize = 32;
 const RECORD_LEN: usize = 16;
 
+enum BatchLookupRecords {
+    Mapped(Mmap),
+    InMemory(Vec<(u64, u32)>),
+}
+
 pub(crate) struct ArrowBatchLookupIndex {
-    bytes: Mmap,
+    records: BatchLookupRecords,
     record_count: usize,
     max_batch_index: Option<u32>,
     label: String,
@@ -121,7 +128,7 @@ impl ArrowBatchLookupIndex {
         }
 
         let mut index = Self {
-            bytes,
+            records: BatchLookupRecords::Mapped(bytes),
             record_count,
             max_batch_index: None,
             label: index_file.label().to_string(),
@@ -149,26 +156,123 @@ impl ArrowBatchLookupIndex {
         Ok(index)
     }
 
-    fn record_offset(&self, index: usize) -> usize {
-        HEADER_LEN + index * RECORD_LEN
+    pub(crate) fn from_arrow(
+        source: &RetainedFile,
+        mapped: Option<&MappedArrowFile>,
+        table_name: &str,
+        key_column: &str,
+        max_record_batch_rows: usize,
+    ) -> PyResult<Self> {
+        let source_label = source.label();
+        let key_index = |schema: &Schema| {
+            schema.index_of(key_column).map_err(|_| {
+                pyo3::exceptions::PyKeyError::new_err(format!(
+                    "Arrow IPC file '{source_label}' is missing key column '{key_column}'"
+                ))
+            })
+        };
+        let schema_error =
+            |err| arrow_error_to_py("failed to read Arrow IPC schema from", source_label, err);
+        if let Some(mapped) = mapped {
+            let batches = mapped
+                .projected_batches(key_index(mapped.schema())?)
+                .map_err(schema_error)?;
+            return Self::from_projected_batches(
+                batches,
+                source_label,
+                table_name,
+                key_column,
+                max_record_batch_rows,
+            );
+        }
+        let reader = ArrowFileReader::try_new(source.reader(), None).map_err(schema_error)?;
+        let key_index = key_index(&reader.schema())?;
+        let projected = ArrowFileReader::try_new(source.reader(), Some(vec![key_index]))
+            .map_err(schema_error)?;
+        Self::from_projected_batches(
+            projected,
+            source_label,
+            table_name,
+            key_column,
+            max_record_batch_rows,
+        )
+    }
+
+    fn from_projected_batches(
+        batches: impl Iterator<Item = Result<RecordBatch, ArrowError>>,
+        source_label: &str,
+        table_name: &str,
+        key_column: &str,
+        max_record_batch_rows: usize,
+    ) -> PyResult<Self> {
+        let mut records = Vec::new();
+        for (batch_index, batch) in batches.enumerate() {
+            let batch = batch.map_err(|err| {
+                arrow_error_to_py(
+                    "failed to read Arrow IPC record batch from",
+                    source_label,
+                    err,
+                )
+            })?;
+            let batch_rows = batch.num_rows();
+            if batch_rows > max_record_batch_rows {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "{table_name}.arrow has record batch {batch_index} with {batch_rows} rows, \
+                     exceeding the raw-planner limit of {max_record_batch_rows}: {source_label}."
+                )));
+            }
+            let keys = batch.column(0);
+            if keys.null_count() != 0 {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "Arrow IPC file '{source_label}' contains null values in key column \
+                     '{key_column}' for batch {batch_index}"
+                )));
+            }
+            let batch_index = u32::try_from(batch_index).map_err(|_| {
+                pyo3::exceptions::PyOverflowError::new_err(format!(
+                    "Arrow IPC file '{source_label}' has a record batch index that overflows u32"
+                ))
+            })?;
+            let keys = ArrowStringColumn::from_string_array(keys.as_ref(), key_column)?;
+            for row in 0..batch_rows {
+                let key = keys.required_value(row, key_column)?;
+                let record = (fnv64(key.as_bytes()), batch_index);
+                // Lookups only need to mark each matching batch once.
+                if records.last() != Some(&record) {
+                    records.push(record);
+                }
+            }
+        }
+
+        let max_batch_index = records.last().map(|&(_, batch_index)| batch_index);
+        records.sort_unstable();
+        records.shrink_to_fit();
+        Ok(Self {
+            record_count: records.len(),
+            records: BatchLookupRecords::InMemory(records),
+            max_batch_index,
+            label: source_label.to_string(),
+        })
     }
 
     fn record_hash(&self, index: usize) -> u64 {
-        let offset = self.record_offset(index);
-        u64::from_le_bytes(
-            self.bytes[offset..offset + 8]
-                .try_into()
-                .expect("fixed record"),
-        )
+        match &self.records {
+            BatchLookupRecords::Mapped(bytes) => {
+                let offset = HEADER_LEN + index * RECORD_LEN;
+                u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("fixed record"))
+            }
+            BatchLookupRecords::InMemory(records) => records[index].0,
+        }
     }
 
     fn record_batch_index(&self, index: usize) -> u32 {
-        let offset = self.record_offset(index) + 8;
-        u32::from_le_bytes(
-            self.bytes[offset..offset + 4]
-                .try_into()
-                .expect("fixed record"),
-        )
+        match &self.records {
+            BatchLookupRecords::Mapped(bytes) => {
+                let offset = HEADER_LEN + index * RECORD_LEN + 8;
+                u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("fixed record"))
+            }
+            BatchLookupRecords::InMemory(records) => records[index].1,
+        }
     }
 
     /// The first record at or after `start` whose hash is not below `hash`.
@@ -352,8 +456,12 @@ pub(crate) struct IndexedArrowReadStats {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArrowBatchLookupIndex, HEADER_LEN, MAGIC, RECORD_LEN};
+    use super::{ArrowBatchLookupIndex, BatchLookupRecords, HEADER_LEN, MAGIC, RECORD_LEN};
     use crate::{fnv64, HashSet};
+    use arrow::array::StringArray;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use std::sync::Arc;
 
     /// An index over `records` of (hash, batch), sorted by hash as written.
     fn index_over(records: &mut [(u64, u32)]) -> ArrowBatchLookupIndex {
@@ -370,7 +478,7 @@ mod tests {
         let mut map = memmap2::MmapMut::map_anon(bytes.len()).expect("anonymous map");
         map.copy_from_slice(&bytes);
         ArrowBatchLookupIndex {
-            bytes: map.make_read_only().expect("read-only map"),
+            records: BatchLookupRecords::Mapped(map.make_read_only().expect("read-only map")),
             record_count: records.len(),
             max_batch_index: records.iter().map(|&(_, batch)| batch).max(),
             label: "<test>".to_string(),
@@ -396,6 +504,59 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_duplicate_records_preserve_selected_batches() {
+        let batch_keys: [&[&str]; 4] = [
+            &["paper-a", "paper-a", "paper-b", "paper-a"],
+            &["paper-a", "paper-a", "paper-c", "paper-c"],
+            &[],
+            &["paper-d", "paper-d"],
+        ];
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "paper_id",
+            DataType::Utf8,
+            false,
+        )]));
+        let batches = batch_keys.iter().map(|keys| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringArray::from(keys.to_vec()))],
+            )
+        });
+        let index = ArrowBatchLookupIndex::from_projected_batches(
+            batches,
+            "<test>",
+            "paper_authors",
+            "paper_id",
+            4,
+        )
+        .expect("build in-memory index");
+        let mut uncollapsed: Vec<_> = batch_keys
+            .iter()
+            .enumerate()
+            .flat_map(|(batch, keys)| {
+                keys.iter()
+                    .map(move |key| (fnv64(key.as_bytes()), batch as u32))
+            })
+            .collect();
+        let sidecar = index_over(&mut uncollapsed);
+        assert_eq!(index.record_count, 6);
+        assert_eq!(index.max_batch_index, Some(3));
+        for keys in [
+            &["paper-a"][..],
+            &["paper-b", "paper-c", "paper-d"],
+            &["paper-a", "paper-b", "paper-c", "paper-d", "absent"],
+            &["absent"],
+            &[],
+        ] {
+            let keys = keys.iter().map(|key| (*key).to_string()).collect();
+            assert_eq!(
+                index.sorted_batch_indices(&keys),
+                sidecar.sorted_batch_indices(&keys)
+            );
+        }
+    }
+
+    #[test]
     fn walk_matches_per_key_binary_search() {
         // Keys k0..k3999 sit in batch i % 37; k5 also has rows in batches 3
         // and 40, as a repeated key does; filler hashes pad the gaps.
@@ -406,6 +567,12 @@ mod tests {
         records.extend([(repeated, 3), (repeated, 40)]);
         records.extend((0..20_000u64).map(|i| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15), 41)));
         let index = index_over(&mut records);
+        let in_memory = ArrowBatchLookupIndex {
+            records: BatchLookupRecords::InMemory(records.clone()),
+            record_count: index.record_count,
+            max_batch_index: index.max_batch_index,
+            label: "<test>".to_string(),
+        };
         let key_sets: Vec<HashSet<String>> = vec![
             HashSet::default(),
             ["k5".to_string()].into_iter().collect(),
@@ -415,9 +582,16 @@ mod tests {
             (0..6000).map(|i| format!("k{i}")).collect(),
         ];
         for keys in &key_sets {
+            let expected = expected_batches(&records, keys);
             assert_eq!(
                 index.sorted_batch_indices(keys),
-                expected_batches(&records, keys),
+                expected,
+                "{} keys",
+                keys.len()
+            );
+            assert_eq!(
+                in_memory.sorted_batch_indices(keys),
+                expected,
                 "{} keys",
                 keys.len()
             );

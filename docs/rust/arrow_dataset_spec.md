@@ -223,6 +223,22 @@ do not change results. The file body must contain exactly the header-declared
 record count, records must be ordered by nondecreasing key hash, and every stored
 batch index must be smaller than the Arrow file's IPC record-batch count.
 
+For request-local Arrow files, pass `allow_in_memory_batch_indexes=True`
+to `ArrowDataset.open_trusted`. Rust builds an index for each omitted or
+`None` index path, and validates and uses any explicitly supplied index.
+Each in-memory build rejects null keys and batches above the table's raw-planner
+row limit. It accepts a zero-batch table as empty and relies on immutable source
+files without stat checks before and after the build. Explicit pre-built indexes
+are checked for structure and batch bounds without rescanning source rows for
+null keys or batch row limits. Manifest-backed opens and default trusted opens
+require on-disk indexes.
+
+By default, both batch index writers use file `fsync` and atomic replacement.
+Pass `durable=False` for a fresh private scratch path. This mode unlinks any
+existing index before writing directly, skips atomic replacement and `fsync`,
+and removes a partial output if writing fails. If the writer is killed or
+crashes, never reuse that output with `overwrite=False`.
+
 ---
 
 ## Runtime Input Semantics

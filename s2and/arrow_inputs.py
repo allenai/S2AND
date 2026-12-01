@@ -73,15 +73,9 @@ _ARROW_IMMUTABLE_ARTIFACT_FILE_KEYS = frozenset(
 )
 _ARROW_IMMUTABLE_BATCH_INDEX_KEYS = frozenset(RAW_PLANNER_ARROW_BATCH_INDEX_KEYS.values())
 _ARROW_IMMUTABLE_KEYS = _ARROW_IMMUTABLE_ARTIFACT_FILE_KEYS | _ARROW_IMMUTABLE_BATCH_INDEX_KEYS
-_REQUIRED_RUNTIME_KEYS = frozenset(
-    {
-        "signatures",
-        "signatures_batch_index",
-        "papers",
-        "papers_batch_index",
-        "paper_authors",
-        "paper_authors_batch_index",
-    }
+_REQUIRED_RUNTIME_TABLE_KEYS = frozenset({"signatures", "papers", "paper_authors"})
+_REQUIRED_RUNTIME_KEYS = _REQUIRED_RUNTIME_TABLE_KEYS | frozenset(
+    RAW_PLANNER_ARROW_BATCH_INDEX_KEYS[table_key] for table_key in _REQUIRED_RUNTIME_TABLE_KEYS
 )
 _NATIVE_HANDLE_KEYS = _REQUIRED_RUNTIME_KEYS | frozenset({"specter", "specter_batch_index"})
 # Request-local path keys, mapped to the prediction argument that carries each.
@@ -685,6 +679,8 @@ def _raw_os_handle(handle: BinaryIO) -> int:
 def _construct_native_arrow_dataset(
     retained: Mapping[str, _RetainedFile],
     native_name_counts_index: Any | None,
+    *,
+    allow_in_memory_batch_indexes: bool,
 ) -> Any:
     from s2and.runtime import load_s2and_rust_extension
 
@@ -692,13 +688,16 @@ def _construct_native_arrow_dataset(
         key: (_raw_os_handle(retained[key].handle), str(retained[key].path))
         for key in sorted(_NATIVE_HANDLE_KEYS.intersection(retained))
     }
-    return load_s2and_rust_extension()._ArrowDataset(handles, native_name_counts_index)
+    return load_s2and_rust_extension()._ArrowDataset(
+        handles, native_name_counts_index, allow_in_memory_batch_indexes=allow_in_memory_batch_indexes
+    )
 
 
 class ArrowDataset:
     """An owning handle for immutable Arrow files, verified or caller-trusted."""
 
     _active_uses: int
+    _allow_in_memory_batch_indexes: bool
     _closed: bool
     _files: dict[str, _RetainedFile]
     _generation_id: str
@@ -709,6 +708,7 @@ class ArrowDataset:
 
     __slots__ = (
         "_active_uses",
+        "_allow_in_memory_batch_indexes",
         "_closed",
         "_files",
         "_generation_id",
@@ -747,10 +747,11 @@ class ArrowDataset:
     @classmethod
     def open_trusted(
         cls,
-        paths: Mapping[str, str | os.PathLike[str]],
+        paths: Mapping[str, str | os.PathLike[str] | None],
         *,
         require_specter: bool = False,
         require_name_counts_index: bool = False,
+        allow_in_memory_batch_indexes: bool = False,
     ) -> ArrowDataset:
         """Retain caller-owned files without a dataset manifest or checksum scans.
 
@@ -761,6 +762,13 @@ class ArrowDataset:
         Request-local seed tables raise ``ValueError``; pass their contents as
         prediction arguments instead.
         Each open gets a fresh generation ID, isolating prediction caches.
+
+        Set ``allow_in_memory_batch_indexes=True`` to build indexes in Rust
+        for tables with omitted or ``None`` index paths. Those builds check for
+        null keys and batches above the raw-planner limit, and rely on immutable
+        source files without stat checks before and after the build. Explicit
+        indexes are validated and used without rescanning source rows for null
+        keys or batch row limits.
         """
         # S2AND 0.51 read these tables from the path mapping. Ignoring them here
         # would silently drop seeds and exclusions from a caller ported from 0.51.
@@ -773,19 +781,31 @@ class ArrowDataset:
         resolved = {
             key: Path(value)
             for key, value in normalize_arrow_paths(
-                {key: value for key, value in paths.items() if key in _ARROW_IMMUTABLE_KEYS}
+                {
+                    key: value
+                    for key, value in paths.items()
+                    if key in _ARROW_IMMUTABLE_KEYS
+                    and not (
+                        allow_in_memory_batch_indexes and key in _ARROW_IMMUTABLE_BATCH_INDEX_KEYS and value is None
+                    )
+                }
             ).items()
         }
-        missing = sorted(_REQUIRED_RUNTIME_KEYS - resolved.keys())
+        required_keys = _REQUIRED_RUNTIME_TABLE_KEYS if allow_in_memory_batch_indexes else _REQUIRED_RUNTIME_KEYS
+        missing = sorted(required_keys - resolved.keys())
         if missing:
             raise MissingArrowArtifactError(
                 context="ArrowDataset.open_trusted",
-                required_keys=sorted(_REQUIRED_RUNTIME_KEYS),
+                required_keys=sorted(required_keys),
                 missing_keys=missing,
                 missing_files={},
-                producer_hint="provide tables and their batch lookup indexes",
+                producer_hint="provide the required Arrow tables"
+                if allow_in_memory_batch_indexes
+                else "provide tables and their batch lookup indexes",
             )
-        if ("specter" in resolved) != ("specter_batch_index" in resolved):
+        has_specter = "specter" in resolved
+        has_specter_index = "specter_batch_index" in resolved
+        if has_specter != has_specter_index and (has_specter_index or not allow_in_memory_batch_indexes):
             raise ValueError("Arrow paths must contain both specter and specter_batch_index or neither")
         return cls._open_files(
             resolved,
@@ -794,6 +814,7 @@ class ArrowDataset:
             specs=None,
             require_specter=require_specter,
             require_name_counts_index=require_name_counts_index,
+            allow_in_memory_batch_indexes=allow_in_memory_batch_indexes,
         )
 
     @classmethod
@@ -806,13 +827,15 @@ class ArrowDataset:
         specs: Mapping[str, _ArtifactSpec] | None,
         require_specter: bool,
         require_name_counts_index: bool,
+        allow_in_memory_batch_indexes: bool = False,
     ) -> ArrowDataset:
         keys = set(paths)
         if require_specter and "specter" not in keys:
+            specter_keys = ("specter",) if allow_in_memory_batch_indexes else ("specter", "specter_batch_index")
             raise MissingArrowArtifactError(
                 context="ArrowDataset.open",
-                required_keys=("specter", "specter_batch_index"),
-                missing_keys=("specter", "specter_batch_index"),
+                required_keys=specter_keys,
+                missing_keys=specter_keys,
                 missing_files={},
                 producer_hint="generate the dataset with SPECTER embeddings",
             )
@@ -854,7 +877,9 @@ class ArrowDataset:
                         f"{generation_id}:{name_counts_index.manifest_sha256}".encode()
                     ).hexdigest()
             native_name_counts = None if name_counts_index is None else name_counts_index._native
-            native = _construct_native_arrow_dataset(retained, native_name_counts)
+            native = _construct_native_arrow_dataset(
+                retained, native_name_counts, allow_in_memory_batch_indexes=allow_in_memory_batch_indexes
+            )
         except Exception:
             for retained_file in retained.values():
                 retained_file.handle.close()
@@ -868,6 +893,7 @@ class ArrowDataset:
         dataset._native = native
         dataset._state_lock = threading.Lock()
         dataset._active_uses = 0
+        dataset._allow_in_memory_batch_indexes = allow_in_memory_batch_indexes
         dataset._closed = False
         return dataset
 
@@ -919,7 +945,8 @@ class ArrowDataset:
     ) -> None:
         missing: list[str] = []
         if require_specter:
-            missing.extend(key for key in ("specter", "specter_batch_index") if key not in self._files)
+            specter_keys = ("specter",) if self._allow_in_memory_batch_indexes else ("specter", "specter_batch_index")
+            missing.extend(key for key in specter_keys if key not in self._files)
         if require_name_counts_index and "name_counts_index" not in self._files:
             missing.append("name_counts_index")
         if missing:

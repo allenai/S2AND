@@ -17,11 +17,13 @@ use crate::raw_arrow::readers::{
 };
 use crate::rayon_pool::install_with_optional_rayon_pool;
 
-const REQUIRED_TABLES: [(&str, &str); 3] = [
-    ("signatures", "signature_id"),
-    ("papers", "paper_id"),
-    ("paper_authors", "paper_id"),
+// Match RAW_PLANNER_ARROW_BATCH_INDEX_CONTRACTS in arrow_inputs.py.
+const REQUIRED_TABLES: [(&str, &str, usize); 3] = [
+    ("signatures", "signature_id", 16_384),
+    ("papers", "paper_id", 16_384),
+    ("paper_authors", "paper_id", 16_384),
 ];
+const SPECTER_TABLE: (&str, &str, usize) = ("specter", "paper_id", 2_048);
 
 #[cfg(unix)]
 fn duplicate_os_handle(raw: isize, label: &str) -> PyResult<File> {
@@ -161,6 +163,9 @@ pub(crate) struct MappedArrowFile {
     mmap: Arc<memmap2::Mmap>,
     buffer: arrow::buffer::Buffer,
     blocks: Vec<arrow::ipc::Block>,
+    dictionary_blocks: Vec<arrow::ipc::Block>,
+    schema: arrow::datatypes::SchemaRef,
+    version: arrow::ipc::MetadataVersion,
     decoder: arrow::ipc::reader::FileDecoder,
 }
 
@@ -207,13 +212,15 @@ impl MappedArrowFile {
                 "the endianness of the source system does not match the endianness of the target system.".to_owned(),
             ));
         }
-        let schema = arrow::ipc::convert::fb_to_schema(ipc_schema);
-        let mut decoder = arrow::ipc::reader::FileDecoder::new(Arc::new(schema), footer.version());
-        if let Some(dictionaries) = footer.dictionaries() {
-            for block in dictionaries {
-                decoder.read_dictionary(block, &block_buffer(&buffer, block)?)?;
-            }
-        }
+        let schema = Arc::new(arrow::ipc::convert::fb_to_schema(ipc_schema));
+        let version = footer.version();
+        let dictionary_blocks: Vec<_> = footer
+            .dictionaries()
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        let decoder = mapped_decoder(&schema, version, &buffer, &dictionary_blocks)?;
         let blocks = footer
             .recordBatches()
             .ok_or_else(|| {
@@ -226,8 +233,39 @@ impl MappedArrowFile {
             mmap,
             buffer,
             blocks,
+            dictionary_blocks,
+            schema,
+            version,
             decoder,
         }))
+    }
+
+    pub(crate) fn schema(&self) -> &arrow::datatypes::Schema {
+        &self.schema
+    }
+
+    pub(crate) fn num_batches(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub(crate) fn projected_batches(
+        &self,
+        key_index: usize,
+    ) -> Result<
+        impl Iterator<Item = Result<arrow::record_batch::RecordBatch, arrow::error::ArrowError>> + '_,
+        arrow::error::ArrowError,
+    > {
+        let decoder = mapped_decoder(
+            &self.schema,
+            self.version,
+            &self.buffer,
+            &self.dictionary_blocks,
+        )?
+        .with_projection(vec![key_index]);
+        Ok(self
+            .blocks
+            .iter()
+            .map(move |block| decode_mapped_batch(&decoder, &self.buffer, block)))
     }
 
     /// Drop this process's page mappings; the file's pages stay in the page cache.
@@ -258,15 +296,32 @@ impl MappedArrowFile {
         batch_index: usize,
     ) -> Option<Result<arrow::record_batch::RecordBatch, arrow::error::ArrowError>> {
         let block = self.blocks.get(batch_index)?;
-        let batch = block_buffer(&self.buffer, block).and_then(|data| {
-            self.decoder
-                .read_record_batch(block, &data)?
-                .ok_or_else(|| {
-                    arrow::error::ArrowError::IpcError("record batch block holds no message".into())
-                })
-        });
-        Some(batch)
+        Some(decode_mapped_batch(&self.decoder, &self.buffer, block))
     }
+}
+
+fn mapped_decoder(
+    schema: &arrow::datatypes::SchemaRef,
+    version: arrow::ipc::MetadataVersion,
+    buffer: &arrow::buffer::Buffer,
+    dictionary_blocks: &[arrow::ipc::Block],
+) -> Result<arrow::ipc::reader::FileDecoder, arrow::error::ArrowError> {
+    let mut decoder = arrow::ipc::reader::FileDecoder::new(Arc::clone(schema), version);
+    for block in dictionary_blocks {
+        decoder.read_dictionary(block, &block_buffer(buffer, block)?)?;
+    }
+    Ok(decoder)
+}
+
+fn decode_mapped_batch(
+    decoder: &arrow::ipc::reader::FileDecoder,
+    buffer: &arrow::buffer::Buffer,
+    block: &arrow::ipc::Block,
+) -> Result<arrow::record_batch::RecordBatch, arrow::error::ArrowError> {
+    let data = block_buffer(buffer, block)?;
+    decoder.read_record_batch(block, &data)?.ok_or_else(|| {
+        arrow::error::ArrowError::IpcError("record batch block holds no message".into())
+    })
 }
 
 /// The bytes of one footer block, checked against the file length.
@@ -321,29 +376,46 @@ pub(crate) struct RetainedArrowTable {
 }
 
 impl RetainedArrowTable {
-    fn open(source: RetainedFile, index_file: RetainedFile, key_column: &str) -> PyResult<Self> {
-        let reader = ArrowFileReader::try_new(source.reader(), None).map_err(|err| {
-            arrow_error_to_py("failed to read Arrow IPC schema from", source.label(), err)
-        })?;
-        let index = ArrowBatchLookupIndex::open_retained(
-            &index_file,
-            &source,
-            key_column,
-            reader.num_batches(),
-        )?;
+    fn open(
+        source: RetainedFile,
+        index_file: Option<RetainedFile>,
+        (table_name, key_column, max_record_batch_rows): (&str, &str, usize),
+    ) -> PyResult<Self> {
         let mapped = if cfg!(unix) {
-            MappedArrowFile::open(&source)
-                .map_err(|err| {
-                    arrow_error_to_py("failed to read mapped Arrow IPC file", source.label(), err)
-                })?
-                .map(Arc::new)
+            MappedArrowFile::open(&source).map_err(|err| {
+                arrow_error_to_py("failed to read mapped Arrow IPC file", source.label(), err)
+            })?
         } else {
             None
+        };
+        let index = match index_file {
+            Some(index_file) => {
+                let num_batches = match &mapped {
+                    Some(mapped) => mapped.num_batches(),
+                    None => ArrowFileReader::try_new(source.reader(), None)
+                        .map_err(|err| {
+                            arrow_error_to_py(
+                                "failed to read Arrow IPC schema from",
+                                source.label(),
+                                err,
+                            )
+                        })?
+                        .num_batches(),
+                };
+                ArrowBatchLookupIndex::open_retained(&index_file, &source, key_column, num_batches)?
+            }
+            None => ArrowBatchLookupIndex::from_arrow(
+                &source,
+                mapped.as_ref(),
+                table_name,
+                key_column,
+                max_record_batch_rows,
+            )?,
         };
         Ok(Self {
             source,
             index: Arc::new(index),
-            mapped,
+            mapped: mapped.map(Arc::new),
         })
     }
 
@@ -622,34 +694,49 @@ fn required_handle(
 }
 
 fn open_table(
+    py: Python<'_>,
     handles: &mut HashMap<String, (isize, String)>,
-    key: &str,
-    key_column: &str,
+    table: (&str, &str, usize),
+    allow_in_memory_batch_indexes: bool,
 ) -> PyResult<RetainedArrowTable> {
-    let source = required_handle(handles, key)?;
-    let index = required_handle(handles, &format!("{key}_batch_index"))?;
-    RetainedArrowTable::open(source, index, key_column)
+    let source = required_handle(handles, table.0)?;
+    let index_key = format!("{}_batch_index", table.0);
+    let index = if allow_in_memory_batch_indexes && !handles.contains_key(&index_key) {
+        None
+    } else {
+        Some(required_handle(handles, &index_key)?)
+    };
+    py.allow_threads(|| RetainedArrowTable::open(source, index, table))
 }
 
 #[pymethods]
 impl ArrowDataset {
     #[new]
-    #[pyo3(signature = (handles, name_counts_index=None))]
+    #[pyo3(signature = (handles, name_counts_index=None, *, allow_in_memory_batch_indexes=false))]
     fn new(
         py: Python<'_>,
         mut handles: HashMap<String, (isize, String)>,
         name_counts_index: Option<Py<NameCountsIndex>>,
+        allow_in_memory_batch_indexes: bool,
     ) -> PyResult<Self> {
         let mut tables =
             HashMap::with_capacity_and_hasher(REQUIRED_TABLES.len(), Default::default());
-        for (key, key_column) in REQUIRED_TABLES {
-            tables.insert(key, open_table(&mut handles, key, key_column)?);
+        for table in REQUIRED_TABLES {
+            tables.insert(
+                table.0,
+                open_table(py, &mut handles, table, allow_in_memory_batch_indexes)?,
+            );
         }
         let specter = match (
             handles.contains_key("specter"),
             handles.contains_key("specter_batch_index"),
         ) {
-            (true, true) => Some(open_table(&mut handles, "specter", "paper_id")?),
+            (true, has_index) if has_index || allow_in_memory_batch_indexes => Some(open_table(
+                py,
+                &mut handles,
+                SPECTER_TABLE,
+                allow_in_memory_batch_indexes,
+            )?),
             (false, false) => None,
             _ => {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -753,13 +840,26 @@ mod tests {
     }
 
     fn write_arrow(path: &Path, value: &str) {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
-        let columns: Vec<ArrayRef> = vec![Arc::new(StringArray::from(vec![value]))];
-        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("valid batch");
+        write_key_batches(path, "id", &[&[Some(value)]]);
+    }
+
+    fn write_key_batches(path: &Path, column: &str, batches: &[&[Option<&str>]]) {
+        let schema = Arc::new(Schema::new(vec![Field::new(column, DataType::Utf8, true)]));
         let file = File::create(path).expect("create Arrow file");
         let mut writer = FileWriter::try_new(file, schema.as_ref()).expect("create Arrow writer");
-        writer.write(&batch).expect("write Arrow batch");
+        for keys in batches {
+            let columns: Vec<ArrayRef> = vec![Arc::new(StringArray::from(keys.to_vec()))];
+            let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("valid batch");
+            writer.write(&batch).expect("write Arrow batch");
+        }
         writer.finish().expect("finish Arrow file");
+    }
+
+    fn open_in_memory(path: &Path, max_batch_rows: usize) -> PyResult<RetainedArrowTable> {
+        let file = File::open(path).expect("open Arrow file");
+        let retained =
+            RetainedFile::from_raw_handle(raw_handle(&file), path.display().to_string())?;
+        RetainedArrowTable::open(retained, None, ("test", "id", max_batch_rows))
     }
 
     fn write_index(path: &Path, source: &Path, key_column: &str, value: &str) {
@@ -787,6 +887,99 @@ mod tests {
     fn raw_handle(file: &File) -> isize {
         use std::os::windows::io::AsRawHandle;
         file.as_raw_handle() as isize
+    }
+
+    #[test]
+    fn in_memory_index_reads_only_matching_batches() {
+        let dir = unique_temp_dir();
+        let path = dir.join("source.arrow");
+        write_key_batches(
+            &path,
+            "id",
+            &[
+                &[Some("repeat"), Some("")],
+                &[Some("other")],
+                &[Some("repeat"), Some("caf\u{e9}")],
+            ],
+        );
+        let table = open_in_memory(&path, 2).expect("index Arrow file");
+        for (values, expected_indices, expected_rows) in [
+            (vec!["repeat", "missing"], vec![0, 2], 4),
+            (vec![""], vec![0], 2),
+            (vec!["caf\u{e9}"], vec![2], 2),
+            (vec!["missing"], vec![], 0),
+            (vec![], vec![], 0),
+        ] {
+            let keys = values.into_iter().map(str::to_owned).collect();
+            assert_eq!(table.batch_indices(&keys), expected_indices);
+            let (batches, stats) = table
+                .read_batches(Some(&keys))
+                .expect("read matched batches");
+            assert_eq!(batches.len(), expected_indices.len());
+            assert_eq!(stats.batches_read, expected_indices.len());
+            assert_eq!(stats.rows_scanned, expected_rows);
+        }
+        drop(table);
+        assert_eq!(
+            std::fs::read_dir(&dir).expect("list scratch files").count(),
+            1
+        );
+        std::fs::remove_dir_all(dir).expect("remove test directory");
+    }
+
+    #[test]
+    fn in_memory_index_accepts_zero_batches() {
+        let dir = unique_temp_dir();
+        let path = dir.join("source.arrow");
+        write_key_batches(&path, "id", &[]);
+        let table = open_in_memory(&path, 1).expect("index empty Arrow file");
+        let keys = HashSet::from_iter(["absent".to_string()]);
+        assert!(table.batch_indices(&keys).is_empty());
+        for keep in [None, Some(&keys)] {
+            let (batches, stats) = table.read_batches(keep).expect("read empty batches");
+            assert!(batches.is_empty());
+            assert_eq!(stats.batches_read, 0);
+            assert_eq!(stats.rows_scanned, 0);
+        }
+        drop(table);
+        std::fs::remove_dir_all(dir).expect("remove test directory");
+    }
+
+    #[test]
+    fn in_memory_index_rejects_invalid_keys_and_batch_sizes() {
+        use pyo3::exceptions::{PyKeyError, PyValueError};
+
+        let dir = unique_temp_dir();
+        let path = dir.join("source.arrow");
+        for (column, batches, message) in [
+            ("missing", vec![], "missing key column 'id'"),
+            (
+                "id",
+                vec![vec![Some("ok")], vec![None]],
+                "null values in key column",
+            ),
+            (
+                "id",
+                vec![vec![Some("ok")], vec![Some("ok"); 2]],
+                "raw-planner limit of 1",
+            ),
+        ] {
+            let batches = batches.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            write_key_batches(&path, column, &batches);
+            let err = open_in_memory(&path, 1)
+                .err()
+                .expect("invalid index source");
+            pyo3::prepare_freethreaded_python();
+            Python::with_gil(|py| {
+                if column == "missing" {
+                    assert!(err.is_instance_of::<PyKeyError>(py));
+                } else {
+                    assert!(err.is_instance_of::<PyValueError>(py));
+                }
+                assert!(err.to_string().contains(message), "{err}");
+            });
+        }
+        std::fs::remove_dir_all(dir).expect("remove test directory");
     }
 
     #[test]
@@ -881,8 +1074,9 @@ mod tests {
             index_path.display().to_string(),
         )
         .expect("retain index");
-        let table = RetainedArrowTable::open(retained_source, retained_index, "id")
-            .expect("open retained table");
+        let table =
+            RetainedArrowTable::open(retained_source, Some(retained_index), ("source", "id", 1))
+                .expect("open retained table");
         drop(source_file);
         drop(index_file);
 

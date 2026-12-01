@@ -5,6 +5,7 @@ from __future__ import annotations
 import struct
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from types import SimpleNamespace
 from typing import BinaryIO, NoReturn, cast
 
 import numpy as np
@@ -13,14 +14,24 @@ import pytest
 
 import s2and.arrow_inputs as arrow_inputs
 from s2and.arrow_inputs import ArrowDataset, MissingArrowArtifactError
+from s2and.arrow_tables import (
+    RAW_PLANNER_ARROW_KEY_COLUMNS,
+    write_arrow_batch_lookup_index,
+    write_arrow_ipc_table,
+    write_raw_arrow_batch_lookup_indexes,
+)
 from s2and.feature_port import build_rust_featurizer_from_arrow_dataset, build_rust_featurizer_from_planner
+from s2and.featurizer import FeaturizationInfo
 from s2and.incremental_linking.feature_block import write_name_counts_index
+from s2and.model import Clusterer, FastCluster
 from s2and.runtime import load_s2and_rust_extension
 from tests.helpers import (
     tiny_name_counts_tuple,
     write_arrow_tables_bundle,
     write_minimal_arrow_prediction_bundle,
 )
+from tests.incremental_test_helpers import attach_tiny_incremental_linker
+from tests.model_helpers import threshold_distance_classifier
 
 
 def _features(dataset: ArrowDataset) -> np.ndarray:
@@ -131,6 +142,130 @@ def test_trusted_bad_schema_closes_every_opened_handle(tmp_path: Path, monkeypat
         ArrowDataset.open_trusted(paths)
     assert len(opened) == len(paths)
     assert all(source.closed for source in opened)
+
+
+def test_in_memory_indexes_read_only_the_arrow_schema_in_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = write_minimal_arrow_prediction_bundle(tmp_path, include_specter=True)
+    with ArrowDataset.open_trusted(paths) as explicit:
+        expected = _features(explicit)
+    for key in arrow_inputs.RAW_PLANNER_ARROW_BATCH_INDEX_KEYS.values():
+        Path(paths.pop(key)).unlink()
+    paths_before = set(tmp_path.iterdir())
+
+    open_file = pa.ipc.open_file
+    opened_schemas = 0
+
+    def open_schema_only(source: object) -> SimpleNamespace:
+        nonlocal opened_schemas
+        opened_schemas += 1
+        return SimpleNamespace(schema=open_file(source).schema)
+
+    monkeypatch.setattr(pa.ipc, "open_file", open_schema_only)
+    with (
+        ArrowDataset.open_trusted(
+            {**paths, "specter_batch_index": None},
+            require_specter=True,
+            allow_in_memory_batch_indexes=True,
+        ) as dataset,
+        dataset.use(require_specter=True) as lease,
+    ):
+        for table_key in arrow_inputs.RAW_PLANNER_ARROW_BATCH_INDEX_KEYS:
+            present = "0" if table_key == "signatures" else "p0"
+            assert lease.native.batch_indices(table_key, [present]) == [0]
+            assert lease.native.batch_indices(table_key, ["absent"]) == []
+            assert lease.native.batch_indices(table_key, []) == []
+        assert not lease.has("specter_batch_index")
+        np.testing.assert_array_equal(_features(dataset), expected)
+    assert opened_schemas == 4
+    assert set(tmp_path.iterdir()) == paths_before
+    with pytest.raises((MissingArrowArtifactError, FileNotFoundError)):
+        ArrowDataset.open(tmp_path)
+
+
+def test_in_memory_indexes_preserve_orcid_absence_and_filtered_duplicates(tmp_path: Path) -> None:
+    paths = write_minimal_arrow_prediction_bundle(tmp_path)
+    table = pa.ipc.open_file(paths["signatures"]).read_all()
+    first_rows = table.take([0, 1, 1])
+    signatures = paths["signatures"]
+    write_arrow_ipc_table(first_rows, signatures, max_record_batch_rows=3)
+    explicit_index = paths["signatures_batch_index"]
+    write_arrow_batch_lookup_index(signatures, explicit_index, key_column="signature_id")
+
+    for allow_in_memory_batch_indexes in (False, True):
+        if allow_in_memory_batch_indexes:
+            paths.pop("signatures_batch_index")
+            Path(explicit_index).unlink()
+        with ArrowDataset.open_trusted(paths, allow_in_memory_batch_indexes=allow_in_memory_batch_indexes) as dataset:
+            assert dataset.native.signature_orcids(["0"], 1) is None
+            assert dataset.native.signature_orcids(["absent"], 1) == ([], [], [])
+            assert dataset.native.signature_orcids([], 1) == ([], [], [])
+            # A selected batch rejects duplicates even outside the keep filter.
+            with pytest.raises(ValueError, match='duplicate signature_id: "1"'):
+                build_rust_featurizer_from_arrow_dataset(
+                    dataset, signature_ids=["0"], name_tuples=frozenset(), num_threads=1
+                )
+            with pytest.raises(KeyError, match="missing requested signature ids"):
+                build_rust_featurizer_from_arrow_dataset(
+                    dataset, signature_ids=["absent"], name_tuples=frozenset(), num_threads=1
+                )
+
+
+def test_in_memory_index_accepts_zero_batches(tmp_path: Path) -> None:
+    paths = write_minimal_arrow_prediction_bundle(tmp_path)
+    schema = pa.ipc.open_file(paths["signatures"]).schema
+    with pa.OSFile(paths["signatures"], "wb") as sink, pa.ipc.new_file(sink, schema):
+        pass
+    assert pa.ipc.open_file(paths["signatures"]).num_record_batches == 0
+    Path(paths.pop("signatures_batch_index")).unlink()
+
+    with ArrowDataset.open_trusted(paths, allow_in_memory_batch_indexes=True) as dataset:
+        assert dataset.native.batch_indices("signatures", ["0"]) == []
+        assert dataset.native.signature_orcids(["0"], 1) == ([], [], [])
+
+
+@pytest.mark.parametrize("invalid_key", ["missing", "null"])
+def test_in_memory_index_rejects_invalid_key_columns(tmp_path: Path, invalid_key: str) -> None:
+    paths = write_minimal_arrow_prediction_bundle(tmp_path)
+    table = pa.ipc.open_file(paths["signatures"]).read_all().slice(0, 1)
+    if invalid_key == "missing":
+        table = table.drop(["signature_id"])
+        message = "missing required column 'signature_id'"
+    else:
+        index = table.schema.get_field_index("signature_id")
+        table = table.set_column(index, "signature_id", pa.array([None], type=pa.string()))
+        message = "null values in key column 'signature_id'"
+    write_arrow_ipc_table(table, paths["signatures"])
+    paths.pop("signatures_batch_index")
+    with pytest.raises(ValueError, match=message):
+        ArrowDataset.open_trusted(paths, allow_in_memory_batch_indexes=True)
+
+
+@pytest.mark.parametrize("table_key", arrow_inputs.RAW_PLANNER_ARROW_MAX_RECORD_BATCH_ROWS)
+def test_in_memory_index_enforces_per_table_batch_limit(tmp_path: Path, table_key: str) -> None:
+    paths = write_minimal_arrow_prediction_bundle(tmp_path, include_specter=True)
+    table = pa.ipc.open_file(paths[table_key]).read_all()
+    cap = arrow_inputs.RAW_PLANNER_ARROW_MAX_RECORD_BATCH_ROWS[table_key]
+    write_arrow_ipc_table(table.take(np.zeros(cap + 1, dtype=np.int32)), paths[table_key])
+    index_key = arrow_inputs.RAW_PLANNER_ARROW_BATCH_INDEX_KEYS[table_key]
+    key_column = RAW_PLANNER_ARROW_KEY_COLUMNS[table_key]
+    write_arrow_batch_lookup_index(paths[table_key], paths[index_key], key_column=key_column)
+    with ArrowDataset.open_trusted(paths, allow_in_memory_batch_indexes=True) as dataset:
+        first_key = table[key_column][0].as_py()
+        assert dataset.native.batch_indices(table_key, [first_key]) == [0]
+
+    paths.pop(index_key)
+    with pytest.raises(ValueError, match=rf"{table_key}\.arrow.*exceeding the raw-planner limit of {cap}"):
+        ArrowDataset.open_trusted(paths, allow_in_memory_batch_indexes=True)
+
+
+def test_in_memory_opt_in_rejects_explicit_corrupt_index(tmp_path: Path) -> None:
+    paths = write_minimal_arrow_prediction_bundle(tmp_path, include_specter=True)
+    paths.pop("signatures_batch_index")
+    Path(paths["specter_batch_index"]).write_bytes(b"corrupt" + bytes(32))
+    with pytest.raises(ValueError, match="specter_batch_index.bin.*magic"):
+        ArrowDataset.open_trusted(paths, allow_in_memory_batch_indexes=True)
 
 
 def test_featurizer_view_matches_a_fresh_build_with_seed_sidecars(tmp_path: Path) -> None:
@@ -456,6 +591,50 @@ def _write_varied_arrow_bundle(bundle_dir: Path) -> dict[str, str]:
         ),
     }
     return write_arrow_tables_bundle(bundle_dir, tables)
+
+
+@pytest.mark.parametrize("index_layout", ["single_batch", "multi_batch", "mixed"])
+def test_in_memory_indexes_match_bulk_and_incremental_prediction(tmp_path: Path, index_layout: str) -> None:
+    paths = _write_varied_arrow_bundle(tmp_path / "data")
+    index_keys = arrow_inputs.RAW_PLANNER_ARROW_BATCH_INDEX_KEYS
+    indexed_tables = {"papers", "paper_authors"} if index_layout == "mixed" else set()
+    if index_layout != "single_batch":
+        for table_key in index_keys.keys() - indexed_tables:
+            path = paths[table_key]
+            table = pa.ipc.open_file(path).read_all()
+            write_arrow_ipc_table(table, path, max_record_batch_rows=2)
+        paths, _ = write_raw_arrow_batch_lookup_indexes(paths)
+
+    features = FeaturizationInfo(["embedding_similarity"])
+    clusterer = Clusterer(
+        features,
+        threshold_distance_classifier(0, 0.5, at_most=0.9, above=0.1, features=features),
+        cluster_model=FastCluster(eps=0.5),
+        n_jobs=1,
+    )
+    attach_tiny_incremental_linker(clusterer, tmp_path / "linker")
+    members = ["0", "1", "2", "3", "4", "q1", "q3"]
+
+    def predictions(dataset: ArrowDataset) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+        bulk, _ = clusterer.predict_from_arrow({"block": members}, dataset, name_tuples=frozenset())
+        incremental = clusterer.predict_incremental_from_arrow(
+            members,
+            dataset,
+            cluster_seeds_require={"0": "100", "1": "101"},
+            name_tuples=frozenset(),
+        )
+        return bulk, incremental["clusters"]
+
+    with ArrowDataset.open_trusted(paths) as dataset:
+        expected = predictions(dataset)
+    for table_key in index_keys.keys() - indexed_tables:
+        Path(paths.pop(index_keys[table_key])).unlink()
+    with ArrowDataset.open_trusted(paths, allow_in_memory_batch_indexes=True) as dataset:
+        actual = predictions(dataset)
+    assert actual == expected
+    assert all(
+        sorted(member for cluster in clusters.values() for member in cluster) == sorted(members) for clusters in actual
+    )
 
 
 def test_planner_featurizer_matches_an_arrow_build(tmp_path: Path) -> None:

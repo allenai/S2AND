@@ -30,7 +30,7 @@ from tests.helpers import tiny_name_counts_tuple
 
 @pytest.fixture(autouse=True)
 def _fake_native_arrow_dataset(monkeypatch: pytest.MonkeyPatch) -> None:
-    def construct(retained, native_name_counts_index):
+    def construct(retained, native_name_counts_index, *, allow_in_memory_batch_indexes):
         for source in retained.values():
             os.fstat(source.handle.fileno())
         return SimpleNamespace(

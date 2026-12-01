@@ -9,8 +9,8 @@ import os
 import shutil
 import struct
 import tempfile
-from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn, cast
@@ -684,12 +684,10 @@ def _sorted_arrow_batch_lookup_records(records: np.ndarray) -> np.ndarray:
 
 
 def _write_arrow_batch_lookup_sort_run(path: Path, records: np.ndarray) -> None:
-    """Sort and persist one temporary run in final-record binary form."""
+    """Sort and write one temporary run in final-record binary form."""
 
     with path.open("wb") as output:
         output.write(_sorted_arrow_batch_lookup_records(records).tobytes())
-        output.flush()
-        os.fsync(output.fileno())
 
 
 def _iter_arrow_batch_lookup_sort_run(path: Path) -> Generator[tuple[int, int, int], None, None]:
@@ -755,7 +753,7 @@ def _read_arrow_batch_lookup_records(
     key_column: str,
     table_name: str,
     max_record_batch_rows: int | None,
-    sort_run_dir: Path,
+    make_sort_run_dir: Callable[[], Path],
     max_records_in_memory: int,
 ) -> _ArrowBatchLookupRecords:
     import pyarrow as pa
@@ -768,8 +766,12 @@ def _read_arrow_batch_lookup_records(
     row_count = 0
     max_batch_rows = 0
     peak_buffered_records = 0
+    sort_run_dir: Path | None = None
 
     def flush_run(records: np.ndarray) -> None:
+        nonlocal sort_run_dir
+        if sort_run_dir is None:
+            sort_run_dir = make_sort_run_dir()
         run_path = sort_run_dir / f"run-{len(run_paths):06d}.bin"
         _write_arrow_batch_lookup_sort_run(run_path, records)
         run_paths.append(run_path)
@@ -834,6 +836,7 @@ def write_arrow_batch_lookup_index(
     table_name: str = "arrow",
     max_record_batch_rows: int | None = None,
     overwrite: bool = True,
+    durable: bool = True,
 ) -> tuple[str, dict[str, int | str | bool]]:
     """Write a Rust-readable key-hash to Arrow record-batch lookup index.
 
@@ -841,11 +844,19 @@ def write_arrow_batch_lookup_index(
     ``overwrite=False`` validates an existing index's size, structure, ordering,
     row count, and batch bounds. The caller must guarantee that the reused index
     and immutable table belong together: same-size content changes are not detected.
+
+    The default ``durable=True`` uses file ``fsync`` and atomic replacement.
+    Use a fresh private scratch path with ``durable=False``. It unlinks any
+    existing index before writing directly, skips atomic replacement and
+    ``fsync``, and removes the partial output if writing fails. Never reuse
+    that output with ``overwrite=False`` after its writer was killed or crashed.
     """
 
+    arrow_path_obj = Path(arrow_path)
     output_path = Path(index_path)
+    if output_path.exists() and output_path.samefile(arrow_path_obj):
+        raise ValueError(f"Arrow batch lookup index path refers to the same file as the Arrow source: {arrow_path_obj}")
     if output_path.exists() and not overwrite:
-        arrow_path_obj = Path(arrow_path)
         layout = arrow_ipc_physical_layout(arrow_path)
         _raise_if_record_batch_limit_exceeded(
             arrow_path=arrow_path,
@@ -869,27 +880,27 @@ def write_arrow_batch_lookup_index(
             "max_record_batch_rows": int(max_record_batch_rows or 0),
         }
 
-    arrow_path_obj = Path(arrow_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     records: _ArrowBatchLookupRecords | None = None
     source_stat: os.stat_result | None = None
     key_column_hash = _fnv64_bytes(str(key_column).encode("utf-8"))
-    tmp_path: Path | None = None
-    with tempfile.TemporaryDirectory(
-        dir=output_path.parent,
-        prefix=f".{output_path.name}.sort.",
-    ) as sort_tmp_text:
-        sort_tmp = Path(sort_tmp_text)
-        for attempt in range(_ARROW_BATCH_LOOKUP_INDEX_BUILD_ATTEMPTS):
+    with ExitStack() as sort_dirs:
+
+        def make_sort_run_dir() -> Path:
+            return Path(
+                sort_dirs.enter_context(
+                    tempfile.TemporaryDirectory(dir=output_path.parent, prefix=f".{output_path.name}.sort.")
+                )
+            )
+
+        for _ in range(_ARROW_BATCH_LOOKUP_INDEX_BUILD_ATTEMPTS):
             source_stat_before = arrow_path_obj.stat()
-            attempt_dir = sort_tmp / f"attempt-{attempt}"
-            attempt_dir.mkdir()
             records = _read_arrow_batch_lookup_records(
                 arrow_path_obj,
                 key_column=key_column,
                 table_name=table_name,
                 max_record_batch_rows=max_record_batch_rows,
-                sort_run_dir=attempt_dir,
+                make_sort_run_dir=make_sort_run_dir,
                 max_records_in_memory=_ARROW_BATCH_LOOKUP_SORT_BUFFER_RECORDS,
             )
             source_stat = arrow_path_obj.stat()
@@ -900,15 +911,23 @@ def write_arrow_batch_lookup_index(
         if source_stat is None or records is None:
             raise AssertionError("source stat and sorted records must be populated")
 
+        incomplete_path: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(
-                "wb",
-                dir=output_path.parent,
-                prefix=f".{output_path.name}.",
-                suffix=".tmp",
-                delete=False,
+            if not durable:
+                # Preserve the old inode for readers that still have it mapped.
+                output_path.unlink(missing_ok=True)
+            with (
+                tempfile.NamedTemporaryFile(
+                    "wb",
+                    dir=output_path.parent,
+                    prefix=f".{output_path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                )
+                if durable
+                else output_path.open("wb")
             ) as outfile:
-                tmp_path = Path(outfile.name)
+                incomplete_path = Path(outfile.name)
                 outfile.write(
                     _ARROW_BATCH_LOOKUP_INDEX_HEADER_STRUCT.pack(
                         _ARROW_BATCH_LOOKUP_INDEX_MAGIC,
@@ -918,15 +937,17 @@ def write_arrow_batch_lookup_index(
                     )
                 )
                 _write_sorted_arrow_batch_lookup_records(outfile, records)
-                outfile.flush()
-                os.fsync(outfile.fileno())
+                if durable:
+                    outfile.flush()
+                    os.fsync(outfile.fileno())
             if not _source_stats_match(source_stat, arrow_path_obj.stat()):
                 _raise_arrow_source_changed(arrow_path_obj, context="publishing batch lookup index")
-            tmp_path.replace(output_path)
-        except Exception:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
-            raise
+            if durable:
+                incomplete_path.replace(output_path)
+            incomplete_path = None
+        finally:
+            if incomplete_path is not None:
+                incomplete_path.unlink(missing_ok=True)
     return str(output_path), {
         "reused": False,
         "magic": _ARROW_BATCH_LOOKUP_INDEX_MAGIC.decode("ascii"),
@@ -945,11 +966,16 @@ def write_raw_arrow_batch_lookup_indexes(
     *,
     max_record_batch_rows: Mapping[str, int] | int | None = RAW_PLANNER_ARROW_MAX_RECORD_BATCH_ROWS,
     overwrite: bool = True,
+    durable: bool = True,
 ) -> tuple[dict[str, str], dict[str, dict[str, int | str | bool]]]:
     """Write batch indexes for immutable Arrow tables.
 
-    ``overwrite=False`` performs structural reuse checks; the caller guarantees
-    that existing indexes and tables belong together.
+    ``overwrite=False`` performs structural reuse checks. The caller guarantees
+    that existing indexes and tables belong together. The default uses file
+    ``fsync`` and atomic replacement. Use a fresh private scratch directory with
+    ``durable=False`` to write directly without atomic replacement or ``fsync``.
+    Never reuse those outputs with ``overwrite=False`` after their writer was
+    killed or crashed.
     """
 
     output_path = Path(output_dir) if output_dir is not None else None
@@ -974,6 +1000,7 @@ def write_raw_arrow_batch_lookup_indexes(
             table_name=arrow_key,
             max_record_batch_rows=batch_limit,
             overwrite=overwrite,
+            durable=durable,
         )
         indexed_paths[index_key] = index_file
         metrics[index_key] = index_metrics

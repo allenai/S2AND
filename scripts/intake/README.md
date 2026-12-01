@@ -61,23 +61,17 @@ Preserve record order and exact split identities unless the new release delibera
 
 Check every benchmark against this release's S2AG and abstract-sharing lists, even when its records did
 not change, because papers leave S2AG between releases. Use the lists that request intake uses.
-`scripts/intake/gate_public_snapshot.py` filters one dataset's records, vectors and pairs.
-
-Do not gate the corrected records before preparing benchmarks. The split is a seeded draw over blocks, so
-removing papers re-draws every split: withholding 2% of `qian` papers moved 253 of 600 blocks and kept 7 of
-60 external test blocks. Gate after preparation instead, so each block keeps its split and only loses records,
-and publish `population_corrections.json` as [Stage 0](../../docs/release.md#stage-0-choose-the-input-snapshot)
-describes. Neither step has tooling yet: the gate does not read `test_blocks.json`, and no script writes
-`population_corrections.json`.
-
-Prepare benchmark populations from the corrected records:
+Prepare from the ungated corrected records. The split is a seeded draw over blocks, and filtering before the draw
+moves surviving blocks between splits. Withholding 2% of `qian` papers before preparation moved 253 of 600 blocks
+and kept 7 of 60 external test blocks.
 
 ```powershell
+$benchmarks = @('aminer', 'arnetminer', 'inspire', 'kisti', 'pubmed', 'qian', 'zbmath')
 uv run --no-sync --with ijson --with orjson python scripts/pairwise/prepare_pairwise_inputs.py benchmarks `
   --source-root <corrected-source-root> `
   --fixed-pair-root <current-fixed-pair-root> `
   --output <prepared-root> `
-  --datasets <declared-dataset-names> `
+  --datasets $benchmarks `
   --seed 1111 --pair-seed 12455678 --n-jobs 1
 ```
 
@@ -96,6 +90,48 @@ A block split does not guarantee whole-paper independence.
 Add `--model-exclusions <reserved-scope.json>` for fresh incremental dev and test populations.
 The producer reserves declared blocks, authors, and query papers from model development inputs.
 It preserves the exact outer test population.
+
+Place accepted or freshly finalized augmentation at `<prepared-root>/augmented`. Gate the prepared records into
+a fresh root. The gate keeps each surviving signature in its original block and split. It checks augmented variants
+against their original paper IDs and writes `population_corrections.json` when development membership changes.
+
+```powershell
+uv run --no-sync python -m scripts.intake.gate_prepared_benchmarks `
+  --prepared-root <prepared-root> `
+  --allowed-papers <s2ag-paper-list> `
+  --abstract-allowed-papers <abstract-sharing-list> `
+  --output-root <gated-root>
+```
+
+Stage the shared index at `<gated-root>/name_counts_global/name_counts_index`, then convert the gated populations
+and benchmark projection. Use the same index for every conversion.
+
+```powershell
+$gated = '<gated-root>'
+$index = "$gated/name_counts_global/name_counts_index"
+$projections = @{
+  release = 'populations/model_source'
+  evaluation = 'populations/evaluation_source'
+  benchmarks = 'benchmark_source'
+}
+foreach ($target in $projections.Keys) {
+  uv run --no-sync python -m scripts.intake.convert_to_arrow benchmark `
+    --source-root "$gated/$($projections[$target])" --output-root "$gated/arrow/$target" `
+    --datasets $benchmarks --name-counts-index-root $index --n-jobs 1
+}
+foreach ($target in @('release', 'evaluation')) {
+  uv run --no-sync python -m scripts.intake.convert_to_arrow benchmark `
+    --source-root $gated --output-root "$gated/arrow/$target" `
+    --datasets augmented --name-counts-index-root $index --n-jobs 1
+}
+uv run --no-sync python -m scripts.pairwise.package_pairwise_inputs `
+  --prepared-root $gated --output-root <prepared-pairwise-package> --release-version <release-version>
+```
+
+For [snapshot packaging](#package-the-current-inputs), pass `$gated/benchmark_source` as `--corrected-source-root`
+and `$gated/arrow/benchmarks` as `--public-data-root`. The bundle writer publishes the optional corrections file
+beside `pairwise/model_plan.json`. Verify its original fingerprints against the released model's
+`reproducibility/pairwise_training_summary.json` as part of [Stage 0](../../docs/release.md#stage-0-choose-the-input-snapshot).
 
 ## Regenerate augmentation only when required
 

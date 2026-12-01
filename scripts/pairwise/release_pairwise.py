@@ -43,6 +43,7 @@ from s2and.production_training_contract import (  # noqa: E402
     load_packaged_artifact_authority,
     require_recorded_population,
 )
+from scripts.common.plan_datasets import POPULATION_CORRECTIONS_NAME as POPULATION_CORRECTIONS_NAME  # noqa: E402
 from scripts.common.plan_datasets import (  # noqa: E402
     excluded_signature_ids,
     heldout_blocks,

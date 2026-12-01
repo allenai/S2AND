@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import copy
 import csv
 import pickle
 import random
+from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -33,15 +34,24 @@ from scripts.pairwise.prepare_pairwise_inputs import (
     read,
     write,
 )
+from tests.fixture_templates import copy_template
 
 pytestmark = pytest.mark.tooling
 
+UNKNOWN = "restored_unknown_signature_ids_test.json"
+IDENTITIES = Path("populations/identities/qian.json")
+SIGNATURES = "qian_signatures.json"
+CLUSTERS = "qian_clusters.json"
+PAPERS = "qian_papers.json"
+PAIR_FIELDS = ("signature_id_1", "signature_id_2", "label")
+Inputs = tuple[Path, Path, Path]
+COMPOUND_NAME = {"first": "Jae-Hoon", "middle": "M", "last": "van der Lee"}
 
-@pytest.fixture
-def inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
-    source = tmp_path / "source"
-    legacy = tmp_path / "legacy"
-    output = tmp_path / "prepared"
+
+@pytest.fixture(scope="module")
+def _source_template(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    root = tmp_path_factory.mktemp("pairwise-source")
+    source = root / "source/qian"
     signatures: dict[str, Any] = {}
     clusters: dict[str, Any] = {}
     papers: dict[str, Any] = {}
@@ -53,9 +63,7 @@ def inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
                 "signature_id": sid,
                 "paper_id": pid,
                 "author_info": {
-                    "first": "Jae-Hoon",
-                    "middle": "M",
-                    "last": "van der Lee",
+                    **COMPOUND_NAME,
                     "suffix": None,
                     "position": position,
                     "block": f"b{block}",
@@ -76,20 +84,41 @@ def inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
             "year": 2020,
             "authors": [{"author_name": "Author", "position": index} for index in range(4)],
         }
-    for root in (source, legacy):
-        directory = root / "qian"
-        write(directory / "qian_signatures.json", signatures)
-        write(directory / "qian_clusters.json", clusters)
-        write(directory / "qian_papers.json", papers)
-        write(directory / "qian_added_signatures.json", [])
-        write(directory / "restored_unknown_signature_ids_test.json", ["0"])
-        with (directory / "qian_specter2.pkl").open("wb") as stream:
-            pickle.dump((np.ones((40, 768), dtype=np.float32), np.asarray(list(papers))), stream, protocol=4)
-    write(legacy / "augmented" / "augmented_papers.json", {})
-    return source, legacy, output
+    for name, value in (
+        (SIGNATURES, signatures),
+        (CLUSTERS, clusters),
+        (PAPERS, papers),
+        ("qian_added_signatures.json", []),
+        (UNKNOWN, ["0"]),
+    ):
+        write(source / name, value)
+    with (source / "qian_specter2.pkl").open("wb") as stream:
+        pickle.dump((np.ones((40, 768), dtype=np.float32), np.asarray(list(papers))), stream, protocol=4)
+    copy_template(source, root / "legacy/qian")
+    write(root / "legacy/augmented/augmented_papers.json", {})
+    yield from _unchanged_template(root)
 
 
-def prepare(inputs: tuple[Path, Path, Path], **options: Any) -> dict:
+def _unchanged_template(root: Path) -> Iterator[Path]:
+    def snapshot() -> dict[Path, str]:
+        return {path.relative_to(root): sha256_file(path) for path in root.rglob("*") if path.is_file()}
+
+    original = snapshot()
+    yield root
+    assert snapshot() == original
+
+
+def _copy_inputs(template: Path, root: Path) -> Inputs:
+    copy_template(template, root)
+    return root / "source", root / "legacy", root / "prepared"
+
+
+@pytest.fixture
+def inputs(_source_template: Path, tmp_path: Path) -> Inputs:
+    return _copy_inputs(_source_template, tmp_path)
+
+
+def prepare(inputs: Inputs, **options: Any) -> dict:
     source, legacy, output = inputs
     with threadpool_limits(limits=1):
         return prepare_benchmark(
@@ -97,13 +126,13 @@ def prepare(inputs: tuple[Path, Path, Path], **options: Any) -> dict:
             source_root=source,
             fixed_pair_root=legacy,
             output_root=output,
-            unknown_filename="restored_unknown_signature_ids_test.json",
+            unknown_filename=UNKNOWN,
             evaluation_pairs=10,
             **options,
         )
 
 
-def augment(inputs: tuple[Path, Path, Path], destination: Path, *, use_legacy: bool = True, **options: Any) -> dict:
+def augment(inputs: Inputs, destination: Path, *, use_legacy: bool = True, **options: Any) -> dict:
     pytest.importorskip("ijson")
     _, legacy, prepared = inputs
     with threadpool_limits(limits=1):
@@ -112,7 +141,7 @@ def augment(inputs: tuple[Path, Path, Path], destination: Path, *, use_legacy: b
             legacy_root=legacy if use_legacy else None,
             output=destination,
             datasets=("qian",),
-            unknown_filename="restored_unknown_signature_ids_test.json",
+            unknown_filename=UNKNOWN,
             train_candidates=100,
             train_pool_cap=100,
             evaluation_candidates=10,
@@ -122,8 +151,23 @@ def augment(inputs: tuple[Path, Path, Path], destination: Path, *, use_legacy: b
         )
 
 
-def test_names_order_and_nested_real_split(inputs: tuple[Path, Path, Path]) -> None:
+def _finalize(destination: Path, prepared: Path) -> dict:
+    return finalize_augmentation(root=destination, prepared_root=prepared, datasets=("qian",), unknown_filename=UNKNOWN)
 
+
+def _write_pairs(path: Path, *rows: dict) -> None:
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=PAIR_FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _read_pairs(path: Path) -> list[dict[str, str]]:
+    with path.open(encoding="utf-8", newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def test_names_order_and_nested_real_split(inputs: tuple[Path, Path, Path]) -> None:
     source, _, output = inputs
     (source / "qian" / "qian_added_signatures.json").unlink()
     report = prepare(inputs, seed=1234)
@@ -149,26 +193,32 @@ def test_names_order_and_nested_real_split(inputs: tuple[Path, Path, Path]) -> N
     assert list(model) == [sid for sid in original if sid not in external]
 
 
-@pytest.mark.parametrize("drop_development", [False, True])
-def test_gate_keeps_prepared_roles_and_checks_augmented_origins(
-    inputs: tuple[Path, Path, Path], tmp_path: Path, drop_development: bool
-) -> None:
+@pytest.fixture(scope="module")
+def _gate_template(_source_template: Path, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    root = tmp_path_factory.mktemp("pairwise-gate")
+    inputs = _copy_inputs(_source_template, root)
     source, _, prepared = inputs
-    # Reserve one block to exercise the development complement and refresh its counts.
-    baseline = tmp_path / "baseline"
-    prepare((source, source, baseline))
-    identities_path = Path("populations/identities/qian.json")
-    baseline_roles = read(baseline / identities_path)
-    reserved = next(iter(baseline_roles["train"]))
+    prepare((source, source, root / "baseline"))
+    reserved = next(iter(read(root / "baseline" / IDENTITIES)["train"]))
     report = prepare(inputs, model_exclusions=ModelExclusions(reserved_block_ids=(reserved,)))
     write(prepared / "population_summary.json", {"datasets": {"qian": report}})
-    roles = read(prepared / identities_path)
+    yield from _unchanged_template(root)
+
+
+@pytest.mark.parametrize("drop_development", [False, True], ids=["holdout-only", "development-too"])
+def test_gate_keeps_prepared_roles_and_checks_augmented_origins(
+    _gate_template: Path, tmp_path: Path, drop_development: bool
+) -> None:
+    prepared = tmp_path / "prepared"
+    copy_template(_gate_template / "prepared", prepared)
+    roles = read(prepared / IDENTITIES)
+    reserved = next(iter(roles["reserved_incremental"]))
     external = next(iter(roles["external_test"]))
     development = next(iter(roles["train"]))
     dropped = {external[1:], reserved[1:]}
     if drop_development:
         dropped.add(development[1:])
-    papers = read(source / "qian/qian_papers.json")
+    papers = read(_gate_template / "source/qian" / PAPERS)
     retained = list(papers.keys() - dropped)
     restricted, unrestricted = sorted(retained)[:2]
     write(tmp_path / "papers.json", sorted(retained))
@@ -185,10 +235,7 @@ def test_gate_keeps_prepared_roles_and_checks_augmented_origins(
     pair = {"signature_id_1": ids[0][0], "signature_id_2": ids[1][0], "label": 1}
     retained_pair = {"signature_id_1": ids[1][0], "signature_id_2": ids[2][0], "label": 0}
     write(augmented / "test_pairs.json", [pair, retained_pair])
-    with (augmented / "train_pairs.csv").open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(pair))
-        writer.writeheader()
-        writer.writerows([pair, retained_pair])
+    _write_pairs(augmented / "train_pairs.csv", pair, retained_pair)
 
     gated = tmp_path / "gated"
     gate_prepared_benchmarks(
@@ -198,7 +245,7 @@ def test_gate_keeps_prepared_roles_and_checks_augmented_origins(
         role: {block: ids for block, ids in blocks.items() if block[1:] not in dropped}
         for role, blocks in roles.items()
     }
-    assert read(gated / identities_path) == expected
+    assert read(gated / IDENTITIES) == expected
     assert read(gated / "populations/evaluation_source/qian/test_blocks.json") == expected["external_test"]
     summary = read(gated / "population_summary.json")["datasets"]["qian"]
     assert summary["model_exclusions"]["excluded_development_signatures"] == 0
@@ -217,8 +264,7 @@ def test_gate_keeps_prepared_roles_and_checks_augmented_origins(
     else:
         assert not corrections and not (gated / POPULATION_CORRECTIONS_NAME).exists()
     assert read(gated / "augmented/test_pairs.json") == [retained_pair]
-    with (gated / "augmented/train_pairs.csv").open(encoding="utf-8", newline="") as stream:
-        assert list(csv.DictReader(stream)) == [{**retained_pair, "label": "0"}]
+    assert _read_pairs(gated / "augmented/train_pairs.csv") == [{**retained_pair, "label": "0"}]
     augmented_papers = read(gated / "augmented/augmented_papers.json")
     assert {pid: row["abstract"] for pid, row in augmented_papers.items()} == {
         ids[1][1]: "Has Abstract",
@@ -228,30 +274,37 @@ def test_gate_keeps_prepared_roles_and_checks_augmented_origins(
         assert pickle.load(stream).keys() == augmented_papers.keys()
 
 
-def test_unknown_filename_fails_before_output_creation(tmp_path: Path) -> None:
-    output = tmp_path / "output"
-    for filename in ("restored_unknown_signature_ids_.json", "restored_unknown_signature_ids_*.json"):
-        with pytest.raises(ValueError, match="Unknown-signature filename"):
-            prepare_benchmark(
-                "qian",
-                source_root=tmp_path / "absent",
-                fixed_pair_root=tmp_path / "absent",
-                output_root=output,
-                unknown_filename=filename,
-            )
-        assert not output.exists()
-
-    with pytest.raises(SystemExit) as error:
-        main(["finalize", "--prepared-root", "absent", "--root", str(output), "--unknown-filename", "unknown.json"])
-    assert error.value.code == 2
+@pytest.mark.parametrize(
+    ("filename", "message"),
+    [
+        ("restored_unknown_signature_ids_.json", "Unknown-signature filename must be a plain basename"),
+        ("restored_unknown_signature_ids_*.json", "Unknown-signature filename must be a plain basename"),
+        (UNKNOWN, "Multiple unknown-signature sidecars beside labels"),
+    ],
+    ids=["missing-suffix", "wildcard", "multiple-sidecars"],
+)
+def test_prepare_rejects_invalid_unknown_sidecars(inputs: Inputs, filename: str, message: str) -> None:
+    source, legacy, output = inputs
+    if filename == UNKNOWN:
+        write(source / "qian/restored_unknown_signature_ids_other.json", [])
+    else:
+        source = legacy = output.parent / "absent"
+    with pytest.raises(ValueError, match=message):
+        prepare_benchmark(
+            "qian", source_root=source, fixed_pair_root=legacy, output_root=output, unknown_filename=filename
+        )
     assert not output.exists()
 
 
-def test_preparation_rejects_multiple_sidecars_before_output_creation(inputs: tuple[Path, Path, Path]) -> None:
-    source, _, output = inputs
-    write(source / "qian" / "restored_unknown_signature_ids_other.json", [])
-    with pytest.raises(ValueError, match="Multiple"):
-        prepare(inputs)
+def test_finalize_cli_rejects_invalid_unknown_filename(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    output = tmp_path / "output"
+    with pytest.raises(SystemExit) as error:
+        main(["finalize", "--prepared-root", "absent", "--root", str(output), "--unknown-filename", "unknown.json"])
+    assert error.value.code == 2
+    assert (
+        "argument --unknown-filename: invalid validate_unknown_filename value: 'unknown.json'"
+        in capsys.readouterr().err
+    )
     assert not output.exists()
 
 
@@ -293,28 +346,17 @@ def test_reserved_scope_stays_out_of_pairs_and_eps(inputs: tuple[Path, Path, Pat
         },
     )
     output = tmp_path / "reserved"
-    assert (
-        main(
-            [
-                "benchmarks",
-                "--source-root",
-                str(source),
-                "--fixed-pair-root",
-                str(legacy),
-                "--output",
-                str(output),
-                "--datasets",
-                "qian",
-                "--unknown-filename",
-                "restored_unknown_signature_ids_test.json",
-                "--evaluation-pairs",
-                "10",
-                "--model-exclusions",
-                str(exclusion_path),
-            ]
-        )
-        == 0
-    )
+    args = [
+        "benchmarks",
+        f"--source-root={source}",
+        f"--fixed-pair-root={legacy}",
+        f"--output={output}",
+        "--datasets=qian",
+        f"--unknown-filename={UNKNOWN}",
+        "--evaluation-pairs=10",
+        f"--model-exclusions={exclusion_path}",
+    ]
+    assert main(args) == 0
     summary = read(output / "population_summary.json")
     assert summary["model_exclusions"]["sha256"] == sha256_file(exclusion_path)
     report = summary["datasets"]["qian"]
@@ -323,7 +365,7 @@ def test_reserved_scope_stays_out_of_pairs_and_eps(inputs: tuple[Path, Path, Pat
     assert populations["external_test"] == previous["external_test"]
     for path, original in originals.items():
         assert path.read_bytes() == original
-    for filename in ("qian_signatures.json", "qian_clusters.json", "restored_unknown_signature_ids_test.json"):
+    for filename in (SIGNATURES, CLUSTERS, UNKNOWN):
         assert (output / "benchmark_source" / "qian" / filename).read_bytes() == (
             baseline / "benchmark_source" / "qian" / filename
         ).read_bytes()
@@ -358,10 +400,11 @@ def test_reserved_scope_stays_out_of_pairs_and_eps(inputs: tuple[Path, Path, Pat
 @pytest.mark.parametrize(
     ("exclusions", "message"),
     [
-        (ModelExclusions(reserved_block_ids=("absent",)), "Reserved blocks"),
-        (ModelExclusions(reserved_author_ids=("absent",)), "Reserved authors"),
-        (ModelExclusions(reserved_query_paper_ids=("absent",)), "Reserved query papers"),
+        (ModelExclusions(reserved_block_ids=("absent",)), "Reserved blocks are absent from source"),
+        (ModelExclusions(reserved_author_ids=("absent",)), "Reserved authors are absent from source"),
+        (ModelExclusions(reserved_query_paper_ids=("absent",)), "Reserved query papers are absent from source"),
     ],
+    ids=["block", "author", "query-paper"],
 )
 def test_reserved_scope_rejects_absent_ids(
     inputs: tuple[Path, Path, Path], exclusions: ModelExclusions, message: str
@@ -370,24 +413,31 @@ def test_reserved_scope_rejects_absent_ids(
         prepare(inputs, model_exclusions=exclusions)
 
 
-def test_model_exclusions_reject_bad_inventory(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ([], "Model exclusions must contain a dataset-keyed object"),
+        ({"qian": {"reserved_block_ids": "b0"}}, "Model exclusion reserved_block_ids must contain nonempty string IDs"),
+        ({"qian": {"reserved_block_ids": ["b0", "b0"]}}, "Duplicate model exclusion reserved_block_ids"),
+        (
+            {"qian": {"reserved_author_ids": [123]}},
+            "Model exclusion reserved_author_ids must contain nonempty string IDs",
+        ),
+        ({"qian": {"reserved_block_id": ["b0"]}}, r"Unknown model exclusion fields: qian \['reserved_block_id'\]"),
+    ],
+    ids=["non-object", "non-list", "duplicate-block", "non-string-author", "unknown-field"],
+)
+def test_model_exclusions_reject_bad_inventory(tmp_path: Path, payload: object, message: str) -> None:
     path = tmp_path / "exclusions.json"
-    for value in (
-        [],
-        {"qian": {"reserved_block_ids": "b0"}},
-        {"qian": {"reserved_block_ids": ["b0", "b0"]}},
-        {"qian": {"reserved_author_ids": [123]}},
-        {"qian": {"reserved_block_id": ["b0"]}},
-    ):
-        write(path, value)
-        with pytest.raises(ValueError):
-            load_model_exclusions(path)
+    write(path, payload)
+    with pytest.raises(ValueError, match=message):
+        load_model_exclusions(path)
 
 
 def test_correction_restores_unknown_and_keeps_known_move(inputs: tuple[Path, Path, Path], tmp_path: Path) -> None:
     source, _, output = inputs
     original_path = source / "qian" / "qian_clusters.json"
-    staged = copy.deepcopy(read(original_path))
+    staged = read(original_path)
     staged["c0-1"]["signature_ids"].remove("2")
     staged["c0-0"]["signature_ids"].append("2")
     staged["c0-1"]["signature_ids"].remove("3")
@@ -415,9 +465,7 @@ def test_correction_restores_unknown_and_keeps_known_move(inputs: tuple[Path, Pa
     assert read(output / "benchmark_source" / "qian" / "restored_unknown_signature_ids_test.json") == ["0", "3"]
 
 
-def test_augmentation_without_legacy_preserves_variant_ownership(
-    inputs: tuple[Path, Path, Path], tmp_path: Path
-) -> None:
+def test_augmentation_without_legacy_preserves_variant_ownership(inputs: Inputs, tmp_path: Path) -> None:
     prepare(inputs)
     destination = tmp_path / "augmented"
     report = augment(inputs, destination, omission_rate=0, use_legacy=False)
@@ -429,166 +477,135 @@ def test_augmentation_without_legacy_preserves_variant_ownership(
     assert owners == papers.keys()
     assert all(len(paper["authors"]) == 4 for paper in papers.values())
     assert all(row["author_info"]["first"] == "Jae-Hoon" for row in signatures.values())
-    _, _, prepared = inputs
-    result = finalize_augmentation(
-        root=destination,
-        prepared_root=prepared,
-        datasets=("qian",),
-        unknown_filename="restored_unknown_signature_ids_test.json",
-    )
-    assert result["vector_rows"] == len(signatures)
+    assert _finalize(destination, inputs[2])["vector_rows"] == len(signatures)
 
 
-def test_finalizer_rejects_bad_training_pairs(inputs: tuple[Path, Path, Path], tmp_path: Path) -> None:
+@pytest.fixture(scope="module")
+def _augmentation_template(_source_template: Path, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    root = tmp_path_factory.mktemp("pairwise-augmentation")
+    inputs = _copy_inputs(_source_template, root)
     prepare(inputs)
-    destination = tmp_path / "augmented"
-    augment(inputs, destination, omission_rate=0)
-    _, _, prepared = inputs
-    pair_path = destination / "train_pairs.csv"
-    with pair_path.open(newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    first, *remaining = rows
-    changed = {**first, "label": str(1 - int(first["label"]))}
-    with pytest.raises(ValueError, match="Stale augmentation label"):
-        _replace_and_finalize([changed, *remaining], pair_path, destination, prepared)
-
-    unknown_path = prepared / "benchmark_source" / "qian" / "restored_unknown_signature_ids_test.json"
-    original_unknowns = unknown_path.read_bytes()
-    member = first["signature_id_1"].partition("___")[2]
-    write(unknown_path, [member])
-    with pytest.raises(ValueError, match="Unknown augmentation member"):
-        _replace_and_finalize(rows, pair_path, destination, prepared)
-    unknown_path.write_bytes(original_unknowns)
-
-    population_path = prepared / "populations" / "identities" / "qian.json"
-    original_populations = population_path.read_bytes()
-    populations = read(population_path)
-    populations["train"] = {block: [sid for sid in ids if sid != member] for block, ids in populations["train"].items()}
-    write(population_path, populations)
-    with pytest.raises(ValueError, match="Population leakage"):
-        _replace_and_finalize(rows, pair_path, destination, prepared)
-    population_path.write_bytes(original_populations)
-
-    test_path = destination / "test_pairs.csv"
-    with test_path.open(newline="") as stream:
-        heldout, *test_rows = csv.DictReader(stream)
-    with test_path.open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=("signature_id_1", "signature_id_2", "label"))
-        writer.writeheader()
-        writer.writerows(test_rows)
-    with pytest.raises(ValueError, match="Signature leakage|Population leakage"):
-        _replace_and_finalize([heldout, *remaining], pair_path, destination, prepared)
+    augment(inputs, root / "augmented", omission_rate=0)
+    yield from _unchanged_template(root)
 
 
-def _replace_and_finalize(rows: list[dict], pair_path: Path, destination: Path, prepared: Path) -> None:
-    with pair_path.open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=("signature_id_1", "signature_id_2", "label"))
-        writer.writeheader()
-        writer.writerows(rows)
-    finalize_augmentation(
-        root=destination,
-        prepared_root=prepared,
-        datasets=("qian",),
-        unknown_filename="restored_unknown_signature_ids_test.json",
-    )
-
-
-def test_missing_blank_vectors_remain_absent(inputs: tuple[Path, Path, Path], tmp_path: Path) -> None:
-    source, _, prepared = inputs
-    paper_path = source / "qian" / "qian_papers.json"
-    papers = read(paper_path)
-    for paper in papers.values():
-        paper["title"] = ""
-    write(paper_path, papers)
-    with (source / "qian" / "qian_specter2.pkl").open("wb") as stream:
-        pickle.dump((np.empty((0, 768), dtype=np.float32), np.asarray([], dtype="U1")), stream, protocol=4)
-    prepare(inputs)
-    destination = tmp_path / "augmented"
-    report = augment(inputs, destination, omission_rate=0)
-    assert report["unique_embedding_texts_to_refresh"] == 0
-    assert read(destination / "vector_ids.json") == []
-    result = finalize_augmentation(
-        root=destination,
-        prepared_root=prepared,
-        datasets=("qian",),
-        unknown_filename="restored_unknown_signature_ids_test.json",
-    )
-    assert result["vector_rows"] == 0
-    assert result["absent_blank_vectors"] == report["signature_count"]
-
-
-def test_dropped_last_text_does_not_queue_separator_only_vectors(
-    inputs: tuple[Path, Path, Path],
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("label", "Stale augmentation label: qian "),
+        ("unknown", "Unknown augmentation member: qian$"),
+        ("population", "Population leakage: qian train$"),
+        ("heldout", "Population leakage: qian train$"),
+    ],
+    ids=["stale-label", "unknown-member", "outside-train", "heldout-pair"],
+)
+def test_finalizer_rejects_bad_training_pairs(
+    _augmentation_template: Path, tmp_path: Path, fault: str, message: str
 ) -> None:
-    source, _, _ = inputs
-    paper_path = source / "qian" / "qian_papers.json"
+    copy_template(_augmentation_template, tmp_path)
+    destination = tmp_path / "augmented"
+    prepared = tmp_path / "prepared"
+    pair_path = destination / "train_pairs.csv"
+    first, *remaining = _read_pairs(pair_path)
+    member = first["signature_id_1"].partition("___")[2]
+    if fault == "label":
+        first["label"] = str(1 - int(first["label"]))
+    elif fault == "unknown":
+        write(prepared / "benchmark_source/qian" / UNKNOWN, [member])
+    elif fault == "population":
+        populations = read(prepared / IDENTITIES)
+        populations["train"] = {
+            block: [sid for sid in ids if sid != member] for block, ids in populations["train"].items()
+        }
+        write(prepared / IDENTITIES, populations)
+    else:
+        test_path = destination / "test_pairs.csv"
+        first, *test_rows = _read_pairs(test_path)
+        _write_pairs(test_path, *test_rows)
+    _write_pairs(pair_path, first, *remaining)
+    with pytest.raises(ValueError, match=message):
+        _finalize(destination, prepared)
+
+
+@pytest.mark.parametrize("omit_abstract", [False, True], ids=["missing-blank-vectors", "omitted-only-text"])
+def test_augmentation_leaves_blank_vectors_absent(inputs: Inputs, tmp_path: Path, omit_abstract: bool) -> None:
+    source, _, prepared = inputs
+    paper_path = source / "qian" / PAPERS
     papers = read(paper_path)
     for paper in papers.values():
-        paper.update(title="", abstract="Only source text")
+        paper.update(title="", abstract="Only source text" if omit_abstract else "")
     write(paper_path, papers)
+    if not omit_abstract:
+        with (source / "qian/qian_specter2.pkl").open("wb") as stream:
+            pickle.dump((np.empty((0, 768), dtype=np.float32), np.asarray([], dtype="U1")), stream, protocol=4)
     prepare(inputs)
     destination = tmp_path / "augmented"
-    report = augment(inputs, destination, omission_rate=1)
+    report = augment(inputs, destination, omission_rate=int(omit_abstract))
     assert report["unique_embedding_texts_to_refresh"] == 0
     assert read(destination / "vector_ids.json") == []
-    assert report["datasets"]["qian"]["corruptions"]["absent_blank_vectors"] == report["signature_count"]
+    if omit_abstract:
+        counts = report["datasets"]["qian"]["corruptions"]
+    else:
+        counts = _finalize(destination, prepared)
+        assert counts["vector_rows"] == 0
+    assert counts["absent_blank_vectors"] == report["signature_count"]
 
 
-def test_variants_keep_separate_author_rows_and_raw_compound_names() -> None:
-    paper = {
-        "paper_id": "p",
+def _variant_paper(**fields: Any) -> dict[str, Any]:
+    return {
         "title": "Title",
-        "abstract": "Abstract",
+        "abstract": "",
+        "paper_id": "p",
         "references": [],
         "venue": None,
         "journal_name": None,
-        "authors": [{"position": 0}, {"position": 1}],
+        "authors": [],
+        **fields,
     }
+
+
+def _variant(
+    signature: dict[str, Any],
+    paper: dict[str, Any],
+    *,
+    old_paper: dict[str, Any] | None = None,
+    cached_paper: dict[str, Any] | None = None,
+    omission_rate: float = 0,
+    **options: Any,
+) -> tuple[dict, dict, Counter[str]]:
+    return make_variant(
+        "qian",
+        signature["signature_id"],
+        signature,
+        paper,
+        rng=random.Random(1111),
+        old_paper=paper if old_paper is None else old_paper,
+        cached_paper=cached_paper,
+        omission_rate=omission_rate,
+        **options,
+    )
+
+
+def test_variants_keep_separate_author_rows_and_raw_compound_names() -> None:
+    paper = _variant_paper(abstract="Abstract", authors=[{"position": 0}, {"position": 1}])
     signatures: list[dict[str, Any]] = [
         {
             "signature_id": str(index),
             "paper_id": "p",
-            "author_info": {
-                "first": "Jae-Hoon",
-                "middle": "M",
-                "last": "van der Lee",
-                "position": index,
-                "affiliations": [],
-            },
+            "author_info": dict(COMPOUND_NAME, position=index, affiliations=[]),
         }
         for index in range(2)
     ]
-    variants = [
-        make_variant(
-            "qian",
-            str(index),
-            signature,
-            paper,
-            old_paper=paper,
-            cached_paper=None,
-            rng=random.Random(1111),
-            omission_rate=1,
-        )
-        for index, signature in enumerate(signatures)
+    (first, first_paper, _), (second, second_paper, _) = [
+        _variant(signature, paper, omission_rate=1) for signature in signatures
     ]
-    assert variants[0][0]["paper_id"] != variants[1][0]["paper_id"]
-    assert variants[0][1]["authors"] == [{"position": 0}]
-    assert variants[1][1]["authors"] == [{"position": 1}]
+    assert first["paper_id"] != second["paper_id"]
+    assert first_paper["authors"] == [{"position": 0}]
+    assert second_paper["authors"] == [{"position": 1}]
     assert len(paper["authors"]) == 2
     assert all(signature["author_info"]["first"] == "Jae-Hoon" for signature in signatures)
-    full, _, _ = make_variant(
-        "qian",
-        "0",
-        signatures[0],
-        paper,
-        old_paper=paper,
-        cached_paper=None,
-        rng=random.Random(1111),
-        omission_rate=0,
-    )
-    assert full["author_info"]["first"] == "Jae-Hoon"
-    assert full["author_info"]["middle"] == "M"
+    full, _, _ = _variant(signatures[0], paper)
+    assert (full["author_info"]["first"], full["author_info"]["middle"]) == ("Jae-Hoon", "M")
 
 
 def test_vector_policy_without_stream_dependencies() -> None:
@@ -598,55 +615,26 @@ def test_vector_policy_without_stream_dependencies() -> None:
     assert vector_action(original, original, has_source_vector=True) == "reuse"
 
 
-def test_translation_cache_preserves_version_numbers_and_exact_source_title() -> None:
-    original = {
-        "paper_id": "p",
-        "title": "Unicode Standard Version 8.0",
-        "abstract": "",
-        "references": [],
-        "venue": None,
-        "journal_name": None,
-        "authors": [],
-    }
+@pytest.mark.parametrize(
+    ("title", "old_title"),
+    [
+        ("Unicode Standard Version 8.0", "Unicode Standard Version 3.0"),
+        ("unicode standard version 8.0", "Unicode Standard Version 8.0"),
+    ],
+    ids=["version-change", "capitalization-change"],
+)
+def test_translation_cache_ignores_changed_source_titles(title: str, old_title: str) -> None:
     signature = {
         "signature_id": "s",
         "paper_id": "p",
-        "author_info": {
-            "first": "Jae-Hoon",
-            "middle": None,
-            "last": "Lee",
-            "position": 0,
-            "affiliations": [],
-        },
+        "author_info": dict(first="Jae-Hoon", middle=None, last="Lee", position=0, affiliations=[]),
     }
-
-    cached = {"title": "French translation of version 3.0"}
-    old = {**original, "title": "Unicode Standard Version 3.0"}
-    _, variant, counts = make_variant(
-        "qian",
-        "s",
+    _, variant, counts = _variant(
         signature,
-        original,
-        old_paper=old,
-        cached_paper=cached,
-        rng=random.Random(1111),
-        omission_rate=0,
+        _variant_paper(title=title),
+        old_paper=_variant_paper(title=old_title),
+        cached_paper={"title": "French translation of version 3.0"},
     )
-    assert variant["title"] == original["title"]
-    assert counts["cached_translation_source_change"] == 1
-    assert not counts["cached_translation_applied"]
-
-    current_title = original["title"].lower()
-    _, variant, counts = make_variant(
-        "qian",
-        "s",
-        signature,
-        {**original, "title": current_title},
-        old_paper=original,
-        cached_paper=cached,
-        rng=random.Random(1111),
-        omission_rate=0,
-    )
-    assert variant["title"] == current_title
+    assert variant["title"] == title
     assert counts["cached_translation_source_change"] == 1
     assert not counts["cached_translation_applied"]

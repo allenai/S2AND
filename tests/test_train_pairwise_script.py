@@ -5,6 +5,7 @@ import re
 import shlex
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,8 +20,11 @@ from s2and import production_training_contract
 from s2and._sha256 import sha256_file
 from s2and.consts import _PACKAGE_DATA_DIR
 from s2and.model_pairwise import PairwiseModeler
-from s2and.orcid_prefix_counts import ORCID_PREFIX_DATA_FILENAME
+from s2and.name_counts_index import NameCountsIndex
+from s2and.name_tuple_artifact import NameTupleArtifact
+from s2and.orcid_prefix_counts import ORCID_PREFIX_DATA_FILENAME, LoadedOrcidPrefixCounts
 from scripts.pairwise import train_pairwise
+from tests.fixture_templates import copy_template
 from tests.helpers import pairwise_training_args as _args
 
 pytestmark = pytest.mark.tooling
@@ -46,30 +50,27 @@ def test_documented_pairwise_refit_uses_the_released_recipe(document: str) -> No
         )
 
 
-def _artifact_authority(
-    *,
-    tuple_hash: str = "a" * 64,
-) -> train_pairwise.ProductionArtifactAuthority:
+def _artifact_authority(*, tuple_hash: str = "a" * 64) -> train_pairwise.ProductionArtifactAuthority:
     return train_pairwise.ProductionArtifactAuthority(
-        name_counts_index=SimpleNamespace(
-            manifest_sha256="d" * 64,
-        ),
-        name_tuples=SimpleNamespace(data_sha256="a" * 64, pairs=frozenset()),
-        orcid_prefix_counts=SimpleNamespace(
-            name_tuples_sha256=tuple_hash,
-            data_sha256="b" * 64,
-        ),
+        name_counts_index=NameCountsIndex(native=SimpleNamespace(name_counts_manifest_sha256="d" * 64), path="counts"),
+        name_tuples=NameTupleArtifact(data_sha256="a" * 64, pairs=frozenset()),
+        orcid_prefix_counts=LoadedOrcidPrefixCounts(counts={}, name_tuples_sha256=tuple_hash, data_sha256="b" * 64),
     )
 
 
-def _write_model_plan(tmp_path: Path, dataset_names: tuple[str, ...] | None = None) -> Path:
+def _write_json(path: Path, payload: object) -> None:
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def _plan_template(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     """Write an Arrow model plan whose files only need stable digests for preflight."""
 
-    input_root = tmp_path / "planned_inputs"
+    root = tmp_path_factory.mktemp("pairwise-model-plan")
     datasets = {}
-    names = (*train_pairwise.DEFAULT_SOURCE_DATASET_NAMES, "augmented") if dataset_names is None else dataset_names
+    names = (*train_pairwise.DEFAULT_SOURCE_DATASET_NAMES, "inventors_s2and", "patents", "augmented")
     for name in names:
-        dataset_dir = input_root / name
+        dataset_dir = root / "planned_inputs" / name
         dataset_dir.mkdir(parents=True)
         roles = {
             "arrow": "manifest.json",
@@ -81,32 +82,49 @@ def _write_model_plan(tmp_path: Path, dataset_names: tuple[str, ...] | None = No
             ),
         }
         files = {}
-        for role, filename in sorted(roles.items()):
+        for role, filename in roles.items():
             path = dataset_dir / filename
-            if role in {"train_pairs", "val_pairs"}:
-                path.write_text("signature_id_1,signature_id_2,label\nmedline___a,medline___b,1\n", encoding="utf-8")
-            else:
-                path.write_text(f"{name}:{role}\n", encoding="utf-8")
-            files[role] = {"path": str(path.resolve()), "sha256": sha256_file(path)}
+            text = (
+                "signature_id_1,signature_id_2,label\nmedline___a,medline___b,1\n"
+                if role in {"train_pairs", "val_pairs"}
+                else f"{name}:{role}\n"
+            )
+            path.write_text(text, encoding="utf-8")
+            files[role] = {"path": str(path), "sha256": sha256_file(path)}
         datasets[name] = files
-    plan = {
-        "release_version": "9.9",
-        "datasets": datasets,
-        "eps": {
-            "grid": [0.3, 0.5, 0.7],
-            "minimum_dataset_f1": 0.0,
-            "minimum_signature_weighted_f1": 0.0,
+    _write_json(
+        root / "model_plan.json",
+        {
+            "release_version": "9.9",
+            "datasets": datasets,
+            "eps": {"grid": [0.3, 0.5, 0.7], "minimum_dataset_f1": 0.0, "minimum_signature_weighted_f1": 0.0},
         },
-    }
-    path = tmp_path / "model_plan.json"
-    path.write_text(json.dumps(plan), encoding="utf-8")
+    )
+
+    def snapshot() -> dict[Path, str]:
+        return {path.relative_to(root): sha256_file(path) for path in root.rglob("*") if path.is_file()}
+
+    original = snapshot()
+    yield root
+    assert snapshot() == original
+
+
+@pytest.fixture
+def model_plan(_plan_template: Path, tmp_path: Path) -> Path:
+    copy_template(_plan_template, tmp_path)
+    return tmp_path / "model_plan.json"
+
+
+def _select_datasets(path: Path, *names: str) -> Path:
+    payload = json.loads(path.read_bytes())
+    payload["datasets"] = {name: payload["datasets"][name] for name in names}
+    _write_json(path, payload)
     return path
 
 
-def test_preflight_loads_only_declared_arrow_datasets(tmp_path: Path) -> None:
+def test_preflight_loads_only_declared_arrow_datasets(tmp_path: Path, model_plan: Path) -> None:
     dataset_names = ("inventors_s2and", "patents", "augmented")
-    plan_path = _write_model_plan(tmp_path, dataset_names)
-    args = _args(tmp_path, model_plan=plan_path)
+    args = _args(tmp_path, model_plan=_select_datasets(model_plan, *dataset_names))
 
     plan = train_pairwise._preflight_pairwise(args)
     config = train_pairwise._training_config(args, plan, artifact_hashes={})
@@ -130,41 +148,40 @@ def test_preflight_loads_only_declared_arrow_datasets(tmp_path: Path) -> None:
     assert list(plan.matrix_work_dir.iterdir()) == []
 
 
-def test_preflight_requires_both_cluster_and_fixed_augmented_populations(tmp_path: Path) -> None:
-    plan_path = _write_model_plan(tmp_path, ("patents", "augmented"))
-    payload = json.loads(plan_path.read_text(encoding="utf-8"))
-    args = _args(tmp_path, model_plan=plan_path)
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("augmented-only", "model plan requires a random-block dataset for EPS calibration"),
+        ("clustered-augmented", "model plan augmented dataset requires fixed train and validation pairs"),
+        ("json-only", r"must name published Arrow data: \['qian'\]"),
+    ],
+    ids=["missing-random-blocks", "missing-fixed-pairs", "missing-arrow"],
+)
+def test_preflight_rejects_invalid_dataset_roles(tmp_path: Path, model_plan: Path, fault: str, message: str) -> None:
+    payload = json.loads(model_plan.read_bytes())
     sources = payload["datasets"]
-
-    payload["datasets"] = {"augmented": sources["augmented"]}
-    plan_path.write_text(json.dumps(payload), encoding="utf-8")
-    with pytest.raises(SystemExit, match="random-block dataset"):
-        train_pairwise._preflight_pairwise(args)
-
-    payload["datasets"] = {"patents": sources["patents"], "augmented": sources["patents"]}
-    plan_path.write_text(json.dumps(payload), encoding="utf-8")
-    with pytest.raises(SystemExit, match="fixed train and validation pairs"):
-        train_pairwise._preflight_pairwise(args)
-
-
-def test_preflight_rejects_a_plan_without_published_arrow_data(tmp_path: Path) -> None:
-    plan_path = _write_model_plan(tmp_path, ("qian",))
-    payload = json.loads(plan_path.read_text(encoding="utf-8"))
-    source = tmp_path / "qian_signatures.json"
-    source.write_text("{}", encoding="utf-8")
-    spec = {"path": str(source), "sha256": sha256_file(source)}
-    payload["datasets"]["qian"] = {role: spec for role in ("signatures", "papers", "specter_embeddings", "clusters")}
-    plan_path.write_text(json.dumps(payload), encoding="utf-8")
-
-    with pytest.raises(SystemExit, match=r"must name published Arrow data: \['qian'\]"):
-        train_pairwise._preflight_pairwise(_args(tmp_path, model_plan=plan_path))
+    if fault == "augmented-only":
+        payload["datasets"] = {"augmented": sources["augmented"]}
+    elif fault == "clustered-augmented":
+        payload["datasets"] = dict.fromkeys(("patents", "augmented"), sources["patents"])
+    else:
+        source = tmp_path / "qian_signatures.json"
+        _write_json(source, {})
+        spec = {"path": str(source), "sha256": sha256_file(source)}
+        payload["datasets"] = {
+            "qian": dict.fromkeys(("signatures", "papers", "specter_embeddings", "clusters"), spec),
+        }
+    _write_json(model_plan, payload)
+    with pytest.raises(SystemExit, match=message):
+        train_pairwise._preflight_pairwise(_args(tmp_path, model_plan=model_plan))
 
 
 def test_training_without_augmented_data_reaches_artifact_preflight(
     tmp_path: Path,
+    model_plan: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    args = _args(tmp_path, model_plan=_write_model_plan(tmp_path, ("patents",)))
+    args = _args(tmp_path, model_plan=_select_datasets(model_plan, "patents"))
 
     def stop_at_authority(**_kwargs: Any) -> None:
         raise RuntimeError("reached artifact authority")
@@ -176,13 +193,12 @@ def test_training_without_augmented_data_reaches_artifact_preflight(
 
 def test_training_rejects_source_mutation_before_loading_artifacts_or_data(
     tmp_path: Path,
+    model_plan: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    plan_path = _write_model_plan(tmp_path)
-    plan_payload = json.loads(plan_path.read_text(encoding="utf-8"))
-    changed_file = Path(plan_payload["datasets"]["aminer"]["clusters"]["path"])
+    changed_file = tmp_path / "planned_inputs/aminer/aminer_clusters.json"
     changed_file.write_text("mutated after preflight\n", encoding="utf-8")
-    args = _args(tmp_path, model_plan=plan_path)
+    args = _args(tmp_path, model_plan=model_plan)
     monkeypatch.setattr(
         train_pairwise,
         "load_packaged_artifact_authority",
@@ -198,22 +214,16 @@ def test_training_rejects_source_mutation_before_loading_artifacts_or_data(
 
 def test_augmented_dataset_contract_is_checked_before_featurization(
     tmp_path: Path,
+    model_plan: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    plan_path = _write_model_plan(tmp_path)
-    args = _args(tmp_path, model_plan=plan_path)
+    args = _args(tmp_path, model_plan=model_plan)
     full_plan = train_pairwise._preflight_pairwise(args)
-    augmented_plan = train_pairwise.PairwisePreflightPlan(
-        output_dir=full_plan.output_dir,
-        release_version=full_plan.release_version,
+    augmented_plan = replace(
+        full_plan,
         dataset_names=("augmented",),
         datasets={"augmented": full_plan.datasets["augmented"]},
-        release_root=full_plan.release_root,
-        model_plan_content_sha256=full_plan.model_plan_content_sha256,
         arrow_dirs={"augmented": full_plan.arrow_dirs["augmented"]},
-        matrix_work_dir=full_plan.matrix_work_dir,
-        matrix_work_free_bytes=full_plan.matrix_work_free_bytes,
-        total_ram_bytes=full_plan.total_ram_bytes,
     )
     authority = _artifact_authority()
     fake_arrow = object()
@@ -249,37 +259,26 @@ def test_augmented_dataset_contract_is_checked_before_featurization(
     assert kwargs["val_pairs_size"] == args.validation_pairs_size
 
 
-def test_preflight_rejects_unsafe_launch(tmp_path: Path) -> None:
-    plan_path = _write_model_plan(tmp_path, ("qian",))
-    cases = (
-        ("n-jobs", {"n_jobs": 0}, "--n-jobs must be positive"),
-        ("total-ram", {"total_ram_bytes": 0}, "--total-ram-bytes must be positive"),
-        ("run-full", {"run_full": False}, "requires --run-full"),
-    )
-    for case_id, change, message in cases:
-        case_root = tmp_path / case_id
-        case_root.mkdir()
-        args = _args(case_root, model_plan=plan_path)
-        for field, value in change.items():
-            setattr(args, field, value)
-
-        with pytest.raises(SystemExit, match=message):
-            train_pairwise._preflight_pairwise(args)
-
-
-def test_preflight_rejects_existing_output_and_nonempty_scratch(tmp_path: Path) -> None:
-    plan_path = _write_model_plan(tmp_path)
-    args = _args(
-        tmp_path,
-        model_plan=plan_path,
-    )
-    args.output_dir.mkdir()
-    with pytest.raises(SystemExit, match="must name a new directory"):
-        train_pairwise._preflight_pairwise(args)
-
-    args.output_dir.rmdir()
-    (args.matrix_work_dir / "stale.npy").write_bytes(b"stale")
-    with pytest.raises(SystemExit, match="--matrix-work-dir must be empty"):
+@pytest.mark.parametrize(
+    ("overrides", "blocked_path", "message"),
+    [
+        ({"n_jobs": 0}, None, "^--n-jobs must be positive, got 0$"),
+        ({"total_ram_bytes": 0}, None, "^--total-ram-bytes must be positive, got 0$"),
+        ({"run_full": False}, None, "^production training requires --run-full$"),
+        ({}, "output", "^--output-dir must name a new directory: "),
+        ({}, "scratch", "^--matrix-work-dir must be empty: "),
+    ],
+    ids=["zero-jobs", "zero-ram", "missing-run-full", "existing-output", "nonempty-scratch"],
+)
+def test_preflight_rejects_unsafe_launch(
+    tmp_path: Path, model_plan: Path, overrides: dict[str, Any], blocked_path: str | None, message: str
+) -> None:
+    args = _args(tmp_path, model_plan=model_plan, **overrides)
+    if blocked_path == "output":
+        args.output_dir.mkdir()
+    elif blocked_path == "scratch":
+        (args.matrix_work_dir / "stale.npy").write_bytes(b"stale")
+    with pytest.raises(SystemExit, match=message):
         train_pairwise._preflight_pairwise(args)
 
 
@@ -305,7 +304,7 @@ def test_artifact_authority_uses_packaged_runtime_data(monkeypatch: pytest.Monke
         "name_tuples_data_sha256": authority.name_tuples.data_sha256,
         "orcid_prefix_counts_data_sha256": sha256_file(refreshed),
     }
-    with pytest.raises(RuntimeError, match="different canonical name-tuple"):
+    with pytest.raises(RuntimeError, match="ORCID prefix counts were generated from a different canonical name-tuple"):
         train_pairwise._canonical_training_artifact_hashes(_artifact_authority(tuple_hash="x" * 64))
 
 
@@ -334,14 +333,14 @@ def test_staging_keeps_only_train_validation_and_checks_disk(
     )
 
     monkeypatch.setattr(train_pairwise.shutil, "disk_usage", lambda _path: SimpleNamespace(free=1))
-    with pytest.raises(OSError, match="Insufficient disk"):
+    with pytest.raises(OSError, match=r"Insufficient disk for matrix write .*too_large\.npy: .* free_bytes=1$"):
         train_pairwise._stage_array(tmp_path / "too_large.npy", np.ones(10))
 
 
-def test_selected_validation_roc_auc_must_be_finite() -> None:
-    for value in (np.nan, np.inf):
-        with pytest.raises(RuntimeError, match="must be finite"):
-            train_pairwise._finite_validation_roc_auc(value)
+@pytest.mark.parametrize("value", [np.nan, np.inf], ids=["nan", "infinity"])
+def test_selected_validation_roc_auc_must_be_finite(value: float) -> None:
+    with pytest.raises(RuntimeError, match="^selected validation ROC AUC must be finite$"):
+        train_pairwise._finite_validation_roc_auc(value)
 
 
 @pytest.mark.parametrize(
@@ -365,7 +364,7 @@ def test_incumbent_parameters_compete_with_the_search_winner(
     groups = np.repeat(["large", "small"], [6, 2])
     labels = np.tile([0, 1], 4)
     features = np.column_stack((labels, np.arange(labels.size)))
-    arrays = {}
+    arrays: dict[str, Path] = {}
     for split in ("train", "val"):
         for key, values in ((f"X_{split}", features), (f"y_{split}", labels)):
             arrays[key] = tmp_path / f"{key}.npy"
@@ -446,19 +445,28 @@ def test_incumbent_parameters_compete_with_the_search_winner(
         assert model.best_params == searched
 
 
-def test_incumbent_parameters_require_named_heads(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "payload",
+    [{}, {"other": {"num_leaves": 1}}, {"main": {}}, []],
+    ids=["empty-object", "unknown-head", "empty-head", "non-object"],
+)
+def test_incumbent_parameters_require_named_heads(tmp_path: Path, payload: object) -> None:
     path = tmp_path / "incumbent.json"
-    for payload in ({}, {"other": {"num_leaves": 1}}, {"main": {}}, []):
-        path.write_text(json.dumps(payload), encoding="utf-8")
-        with pytest.raises(SystemExit, match="must map 'main' and/or 'nameless'"):
-            train_pairwise._load_incumbent_parameters(path)
+    _write_json(path, payload)
+    with pytest.raises(
+        SystemExit, match="^--incumbent-parameters must map 'main' and/or 'nameless' to LightGBM parameters$"
+    ):
+        train_pairwise._load_incumbent_parameters(path)
+
+
+def test_incumbent_parameters_accept_shipped_and_absent_inputs() -> None:
     shipped = Path(train_pairwise.__file__).with_name("pairwise_incumbent_h13.json")
     assert set(train_pairwise._load_incumbent_parameters(shipped)) == {"main", "nameless"}
     assert train_pairwise._load_incumbent_parameters(None) == {}
 
 
-def test_pairwise_trainer_requires_an_explicit_thread_allocation() -> None:
-    with pytest.raises(SystemExit):
+def test_pairwise_trainer_requires_an_explicit_thread_allocation(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as error:
         train_pairwise.build_parser().parse_args(
             [
                 "--output-dir",
@@ -472,3 +480,5 @@ def test_pairwise_trainer_requires_an_explicit_thread_allocation() -> None:
                 "--run-full",
             ],
         )
+    assert error.value.code == 2
+    assert "the following arguments are required: --n-jobs" in capsys.readouterr().err

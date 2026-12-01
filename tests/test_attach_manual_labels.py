@@ -7,6 +7,7 @@ import pytest
 
 from scripts.intake import build_identity_evidence
 from tests.test_identity_ledger import FIXTURE_UNMATCHED_LIMIT
+from tests.test_identity_ledger import _evidence_inputs_template as _evidence_inputs_template
 from tests.test_identity_ledger import evidence_inputs as evidence_inputs
 
 # These publish datasets, which needs the release email key.

@@ -7,6 +7,8 @@ import pyarrow.parquet as pq
 import pytest
 
 from s2and.arrow_tables import write_name_counts_index
+from scripts.common.arrow_roots import fit_work_path
+from tests.fixture_templates import copy_template
 from tests.helpers import request_bundle
 
 # These publish datasets, which needs the release email key.
@@ -18,8 +20,7 @@ HOLDOUT = "0000-0003-3808-2083"
 FIXTURE_UNMATCHED_LIMIT = 1 / 3
 
 
-@pytest.fixture
-def evidence_inputs(tmp_path: Path) -> tuple[Path, Path]:
+def _build_evidence_inputs(tmp_path: Path) -> tuple[Path, Path]:
     from scripts.intake.requests_to_datasets import convert_requests
 
     first = request_bundle(
@@ -51,6 +52,22 @@ def evidence_inputs(tmp_path: Path) -> tuple[Path, Path]:
         gold,
     )
     return snapshot, gold
+
+
+@pytest.fixture(scope="module")
+def _evidence_inputs_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("evidence_inputs")
+    _build_evidence_inputs(root)
+    return root
+
+
+@pytest.fixture
+def evidence_inputs(_evidence_inputs_template: Path, tmp_path: Path) -> tuple[Path, Path]:
+    snapshot = tmp_path / "snapshot"
+    copy_template(_evidence_inputs_template, tmp_path)
+    # The intake keeps its permission records outside the published snapshot.
+    copy_template(fit_work_path(_evidence_inputs_template / "snapshot"), fit_work_path(snapshot))
+    return snapshot, tmp_path / "gold.parquet"
 
 
 def test_evidence_keeps_all_verified_sources_and_flags(evidence_inputs: tuple[Path, Path], tmp_path: Path) -> None:

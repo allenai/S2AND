@@ -2,13 +2,14 @@ import hashlib
 import threading
 import weakref
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import numpy as np
+import pyarrow as pa
 import pytest
 from lightgbm import LGBMClassifier
 from sklearn.neighbors import KNeighborsClassifier
@@ -30,9 +31,11 @@ from s2and.incremental_linking.retrieval import (
     RawArrowPlanBundle,
 )
 from s2and.incremental_linking.runtime import LinkOrAbstainDecision
+from s2and.memory_budget import PromotedPhaseALimits
 from s2and.model import Clusterer, bulk, incremental
+from s2and.model.incremental import _IncrementalSeedSetup
 from s2and.prediction_state import PredictionState
-from s2and.runtime import build_runtime_context
+from s2and.runtime import RuntimeContext, build_runtime_context
 from tests.helpers import (
     build_arrow_training_dataset,
     incremental_seed_setup,
@@ -49,32 +52,116 @@ from tests.promoted_orchestration_helpers import (
 )
 from tests.raw_arrow_helpers import pair_position_keys, plan_pair_ids
 
-_PROMOTED_TEST_FEATURIZER_INFO = FeaturizationInfo(features_to_use=["year_diff", "misc_features"])
-_PROMOTED_TEST_FEATURE_COLUMNS = ("test_link_probability",)
+
+def _single_seed_setup(*_args: object, **_kwargs: object) -> _IncrementalSeedSetup:
+    return incremental_seed_setup({"seed": "c_seed"}, {}, {"c_seed": ["seed"]}, {"c_seed": ["seed"]})
 
 
-def _promoted_artifact(tmp_path: Path) -> SimpleNamespace:
-    """Build the common artifact metadata without sharing mutable state."""
-    return SimpleNamespace(artifact_dir=tmp_path, retrieval_top_k=25, feature_columns=_PROMOTED_TEST_FEATURE_COLUMNS)
-
-
-def _promoted_clusterer(
-    seed_setup: Any, *, suppress_orcid: bool, featurizer_info: FeaturizationInfo
-) -> SimpleNamespace:
-    """Keep each test's seed behavior and policy on a fresh orchestration input."""
-    return SimpleNamespace(
+def _predict_promoted(
+    tmp_path: Path,
+    block: list[str],
+    *,
+    batching_threshold: int | None,
+    dataset: production_module._DirectArrowIncrementalDataset | None = None,
+    arrow_dataset: ArrowDataset | None = None,
+    seed_setup: Callable[..., _IncrementalSeedSetup] = _single_seed_setup,
+    suppress_orcid: bool = True,
+    featurizer_info: FeaturizationInfo | None = None,
+    partial_supervision: dict[tuple[str, str], int | float] | None = None,
+    total_ram_bytes: int | None = 100_000,
+) -> dict[str, Any]:
+    """Run promoted prediction with fresh artifacts and the test's request overrides."""
+    clusterer = SimpleNamespace(
         n_jobs=1,
         suppress_orcid=suppress_orcid,
-        featurizer_info=featurizer_info,
+        featurizer_info=featurizer_info or FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
         feature_contract={},
         _build_incremental_seed_setup=seed_setup,
     )
+    artifact = SimpleNamespace(artifact_dir=tmp_path, retrieval_top_k=25, feature_columns=("test_link_probability",))
+    return production_module.predict_incremental_promoted_linker_from_arrow(
+        clusterer,
+        block,
+        dataset if dataset is not None else _direct_arrow_dataset(),
+        cluster_residuals=_unexpected_residual_clustering,
+        arrow_dataset=arrow_dataset if arrow_dataset is not None else _minimal_arrow_dataset(tmp_path),
+        artifact=cast(Any, artifact),
+        prevent_new_incompatibilities=False,
+        partial_supervision=partial_supervision if partial_supervision is not None else {},
+        runtime_context=RuntimeContext(operation="cluster_predict_incremental_from_arrow", run_id="test"),
+        total_ram_bytes=total_ram_bytes,
+        batching_threshold=batching_threshold,
+    )
 
 
-def _signature_info_loader(captured: dict[str, Any], *, orcid_signature_id: str | None = None) -> Any:
+def _capped_batch_limits(*, query_count: int, max_query_batch_size: int, **_kwargs: object) -> PromotedPhaseALimits:
+    return _mock_promoted_limits(query_batch_size=min(query_count, max_query_batch_size))
+
+
+def _batch_linker(
+    scored_batches: list[tuple[str, ...]], *, count_candidates: bool = False
+) -> Callable[..., SimpleNamespace]:
+    """Record scoring boundaries while linking every query to the only seed."""
+
+    def link(*_args: object, query_signature_ids: Iterable[str], **_kwargs: object) -> SimpleNamespace:
+        batch = tuple(query_signature_ids)
+        scored_batches.append(batch)
+        candidate_count = len(batch) if count_candidates else 0
+        return SimpleNamespace(
+            linked_signature_clusters=dict.fromkeys(batch, "c_seed"),
+            compact_result=SimpleNamespace(decisions=()),
+            telemetry={
+                "query_count": len(batch),
+                "candidate_row_count": candidate_count,
+                "pair_count": candidate_count,
+            },
+        )
+
+    return link
+
+
+class _FakeFeaturizer:
+    def __init__(self, signature_ids: Iterable[str]) -> None:
+        self._signature_ids = tuple(signature_ids)
+
+    def signature_ids(self) -> list[str]:
+        return list(self._signature_ids)
+
+
+def _link_decision(query_index: int, row_index: int, component_key: str, score: float) -> LinkOrAbstainDecision:
+    return LinkOrAbstainDecision(
+        query_signature_index=query_index,
+        action="link",
+        row_index=row_index,
+        component_key=component_key,
+        score=score,
+        runner_up_score=None,
+        score_margin=None,
+    )
+
+
+def _rescore_result(
+    decisions: Sequence[LinkOrAbstainDecision], require_counts: Sequence[float], *, candidate_count: int
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        compact_result=SimpleNamespace(decisions=tuple(decisions)),
+        pairwise_model_result=SimpleNamespace(row_signals={}),
+        decision_row_signals={"constraint_require_count": np.asarray(require_counts, dtype=np.float32)},
+        linked_signature_clusters={},
+        telemetry={
+            "query_count": len(decisions),
+            "candidate_row_count": candidate_count,
+            "pair_count": candidate_count,
+        },
+    )
+
+
+def _signature_info_loader(
+    captured: dict[str, Any], *, orcid_signature_id: str | None = None
+) -> Callable[[object, Sequence[str]], dict[str, incremental._ArrowIncrementalSignatureInfo]]:
     """Build matching metadata while preserving the selected ORCID-bearing row."""
 
-    def load(_lease: Any, signature_ids: Any) -> dict[str, Any]:
+    def load(_lease: object, signature_ids: Sequence[str]) -> dict[str, incremental._ArrowIncrementalSignatureInfo]:
         captured["metadata_signature_ids"] = tuple(signature_ids)
         return {
             str(signature_id): model_module._ArrowIncrementalSignatureInfo(
@@ -104,14 +191,8 @@ def _same_partition(a: dict[str, list[str]], b: dict[str, list[str]]) -> bool:
     return _to_partition(a) == _to_partition(b)
 
 
-def _clusters(result: dict[str, Any]) -> dict[str, list[str]]:
-    return dict(result["clusters"])
-
-
-def _signature_table(rows: Sequence[Mapping[str, Any]]) -> Any:
-    import pyarrow as pa
-
-    def strings(key: str, default: str | None = "") -> Any:
+def _signature_table(*rows: Mapping[str, str | None]) -> pa.Table:
+    def strings(key: str, default: str | None = "") -> pa.Array:
         return pa.array([row.get(key, default) for row in rows], type=pa.string())
 
     columns = {
@@ -129,11 +210,23 @@ def _signature_table(rows: Sequence[Mapping[str, Any]]) -> Any:
     return pa.table(columns)
 
 
+def _indexed_signature_bundle(tmp_path: Path, *batches: pa.Table) -> None:
+    """Write signature batches and their lookup index into a fresh bundle."""
+    paths = write_minimal_arrow_prediction_bundle(tmp_path)
+    signatures_path = Path(paths["signatures"])
+    # Concatenation keeps each table's chunks as separate IPC record batches.
+    write_arrow_ipc_table(pa.concat_tables(batches), signatures_path)
+    write_arrow_batch_lookup_index(
+        signatures_path, Path(paths["signatures_batch_index"]), key_column="signature_id", table_name="signatures"
+    )
+    write_test_arrow_artifact_manifest(tmp_path, paths)
+
+
 def _direct_arrow_dataset(
     *,
     cluster_seeds_disallow: set[tuple[str, str]] | None = None,
     signatures: Mapping[str, Any] | None = None,
-) -> Any:
+) -> production_module._DirectArrowIncrementalDataset:
     return production_module._DirectArrowIncrementalDataset(
         name_tuples=set(),
         cluster_seeds_require={"seed": "c_seed"},
@@ -221,7 +314,7 @@ def test_finish_incremental_lazily_resolves_default_name_tuples_for_direct_arrow
 
 
 @pytest.mark.parametrize("kind", ["numpy", "booster"])
-def test_model_presplit_cache_fingerprint_hashes_complete_fitted_state(kind) -> None:
+def test_model_presplit_cache_fingerprint_hashes_complete_fitted_state(kind: str) -> None:
     fit_x = np.concatenate((np.zeros((1_000, 1)), np.full((1_000, 1), 10.0)))
     fit_y = np.concatenate((np.zeros(1_000, dtype=int), np.ones(1_000, dtype=int)))
     classifier = (
@@ -243,7 +336,7 @@ def test_model_presplit_cache_fingerprint_hashes_complete_fitted_state(kind) -> 
     legacy_state_repr = repr(classifier.__dict__)
     before = model_module._model_presplit_cache_fingerprint(clusterer)
     assert model_module._model_presplit_cache_fingerprint(clusterer) == before
-    assert classifier.predict([[9.0]]).item() == 1
+    assert cast(np.ndarray, classifier.predict([[9.0]])).item() == 1
 
     if kind == "numpy":
         # This fitted row is hidden behind NumPy's repr ellipsis but changes predictions.
@@ -253,7 +346,7 @@ def test_model_presplit_cache_fingerprint_hashes_complete_fitted_state(kind) -> 
         classifier.booster_.set_leaf_output(0, leaf, -10.0)
 
     assert repr(classifier.__dict__) == legacy_state_repr
-    assert classifier.predict([[9.0]]).item() == 0
+    assert cast(np.ndarray, classifier.predict([[9.0]])).item() == 0
     assert model_module._model_presplit_cache_fingerprint(clusterer) != before
 
 
@@ -264,8 +357,9 @@ def test_model_presplit_cache_fingerprint_hashes_complete_fitted_state(kind) -> 
         ("year_gap_split", False),
         ("orcid_join", False),
     ],
+    ids=["disable-name-conflict-threshold", "disable-year-gap-split", "disable-orcid-join"],
 )
-def test_model_presplit_cache_fingerprint_follows_the_correction_settings(setting, value) -> None:
+def test_model_presplit_cache_fingerprint_follows_the_correction_settings(setting: str, value: bool | None) -> None:
     clusterer = SimpleNamespace(
         cluster_model=SimpleNamespace(close_pair_bonus=8.0, close_pair_distance=0.05),
         name_conflict_repair_max_distance=0.2,
@@ -334,7 +428,7 @@ def test_altered_presplit_lru_serializes_concurrent_get_and_eviction() -> None:
     assert target_key in cache
 
 
-def _build_dummy_clusterer_and_dataset(*, name: str = "dummy_chunked") -> tuple[Clusterer, ANDData]:
+def _build_dummy_clusterer_and_dataset(*, name: str) -> tuple[Clusterer, ANDData]:
     dataset = ANDData(
         "tests/dummy/signatures.json",
         "tests/dummy/papers.json",
@@ -354,31 +448,23 @@ def _build_dummy_clusterer_and_dataset(*, name: str = "dummy_chunked") -> tuple[
     return clusterer, dataset
 
 
-@pytest.fixture
-def clusterer_dataset_factory():
-    def _factory(*, name: str = "dummy_chunked") -> tuple[Clusterer, ANDData]:
-        return _build_dummy_clusterer_and_dataset(name=name)
-
-    return _factory
-
-
-@pytest.mark.parametrize("ignore_seeds, expected_count", [(False, 1), (True, 2)])
+@pytest.mark.parametrize("ignore_seeds, expected_count", [(False, 1), (True, 2)], ids=["use-seeds", "ignore-seeds"])
 def test_predict_posthoc_seed_merge_respects_ignore_flag(ignore_seeds: bool, expected_count: int) -> None:
     """Seed postprocessing must not undo clustering when requires are disabled."""
     clusterer = Clusterer(FeaturizationInfo(features_to_use=["year_diff"]), object(), n_jobs=1)
     dataset = SimpleNamespace(cluster_seeds_require={"s1": "claimed", "s2": "claimed"}, cluster_seeds_disallow=set())
     clusters, _ = clusterer.predict(
         {"block": ["s1", "s2"]},
-        dataset,
+        cast(ANDData, dataset),
         dists={"block": np.array([1.0])},
         incremental_dont_use_cluster_seeds=ignore_seeds,
     )
     assert len(clusters) == expected_count
 
 
-def test_predict_ignore_seed_requires_preserves_explicit_disallows(clusterer_dataset_factory, tmp_path) -> None:
+def test_predict_ignore_seed_requires_preserves_explicit_disallows(tmp_path: Path) -> None:
     """Disabling required seed groups must retain explicit cannot-link constraints."""
-    clusterer, source = clusterer_dataset_factory(name="ignore_seeds_disallow")
+    clusterer, source = _build_dummy_clusterer_and_dataset(name="ignore_seeds_disallow")
     dataset = build_arrow_training_dataset(source, tmp_path)
     dataset.cluster_seeds_require = {"3": "claimed", "4": "claimed"}
     dataset.cluster_seeds_disallow = set()
@@ -389,9 +475,9 @@ def test_predict_ignore_seed_requires_preserves_explicit_disallows(clusterer_dat
     assert len(clusters) == 2
 
 
-def test_altered_split_ids_do_not_collide_with_existing_profiles(clusterer_dataset_factory, tmp_path) -> None:
+def test_altered_split_ids_do_not_collide_with_existing_profiles(tmp_path: Path) -> None:
     """Splitting profile ``claimed`` must not reuse another profile's ``claimed_0`` ID."""
-    clusterer, dataset = clusterer_dataset_factory(name="altered_split_collision")
+    clusterer, dataset = _build_dummy_clusterer_and_dataset(name="altered_split_collision")
     arrow_dataset = build_arrow_training_dataset(dataset, tmp_path).arrow_dataset
     dataset.cluster_seeds_require = {"0": "claimed", "3": "claimed", "5": "claimed_0"}
     dataset.cluster_seeds_disallow = set()
@@ -417,7 +503,7 @@ def test_promoted_incremental_orcid_fanout_by_query_counts_matching_components()
             self.values_call_count += 1
             return super().values()
 
-    dataset = SimpleNamespace(
+    dataset = _direct_arrow_dataset(
         signatures={
             "q": SimpleNamespace(author_info_orcid=" 0000-0000-0000-0001 "),
             "q_alias": SimpleNamespace(author_info_orcid="0000-0000-0000-0001"),
@@ -440,7 +526,7 @@ def test_promoted_incremental_orcid_fanout_by_query_counts_matching_components()
         }
     )
     fanout = production_module.promoted_incremental_orcid_fanout_by_query(
-        dataset,  # type: ignore[arg-type]
+        dataset,
         ["q", "q_alias", "blank", "other"],
         seed_map,
         orcid_enabled=True,
@@ -451,7 +537,7 @@ def test_promoted_incremental_orcid_fanout_by_query_counts_matching_components()
     assert seed_map.values_call_count == 0
     assert (
         production_module.promoted_incremental_orcid_fanout_by_query(
-            dataset,  # type: ignore[arg-type]
+            dataset,
             ["q"],
             {"seed_a": "cluster_a"},
             orcid_enabled=False,
@@ -460,31 +546,41 @@ def test_promoted_incremental_orcid_fanout_by_query_counts_matching_components()
     )
 
 
-def test_predict_incremental_from_arrow_requires_explicit_seeds_and_loaded_artifact(
-    clusterer_dataset_factory,
-    monkeypatch,
-    tmp_path,
-):
-    clusterer, _dataset = clusterer_dataset_factory(name="dummy_incremental_direct_arrow_no_seeds")
+@pytest.mark.parametrize(
+    "seeds, error, message",
+    [
+        (None, ValueError, "requires nonempty cluster_seeds_require"),
+        ({"3": "0"}, FileNotFoundError, "requires an attached incremental linker artifact"),
+    ],
+    ids=["missing-seeds", "missing-artifact"],
+)
+def test_predict_incremental_from_arrow_rejects_missing_requirements(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    seeds: dict[str, str] | None,
+    error: type[Exception],
+    message: str,
+) -> None:
+    clusterer, _dataset = _build_dummy_clusterer_and_dataset(name="dummy_incremental_direct_arrow_no_seeds")
     arrow_dataset = _minimal_arrow_dataset(tmp_path)
-    monkeypatch.setattr(
-        incremental,
-        "predict_incremental_promoted_linker_from_arrow",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("promoted linker should not run")),
-    )
 
-    with pytest.raises(ValueError, match="requires nonempty cluster_seeds_require"):
-        clusterer.predict_incremental_from_arrow(["3", "4", "5"], arrow_dataset)
-    with pytest.raises(FileNotFoundError, match="requires an attached incremental linker artifact"):
-        clusterer.predict_incremental_from_arrow(["3", "4", "5"], arrow_dataset, cluster_seeds_require={"3": "0"})
+    def unexpected_linker(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("promoted linker should not run")
+
+    monkeypatch.setattr(incremental, "predict_incremental_promoted_linker_from_arrow", unexpected_linker)
+    block = ["3", "4", "5"]
+    with pytest.raises(error, match=message):
+        if seeds is None:
+            clusterer.predict_incremental_from_arrow(block, arrow_dataset)
+        else:
+            clusterer.predict_incremental_from_arrow(block, arrow_dataset, cluster_seeds_require=seeds)
 
 
 def test_direct_arrow_incremental_loads_full_altered_profiles_and_only_orcids_for_other_seeds(
-    clusterer_dataset_factory,
-    monkeypatch,
-    tmp_path,
-):
-    clusterer, _dataset = clusterer_dataset_factory(name="dummy_incremental_direct_arrow_orcid_floor")
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    clusterer, _dataset = _build_dummy_clusterer_and_dataset(name="dummy_incremental_direct_arrow_orcid_floor")
     clusterer.incremental_linker_artifact = SimpleNamespace(artifact_dir=tmp_path)
     arrow_dataset = _minimal_arrow_dataset(tmp_path)
     captured: dict[str, Any] = {}
@@ -557,51 +653,33 @@ def test_load_arrow_incremental_signature_info_uses_signature_batch_index(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import pyarrow as pa
-
-    arrow_paths = write_minimal_arrow_prediction_bundle(tmp_path)
-    signatures_path = Path(arrow_paths["signatures"])
-    batches = [
+    _indexed_signature_bundle(
+        tmp_path,
         _signature_table(
-            [
-                {
-                    "signature_id": "s1",
-                    "paper_id": "p1",
-                    "author_first": "Alice",
-                    "author_last": "Jones",
-                    "author_orcid": None,
-                }
-            ]
+            {
+                "signature_id": "s1",
+                "paper_id": "p1",
+                "author_first": "Alice",
+                "author_last": "Jones",
+                "author_orcid": None,
+            }
         ),
         _signature_table(
-            [
-                {
-                    "signature_id": "s2",
-                    "paper_id": "p2",
-                    "author_first": "Anne-Marie",
-                    "author_last": "Ng",
-                    "author_orcid": "0000-0002",
-                },
-                {
-                    "signature_id": "s3",
-                    "paper_id": None,
-                    "author_first": "Null",
-                    "author_last": "Paper",
-                    "author_orcid": None,
-                },
-            ]
+            {
+                "signature_id": "s2",
+                "paper_id": "p2",
+                "author_first": "Anne-Marie",
+                "author_last": "Ng",
+                "author_orcid": "0000-0002",
+            },
+            {
+                "signature_id": "s3",
+                "paper_id": None,
+                "author_first": "Null",
+                "author_last": "Paper",
+                "author_orcid": None,
+            },
         ),
-    ]
-    with pa.OSFile(str(signatures_path), "wb") as sink:
-        with pa.ipc.new_file(sink, batches[0].schema) as writer:
-            for batch in batches:
-                writer.write_table(batch)
-    index_path = Path(arrow_paths["signatures_batch_index"])
-    write_arrow_batch_lookup_index(
-        signatures_path,
-        index_path,
-        key_column="signature_id",
-        table_name="signatures",
     )
 
     original_open_file = pa.ipc.open_file
@@ -623,7 +701,6 @@ def test_load_arrow_incremental_signature_info_uses_signature_batch_index(
 
     monkeypatch.setattr(pa.ipc, "open_file", counting_open_file)
 
-    write_test_arrow_artifact_manifest(tmp_path, arrow_paths)
     arrow_dataset = ArrowDataset.open(tmp_path)
     with arrow_dataset.use() as lease:
         signatures = incremental._load_arrow_incremental_signature_info(lease, ["s2", "s3"])
@@ -645,49 +722,23 @@ def test_load_arrow_incremental_signature_info_uses_signature_batch_index(
 
 
 def test_load_arrow_incremental_orcid_signature_info_accepts_missing_orcid_column(tmp_path: Path) -> None:
-    arrow_paths = write_minimal_arrow_prediction_bundle(tmp_path)
-    signatures_path = Path(arrow_paths["signatures"])
-    write_arrow_ipc_table(
-        _signature_table([{"signature_id": "query", "paper_id": "p1"}]),
-        signatures_path,
-    )
-    index_path = Path(arrow_paths["signatures_batch_index"])
-    write_arrow_batch_lookup_index(
-        signatures_path,
-        index_path,
-        key_column="signature_id",
-        table_name="signatures",
-    )
-
-    write_test_arrow_artifact_manifest(tmp_path, arrow_paths)
+    _indexed_signature_bundle(tmp_path, _signature_table({"signature_id": "query", "paper_id": "p1"}))
     arrow_dataset = ArrowDataset.open(tmp_path)
     with arrow_dataset.use() as lease:
         assert incremental._load_arrow_incremental_orcid_signature_info(lease, ["query"]) == {}
 
 
 def test_load_arrow_incremental_orcid_signature_info_keeps_null_and_empty_values(tmp_path: Path) -> None:
-    arrow_paths = write_minimal_arrow_prediction_bundle(tmp_path)
-    signatures_path = Path(arrow_paths["signatures"])
-    write_arrow_ipc_table(
+    _indexed_signature_bundle(
+        tmp_path,
         _signature_table(
-            [
-                {"signature_id": "s_null", "paper_id": "p1", "author_orcid": None},
-                {"signature_id": "s_empty", "paper_id": "p1", "author_orcid": ""},
-                {"signature_id": "s_value", "paper_id": "p1", "author_orcid": "0000-0003"},
-                {"signature_id": "s_other", "paper_id": "p1", "author_orcid": "0000-0004"},
-            ]
+            {"signature_id": "s_null", "paper_id": "p1", "author_orcid": None},
+            {"signature_id": "s_empty", "paper_id": "p1", "author_orcid": ""},
+            {"signature_id": "s_value", "paper_id": "p1", "author_orcid": "0000-0003"},
+            {"signature_id": "s_other", "paper_id": "p1", "author_orcid": "0000-0004"},
         ),
-        signatures_path,
-    )
-    index_path = Path(arrow_paths["signatures_batch_index"])
-    write_arrow_batch_lookup_index(
-        signatures_path,
-        index_path,
-        key_column="signature_id",
-        table_name="signatures",
     )
 
-    write_test_arrow_artifact_manifest(tmp_path, arrow_paths)
     arrow_dataset = ArrowDataset.open(tmp_path)
     with arrow_dataset.use() as lease:
         loaded = incremental._load_arrow_incremental_orcid_signature_info(
@@ -723,7 +774,9 @@ def test_partial_supervision_plan_disallows_keep_only_explicit_query_to_active_s
 
 
 # Each public route rejects conflicting directions before planning, so each row sets one direction only.
-@pytest.mark.parametrize("direct,reverse", [(None, LARGE_DISTANCE), (0.2, None)])
+@pytest.mark.parametrize(
+    "direct,reverse", [(None, LARGE_DISTANCE), (0.2, None)], ids=["reverse-disallow", "direct-soft-distance"]
+)
 def test_native_planner_exclusions_match_scored_supervision_direction(
     tmp_path: Path, direct: float | None, reverse: float | None
 ) -> None:
@@ -775,9 +828,14 @@ def test_promoted_linker_adds_partial_query_seed_disallows_to_planner_sidecar(
 
     captured: dict[str, Any] = {}
 
-    def build_seed_setup(*_args: object, **kwargs: object):
-        captured["request_disallows"] = set(kwargs["cluster_seed_disallows"])
-        kwargs["prediction_state"].telemetry["incremental_seed_setup"] = {"seed_setup_cluster_seeds_source": "python"}
+    def build_seed_setup(
+        *_args: object,
+        cluster_seed_disallows: Iterable[tuple[str, str]],
+        prediction_state: PredictionState,
+        **_kwargs: object,
+    ) -> _IncrementalSeedSetup:
+        captured["request_disallows"] = set(cluster_seed_disallows)
+        prediction_state.telemetry["incremental_seed_setup"] = {"seed_setup_cluster_seeds_source": "python"}
         seeds = {"seed-1": "component-1", "seed-2": "component-2"}
         inverse = {"component-1": ["seed-1"], "component-2": ["seed-2"]}
         return incremental_seed_setup(seeds, {}, inverse, inverse)
@@ -792,7 +850,7 @@ def test_promoted_linker_adds_partial_query_seed_disallows_to_planner_sidecar(
         captured["seeds"] = dict(seeds)
         captured["prefix"] = prefix
         captured["planner_disallows"] = set(cluster_seeds_disallow)
-        raise SidecarCaptured
+        raise SidecarCaptured("planner sidecars captured")
         yield
 
     monkeypatch.setattr(
@@ -803,17 +861,13 @@ def test_promoted_linker_adds_partial_query_seed_disallows_to_planner_sidecar(
     dataset = _direct_arrow_dataset(cluster_seeds_disallow={("query", "seed-1")})
     partial_supervision = {("seed-2", "query"): LARGE_DISTANCE}
 
-    with pytest.raises(SidecarCaptured):
-        production_module.predict_incremental_promoted_linker_from_arrow(
-            _promoted_clusterer(build_seed_setup, suppress_orcid=True, featurizer_info=_PROMOTED_TEST_FEATURIZER_INFO),
+    with pytest.raises(SidecarCaptured, match="planner sidecars captured"):
+        _predict_promoted(
+            tmp_path,
             ["seed-1", "seed-2", "query"],
-            dataset,
-            cluster_residuals=_unexpected_residual_clustering,
-            arrow_dataset=_minimal_arrow_dataset(tmp_path),
-            artifact=_promoted_artifact(tmp_path),
-            prevent_new_incompatibilities=False,
+            dataset=dataset,
+            seed_setup=build_seed_setup,
             partial_supervision=partial_supervision,
-            runtime_context=cast(Any, SimpleNamespace(run_id="test")),
             total_ram_bytes=None,
             batching_threshold=None,
         )
@@ -842,9 +896,9 @@ def test_predict_incremental_arrow_promoted_linker_cleans_up_temp_seed_context_o
         finally:
             closed.append(True)
 
-    def build_seed_setup(*_args: object, **kwargs: object):
-        kwargs["prediction_state"].telemetry["incremental_seed_setup"] = {"seed_setup_cluster_seeds_source": "python"}
-        return incremental_seed_setup({"seed": "c_seed"}, {}, {"c_seed": ["seed"]}, {"c_seed": ["seed"]})
+    def build_seed_setup(*_args: object, prediction_state: PredictionState, **_kwargs: object) -> _IncrementalSeedSetup:
+        prediction_state.telemetry["incremental_seed_setup"] = {"seed_setup_cluster_seeds_source": "python"}
+        return _single_seed_setup()
 
     def fail_raw_arrow_linker(*_args: object, **_kwargs: object):
         raise RuntimeError("raw Arrow linker failed")
@@ -862,16 +916,11 @@ def test_predict_incremental_arrow_promoted_linker_cleans_up_temp_seed_context_o
     _patch_fake_raw_arrow_planner(monkeypatch)
 
     with pytest.raises(RuntimeError, match="raw Arrow linker failed"):
-        production_module.predict_incremental_promoted_linker_from_arrow(
-            _promoted_clusterer(build_seed_setup, suppress_orcid=False, featurizer_info=_PROMOTED_TEST_FEATURIZER_INFO),
+        _predict_promoted(
+            tmp_path,
             ["seed", "query"],
-            _direct_arrow_dataset(),
-            cluster_residuals=_unexpected_residual_clustering,
-            arrow_dataset=_minimal_arrow_dataset(tmp_path),
-            artifact=_promoted_artifact(tmp_path),
-            prevent_new_incompatibilities=False,
-            partial_supervision={},
-            runtime_context=cast(Any, SimpleNamespace(run_id="test")),
+            seed_setup=build_seed_setup,
+            suppress_orcid=False,
             total_ram_bytes=None,
             batching_threshold=None,
         )
@@ -887,28 +936,21 @@ def test_query_disallow_resolution_replans_complete_candidates(
     query_ids = ["q-require", "q-score"]
     captured: dict[str, Any] = {"rescored": []}
 
-    def build_seed_setup(*_args: object, **_kwargs: object):
+    def build_seed_setup(*_args: object, **_kwargs: object) -> _IncrementalSeedSetup:
         seeds = {"seed-z": "c_seed_0", "seed-a": "c_seed_0"}
         original_inverse = {"c_seed": ["seed-z", "seed-a"]}
         split_inverse = {"c_seed_0": ["seed-z", "seed-a"]}
         return incremental_seed_setup(seeds, {"c_seed_0": "c_seed"}, original_inverse, split_inverse)
 
-    class FakeFeaturizer:
-        def __init__(self, signature_ids: tuple[str, ...]) -> None:
-            self._signature_ids = signature_ids
-
-        def signature_ids(self) -> list[str]:
-            return list(self._signature_ids)
-
     arrow_dataset = _minimal_arrow_dataset(tmp_path)
 
-    def fake_featurizer(dataset: ArrowDataset, **kwargs: object) -> FakeFeaturizer:
+    def fake_featurizer(dataset: ArrowDataset, *, signature_ids: Iterable[str], **_kwargs: object) -> _FakeFeaturizer:
         captured.setdefault("featurizer_datasets", []).append(dataset)
-        return FakeFeaturizer(tuple(cast(Any, kwargs["signature_ids"])))
+        return _FakeFeaturizer(signature_ids)
 
     def fake_linker(*_args: object, **kwargs: object) -> SimpleNamespace:
-        signature_ids = [str(value) for value in cast(list[str], kwargs["query_signature_ids"])]
-        featurizer = cast(FakeFeaturizer, kwargs["rust_featurizer"])
+        signature_ids = [str(value) for value in cast(Iterable[str], kwargs["query_signature_ids"])]
+        featurizer_ids = cast(_FakeFeaturizer, kwargs["rust_featurizer"]).signature_ids()
         excluded = kwargs["cluster_seed_disallow_excluded_components"]
         decisions = []
         require_counts: list[float] = []
@@ -916,43 +958,20 @@ def test_query_disallow_resolution_replans_complete_candidates(
             assert signature_ids == ["q-score"]
             signature_id = signature_ids[0]
             captured["rescored"].append(signature_id)
-            decisions.append(
-                LinkOrAbstainDecision(
-                    query_signature_index=featurizer.signature_ids().index(signature_id),
-                    action="link",
-                    row_index=0,
-                    component_key="c_outside_retained_top_k",
-                    score=0.60,
-                    runner_up_score=None,
-                    score_margin=None,
-                )
-            )
+            decisions.append(_link_decision(featurizer_ids.index(signature_id), 0, "c_outside_retained_top_k", 0.60))
             require_counts.append(0.0)
         else:
             for row_index, signature_id in enumerate(signature_ids):
                 decisions.append(
-                    LinkOrAbstainDecision(
-                        query_signature_index=featurizer.signature_ids().index(signature_id),
-                        action="link",
-                        row_index=row_index,
-                        component_key="c_seed_0",
-                        score=0.70 if signature_id == "q-require" else 0.99,
-                        runner_up_score=None,
-                        score_margin=None,
+                    _link_decision(
+                        featurizer_ids.index(signature_id),
+                        row_index,
+                        "c_seed_0",
+                        0.70 if signature_id == "q-require" else 0.99,
                     )
                 )
                 require_counts.append(1.0 if signature_id == "q-require" else 0.0)
-        return SimpleNamespace(
-            compact_result=SimpleNamespace(decisions=tuple(decisions)),
-            pairwise_model_result=SimpleNamespace(row_signals={}),
-            decision_row_signals={"constraint_require_count": np.asarray(require_counts, dtype=np.float32)},
-            linked_signature_clusters={},
-            telemetry={
-                "query_count": len(signature_ids),
-                "candidate_row_count": len(signature_ids),
-                "pair_count": len(signature_ids),
-            },
-        )
+        return _rescore_result(decisions, require_counts, candidate_count=len(signature_ids))
 
     monkeypatch.setattr(
         production_module,
@@ -973,19 +992,13 @@ def test_query_disallow_resolution_replans_complete_candidates(
         fake_featurizer,
     )
 
-    result = production_module.predict_incremental_promoted_linker_from_arrow(
-        _promoted_clusterer(
-            build_seed_setup, suppress_orcid=True, featurizer_info=FeaturizationInfo(features_to_use=["name_counts"])
-        ),
+    result = _predict_promoted(
+        tmp_path,
         ["seed-z", "seed-a", *query_ids],
-        _direct_arrow_dataset(cluster_seeds_disallow={("q-require", "q-score")}),
-        cluster_residuals=_unexpected_residual_clustering,
+        dataset=_direct_arrow_dataset(cluster_seeds_disallow={("q-require", "q-score")}),
         arrow_dataset=arrow_dataset,
-        artifact=_promoted_artifact(tmp_path),
-        prevent_new_incompatibilities=False,
-        partial_supervision={},
-        runtime_context=cast(Any, SimpleNamespace(run_id="test")),
-        total_ram_bytes=100_000,
+        seed_setup=build_seed_setup,
+        featurizer_info=FeaturizationInfo(features_to_use=["name_counts"]),
         batching_threshold=batching_threshold,
     )
 
@@ -1017,22 +1030,15 @@ def test_query_disallow_rescores_reuse_two_bounded_batch_featurizers(
         "rescored": [],
     }
 
-    def build_seed_setup(*_args: object, **_kwargs: object):
+    def build_seed_setup(*_args: object, **_kwargs: object) -> _IncrementalSeedSetup:
         seeds = {"s0": "c0", "s1": "c1"}
         inverse = {"c0": ["s0"], "c1": ["s1"]}
         return incremental_seed_setup(seeds, {}, inverse, inverse)
 
-    class FakeFeaturizer:
-        def __init__(self, signature_ids: tuple[str, ...]) -> None:
-            self._signature_ids = signature_ids
-
-        def signature_ids(self) -> list[str]:
-            return list(self._signature_ids)
-
-    def fake_featurizer(*_args: object, **kwargs: object) -> FakeFeaturizer:
-        signature_ids = tuple(cast(Any, kwargs["signature_ids"]))
-        captured["featurizer_builds"].append(signature_ids)
-        featurizer = FakeFeaturizer(signature_ids)
+    def fake_featurizer(*_args: object, signature_ids: Iterable[str], **_kwargs: object) -> _FakeFeaturizer:
+        window = tuple(signature_ids)
+        captured["featurizer_builds"].append(window)
+        featurizer = _FakeFeaturizer(window)
         captured["featurizer_refs"].append(weakref.ref(featurizer))
         return featurizer
 
@@ -1041,8 +1047,8 @@ def test_query_disallow_rescores_reuse_two_bounded_batch_featurizers(
     rescored_components = {"q1": "c2", "q3": "c3"}
 
     def fake_linker(*_args: object, **kwargs: object) -> SimpleNamespace:
-        batch = [str(value) for value in cast(Any, kwargs["query_signature_ids"])]
-        featurizer = cast(FakeFeaturizer, kwargs["rust_featurizer"])
+        batch = [str(value) for value in cast(Iterable[str], kwargs["query_signature_ids"])]
+        featurizer_ids = cast(_FakeFeaturizer, kwargs["rust_featurizer"]).signature_ids()
         is_rescore = kwargs["cluster_seed_disallow_excluded_components"] is not None
         decisions = []
         for signature_id in batch:
@@ -1053,30 +1059,8 @@ def test_query_disallow_rescores_reuse_two_bounded_batch_featurizers(
             else:
                 component_key = initial_components[signature_id]
                 score = initial_scores[signature_id]
-            decisions.append(
-                LinkOrAbstainDecision(
-                    query_signature_index=featurizer.signature_ids().index(signature_id),
-                    action="link",
-                    row_index=0,
-                    component_key=component_key,
-                    score=score,
-                    runner_up_score=None,
-                    score_margin=None,
-                )
-            )
-        return SimpleNamespace(
-            compact_result=SimpleNamespace(decisions=tuple(decisions)),
-            pairwise_model_result=SimpleNamespace(row_signals={}),
-            decision_row_signals={"constraint_require_count": np.zeros(len(batch), dtype=np.float32)},
-            linked_signature_clusters={},
-            telemetry={"query_count": len(batch), "candidate_row_count": 0, "pair_count": 0},
-        )
-
-    def fake_limits(**kwargs: object):
-        return _mock_promoted_limits(
-            query_batch_size=1,
-            predicted_peak_delta_bytes=8_500,
-        )
+            decisions.append(_link_decision(featurizer_ids.index(signature_id), 0, component_key, score))
+        return _rescore_result(decisions, [0.0] * len(batch), candidate_count=0)
 
     real_complete = production_module.complete_incremental_prediction
 
@@ -1111,7 +1095,11 @@ def test_query_disallow_rescores_reuse_two_bounded_batch_featurizers(
             initial_decisions, disallow_partners, rescore=rescore, sibling_components=sibling_components
         )
 
-    monkeypatch.setattr(production_module, "compute_promoted_incremental_limits", fake_limits)
+    monkeypatch.setattr(
+        production_module,
+        "compute_promoted_incremental_limits",
+        lambda **_kwargs: _mock_promoted_limits(query_batch_size=1, predicted_peak_delta_bytes=8_500),
+    )
     monkeypatch.setattr(production_module, "_QueryDisallowRescoreContext", capturing_rescore_context)
     monkeypatch.setattr(production_module, "_resolve_query_disallows_globally", capturing_resolve_query_disallows)
     monkeypatch.setattr(
@@ -1122,19 +1110,11 @@ def test_query_disallow_rescores_reuse_two_bounded_batch_featurizers(
     _patch_fake_raw_arrow_planner(monkeypatch, captured=captured)
     monkeypatch.setattr(production_module.feature_port, "build_rust_featurizer_from_arrow_dataset", fake_featurizer)
 
-    result = production_module.predict_incremental_promoted_linker_from_arrow(
-        _promoted_clusterer(build_seed_setup, suppress_orcid=True, featurizer_info=_PROMOTED_TEST_FEATURIZER_INFO),
+    result = _predict_promoted(
+        tmp_path,
         ["s0", "s1", *query_ids],
-        _direct_arrow_dataset(
-            cluster_seeds_disallow={("q0", "q1"), ("q2", "q3")},
-        ),
-        cluster_residuals=_unexpected_residual_clustering,
-        arrow_dataset=_minimal_arrow_dataset(tmp_path),
-        artifact=_promoted_artifact(tmp_path),
-        prevent_new_incompatibilities=False,
-        partial_supervision={},
-        runtime_context=cast(Any, SimpleNamespace(run_id="test")),
-        total_ram_bytes=100_000,
+        dataset=_direct_arrow_dataset(cluster_seeds_disallow={("q0", "q1"), ("q2", "q3")}),
+        seed_setup=build_seed_setup,
         batching_threshold=1,
     )
 
@@ -1156,55 +1136,23 @@ def test_promoted_linker_reuses_one_plan_and_featurizer_for_four_scoring_batches
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-
     query_ids = [f"q{index:02d}" for index in range(20)]
     captured: dict[str, Any] = {"featurizer_windows": [], "scored_batches": []}
 
-    def build_seed_setup(*_args: object, **_kwargs: object):
-        return incremental_seed_setup({"seed": "c_seed"}, {}, {"c_seed": ["seed"]}, {"c_seed": ["seed"]})
-
-    def fake_limits(**kwargs: object):
-        query_count = int(kwargs["query_count"])
-        max_query_batch_size = int(cast(int, kwargs["max_query_batch_size"]))
-        return _mock_promoted_limits(
-            query_batch_size=min(query_count, max_query_batch_size),
-        )
-
-    def fake_featurizer(*_args: object, **kwargs: object) -> object:
-        captured["featurizer_windows"].append(tuple(cast(Any, kwargs["signature_ids"])))
+    def fake_featurizer(*_args: object, signature_ids: Iterable[str], **_kwargs: object) -> object:
+        captured["featurizer_windows"].append(tuple(signature_ids))
         return object()
 
-    def fake_linker(*_args: object, **kwargs: object) -> SimpleNamespace:
-        batch = tuple(cast(Any, kwargs["query_signature_ids"]))
-        captured["scored_batches"].append(batch)
-        return SimpleNamespace(
-            linked_signature_clusters={signature_id: "c_seed" for signature_id in batch},
-            compact_result=SimpleNamespace(decisions=()),
-            telemetry={"query_count": len(batch), "candidate_row_count": 0, "pair_count": 0},
-        )
-
-    monkeypatch.setattr(production_module, "compute_promoted_incremental_limits", fake_limits)
+    monkeypatch.setattr(production_module, "compute_promoted_incremental_limits", _capped_batch_limits)
     monkeypatch.setattr(
         production_module.runtime_module,
         "_predict_incremental_link_or_abstain_from_preplanned_raw_arrow",
-        fake_linker,
+        _batch_linker(captured["scored_batches"]),
     )
     _patch_fake_raw_arrow_planner(monkeypatch, captured=captured)
     monkeypatch.setattr(production_module.feature_port, "build_rust_featurizer_from_arrow_dataset", fake_featurizer)
 
-    result = production_module.predict_incremental_promoted_linker_from_arrow(
-        _promoted_clusterer(build_seed_setup, suppress_orcid=True, featurizer_info=_PROMOTED_TEST_FEATURIZER_INFO),
-        ["seed", *query_ids],
-        _direct_arrow_dataset(),
-        cluster_residuals=_unexpected_residual_clustering,
-        arrow_dataset=_minimal_arrow_dataset(tmp_path),
-        artifact=_promoted_artifact(tmp_path),
-        prevent_new_incompatibilities=False,
-        partial_supervision={},
-        runtime_context=cast(Any, SimpleNamespace(run_id="test")),
-        total_ram_bytes=100_000,
-        batching_threshold=2,
-    )
+    result = _predict_promoted(tmp_path, ["seed", *query_ids], batching_threshold=2)
 
     expected_windows = [tuple(query_ids[:8]), tuple(query_ids[8:16]), tuple(query_ids[16:])]
     assert captured["planner_plans"] == expected_windows
@@ -1227,16 +1175,6 @@ def test_promoted_linker_views_one_background_block_featurizer_for_every_window(
     block = ["seed", *query_ids]
     captured: dict[str, Any] = {"builds": [], "views": [], "released": 0, "scored_batches": []}
 
-    def build_seed_setup(*_args: object, **_kwargs: object):
-        return incremental_seed_setup({"seed": "c_seed"}, {}, {"c_seed": ["seed"]}, {"c_seed": ["seed"]})
-
-    def fake_limits(**kwargs: object):
-        query_count = int(cast(int, kwargs["query_count"]))
-        max_query_batch_size = int(cast(int, kwargs["max_query_batch_size"]))
-        return _mock_promoted_limits(
-            query_batch_size=min(query_count, max_query_batch_size),
-        )
-
     class FakeBlockFeaturizer:
         def view_with_cluster_seed_sidecars(
             self, signature_ids: list[str], *_paths: object, **_options: object
@@ -1247,42 +1185,21 @@ def test_promoted_linker_views_one_background_block_featurizer_for_every_window(
         def release(self, **_kwargs: object) -> None:
             captured["released"] += 1
 
-    def fake_featurizer(*_args: object, **kwargs: object) -> object:
-        captured["builds"].append(tuple(cast(Any, kwargs["signature_ids"])))
+    def fake_featurizer(*_args: object, signature_ids: Iterable[str], **_kwargs: object) -> FakeBlockFeaturizer:
+        captured["builds"].append(tuple(signature_ids))
         return FakeBlockFeaturizer()
 
-    def fake_linker(*_args: object, **kwargs: object) -> SimpleNamespace:
-        batch = tuple(cast(Any, kwargs["query_signature_ids"]))
-        captured["scored_batches"].append(batch)
-        return SimpleNamespace(
-            linked_signature_clusters={signature_id: "c_seed" for signature_id in batch},
-            compact_result=SimpleNamespace(decisions=()),
-            telemetry={"query_count": len(batch), "candidate_row_count": 0, "pair_count": 0},
-        )
-
-    monkeypatch.setattr(production_module, "compute_promoted_incremental_limits", fake_limits)
+    monkeypatch.setattr(production_module, "compute_promoted_incremental_limits", _capped_batch_limits)
     monkeypatch.setattr(
         production_module.runtime_module,
         "_predict_incremental_link_or_abstain_from_preplanned_raw_arrow",
-        fake_linker,
+        _batch_linker(captured["scored_batches"]),
     )
     _patch_fake_raw_arrow_planner(monkeypatch, captured=captured)
     monkeypatch.setattr(production_module.feature_port, "build_rust_featurizer_from_arrow_dataset", fake_featurizer)
     monkeypatch.setattr(production_module, "_BACKGROUND_BLOCK_FEATURIZER_MIN_SIGNATURES", 1)
 
-    production_module.predict_incremental_promoted_linker_from_arrow(
-        _promoted_clusterer(build_seed_setup, suppress_orcid=True, featurizer_info=_PROMOTED_TEST_FEATURIZER_INFO),
-        block,
-        _direct_arrow_dataset(),
-        cluster_residuals=_unexpected_residual_clustering,
-        arrow_dataset=_minimal_arrow_dataset(tmp_path),
-        artifact=cast(Any, _promoted_artifact(tmp_path)),
-        prevent_new_incompatibilities=False,
-        partial_supervision={},
-        runtime_context=cast(Any, SimpleNamespace(run_id="test")),
-        total_ram_bytes=100_000,
-        batching_threshold=2,
-    )
+    _predict_promoted(tmp_path, block, batching_threshold=2)
 
     assert captured["builds"] == [tuple(block)]
     assert captured["views"] == [tuple(query_ids[:8]), tuple(query_ids[8:16]), tuple(query_ids[16:])]
@@ -1294,7 +1211,6 @@ def test_promoted_linker_replans_batch_when_post_featurizer_ram_limit_shrinks(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-
     query_ids = [f"q{index:02d}" for index in range(20)]
     captured: dict[str, Any] = {
         "featurizer_batches": [],
@@ -1302,14 +1218,12 @@ def test_promoted_linker_replans_batch_when_post_featurizer_ram_limit_shrinks(
         "scored_batches": [],
     }
 
-    def build_seed_setup(*_args: object, **_kwargs: object):
-        return incremental_seed_setup({"seed": "c_seed"}, {}, {"c_seed": ["seed"]}, {"c_seed": ["seed"]})
-
-    def fake_limits(**kwargs: object):
-        query_count = int(kwargs["query_count"])
+    def fake_limits(
+        *, query_count: int, retrieval_payload_resident: bool = False, **_kwargs: object
+    ) -> PromotedPhaseALimits:
         captured["limit_checks"].append(
             (
-                bool(kwargs.get("retrieval_payload_resident", False)),
+                retrieval_payload_resident,
                 len(captured.get("planner_plans", [])),
                 len(captured["featurizer_batches"]),
             )
@@ -1319,42 +1233,20 @@ def test_promoted_linker_replans_batch_when_post_featurizer_ram_limit_shrinks(
             query_batch_size=min(query_count, safe_size),
         )
 
-    def fake_featurizer(*_args: object, **kwargs: object) -> object:
-        signature_ids = tuple(cast(Any, kwargs["signature_ids"]))
-        captured["featurizer_batches"].append(signature_ids)
+    def fake_featurizer(*_args: object, signature_ids: Iterable[str], **_kwargs: object) -> object:
+        captured["featurizer_batches"].append(tuple(signature_ids))
         return object()
-
-    def fake_linker(*_args: object, **kwargs: object) -> SimpleNamespace:
-        batch = tuple(cast(Any, kwargs["query_signature_ids"]))
-        captured["scored_batches"].append(batch)
-        return SimpleNamespace(
-            linked_signature_clusters={signature_id: "c_seed" for signature_id in batch},
-            compact_result=SimpleNamespace(decisions=()),
-            telemetry={"query_count": len(batch), "candidate_row_count": len(batch), "pair_count": len(batch)},
-        )
 
     monkeypatch.setattr(production_module, "compute_promoted_incremental_limits", fake_limits)
     monkeypatch.setattr(
         production_module.runtime_module,
         "_predict_incremental_link_or_abstain_from_preplanned_raw_arrow",
-        fake_linker,
+        _batch_linker(captured["scored_batches"], count_candidates=True),
     )
     _patch_fake_raw_arrow_planner(monkeypatch, captured=captured)
     monkeypatch.setattr(production_module.feature_port, "build_rust_featurizer_from_arrow_dataset", fake_featurizer)
 
-    result = production_module.predict_incremental_promoted_linker_from_arrow(
-        _promoted_clusterer(build_seed_setup, suppress_orcid=True, featurizer_info=_PROMOTED_TEST_FEATURIZER_INFO),
-        ["seed", *query_ids],
-        _direct_arrow_dataset(),
-        cluster_residuals=_unexpected_residual_clustering,
-        arrow_dataset=_minimal_arrow_dataset(tmp_path),
-        artifact=_promoted_artifact(tmp_path),
-        prevent_new_incompatibilities=False,
-        partial_supervision={},
-        runtime_context=cast(Any, SimpleNamespace(run_id="test")),
-        total_ram_bytes=100_000,
-        batching_threshold=10,
-    )
+    result = _predict_promoted(tmp_path, ["seed", *query_ids], batching_threshold=10)
 
     scored_signature_ids = [signature_id for batch in captured["scored_batches"] for signature_id in batch]
     assert scored_signature_ids == query_ids
@@ -1468,13 +1360,6 @@ def _build_minimal_incremental_clusterer() -> Clusterer:
     )
 
 
-def _strict_rust_context(run_id: str = "test-strict-rust") -> SimpleNamespace:
-    return SimpleNamespace(
-        operation="cluster_predict",
-        run_id=run_id,
-    )
-
-
 def test_arrow_subblocked_custom_incremental_override_carries_prior_assignments(tmp_path: Path) -> None:
     clusterer = _build_minimal_incremental_clusterer()
     arrow_dataset = _minimal_arrow_dataset(tmp_path)
@@ -1509,7 +1394,7 @@ def test_arrow_subblocked_custom_incremental_override_carries_prior_assignments(
         arrow_dataset=arrow_dataset,
         batching_threshold=10,
         partial_supervision={},
-        runtime_context=cast(Any, _strict_rust_context("arrow-sequential-seed-map")),
+        runtime_context=RuntimeContext(operation="cluster_predict", run_id="arrow-sequential-seed-map"),
         total_ram_bytes=None,
         name_tuples=frozenset(),
         cluster_seeds_disallow=set(),
@@ -1528,43 +1413,7 @@ def test_arrow_subblocked_custom_incremental_override_carries_prior_assignments(
     ]
 
 
-def _finish_with_seed_links(
-    clusterer: Clusterer,
-    dataset: Any,
-    unassigned_signature_ids: list[str],
-    linked_signature_clusters: dict[str, int | str],
-    recluster_map: dict[int | str, int | str],
-    cluster_seeds_require_inverse: dict[int | str, list[str]],
-    *,
-    prediction_state: PredictionState | None = None,
-    total_ram_bytes: int | None = None,
-    arrow_dataset: ArrowDataset | None = None,
-    runtime_context: Any = None,
-) -> dict[str, list[str]]:
-    """Finish one request the way ``predict_incremental_from_arrow`` wires it."""
-    return production_module.finish_with_seed_links(
-        dataset,
-        unassigned_signature_ids=unassigned_signature_ids,
-        linked_signature_clusters=linked_signature_clusters,
-        recluster_map=recluster_map,
-        cluster_seeds_require_inverse=cluster_seeds_require_inverse,
-        split_cluster_seeds_require_inverse=None,
-        prevent_new_incompatibilities=False,
-        partial_supervision={},
-        use_default_constraints_as_supervision=clusterer.use_default_constraints_as_supervision,
-        suppress_orcid=clusterer.suppress_orcid,
-        prediction_state=prediction_state or PredictionState(),
-        cluster_residuals=clusterer._make_residual_clusterer(
-            cast(ANDData, dataset),
-            partial_supervision={},
-            runtime_context=runtime_context or object(),
-            total_ram_bytes=total_ram_bytes,
-            arrow_dataset=arrow_dataset,
-        ),
-    )
-
-
-def test_finish_with_seed_links_restores_explicit_seeds_and_reclusters_orcid_bridges(tmp_path: Path):
+def test_finish_with_seed_links_restores_explicit_seeds_and_reclusters_orcid_bridges(tmp_path: Path) -> None:
     clusterer = _build_minimal_incremental_clusterer()
     arrow_dataset = _minimal_arrow_dataset(tmp_path)
     captured: dict[str, Any] = {}
@@ -1604,17 +1453,25 @@ def test_finish_with_seed_links_restores_explicit_seeds_and_reclusters_orcid_bri
     runtime_context = cast(Any, object())
 
     state = PredictionState()
-    result = _finish_with_seed_links(
-        clusterer,
+    result = production_module.finish_with_seed_links(
         dataset,
-        ["u1", "u2", "u3", "u4"],
-        {"u1": "7_0"},
-        {"7_0": "7"},
-        {"7": ["seed0"], "8": ["seed1"]},
-        total_ram_bytes=123_456,
-        arrow_dataset=arrow_dataset,
-        runtime_context=runtime_context,
+        unassigned_signature_ids=["u1", "u2", "u3", "u4"],
+        linked_signature_clusters={"u1": "7_0"},
+        recluster_map={"7_0": "7"},
+        cluster_seeds_require_inverse={"7": ["seed0"], "8": ["seed1"]},
+        split_cluster_seeds_require_inverse=None,
+        prevent_new_incompatibilities=False,
+        partial_supervision={},
+        use_default_constraints_as_supervision=clusterer.use_default_constraints_as_supervision,
+        suppress_orcid=clusterer.suppress_orcid,
         prediction_state=state,
+        cluster_residuals=clusterer._make_residual_clusterer(
+            dataset,
+            partial_supervision={},
+            runtime_context=runtime_context,
+            total_ram_bytes=123_456,
+            arrow_dataset=arrow_dataset,
+        ),
     )
 
     assert result == {"7": ["seed0", "u1"], "8": ["seed1"], "9": ["u2", "u3"], "10": ["u4"]}
@@ -1627,7 +1484,7 @@ def test_finish_with_seed_links_restores_explicit_seeds_and_reclusters_orcid_bri
     assert captured["total_ram_bytes"] == 123_456
 
 
-def test_build_incremental_seed_setup_uses_arrow_dataset_for_altered_profile_reclustering(tmp_path: Path):
+def test_build_incremental_seed_setup_uses_arrow_dataset_for_altered_profile_reclustering(tmp_path: Path) -> None:
     clusterer = _build_minimal_incremental_clusterer()
     arrow_dataset = _minimal_arrow_dataset(tmp_path)
     captured: dict[str, Any] = {}
@@ -1787,7 +1644,7 @@ def test_build_incremental_seed_setup_copies_direct_arrow_map_before_altered_pro
     assert setup.recluster_map == {}
 
 
-def test_native_prediction_ignores_seed_requires_with_precomputed_distances():
+def test_native_prediction_ignores_seed_requires_with_precomputed_distances() -> None:
     clusterer = Clusterer(FeaturizationInfo(features_to_use=["year_diff"]), object(), n_jobs=1)
     native = SimpleNamespace(
         cluster_seeds_require=lambda: [("s1", "seeded"), ("s2", "seeded")],
@@ -1801,7 +1658,7 @@ def test_native_prediction_ignores_seed_requires_with_precomputed_distances():
     assert _same_partition(clusters, {"a": ["s1"], "b": ["s2"]})
 
 
-def test_build_incremental_seed_setup_rejects_altered_signature_missing_seed():
+def test_build_incremental_seed_setup_rejects_altered_signature_missing_seed() -> None:
     clusterer = _build_minimal_incremental_clusterer()
     dataset = cast(
         ANDData,

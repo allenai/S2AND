@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -12,7 +13,11 @@ import s2and.incremental_linking.runtime as runtime_module
 from s2and import memory_budget
 from s2and.consts import LARGE_DISTANCE, LARGE_INTEGER
 from s2and.featurizer import FeaturizationInfo
-from s2and.incremental_linking.artifact import load_incremental_linking_artifact, save_incremental_linking_artifact
+from s2and.incremental_linking.artifact import (
+    IncrementalLinkingArtifact,
+    load_incremental_linking_artifact,
+    save_incremental_linking_artifact,
+)
 from s2and.incremental_linking.features import (
     PROMOTED_NON_PAIRWISE_FEATURE_COLUMNS,
     LinkerFeatureMatrix,
@@ -22,6 +27,7 @@ from s2and.incremental_linking.linker_pairwise import (
     PROMOTED_PAIRWISE_AGG_FEATURE_COLUMNS,
     PROMOTED_PAIRWISE_AGG_FEATURE_INDICES,
     LinkerCandidateBatch,
+    PairwiseAggregateStats,
     promoted_pairwise_aggregate_columns,
 )
 from s2and.incremental_linking.logistic_gate import (
@@ -37,6 +43,7 @@ from s2and.incremental_linking.retrieval import (
 )
 from s2and.incremental_linking.runtime import (
     CandidateBatchPairwiseModelResult,
+    LinkOrAbstainCompactResult,
     _predict_incremental_link_or_abstain_compact,
     _predict_incremental_link_or_abstain_retrieved_candidates,
     compute_candidate_batch_pairwise_model_and_aggregate_stats,
@@ -50,13 +57,13 @@ from tests.raw_arrow_helpers import minimal_raw_candidate_plan
 runtime_module: Any = runtime_module
 
 
-class StaticPairwiseStats:
-    def __init__(self, row_count: int) -> None:
-        self.aggregate_feature_columns = promoted_pairwise_aggregate_columns()
-        self._matrix = np.zeros((row_count, len(self.aggregate_feature_columns)), dtype=np.float32)
-
-    def feature_matrix(self) -> np.ndarray:
-        return self._matrix
+def _static_pairwise_stats(row_count: int) -> PairwiseAggregateStats:
+    columns = promoted_pairwise_aggregate_columns()
+    matrix = np.zeros((row_count, len(columns)), dtype=np.float32)
+    # Feature assembly only needs the column names and the dense matrix.
+    return cast(
+        PairwiseAggregateStats, SimpleNamespace(aggregate_feature_columns=columns, feature_matrix=lambda: matrix)
+    )
 
 
 class StaticArtifact:
@@ -155,13 +162,14 @@ def _minimal_raw_candidate_plan(**overrides: Any) -> dict[str, Any]:
         ({"pair_row_indices": [5]}, "pair_row_indices.*row_count=1"),
         ({"left_signature_indices": [0]}, "legacy numeric pair indices"),
         ({"row_query_signature_indices": [1]}, "row_query_signature_indices.*query_signature_ids length=1"),
-        ({"retrieval_ranks": [-1]}, "retrieval_ranks"),
+        ({"retrieval_ranks": [-1]}, r"retrieval_ranks values must be in uint16 range \[0, 65535\]"),
         ({"row_query_year_missing": [-1]}, "row_query_year_missing.*non-0/1"),
         ({"query_views": []}, "query_views length must match query_signature_ids"),
-        ({"query_views": ["typo"]}, "Unknown retrieval query_view"),
+        ({"query_views": ["typo"]}, "Unknown retrieval query_view: 'typo'"),
     ],
+    ids=["pair-row", "legacy-indices", "query-index", "rank", "year-missing", "view-count", "unknown-view"],
 )
-def test_raw_candidate_plan_rejects_invalid_rows(overrides, message):
+def test_raw_candidate_plan_rejects_invalid_rows(overrides: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         build_linker_retrieval_batch_from_raw_plan_bundle(
             RawArrowPlanBundle.from_native_mapping(_minimal_raw_candidate_plan(**overrides)),
@@ -170,12 +178,7 @@ def test_raw_candidate_plan_rejects_invalid_rows(overrides, message):
 
 
 def test_constraint_row_signals_summarize_require_and_disallow_labels() -> None:
-    candidate_batch = LinkerCandidateBatch(
-        row_count=3,
-        left_signature_indices=np.asarray([10, 10, 11, 11, 12], dtype=np.uint32),
-        right_signature_indices=np.asarray([1, 2, 3, 4, 5], dtype=np.uint32),
-        pair_row_indices=np.asarray([0, 0, 1, 1, 2], dtype=np.uint32),
-    )
+    candidate_batch = _candidate_batch(3, left=[10, 10, 11, 11, 12], right=[1, 2, 3, 4, 5], rows=[0, 0, 1, 1, 2])
     labels = np.asarray(
         [
             -float(LARGE_INTEGER),
@@ -197,12 +200,7 @@ def test_constraint_row_signals_summarize_require_and_disallow_labels() -> None:
 
 
 def test_bulk_distance_overrides_do_not_force_attachment_or_change_pair_labels() -> None:
-    candidate_batch = LinkerCandidateBatch(
-        row_count=3,
-        left_signature_indices=np.asarray([0, 0, 0], dtype=np.uint32),
-        right_signature_indices=np.asarray([1, 2, 3], dtype=np.uint32),
-        pair_row_indices=np.asarray([0, 1, 2], dtype=np.uint32),
-    )
+    candidate_batch = _candidate_batch(3, left=[0, 0, 0], right=[1, 2, 3], rows=[0, 1, 2])
     labels = np.asarray([-LARGE_INTEGER, -LARGE_INTEGER, LARGE_DISTANCE - LARGE_INTEGER], dtype=np.float64)
     original_labels = labels.copy()
 
@@ -236,12 +234,7 @@ def test_runtime_pair_constraint_features_suppress_orcid_like_training(
         "get_constraint_labels_index_arrays_rust",
         fake_constraint_labels,
     )
-    candidate_batch = LinkerCandidateBatch(
-        row_count=1,
-        left_signature_indices=np.asarray([0], dtype=np.uint32),
-        right_signature_indices=np.asarray([1], dtype=np.uint32),
-        pair_row_indices=np.asarray([0], dtype=np.uint32),
-    )
+    candidate_batch = _candidate_batch(1, left=[0], right=[1], rows=[0])
 
     labels, _telemetry = runtime_module._resolve_candidate_batch_pair_labels_rust(
         candidate_batch=candidate_batch,
@@ -386,18 +379,16 @@ class FakeProductionClusterer:
         )
 
 
-def _row_features(retrieval_scores: np.ndarray) -> dict[str, np.ndarray]:
-    row_count = len(retrieval_scores)
-    row_features = {column: np.zeros(row_count, dtype=np.float32) for column in PROMOTED_NON_PAIRWISE_FEATURE_COLUMNS}
-    row_features["min_distance"] = 1.0 - np.asarray(retrieval_scores, dtype=np.float32)
-    return row_features
+def _stub_row_features(monkeypatch: pytest.MonkeyPatch, retrieval_scores: Sequence[float]) -> None:
+    def build(*_args: Any, **_kwargs: Any) -> tuple[dict[str, np.ndarray], dict[str, int]]:
+        row_features = {
+            column: np.zeros(len(retrieval_scores), dtype=np.float32)
+            for column in PROMOTED_NON_PAIRWISE_FEATURE_COLUMNS
+        }
+        row_features["min_distance"] = 1.0 - np.asarray(retrieval_scores, dtype=np.float32)
+        return row_features, {"generated_family_id_count": 0, "generic_family_override_count": 0}
 
-
-def _row_features_with_telemetry(retrieval_scores: np.ndarray) -> tuple[dict[str, np.ndarray], dict[str, int]]:
-    return _row_features(retrieval_scores), {
-        "generated_family_id_count": 0,
-        "generic_family_override_count": 0,
-    }
+    monkeypatch.setattr(runtime_module, "build_promoted_non_pairwise_row_features_with_telemetry", build)
 
 
 def _promoted_gate_config(score: float = 0.0) -> dict[str, Any]:
@@ -411,32 +402,41 @@ def _promoted_gate_config(score: float = 0.0) -> dict[str, Any]:
     )
 
 
-def _retrieval_batch(
+def _static_artifact(
+    probabilities: Sequence[float] | np.ndarray,
+    gate_config: dict[str, Any] | None = None,
     *,
-    row_query_signature_indices: np.ndarray,
-    row_component_keys: tuple[str, ...],
+    retrieval_top_k: int | None = None,
+) -> IncrementalLinkingArtifact:
+    artifact = StaticArtifact(
+        np.asarray(probabilities), _promoted_gate_config() if gate_config is None else gate_config
+    )
+    if retrieval_top_k is not None:
+        artifact.retrieval_top_k = retrieval_top_k
+    # The fake exposes the runtime's scoring interface without loading a booster.
+    return cast(IncrementalLinkingArtifact, artifact)
+
+
+def _candidate_batch(
+    row_count: int,
+    *,
+    left: Sequence[int] = (),
+    right: Sequence[int] = (),
+    rows: Sequence[int] = (),
+    row_query_signature_indices: np.ndarray | None = None,
+    row_component_keys: tuple[str, ...] | None = None,
+    retrieval_scores: np.ndarray | None = None,
     retrieval_ranks: np.ndarray | None = None,
-) -> LinkerRetrievalBatch:
-    row_count = len(row_query_signature_indices)
-    candidate_batch = _row_only_candidate_batch(
+) -> LinkerCandidateBatch:
+    return LinkerCandidateBatch(
+        row_count=row_count,
+        left_signature_indices=np.asarray(left, dtype=np.uint32),
+        right_signature_indices=np.asarray(right, dtype=np.uint32),
+        pair_row_indices=np.asarray(rows, dtype=np.uint32),
         row_query_signature_indices=row_query_signature_indices,
         row_component_keys=row_component_keys,
+        retrieval_scores=retrieval_scores,
         retrieval_ranks=retrieval_ranks,
-    )
-    return LinkerRetrievalBatch(
-        candidate_batch=candidate_batch,
-        row_signals={
-            "retrieval_score": np.linspace(0.1, 0.9, row_count, dtype=np.float32),
-            "retrieval_rank": (
-                np.arange(1, row_count + 1, dtype=np.float32)
-                if retrieval_ranks is None
-                else retrieval_ranks.astype(np.float32)
-            ),
-            "candidate_component_key": np.asarray(row_component_keys, dtype=object),
-            "query_view": np.asarray(["initial_only"] * row_count, dtype=object),
-            "query_first_token": np.asarray(["alice"] * row_count, dtype=object),
-            "first_name_bucket": np.asarray(["multi_letter_first"] * row_count, dtype=object),
-        },
     )
 
 
@@ -446,11 +446,8 @@ def _row_only_candidate_batch(
     row_component_keys: tuple[str, ...],
     retrieval_ranks: np.ndarray | None = None,
 ) -> LinkerCandidateBatch:
-    return LinkerCandidateBatch(
-        row_count=len(row_query_signature_indices),
-        left_signature_indices=np.zeros(0, dtype=np.uint32),
-        right_signature_indices=np.zeros(0, dtype=np.uint32),
-        pair_row_indices=np.zeros(0, dtype=np.uint32),
+    return _candidate_batch(
+        len(row_query_signature_indices),
         row_query_signature_indices=row_query_signature_indices,
         row_component_keys=row_component_keys,
         retrieval_ranks=retrieval_ranks,
@@ -458,15 +455,23 @@ def _row_only_candidate_batch(
 
 
 def _empty_feature_matrix(candidate_batch: LinkerCandidateBatch) -> LinkerFeatureMatrix:
+    columns = promoted_linker_feature_columns()
     return LinkerFeatureMatrix(
-        matrix=np.zeros((candidate_batch.row_count, len(promoted_linker_feature_columns())), dtype=np.float32),
-        feature_columns=promoted_linker_feature_columns(),
+        matrix=np.zeros((candidate_batch.row_count, len(columns)), dtype=np.float32),
+        feature_columns=columns,
         candidate_batch=candidate_batch,
-        pairwise_stats=StaticPairwiseStats(candidate_batch.row_count),
+        pairwise_stats=_static_pairwise_stats(candidate_batch.row_count),
     )
 
 
-def _compact_decisions(probabilities, *, gate=0.5, queries=None, row_signals=None, hard_excluded_rows=None):
+def _compact_decisions(
+    probabilities: Sequence[float],
+    *,
+    gate: float = 0.5,
+    queries: Sequence[int] | None = None,
+    row_signals: dict[str, Any] | None = None,
+    hard_excluded_rows: Sequence[bool] | None = None,
+) -> LinkOrAbstainCompactResult:
     """Run the real gate with explicit candidate probabilities and hard evidence."""
     count = len(probabilities)
     batch = _row_only_candidate_batch(
@@ -477,40 +482,48 @@ def _compact_decisions(probabilities, *, gate=0.5, queries=None, row_signals=Non
     signals = {"first_name_bucket": np.asarray(["multi_letter_first"] * count, dtype=object)}
     signals.update({name: np.asarray(values, dtype=np.float32) for name, values in (row_signals or {}).items()})
     return _predict_incremental_link_or_abstain_compact(
-        StaticArtifact(np.asarray(probabilities), _promoted_gate_config(gate)),
+        _static_artifact(probabilities, _promoted_gate_config(gate)),
         _empty_feature_matrix(batch),
         row_signals=signals,
         hard_excluded_rows=None if hard_excluded_rows is None else np.asarray(hard_excluded_rows),
     )
 
 
-def _production_retrieval_batch(
+def _retrieval_batch(
     *,
-    row_query_signature_indices: np.ndarray,
+    row_query_signature_indices: Sequence[int],
     row_component_keys: tuple[str, ...],
-    left_signature_indices: np.ndarray | None = None,
-    right_signature_indices: np.ndarray | None = None,
-    pair_row_indices: np.ndarray | None = None,
+    retrieval_ranks: np.ndarray | None = None,
+    production: bool = False,
+    left: Sequence[int] = (),
+    right: Sequence[int] = (),
+    rows: Sequence[int] = (),
 ) -> LinkerRetrievalBatch:
+    """Include candidate scores and ranks when building a production batch."""
     row_count = len(row_query_signature_indices)
-    left = np.zeros(0, dtype=np.uint32) if left_signature_indices is None else left_signature_indices
-    right = np.zeros(0, dtype=np.uint32) if right_signature_indices is None else right_signature_indices
-    rows = np.zeros(0, dtype=np.uint32) if pair_row_indices is None else pair_row_indices
-    candidate_batch = LinkerCandidateBatch(
-        row_count=row_count,
-        left_signature_indices=left,
-        right_signature_indices=right,
-        pair_row_indices=rows,
-        row_query_signature_indices=row_query_signature_indices,
+    if production:
+        scores = np.ones(row_count, dtype=np.float32)
+        retrieval_ranks = np.arange(1, row_count + 1, dtype=np.uint16)
+    else:
+        scores = np.linspace(0.1, 0.9, row_count, dtype=np.float32)
+    candidate_batch = _candidate_batch(
+        row_count,
+        left=left,
+        right=right,
+        rows=rows,
+        row_query_signature_indices=np.asarray(row_query_signature_indices, dtype=np.uint32),
         row_component_keys=row_component_keys,
-        retrieval_scores=np.ones(row_count, dtype=np.float32),
-        retrieval_ranks=np.arange(1, row_count + 1, dtype=np.uint16),
+        retrieval_scores=scores.copy() if production else None,
+        retrieval_ranks=retrieval_ranks,
+    )
+    ranks = (
+        np.arange(1, row_count + 1, dtype=np.float32) if retrieval_ranks is None else retrieval_ranks.astype(np.float32)
     )
     return LinkerRetrievalBatch(
         candidate_batch=candidate_batch,
         row_signals={
-            "retrieval_score": np.ones(row_count, dtype=np.float32),
-            "retrieval_rank": np.arange(1, row_count + 1, dtype=np.float32),
+            "retrieval_score": scores,
+            "retrieval_rank": ranks,
             "candidate_component_key": np.asarray(row_component_keys, dtype=object),
             "query_view": np.asarray(["initial_only"] * row_count, dtype=object),
             "query_first_token": np.asarray(["alice"] * row_count, dtype=object),
@@ -519,7 +532,9 @@ def _production_retrieval_batch(
     )
 
 
-def _fake_pairwise_result(candidate_batch: LinkerCandidateBatch) -> CandidateBatchPairwiseModelResult:
+def _fake_pairwise_result(
+    _dataset: object, candidate_batch: LinkerCandidateBatch, **_kwargs: Any
+) -> CandidateBatchPairwiseModelResult:
     row_count = candidate_batch.row_count
     return CandidateBatchPairwiseModelResult(
         row_signals={
@@ -529,7 +544,7 @@ def _fake_pairwise_result(candidate_batch: LinkerCandidateBatch) -> CandidateBat
             "top5_mean_distance": np.zeros(row_count, dtype=np.float32),
             "pair_count": np.asarray([candidate_batch.pair_count] * row_count, dtype=np.float32),
         },
-        pairwise_stats=StaticPairwiseStats(row_count),
+        pairwise_stats=_static_pairwise_stats(row_count),
         telemetry={
             "candidate_row_count": row_count,
             "pair_count": candidate_batch.pair_count,
@@ -540,6 +555,12 @@ def _fake_pairwise_result(candidate_batch: LinkerCandidateBatch) -> CandidateBat
             "predict_seconds": 0.0,
             "total_seconds": 0.0,
         },
+    )
+
+
+def _stub_pairwise_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        runtime_module, "compute_candidate_batch_pairwise_model_and_aggregate_stats", _fake_pairwise_result
     )
 
 
@@ -607,6 +628,7 @@ def test_fused_native_features_scoring_and_constraints(tmp_path, monkeypatch):
     stats = result.pairwise_stats
     assert tuple(stats.aggregate_feature_columns) == tuple(PROMOTED_PAIRWISE_AGG_FEATURE_COLUMNS)
     np.testing.assert_array_equal(stats.counts, [2, 1, 3, 0])
+    assert stats.valid_counts is not None
     for row in range(4):
         values = aggregate[rows == row]
         valid = ~np.isnan(values)
@@ -747,15 +769,6 @@ def test_fused_native_linker_scoring_matches_per_pair_reference(
     nameless_info = FeaturizationInfo(features_to_use=["affiliation_similarity", "year_diff"])
     main = _native_scorer_on_pairs(native, pairs, main_info, tmp_path / "main.txt", 1)
     nameless = _native_scorer_on_pairs(native, pairs, nameless_info, tmp_path / "nameless.txt", 2)
-    kwargs = {
-        "classifier": main,
-        "featurizer_info": main_info,
-        "nameless_classifier": nameless if with_nameless else None,
-        "nameless_featurizer_info": nameless_info if with_nameless else None,
-        "pair_labels": labels,
-        "n_jobs": n_jobs,
-        "featurizer": native,
-    }
     scored_chunks = []
     thread_counts = []
     original = runtime_module.feature_port.score_linker_pair_features_and_aggregate_stats_rust
@@ -767,7 +780,17 @@ def test_fused_native_linker_scoring_matches_per_pair_reference(
         return chunk
 
     monkeypatch.setattr(runtime_module.feature_port, "score_linker_pair_features_and_aggregate_stats_rust", record)
-    result = compute_candidate_batch_pairwise_model_and_aggregate_stats(dataset, candidate_batch, **kwargs)
+    result = compute_candidate_batch_pairwise_model_and_aggregate_stats(
+        dataset,
+        candidate_batch,
+        classifier=main,
+        featurizer_info=main_info,
+        nameless_classifier=nameless if with_nameless else None,
+        nameless_featurizer_info=nameless_info if with_nameless else None,
+        pair_labels=labels,
+        n_jobs=n_jobs,
+        featurizer=native,
+    )
     assert thread_counts == [n_jobs] * 3
     assert result.telemetry["chunk_count"] == 3
     assert result.telemetry["predict_seconds"] == 0.0
@@ -873,13 +896,20 @@ def test_fused_pairwise_model_rust_distance_accumulator_matches_python_large(
     labels[::31] = -float(LARGE_INTEGER)
     labels[::43] = float(LARGE_DISTANCE - LARGE_INTEGER)
 
-    common_kwargs = {
-        "classifier": threshold_distance_classifier(0, 0.5, at_most=0.2, above=0.8, features=6),
-        "featurizer_info": FeaturizationInfo(features_to_use=["name_similarity"]),
-        "pair_labels": labels,
-        "n_jobs": 2,
-        "featurizer": rust_featurizer,
-    }
+    classifier = threshold_distance_classifier(0, 0.5, at_most=0.2, above=0.8, features=6)
+    featurizer_info = FeaturizationInfo(features_to_use=["name_similarity"])
+
+    def compute() -> CandidateBatchPairwiseModelResult:
+        return compute_candidate_batch_pairwise_model_and_aggregate_stats(
+            dataset,
+            candidate_batch,
+            classifier=classifier,
+            featurizer_info=featurizer_info,
+            pair_labels=labels,
+            n_jobs=2,
+            featurizer=rust_featurizer,
+        )
+
     with monkeypatch.context() as scoped:
         scoped.setattr(
             runtime_module,
@@ -891,16 +921,8 @@ def test_fused_pairwise_model_rust_distance_accumulator_matches_python_large(
                 labels=kwargs["labels"],
             ),
         )
-        python_result = compute_candidate_batch_pairwise_model_and_aggregate_stats(
-            dataset,
-            candidate_batch,
-            **common_kwargs,
-        )
-    rust_result = compute_candidate_batch_pairwise_model_and_aggregate_stats(
-        dataset,
-        candidate_batch,
-        **common_kwargs,
-    )
+        python_result = compute()
+    rust_result = compute()
 
     for name, expected_values in python_result.row_signals.items():
         np.testing.assert_allclose(rust_result.row_signals[name], expected_values)
@@ -925,19 +947,15 @@ def test_retrieved_candidates_score_a_loaded_artifact_and_record_missing_queries
         pairwise_bundle_binding=synthetic_pairwise_bundle_binding(),
     )
     retrieval_batch = _retrieval_batch(
-        row_query_signature_indices=np.asarray([10, 10, 11], dtype=np.uint32),
+        row_query_signature_indices=[10, 10, 11],
         row_component_keys=("c_low", "c_high", "c_single"),
         retrieval_ranks=np.asarray([2, 1, 1], dtype=np.uint16),
     )
-    monkeypatch.setattr(
-        runtime_module,
-        "build_promoted_non_pairwise_row_features_with_telemetry",
-        lambda _batch, _signals, **_kwargs: _row_features_with_telemetry(np.asarray([0.1, 0.9, 0.8], dtype=np.float32)),
-    )
+    _stub_row_features(monkeypatch, [0.1, 0.9, 0.8])
     result = _predict_incremental_link_or_abstain_retrieved_candidates(
         load_incremental_linking_artifact(artifact_dir),
         retrieval_batch,
-        pairwise_stats=StaticPairwiseStats(row_count=3),
+        pairwise_stats=_static_pairwise_stats(row_count=3),
         no_candidate_query_signature_indices=np.asarray([42], dtype=np.uint32),
     )
     assert result.feature_matrix.matrix.shape == (3, len(promoted_linker_feature_columns()))
@@ -970,7 +988,7 @@ def test_retrieved_candidates_score_a_loaded_artifact_and_record_missing_queries
 
 
 def test_compact_logistic_gate_uses_score_margin_and_name_bucket() -> None:
-    artifact = StaticArtifact(
+    artifact = _static_artifact(
         np.asarray([0.60, 0.55, 0.40, 0.40], dtype=np.float64),
         gate_config=logistic_gate_config(
             feature_names=("score_margin", "first_name_bucket_multi_letter_first"),
@@ -1029,20 +1047,34 @@ def test_compact_name_checks_keep_forced_links_and_reject_incompatible_scored_li
 
 
 @pytest.mark.parametrize(
-    "excluded,message",
+    ("probabilities", "signals", "excluded", "message"),
     [
-        (None, "constraint_require_conflicting_candidate_components"),
-        ([True, False], "cluster_seed_disallow_conflicts_with_require_constraint"),
-    ],
-)
-def test_compact_rejects_conflicting_requirements(excluded, message):
-    requires = [1, 1] if excluded is None else [1, 0]
-    with pytest.raises(ValueError, match=message):
-        _compact_decisions(
+        (
             [0.95, 0.60],
-            hard_excluded_rows=excluded,
-            row_signals={"constraint_pair_count": requires, "constraint_require_count": requires},
-        )
+            {"constraint_pair_count": [1, 1], "constraint_require_count": [1, 1]},
+            None,
+            "constraint_require_conflicting_candidate_components",
+        ),
+        (
+            [0.95, 0.60],
+            {"constraint_pair_count": [1, 0], "constraint_require_count": [1, 0]},
+            [True, False],
+            "cluster_seed_disallow_conflicts_with_require_constraint",
+        ),
+        (
+            [0.9, 0.1],
+            {"unused": [[1], [2]]},
+            [False, True],
+            r"row signal 'unused' must be 1D with row_count=2, got \(2, 1\)",
+        ),
+    ],
+    ids=["conflicting-components", "excluded-requirement", "malformed-row-signal"],
+)
+def test_compact_rejects_invalid_row_signals(
+    probabilities: list[float], signals: dict[str, Any], excluded: list[bool] | None, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _compact_decisions(probabilities, row_signals=signals, hard_excluded_rows=excluded)
 
 
 def test_compact_builds_one_gate_batch_over_eligible_rows(monkeypatch):
@@ -1081,8 +1113,8 @@ def test_materialized_pairwise_gate_feature_takes_precedence() -> None:
         calibration_mode="test",
     )
     result = _predict_incremental_link_or_abstain_compact(
-        StaticArtifact(np.array([0.9, 0.1]), gate),
-        LinkerFeatureMatrix(np.array([[1.0], [0.0]]), (name,), batch, StaticPairwiseStats(2)),
+        _static_artifact(np.array([0.9, 0.1]), gate),
+        LinkerFeatureMatrix(np.array([[1.0], [0.0]]), (name,), batch, _static_pairwise_stats(2)),
         row_signals={name: np.zeros(2)},
         hard_excluded_rows=np.array([False, True]),
     )
@@ -1109,7 +1141,7 @@ def test_retrieval_rank_breaks_ties_in_every_branch(branch: str, batch_has_ranks
     }
     rankings = []
     _predict_incremental_link_or_abstain_compact(
-        StaticArtifact(np.array([0.8, 0.8]), _promoted_gate_config()),
+        _static_artifact(np.array([0.8, 0.8]), _promoted_gate_config()),
         LinkerFeatureMatrix(np.array([[2], [1]]), ("retrieval_rank",), batch),
         row_signals=signals[branch],
         capture_choices=lambda *_args: rankings.append(_args[-1]),
@@ -1132,79 +1164,75 @@ def test_rank_rejects_mismatched_component_key_count() -> None:
         rank_linker_candidates([0, 0], [0.8, 0.7], component_keys=["a"])
 
 
-def test_filtered_gate_rejects_malformed_row_signal() -> None:
-    with pytest.raises(ValueError, match=r"row signal 'unused' must be 1D with row_count=2, got \(2, 1\)"):
-        _compact_decisions([0.9, 0.1], row_signals={"unused": [[1], [2]]}, hard_excluded_rows=[False, True])
-
-
-def test_filtered_gate_rejects_selected_stats_only_aggregate() -> None:
-    name = "pw_max_jaro"
+@pytest.mark.parametrize(
+    ("probabilities", "keys", "gate_parameters", "excluded", "message"),
+    [
+        (
+            [0.9, 0.1],
+            ("a", "b"),
+            {"feature_names": ("top_raw_pw_max_jaro",), "weights": [[0, 0, 12]], "bias": [0, 0, -4]},
+            [False, True],
+            "logistic gate selected feature sources are missing: 'top_raw_pw_max_jaro'",
+        ),
+        (
+            [0.8],
+            ("c1",),
+            {"feature_names": ("top_raw_retrieval_score",), "weights": [[0, 0, 0]], "bias": [0, 0, 0]},
+            None,
+            "'top_raw_retrieval_score' requires 'retrieval_score'",
+        ),
+    ],
+    ids=["filtered-stats-only-aggregate", "missing-retrieval-score"],
+)
+def test_compact_rejects_missing_gate_feature_source(
+    probabilities: list[float],
+    keys: tuple[str, ...],
+    gate_parameters: dict[str, Any],
+    excluded: list[bool] | None,
+    message: str,
+) -> None:
     batch = _row_only_candidate_batch(
-        row_query_signature_indices=np.array([10, 10], dtype=np.uint32), row_component_keys=("a", "b")
+        row_query_signature_indices=np.full(len(keys), 10, dtype=np.uint32), row_component_keys=keys
     )
-    gate = logistic_gate_config(
-        feature_names=(f"top_raw_{name}",),
-        weights=[[0, 0, 12]],
-        bias=[0, 0, -4],
-        missing_values=[0],
-        calibration_mode="test",
+    gate = logistic_gate_config(**gate_parameters, missing_values=[0], calibration_mode="test")
+    matrix = (
+        _empty_feature_matrix(batch)
+        if excluded is None
+        else LinkerFeatureMatrix(np.empty((len(keys), 0)), (), batch, _static_pairwise_stats(len(keys)))
     )
-    with pytest.raises(ValueError, match=f"logistic gate selected feature sources are missing: 'top_raw_{name}'"):
+    with pytest.raises(ValueError, match=message):
         _predict_incremental_link_or_abstain_compact(
-            StaticArtifact(np.array([0.9, 0.1]), gate),
-            LinkerFeatureMatrix(np.empty((2, 0)), (), batch, StaticPairwiseStats(2)),
-            hard_excluded_rows=np.array([False, True]),
-        )
-
-
-def test_compact_rejects_missing_gate_feature_source() -> None:
-    config = logistic_gate_config(
-        feature_names=("top_raw_retrieval_score",),
-        weights=[[0, 0, 0]],
-        bias=[0, 0, 0],
-        missing_values=[0],
-        calibration_mode="test",
-    )
-    batch = _row_only_candidate_batch(
-        row_query_signature_indices=np.array([10], dtype=np.uint32), row_component_keys=("c1",)
-    )
-    with pytest.raises(ValueError, match="'top_raw_retrieval_score' requires 'retrieval_score'"):
-        _predict_incremental_link_or_abstain_compact(
-            StaticArtifact(np.array([0.8]), config), _empty_feature_matrix(batch)
+            _static_artifact(probabilities, gate),
+            matrix,
+            hard_excluded_rows=None if excluded is None else np.asarray(excluded),
         )
 
 
 def test_runtime_orcid_force_link_policy_is_independent_of_model_features(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    artifact = StaticArtifact(
+    artifact = _static_artifact(
         np.asarray([0.95, 0.10], dtype=np.float64),
         gate_config=_promoted_gate_config(0.99),
     )
     retrieval_batch = _retrieval_batch(
-        row_query_signature_indices=np.asarray([10, 10], dtype=np.uint32),
+        row_query_signature_indices=[10, 10],
         row_component_keys=("non_orcid_high_score", "orcid_low_score"),
         retrieval_ranks=np.asarray([1, 2], dtype=np.uint16),
     )
     retrieval_batch.row_signals["orcid_match"] = np.asarray([0, 1], dtype=np.uint8)
-    monkeypatch.setattr(
-        runtime_module,
-        "build_promoted_non_pairwise_row_features_with_telemetry",
-        lambda _candidate_batch, _row_signals, **_kwargs: _row_features_with_telemetry(
-            np.asarray([0.95, 0.10], dtype=np.float32)
-        ),
-    )
+    _stub_row_features(monkeypatch, [0.95, 0.10])
 
     force_enabled = _predict_incremental_link_or_abstain_retrieved_candidates(
         artifact,
         retrieval_batch,
-        pairwise_stats=StaticPairwiseStats(row_count=2),
+        pairwise_stats=_static_pairwise_stats(row_count=2),
         orcid_force_link_enabled=True,
     )
     force_disabled = _predict_incremental_link_or_abstain_retrieved_candidates(
         artifact,
         retrieval_batch,
-        pairwise_stats=StaticPairwiseStats(row_count=2),
+        pairwise_stats=_static_pairwise_stats(row_count=2),
         orcid_force_link_enabled=False,
     )
 
@@ -1301,23 +1329,14 @@ def test_query_disallow_partner_ids_collects_query_pairs_from_both_channels() ->
 def test_private_retrieved_candidate_slice_returns_no_candidate_abstains(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    artifact = StaticArtifact(np.asarray([], dtype=np.float64), gate_config=_promoted_gate_config(0.0))
-    retrieval_batch = _retrieval_batch(
-        row_query_signature_indices=np.asarray([], dtype=np.uint32),
-        row_component_keys=(),
-    )
-    monkeypatch.setattr(
-        runtime_module,
-        "build_promoted_non_pairwise_row_features_with_telemetry",
-        lambda _candidate_batch, _row_signals, **_kwargs: _row_features_with_telemetry(
-            np.asarray([], dtype=np.float32)
-        ),
-    )
+    artifact = _static_artifact([])
+    retrieval_batch = _retrieval_batch(row_query_signature_indices=[], row_component_keys=())
+    _stub_row_features(monkeypatch, [])
 
     result = _predict_incremental_link_or_abstain_retrieved_candidates(
         artifact,
         retrieval_batch,
-        pairwise_stats=StaticPairwiseStats(row_count=0),
+        pairwise_stats=_static_pairwise_stats(row_count=0),
         no_candidate_query_signature_indices=np.asarray([42], dtype=np.uint32),
     )
 
@@ -1328,26 +1347,22 @@ def test_private_retrieved_candidate_slice_returns_no_candidate_abstains(
 
 
 def test_private_retrieved_candidate_slice_rejects_partial_supervision() -> None:
-    artifact = StaticArtifact(np.asarray([], dtype=np.float64), gate_config=_promoted_gate_config(0.0))
-    retrieval_batch = _retrieval_batch(
-        row_query_signature_indices=np.asarray([], dtype=np.uint32),
-        row_component_keys=(),
-    )
+    artifact = _static_artifact([])
+    retrieval_batch = _retrieval_batch(row_query_signature_indices=[], row_component_keys=())
 
-    with pytest.raises(NotImplementedError, match="partial supervision"):
+    with pytest.raises(
+        NotImplementedError, match="^partial supervision is not yet wired into the compact linker runtime$"
+    ):
         _predict_incremental_link_or_abstain_retrieved_candidates(
             artifact,
             retrieval_batch,
-            pairwise_stats=StaticPairwiseStats(row_count=0),
+            pairwise_stats=_static_pairwise_stats(row_count=0),
             partial_supervision={("q", "m"): "require"},
         )
 
 
 def test_empty_authoritative_query_author_signal_needs_no_extra_signals() -> None:
-    retrieval_batch = _production_retrieval_batch(
-        row_query_signature_indices=np.zeros(0, dtype=np.uint32),
-        row_component_keys=(),
-    )
+    retrieval_batch = _retrieval_batch(row_query_signature_indices=[], row_component_keys=(), production=True)
     retrieval_batch.row_signals["query_author"] = np.asarray([], dtype=object)
     assert (
         runtime_module._production_query_author_row_signals(
@@ -1359,26 +1374,19 @@ def test_empty_authoritative_query_author_signal_needs_no_extra_signals() -> Non
     )
 
 
-def test_query_author_row_signal_rejects_malformed_shape() -> None:
-    retrieval_batch = _production_retrieval_batch(
-        row_query_signature_indices=np.asarray([0], dtype=np.uint32),
-        row_component_keys=("c1",),
-    )
-    retrieval_batch.row_signals["query_author"] = np.asarray([["Ada Lovelace"]], dtype=object)
-    with pytest.raises(ValueError, match=r"query_author row signal must have shape \(1,\)"):
-        runtime_module._production_query_author_row_signals(
-            retrieval_batch,
-            query_signature_id_by_index={0: "q1"},
-            query_by_signature_id=None,
-        )
-
-
-def test_query_author_row_signal_requires_authority_without_query_objects() -> None:
-    retrieval_batch = _production_retrieval_batch(
-        row_query_signature_indices=np.asarray([0], dtype=np.uint32),
-        row_component_keys=("c1",),
-    )
-    with pytest.raises(ValueError, match="query_author row signal is required when queries are not provided"):
+@pytest.mark.parametrize(
+    ("query_author", "message"),
+    [
+        ([["Ada Lovelace"]], r"query_author row signal must have shape \(1,\), got \(1, 1\)"),
+        (None, "query_author row signal is required when queries are not provided"),
+    ],
+    ids=["malformed-shape", "missing-authority"],
+)
+def test_query_author_row_signal_rejects_invalid_input(query_author: list[list[str]] | None, message: str) -> None:
+    retrieval_batch = _retrieval_batch(row_query_signature_indices=[0], row_component_keys=("c1",), production=True)
+    if query_author is not None:
+        retrieval_batch.row_signals["query_author"] = np.asarray(query_author, dtype=object)
+    with pytest.raises(ValueError, match=message):
         runtime_module._production_query_author_row_signals(
             retrieval_batch,
             query_signature_id_by_index={0: "q1"},
@@ -1405,7 +1413,7 @@ def test_from_retrieval_preserves_author_dependent_gate_decisions(
         query_kwargs["queries"] = [SimpleNamespace(author_info_first=author)]
     elif author_source == "authoritative_with_queries":
         query_kwargs["queries"] = [SimpleNamespace(query_author="Ignored Author")]
-    artifact = StaticArtifact(
+    artifact = _static_artifact(
         np.asarray([0.9]),
         logistic_gate_config(
             feature_names=("top_meta_query_author_len",),
@@ -1415,11 +1423,7 @@ def test_from_retrieval_preserves_author_dependent_gate_decisions(
             calibration_mode="test",
         ),
     )
-    monkeypatch.setattr(
-        runtime_module,
-        "compute_candidate_batch_pairwise_model_and_aggregate_stats",
-        lambda _dataset, candidate_batch, **_kwargs: _fake_pairwise_result(candidate_batch),
-    )
+    _stub_pairwise_model(monkeypatch)
     result = runtime_module._predict_incremental_link_or_abstain_production_from_retrieval_private(
         FakeProductionClusterer({"s1": "c1"}),
         artifact,
@@ -1441,18 +1445,35 @@ def test_from_retrieval_preserves_author_dependent_gate_decisions(
     assert gate_matrix.tolist() == [[len(author)]]
 
 
-def test_from_retrieval_rejects_mismatched_query_object_count() -> None:
-    with pytest.raises(ValueError, match="queries and query_signature_ids must have equal length: 0 != 1"):
+@pytest.mark.parametrize(
+    ("signature_ids", "query_count", "supervision_kwargs", "message"),
+    [
+        (["q1", "s1"], 0, {}, "queries and query_signature_ids must have equal length: 0 != 1"),
+        (
+            ["q1", "s1", "s2"],
+            1,
+            {
+                "partial_supervision": {("q1", "s2"): 0},
+                "partial_supervision_seed_signature_to_component": {"s1": "c1", "s2": "c2"},
+            },
+            "partial_supervision_require_outside_retrieval_window",
+        ),
+    ],
+    ids=["query-count-mismatch", "require-outside-window"],
+)
+def test_from_retrieval_rejects_invalid_queries_or_supervision(
+    signature_ids: list[str], query_count: int, supervision_kwargs: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
         runtime_module._predict_incremental_link_or_abstain_production_from_retrieval_private(
             FakeProductionClusterer({"s1": "c1"}),
-            StaticArtifact(np.asarray([]), _promoted_gate_config()),
-            featurizer=FakeRuntimeFeaturizer(["q1", "s1"]),
-            retrieval_batch=_production_retrieval_batch(
-                row_query_signature_indices=np.asarray([], dtype=np.uint32), row_component_keys=()
-            ),
-            queries=[],
+            _static_artifact([]),
+            featurizer=FakeRuntimeFeaturizer(signature_ids),
+            retrieval_batch=_retrieval_batch(row_query_signature_indices=[], row_component_keys=(), production=True),
+            queries=[object() for _ in range(query_count)],
             query_signature_ids=["q1"],
             cluster_seeds_require={"s1": "c1"},
+            **supervision_kwargs,
         )
 
 
@@ -1468,42 +1489,19 @@ def test_query_author_for_gate_fallback_includes_full_signature_name() -> None:
     assert runtime_module._query_author_for_gate(query) == "Ada Byron Lovelace PhD"
 
 
-def test_from_retrieval_validates_partial_supervision_against_full_seed_map() -> None:
-    featurizer = FakeRuntimeFeaturizer(["q1", "s1", "s2"])
-    clusterer = FakeProductionClusterer({"s1": "c1"})
-    artifact = StaticArtifact(np.asarray([], dtype=np.float64), gate_config=_promoted_gate_config(0.0))
-    retrieval_batch = _production_retrieval_batch(
-        row_query_signature_indices=np.asarray([], dtype=np.uint32),
-        row_component_keys=(),
-    )
-
-    with pytest.raises(ValueError, match="partial_supervision_require_outside_retrieval_window"):
-        runtime_module._predict_incremental_link_or_abstain_production_from_retrieval_private(  # noqa: SLF001
-            clusterer,
-            artifact,
-            featurizer=featurizer,
-            retrieval_batch=retrieval_batch,
-            queries=[object()],
-            query_signature_ids=["q1"],
-            partial_supervision={("q1", "s2"): 0},
-            cluster_seeds_require={"s1": "c1"},
-            partial_supervision_seed_signature_to_component={"s1": "c1", "s2": "c2"},
-        )
-
-
 def test_from_retrieval_records_artifact_retrieval_top_k_when_not_passed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     featurizer = FakeRuntimeFeaturizer(["q1", "s1"])
     clusterer = FakeProductionClusterer({"s1": "c1"})
-    artifact = StaticArtifact(np.asarray([0.9], dtype=np.float64), gate_config=_promoted_gate_config(0.0))
-    artifact.retrieval_top_k = 37
-    retrieval_batch = _production_retrieval_batch(
-        row_query_signature_indices=np.asarray([0], dtype=np.uint32),
+    artifact = _static_artifact([0.9], retrieval_top_k=37)
+    retrieval_batch = _retrieval_batch(
+        row_query_signature_indices=[0],
         row_component_keys=("c1",),
-        left_signature_indices=np.asarray([0], dtype=np.uint32),
-        right_signature_indices=np.asarray([1], dtype=np.uint32),
-        pair_row_indices=np.asarray([0], dtype=np.uint32),
+        production=True,
+        left=[0],
+        right=[1],
+        rows=[0],
     )
     assert retrieval_batch.candidate_batch.pair_count == 1
 
@@ -1511,18 +1509,8 @@ def test_from_retrieval_records_artifact_retrieval_top_k_when_not_passed(
         raise AssertionError("pair ids should not be materialized when partial_supervision is empty")
 
     monkeypatch.setattr(runtime_module, "_candidate_pair_ids", fail_candidate_pair_ids)
-    monkeypatch.setattr(
-        runtime_module,
-        "compute_candidate_batch_pairwise_model_and_aggregate_stats",
-        lambda _dataset, candidate_batch, **_kwargs: _fake_pairwise_result(candidate_batch),
-    )
-    monkeypatch.setattr(
-        runtime_module,
-        "build_promoted_non_pairwise_row_features_with_telemetry",
-        lambda _candidate_batch, _row_signals, **_kwargs: _row_features_with_telemetry(
-            np.asarray([0.9], dtype=np.float32)
-        ),
-    )
+    _stub_pairwise_model(monkeypatch)
+    _stub_row_features(monkeypatch, [0.9])
 
     result = runtime_module._predict_incremental_link_or_abstain_production_from_retrieval_private(  # noqa: SLF001
         clusterer,
@@ -1544,12 +1532,7 @@ _DISALLOW_LABEL = float(LARGE_DISTANCE - LARGE_INTEGER)
 
 
 def test_constraint_row_signals_count_only_checked_name_conflicts() -> None:
-    candidate_batch = LinkerCandidateBatch(
-        row_count=2,
-        left_signature_indices=np.asarray([0, 0, 0, 0], dtype=np.uint32),
-        right_signature_indices=np.asarray([1, 2, 3, 4], dtype=np.uint32),
-        pair_row_indices=np.asarray([0, 0, 1, 1], dtype=np.uint32),
-    )
+    candidate_batch = _candidate_batch(2, left=[0, 0, 0, 0], right=[1, 2, 3, 4], rows=[0, 0, 1, 1])
     labels = np.asarray([_DISALLOW_LABEL, np.nan, _DISALLOW_LABEL, _DISALLOW_LABEL], dtype=np.float64)
 
     signals = runtime_module._constraint_row_signals(
@@ -1578,12 +1561,13 @@ def test_from_retrieval_name_check_skips_required_seed_members(
     expected_action: str,
 ) -> None:
     members = ["s1", "s2", "s3"]
-    retrieval_batch = _production_retrieval_batch(
-        row_query_signature_indices=np.asarray([0], dtype=np.uint32),
+    retrieval_batch = _retrieval_batch(
+        row_query_signature_indices=[0],
         row_component_keys=("c1",),
-        left_signature_indices=np.asarray([0, 0, 0], dtype=np.uint32),
-        right_signature_indices=np.asarray([1, 2, 3], dtype=np.uint32),
-        pair_row_indices=np.asarray([0, 0, 0], dtype=np.uint32),
+        production=True,
+        left=[0, 0, 0],
+        right=[1, 2, 3],
+        rows=[0, 0, 0],
     )
     labels = np.full(3, np.nan, dtype=np.float64)
     labels[members.index(conflicting_member)] = _DISALLOW_LABEL
@@ -1592,23 +1576,13 @@ def test_from_retrieval_name_check_skips_required_seed_members(
         "_resolve_candidate_batch_pair_labels_rust",
         lambda **_kwargs: (labels.copy(), SimpleNamespace(total_pairs=3)),
     )
-    monkeypatch.setattr(
-        runtime_module,
-        "compute_candidate_batch_pairwise_model_and_aggregate_stats",
-        lambda _dataset, candidate_batch, **_kwargs: _fake_pairwise_result(candidate_batch),
-    )
-    monkeypatch.setattr(
-        runtime_module,
-        "build_promoted_non_pairwise_row_features_with_telemetry",
-        lambda _candidate_batch, _row_signals, **_kwargs: _row_features_with_telemetry(
-            np.asarray([0.9], dtype=np.float32)
-        ),
-    )
+    _stub_pairwise_model(monkeypatch)
+    _stub_row_features(monkeypatch, [0.9])
     seeds = dict.fromkeys(members, "c1")
 
     result = runtime_module._predict_incremental_link_or_abstain_production_from_retrieval_private(  # noqa: SLF001
         FakeProductionClusterer(seeds),
-        StaticArtifact(np.asarray([0.9], dtype=np.float64), gate_config=_promoted_gate_config(0.0)),
+        _static_artifact([0.9]),
         featurizer=FakeRuntimeFeaturizer(["q1", *members]),
         retrieval_batch=retrieval_batch,
         queries=[object()],
@@ -1694,7 +1668,7 @@ def test_gate_decision_is_independent_of_other_rows(case: int) -> None:
             retrieval_ranks=np.asarray(indices, dtype=np.uint16) + 1,
         )
         result = _predict_incremental_link_or_abstain_compact(
-            StaticArtifact(scores[indices], config),
+            _static_artifact(scores[indices], config),
             _empty_feature_matrix(batch),
             row_signals={name: values[indices] for name, values in signals.items()},
             hard_excluded_rows=np.asarray(indices) == exclude,
@@ -1764,7 +1738,7 @@ def test_frozen_linker_decisions_match_baseline(batch_index: int) -> None:
     }
     captured = []
     result = _predict_incremental_link_or_abstain_compact(
-        StaticArtifact(np.asarray(scores), replay["gate_config"]),
+        _static_artifact(np.asarray(scores), replay["gate_config"]),
         _empty_feature_matrix(batch),
         row_signals=signals,
         hard_excluded_rows=np.asarray(excluded, dtype=bool),

@@ -9,12 +9,49 @@ import pytest
 
 from s2and._sha256 import sha256_file
 from scripts.common.block_roles import load_block_roles
-from scripts.common.identity_ledger import IdentityLedger, ledger_for_roles
-from scripts.pairwise.mine_pairwise_pairs import FitPair, SamplingPolicy, TrainValPairs, mine_pairs, training_pairs
+from scripts.common.identity_ledger import IdentityLedger, ledger_for_roles, load_identity_ledger
+from scripts.pairwise.mine_pairwise_pairs import (
+    FitPair,
+    SamplingPolicy,
+    TrainValPairs,
+    mine_pairs,
+    read_fit_pool_inputs,
+    training_pairs,
+)
+from tests.fixture_templates import copy_template
 from tests.stage0_world import Stage0World, build_stage0_world
 
 # These publish datasets, which needs the release email key.
 pytestmark = pytest.mark.tooling
+
+
+@pytest.fixture(scope="module", name="default_stage0_world")
+def _stage0_world_template(tmp_path_factory: pytest.TempPathFactory) -> Stage0World:
+    # Keep the private intake work beside the world inside the template.
+    root = tmp_path_factory.mktemp("stage0_world") / "world"
+    root.mkdir()
+    return build_stage0_world(root)
+
+
+@pytest.fixture
+def stage0_world(default_stage0_world: Stage0World, tmp_path: Path) -> Stage0World:
+    template = default_stage0_world
+    template_root = template.roles_path.parent.parent
+    copy_template(template_root, tmp_path)
+    roles_path = tmp_path / template.roles_path.relative_to(template_root)
+    evidence_path = tmp_path / template.evidence_path.relative_to(template_root)
+    inputs_path = tmp_path / template.inputs_path.relative_to(template_root)
+    roles = load_block_roles(roles_path)
+    ledger = load_identity_ledger(evidence_path, roles)
+    return Stage0World(
+        roles_path=roles_path,
+        evidence_path=evidence_path,
+        name_counts=tmp_path / template.name_counts.relative_to(template_root),
+        inputs=read_fit_pool_inputs(ledger, inputs_path),
+        inputs_path=inputs_path,
+        roles=roles,
+        ledger=ledger,
+    )
 
 
 def _load(
@@ -62,7 +99,12 @@ def test_handoff_preserves_folds_and_excludes_frozen_queries(tmp_path: Path) -> 
     ],
 )
 def test_handoff_rejects_rebound_hazards(tmp_path: Path, hazard: str, error: str) -> None:
-    world = build_stage0_world(tmp_path, **{hazard: True})
+    world = build_stage0_world(
+        tmp_path,
+        missing_fit_pool_block=hazard == "missing_fit_pool_block",
+        foreign_index=hazard == "foreign_index",
+        lost_ledger_score=hazard == "lost_ledger_score",
+    )
     with pytest.raises(ValueError, match=error):
         _load(world)
     if hazard in {"missing_fit_pool_block", "foreign_index"}:
@@ -74,8 +116,10 @@ def test_handoff_rejects_rebound_hazards(tmp_path: Path, hazard: str, error: str
 
 
 @pytest.mark.parametrize("digest", [None, "b" * 64])
-def test_miner_and_trainer_require_one_assignment_model(tmp_path: Path, digest: str | None) -> None:
-    world = build_stage0_world(tmp_path)
+def test_miner_and_trainer_require_one_assignment_model(
+    stage0_world: Stage0World, tmp_path: Path, digest: str | None
+) -> None:
+    world = stage0_world
     assignments = world.inputs["b crane"].assignments
     receipt_path = assignments.with_name("manifest.json")
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -90,11 +134,12 @@ def test_miner_and_trainer_require_one_assignment_model(tmp_path: Path, digest: 
         mine_pairs(world.roles_path, world.inputs, tmp_path / "rejected.csv", identity_evidence=world.evidence_path)
 
 
-def test_trainer_rejects_a_direct_ledger_with_foreign_evidence(tmp_path: Path) -> None:
-    first, second = (tmp_path / name for name in ("first", "second"))
-    first.mkdir()
-    second.mkdir()
-    world, foreign = build_stage0_world(first), build_stage0_world(second)
+def test_trainer_rejects_a_direct_ledger_with_foreign_evidence(
+    default_stage0_world: Stage0World, tmp_path: Path
+) -> None:
+    world = default_stage0_world
+    foreign = build_stage0_world(tmp_path)
+    assert foreign.ledger.evidence.sha256 != world.ledger.evidence.sha256
     ledger = IdentityLedger(foreign.ledger.evidence, world.roles)
     with pytest.raises(ValueError, match="Frozen roles do not match the identity evidence and intake snapshot"):
         _load(replace(world, ledger=ledger))
@@ -139,8 +184,8 @@ def test_all_ineligible_fit_block_reaches_mining(tmp_path: Path) -> None:
     assert not empty.fit and not empty.judge_count
 
 
-def test_empty_fit_pool_fails_at_both_boundaries(tmp_path: Path) -> None:
-    world = build_stage0_world(tmp_path)
+def test_empty_fit_pool_fails_at_both_boundaries(stage0_world: Stage0World, tmp_path: Path) -> None:
+    world = stage0_world
     payload = json.loads(world.roles_path.read_text(encoding="utf-8"))
     payload["roles"]["fit_pool"] = []
     payload["block_to_role"] = {"c lane": "gate_thresh"}
@@ -163,8 +208,8 @@ def test_validation_requires_a_fitted_mined_pair(tmp_path: Path, validation_bloc
         _load(world)
 
 
-def test_sample_budget_is_conserved_in_the_manifest(tmp_path: Path) -> None:
-    world = build_stage0_world(tmp_path)
+def test_sample_budget_is_conserved_in_the_manifest(default_stage0_world: Stage0World, tmp_path: Path) -> None:
+    world = default_stage0_world
     mined = tmp_path / "capped.csv"
     assert (
         mine_pairs(
@@ -198,8 +243,8 @@ def test_sample_budget_is_conserved_in_the_manifest(tmp_path: Path) -> None:
     )
 
 
-def test_identity_cap_drops_are_counted(tmp_path: Path) -> None:
-    world = build_stage0_world(tmp_path)
+def test_identity_cap_drops_are_counted(default_stage0_world: Stage0World, tmp_path: Path) -> None:
+    world = default_stage0_world
     mined = tmp_path / "identity_cap.csv"
     mine_pairs(world.roles_path, world.inputs, mined, identity_evidence=world.evidence_path, per_identity=1)
     report = json.loads(mined.with_suffix(".csv.manifest.json").read_text(encoding="utf-8"))

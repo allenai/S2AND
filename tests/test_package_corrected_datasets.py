@@ -56,19 +56,35 @@ def _package_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return tmp_path
 
 
+def _package_paths(source_root: Path, output_root: Path) -> dict[str, Path]:
+    pairwise = source_root / "pairwise-inputs"
+    return {
+        "public_data_root": source_root / "public",
+        "corrected_source_root": source_root / "corrected",
+        "pairwise_inputs_root": pairwise,
+        "linker_source_bundle": source_root / "linker",
+        "name_counts_index": pairwise / "name_counts_index",
+        "output_root": output_root,
+    }
+
+
 @pytest.fixture
 def package_inputs(_package_template: Path, tmp_path: Path) -> dict[str, Path]:
-    # Tests change the inputs, so each test gets its own copy of the module template.
-    copy_template(_package_template, tmp_path)
-    pairwise = tmp_path / "pairwise-inputs"
-    return {
-        "public_data_root": tmp_path / "public",
-        "corrected_source_root": tmp_path / "corrected",
-        "pairwise_inputs_root": pairwise,
-        "linker_source_bundle": tmp_path / "linker",
-        "name_counts_index": pairwise / "name_counts_index",
-        "output_root": tmp_path / "complete",
-    }
+    # Share read-only input directories and give each case its own output path.
+    # package_corrected_datasets hardlinks inputs into output_root; copy output files before mutating them in place.
+    return _package_paths(_package_template, tmp_path / "complete")
+
+
+def _copy_package_inputs(inputs: dict[str, Path], *names: str) -> None:
+    """Give the test private copies of the input directories it changes."""
+    for name in names:
+        source = inputs[name]
+        destination = inputs["output_root"].parent / source.name
+        copy_template(source, destination)
+        inputs[name] = destination
+    if "pairwise_inputs_root" in names:
+        # Keep the authoritative index bound to the copied pairwise inputs.
+        inputs["name_counts_index"] = inputs["pairwise_inputs_root"] / "name_counts_index"
 
 
 def _package(
@@ -94,6 +110,7 @@ def _package(
 
 
 def test_model_plan_records_the_explicit_precision_tolerance(package_inputs: dict[str, Path]) -> None:
+    _copy_package_inputs(package_inputs, "pairwise_inputs_root")
     tolerance = 0.001
     correction = {"qian": {"original_block_membership_sha256": "a" * 64, "corrected_block_membership_sha256": "b" * 64}}
     corrections_path = package_inputs["pairwise_inputs_root"] / "population_corrections.json"
@@ -111,9 +128,8 @@ def test_model_plan_records_the_explicit_precision_tolerance(package_inputs: dic
     assert load_model_plan(plan_path).eps.precision_f1_tolerance == tolerance
 
 
-def test_packaging_cli_requires_a_precision_tolerance(
-    package_inputs: dict[str, Path], capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_packaging_cli_requires_a_precision_tolerance(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    package_inputs = _package_paths(tmp_path, tmp_path / "complete")
     args = [arg for name, path in package_inputs.items() for arg in (f"--{name.replace('_', '-')}", str(path))]
 
     with pytest.raises(SystemExit) as exc:
@@ -126,6 +142,7 @@ def test_packaging_cli_requires_a_precision_tolerance(
 
 @pytest.mark.parametrize("problem", ["missing-test-group", "unreviewed-singletons", "missing-replay-dataset"])
 def test_packaging_rejects_invalid_linker_labels_before_copy(package_inputs: dict[str, Path], problem: str) -> None:
+    _copy_package_inputs(package_inputs, "linker_source_bundle")
     linker = package_inputs["linker_source_bundle"]
     if problem == "missing-test-group":
         labels = linker / "labels" / "hwang_eval.parquet"
@@ -146,8 +163,11 @@ def test_packaging_rejects_invalid_linker_labels_before_copy(package_inputs: dic
 
 
 def test_complete_snapshot_preserves_current_sources_and_uses_one_index(
-    package_inputs: dict[str, Path], tmp_path: Path
+    _package_template: Path, tmp_path: Path
 ) -> None:
+    # Copy the full template so conversion provenance paths point inside tmp_path, then delete every input.
+    copy_template(_package_template, tmp_path)
+    package_inputs = _package_paths(tmp_path, tmp_path / "complete")
     original_headers = {
         name: sha256_file(package_inputs[name] / filename)
         for name, filename in (
@@ -205,6 +225,7 @@ def test_complete_snapshot_preserves_current_sources_and_uses_one_index(
         "output_root",
     ):
         shutil.rmtree(package_inputs[name])
+    shutil.rmtree(tmp_path / "prepared")
     assert validate_corrected_datasets(relocated)["model_datasets"] == ["qian", "augmented"]
     assert (relocated / "labels" / "train.parquet").read_bytes() == original_labels
     assert pd.read_parquet(relocated / "labels" / "train.parquet")["label"].tolist() == [1]
@@ -215,13 +236,12 @@ def test_complete_snapshot_preserves_current_sources_and_uses_one_index(
 
 
 def test_snapshot_validation_rejects_changed_outputs(package_inputs: dict[str, Path], tmp_path: Path) -> None:
-    # Package once and mutate copies: each packaging run costs about a second.
     _package(package_inputs)
-    packaged = package_inputs["output_root"]
+    baseline = package_inputs["output_root"]
 
     def changed_copy(name: str) -> Path:
         root = tmp_path / "changed" / name
-        shutil.copytree(packaged, root)
+        shutil.copytree(baseline, root)
         return root
 
     root = changed_copy("duplicate_index")
@@ -243,6 +263,7 @@ def test_snapshot_validation_rejects_changed_outputs(package_inputs: dict[str, P
 
 
 def test_complete_snapshot_rejects_changed_pairwise_source(package_inputs: dict[str, Path]) -> None:
+    _copy_package_inputs(package_inputs, "pairwise_inputs_root")
     papers = package_inputs["pairwise_inputs_root"] / "sources" / "common" / "qian" / "qian_papers.json"
     papers.write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="Source SHA-256 mismatch"):
@@ -266,6 +287,7 @@ def test_complete_snapshot_rejects_a_different_count_index(package_inputs: dict[
 
 
 def test_complete_snapshot_does_not_recertify_a_changed_replay_payload(package_inputs: dict[str, Path]) -> None:
+    _copy_package_inputs(package_inputs, "linker_source_bundle")
     paper_table = package_inputs["linker_source_bundle"] / "datasets" / "qian" / "papers.arrow"
     paper_table.write_bytes(paper_table.read_bytes().replace(b"Notes", b"WRONG"))
     with pytest.raises(ValueError, match="inventory mismatch"):
@@ -273,6 +295,7 @@ def test_complete_snapshot_does_not_recertify_a_changed_replay_payload(package_i
 
 
 def test_complete_snapshot_rejects_benchmark_names_that_escape_output(package_inputs: dict[str, Path]) -> None:
+    _copy_package_inputs(package_inputs, "public_data_root")
     manifest_path = package_inputs["public_data_root"] / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["dataset_manifests"]["../escape"] = manifest["dataset_manifests"].pop("qian")
@@ -283,6 +306,7 @@ def test_complete_snapshot_rejects_benchmark_names_that_escape_output(package_in
 
 
 def test_complete_snapshot_rejects_a_linked_input_before_copy(package_inputs: dict[str, Path], tmp_path: Path) -> None:
+    _copy_package_inputs(package_inputs, "linker_source_bundle")
     source = package_inputs["linker_source_bundle"]
     target = tmp_path / "external-labels"
     shutil.move(source / "labels", target)
@@ -321,6 +345,7 @@ def test_complete_snapshot_preserves_current_replay_text_and_vectors(
 
 
 def test_complete_snapshot_preserves_the_population_uncertainty_sidecar(package_inputs: dict[str, Path]) -> None:
+    _copy_package_inputs(package_inputs, "pairwise_inputs_root", "corrected_source_root")
     pairwise = package_inputs["pairwise_inputs_root"]
     inputs_path = pairwise / "inputs.json"
     inputs = json.loads(inputs_path.read_text())
@@ -346,12 +371,14 @@ def test_complete_snapshot_preserves_the_population_uncertainty_sidecar(package_
 
 
 def test_complete_snapshot_requires_current_labels_for_each_master(package_inputs: dict[str, Path]) -> None:
+    _copy_package_inputs(package_inputs, "corrected_source_root")
     (package_inputs["corrected_source_root"] / "patents" / "patents_clusters.json").unlink()
     with pytest.raises(ValueError, match="Require cluster labels or train/test fixed pairs"):
         _package(package_inputs)
 
 
 def test_complete_snapshot_copies_public_license_when_linker_has_none(package_inputs: dict[str, Path]) -> None:
+    _copy_package_inputs(package_inputs, "linker_source_bundle", "public_data_root")
     (package_inputs["linker_source_bundle"] / "LICENSE.txt").unlink()
     license_source = package_inputs["public_data_root"] / "LICENSE.txt"
     license_source.write_text("Current public data license\n", encoding="utf-8")
@@ -362,6 +389,7 @@ def test_complete_snapshot_copies_public_license_when_linker_has_none(package_in
 
 
 def test_complete_snapshot_requires_public_license_before_copy(package_inputs: dict[str, Path]) -> None:
+    _copy_package_inputs(package_inputs, "public_data_root")
     (package_inputs["public_data_root"] / "LICENSE.txt").unlink()
     with pytest.raises(FileNotFoundError, match="LICENSE.txt"):
         _package(package_inputs)

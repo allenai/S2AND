@@ -4,12 +4,14 @@ import hashlib
 import json
 import os
 import struct
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 import pyarrow as pa
 import pytest
+from numpy.typing import NDArray
 
 import s2and.incremental_linking.retrieval as retrieval_module
 from s2and.arrow_inputs import ArrowDataset
@@ -60,9 +62,9 @@ def _indexed_pair_matrix(featurizer: Any, pairs: list[tuple[str, str]]) -> np.nd
 
 
 @pytest.mark.parametrize(
-    "overrides,message",
+    ("overrides", "message"),
     [
-        (
+        pytest.param(
             {
                 "query_signature_ids": ["q0", "q1", "q2"],
                 "query_views": ["full", "full", "full"],
@@ -71,73 +73,55 @@ def _indexed_pair_matrix(featurizer: Any, pairs: list[tuple[str, str]]) -> np.nd
                 "pair_count": 1,
                 "row_query_signature_indices": np.asarray([1], dtype=np.uint32),
                 "row_component_keys": ["c1"],
-                "pair_row_indices": np.asarray([0], dtype=np.uint32),
-                "left_signature_ids": ["q0"],
                 "right_signature_ids": ["s1"],
             },
-            "left_pair_signature_indices must match",
+            "left_pair_signature_indices must match.*pair 0 has 'q0', expected 'q1'",
+            id="pair-left-query-mismatch",
         ),
-        (
-            {
-                "query_signature_ids": ["q0", "q0"],
-                "query_views": ["full", "full"],
-                "query_authors": ["Alice", "Alice"],
-            },
-            "query_signature_ids must be unique",
+        pytest.param({"query_signature_ids": ["q0", "q0"]}, "query_signature_ids must be unique", id="duplicate-query"),
+        pytest.param(
+            {"component_member_counts": (1, -2)},
+            r"component_member_counts must be two nonnegative ints, got \(1, -2\)",
+            id="negative-member-count",
         ),
-        ({"component_member_counts": (1, -2)}, "two nonnegative ints"),
-        (
-            {
-                "row_count": 1,
-                "pair_count": 2,
-                "row_query_signature_indices": np.asarray([0], dtype=np.uint32),
-                "row_component_keys": ["c1"],
-                "pair_row_indices": np.asarray([0, 0], dtype=np.uint32),
-                "left_pair_signature_indices": np.asarray([0, 0], dtype=np.uint32),
-                "pair_signature_ids": ["x", "s0", "s1"],
-                "right_pair_signature_indices": np.asarray([1, 2], dtype=np.uint32),
-            },
-            "pair_signature_ids must start with query_signature_ids",
-        ),
-        (
-            {
-                "row_count": 1,
-                "pair_count": 2,
-                "row_query_signature_indices": np.asarray([0], dtype=np.uint32),
-                "row_component_keys": ["c1"],
-                "pair_row_indices": np.asarray([0, 0], dtype=np.uint32),
-                "left_pair_signature_indices": np.asarray([0, 0], dtype=np.uint32),
-                "pair_signature_ids": ["q0", "s1", "s0"],
-                "right_pair_signature_indices": np.asarray([2, 1], dtype=np.uint32),
-            },
-            "order of first appearance",
-        ),
-        (
-            {
-                "row_count": 1,
-                "pair_count": 2,
-                "row_query_signature_indices": np.asarray([0], dtype=np.uint32),
-                "row_component_keys": ["c1"],
-                "pair_row_indices": np.asarray([0, 0], dtype=np.uint32),
-                "left_pair_signature_indices": np.asarray([0, 0], dtype=np.uint32),
-                "pair_signature_ids": ["q0", "s0"],
-                "right_pair_signature_indices": np.asarray([1, 5], dtype=np.uint32),
-            },
-            "right_pair_signature_indices contains index 5 outside pair_signature_ids length=2",
-        ),
-    ],
-    ids=[
-        "pair-left-query-mismatch",
-        "duplicate-query",
-        "negative-member-count",
-        "pair-ids-without-query-prefix",
-        "right-ids-out-of-appearance-order",
-        "right-position-out-of-range",
     ],
 )
-def test_raw_arrow_plan_bundle_rejects_invalid_mapping(overrides, message) -> None:
+def test_raw_arrow_plan_bundle_rejects_invalid_mapping(overrides: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         RawArrowPlanBundle.from_native_mapping(_minimal_raw_candidate_plan(**overrides))
+
+
+@pytest.mark.parametrize(
+    ("pair_signature_ids", "right_indices", "message"),
+    [
+        pytest.param(
+            ["x", "s0", "s1"],
+            [1, 2],
+            "pair_signature_ids must start with query_signature_ids",
+            id="pair-ids-without-query-prefix",
+        ),
+        pytest.param(
+            ["q0", "s1", "s0"],
+            [2, 1],
+            "pair_signature_ids after the queries must be the right signatures in order of first appearance",
+            id="right-ids-out-of-appearance-order",
+        ),
+        pytest.param(
+            ["q0", "s0"],
+            [1, 5],
+            "right_pair_signature_indices contains index 5 outside pair_signature_ids length=2",
+            id="right-position-out-of-range",
+        ),
+    ],
+)
+def test_raw_arrow_plan_bundle_rejects_invalid_pair_positions(
+    pair_signature_ids: list[str], right_indices: list[int], message: str
+) -> None:
+    plan = _minimal_raw_candidate_plan(row_count=1, pair_count=2, row_component_keys=["c1"])
+    plan["pair_signature_ids"] = pair_signature_ids
+    plan["right_pair_signature_indices"] = np.asarray(right_indices, dtype=np.uint32)
+    with pytest.raises(ValueError, match=message):
+        RawArrowPlanBundle.from_native_mapping(plan)
 
 
 def _append_batch_index_record(
@@ -180,6 +164,90 @@ def _append_batch_index_record(
 
 def write_ipc_batches(path: Path, table: pa.Table, *, batch_size: int) -> str:
     return write_arrow_ipc_table(table, path, max_record_batch_rows=batch_size)
+
+
+def _read_ipc(path: str) -> pa.Table:
+    with pa.memory_map(path, "r") as source:
+        return pa.ipc.open_file(source).read_all()
+
+
+def _write_indexed_arrow_tables(
+    tmp_path: Path, *, batch_size: int | None = None, **tables: pa.Table
+) -> tuple[dict[str, str], dict[str, dict[str, int | str | bool]]]:
+    """Write fixture tables and their lookup indexes."""
+    paths = {}
+    for name, table in tables.items():
+        path = tmp_path / f"{name}.arrow"
+        if batch_size is None or name == "cluster_seeds":
+            paths[name] = write_ipc(path, table)
+        else:
+            paths[name] = write_ipc_batches(path, table, batch_size=batch_size)
+    return write_raw_arrow_batch_lookup_indexes(paths, tmp_path)
+
+
+def _signature_table(
+    signature_ids: Sequence[str],
+    paper_ids: Sequence[str | None],
+    first_names: Sequence[str],
+    last_names: Sequence[str],
+    *,
+    affiliations: Sequence[Sequence[str] | None],
+    middle_names: Sequence[str | None] | None = None,
+    suffixes: Sequence[str | None] | None = None,
+    orcids: Sequence[str | None] | None = None,
+) -> pa.Table:
+    """Build signature rows with the native reader's column types."""
+    count = len(signature_ids)
+    return pa.table(
+        {
+            "signature_id": pa.array(signature_ids, type=pa.string()),
+            "paper_id": pa.array(paper_ids, type=pa.string()),
+            "author_first": pa.array(first_names, type=pa.string()),
+            "author_middle": pa.array([""] * count if middle_names is None else middle_names, type=pa.string()),
+            "author_last": pa.array(last_names, type=pa.string()),
+            "author_suffix": pa.array([""] * count if suffixes is None else suffixes, type=pa.string()),
+            "author_affiliations": pa.array(affiliations, type=pa.list_(pa.string())),
+            "author_orcid": pa.array([None] * count if orcids is None else orcids, type=pa.string()),
+            "author_position": pa.array([0] * count, type=pa.int64()),
+        }
+    )
+
+
+def _write_seed_disallow(tmp_path: Path, query_id: str, seed_id: str) -> str:
+    return write_ipc(
+        tmp_path / "cluster_seed_disallows.arrow",
+        pa.table(
+            {
+                "signature_id_1": pa.array([query_id], type=pa.string()),
+                "signature_id_2": pa.array([seed_id], type=pa.string()),
+            }
+        ),
+    )
+
+
+def _labeled_plan_for_q1(
+    paths: dict[str, str],
+    component_keys: Sequence[str],
+    ranks: Sequence[int] | NDArray[np.uint16],
+    component_members: Mapping[str, Sequence[str]],
+    *,
+    view: str = "full",
+    group_id: str = "q1-full",
+    num_threads: int | None = 1,
+) -> dict[str, Any]:
+    """Plan rows for q1 with one view and group."""
+    row_count = len(component_keys)
+    return native_labeled_plan(
+        paths,
+        ["q1"] * row_count,
+        [view] * row_count,
+        [group_id] * row_count,
+        component_keys,
+        ranks,
+        component_members,
+        orcid_enabled=False,
+        num_threads=num_threads,
+    )
 
 
 def _assert_raw_candidate_plans_equal(left: dict[str, Any], right: dict[str, Any]) -> None:
@@ -345,14 +413,13 @@ def test_raw_arrow_retrieval_matches_null_years_for_query_or_seed_stamps(
     expected = _raw_candidate_plan_arrow(base_arrow_paths(tmp_path / "missing", years=missing), ["q1"])
     _assert_raw_candidate_plans_equal(raw, expected)
 
-    labeled = native_labeled_plan(
+    labeled = _labeled_plan_for_q1(
         base_arrow_paths(tmp_path / "labeled", years=list(stamped)),
-        row_query_signature_ids=["q1"],
-        row_query_views=["full"],
-        row_query_group_ids=["q1"],
-        row_component_keys=["c_match"],
-        stored_retrieval_ranks=[1],
-        component_members={"c_match": ("s1", "s2")},
+        ["c_match"],
+        [1],
+        {"c_match": ("s1", "s2")},
+        group_id="q1",
+        num_threads=None,
     )
     assert labeled["row_candidate_year_min"].tolist() == [2010]
     assert labeled["row_candidate_year_max"].tolist() == [2010 if affected_index == 1 else 2015]
@@ -425,7 +492,7 @@ def test_raw_arrow_candidate_planner_can_plan_bounded_auto_queries(tmp_path: Pat
     query_signatures_path = tmp_path / "empty_incremental_query_signatures.arrow"
     write_incremental_query_signatures_arrow(query_signatures_path, [])
     strict_planner = _native_query_planner(paths, query_signatures_path)
-    with pytest.raises(ValueError, match="outside the planner query set"):
+    with pytest.raises(ValueError, match=r'outside the planner query set: \["q1"\]'):
         strict_planner.plan(["q1"])
 
     reusable_planner = native_auto_planner(
@@ -440,7 +507,7 @@ def test_raw_arrow_candidate_planner_can_plan_bounded_auto_queries(tmp_path: Pat
     _assert_raw_candidate_plans_equal(planned, one_shot)
     assert reusable_planner.build_telemetry()["query_signature_count"] == 0
     assert planned["telemetry"]["planner_seed_state_reused"] == 1
-    with pytest.raises(RuntimeError, match="requires explicit plan"):
+    with pytest.raises(RuntimeError, match=r"from_auto_queries requires explicit plan\(query_signature_ids\)"):
         reusable_planner.plan_query_signatures()
 
     for key in (
@@ -456,51 +523,43 @@ def test_raw_arrow_candidate_planner_can_plan_bounded_auto_queries(tmp_path: Pat
 
 
 @pytest.mark.parametrize(
-    ("table_name", "message", "missing_paper"),
+    "missing_paper",
     [
-        ("papers", "signatures reference missing paper_id", "p1"),
-        ("papers", "signatures reference missing paper_id", "p_q"),
+        pytest.param("p1", id="seed-paper"),
+        pytest.param("p_q", id="query-paper"),
     ],
 )
-def test_raw_arrow_candidate_planner_requires_paper_metadata(
-    tmp_path: Path, missing_paper: str, table_name: str, message: str
-) -> None:
+def test_raw_arrow_candidate_planner_requires_paper_metadata(tmp_path: Path, missing_paper: str) -> None:
     paths = base_arrow_paths(tmp_path, with_indexes=False)
-    with pa.memory_map(paths[table_name], "r") as source:
-        table = pa.ipc.open_file(source).read_all()
-    keep = pa.array([paper_id != missing_paper for paper_id in table["paper_id"].to_pylist()])
-    paths[table_name] = write_ipc(tmp_path / f"{table_name}_missing.arrow", table.filter(keep))
+    papers = _read_ipc(paths["papers"])
+    keep = pa.array([paper_id != missing_paper for paper_id in papers["paper_id"].to_pylist()])
+    paths["papers"] = write_ipc(tmp_path / "papers_missing.arrow", papers.filter(keep))
     paths, _ = write_raw_arrow_batch_lookup_indexes(paths, tmp_path)
+    message = f"signatures reference missing paper_id '{missing_paper}' in papers Arrow input"
     if missing_paper == "p_q":
         planner = _raw_candidate_planner_from_query_signatures(paths, ["q1"])
-    with pytest.raises(ValueError, match=f"{message} '{missing_paper}'"):
-        if missing_paper == "p1":
-            _raw_candidate_planner_from_query_signatures(paths, ["q1"])
-        else:
+        with pytest.raises(ValueError, match=message):
             planner.plan(["q1"])
+    else:
+        with pytest.raises(ValueError, match=message):
+            _raw_candidate_planner_from_query_signatures(paths, ["q1"])
 
 
 def test_raw_arrow_candidate_plans_accept_empty_paper_author_lists(tmp_path: Path) -> None:
     """Preserve absent coauthor evidence for valid papers without author rows."""
     paths = base_arrow_paths(tmp_path, with_indexes=False)
-    with pa.memory_map(paths["paper_authors"], "r") as source:
-        authors = pa.ipc.open_file(source).read_all()
+    authors = _read_ipc(paths["paper_authors"])
     keep = pa.array([paper_id == "p2" for paper_id in authors["paper_id"].to_pylist()])
     retained_authors = authors.filter(keep)
     paths["paper_authors"] = write_ipc(tmp_path / "paper_authors_empty_lists.arrow", retained_authors)
     paths, _ = write_raw_arrow_batch_lookup_indexes(paths, tmp_path)
 
     online = _raw_candidate_plan_arrow(paths, ["q1"])
-    labeled = native_labeled_plan(
+    labeled = _labeled_plan_for_q1(
         paths,
-        ["q1", "q1"],
-        ["full", "full"],
-        ["q1-full", "q1-full"],
         ["c_match", "c_other"],
         np.asarray([1, 2], dtype=np.uint16),
         {"c_match": ["s1"], "c_other": ["s2"]},
-        orcid_enabled=False,
-        num_threads=1,
     )
 
     for plan in (online, labeled):
@@ -512,43 +571,43 @@ def test_raw_arrow_candidate_plans_accept_empty_paper_author_lists(tmp_path: Pat
         np.testing.assert_array_equal(plan["row_query_has_coauthors"], np.zeros(2, dtype=np.uint8))
         # No author rows were recorded for the candidate paper, so its author count is missing.
         assert np.isnan(plan["row_candidate_cluster_max_paper_author_count"][matching_row])
-    with pa.memory_map(paths["paper_authors"], "r") as source:
-        assert pa.ipc.open_file(source).read_all().equals(retained_authors)
+    assert _read_ipc(paths["paper_authors"]).equals(retained_authors)
 
 
-def test_raw_arrow_candidate_planner_validates_query_selection(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("signature_ids", "views", "message"),
+    [
+        pytest.param(["q1", "q1"], ["full", "full"], 'duplicate signature_id: "q1"', id="duplicate-signature"),
+        pytest.param(
+            ["q1"],
+            ["initial_only_no_specter"],
+            'unknown query_view: "initial_only_no_specter"',
+            id="unknown-view",
+        ),
+    ],
+)
+def test_raw_arrow_candidate_planner_rejects_invalid_query_signatures(
+    tmp_path: Path, signature_ids: list[str], views: list[str], message: str
+) -> None:
     paths = base_arrow_paths(tmp_path)
-    query_signatures_path = tmp_path / "duplicate_incremental_query_signatures.arrow"
+    query_signatures_path = tmp_path / "invalid_query_signatures.arrow"
+    # Write raw IPC so the native request reader validates the invalid rows.
     write_ipc(
         query_signatures_path,
         pa.table(
             {
-                "signature_id": pa.array(["q1", "q1"], type=pa.string()),
-                "query_view": pa.array(["full", "full"], type=pa.string()),
-                "query_author": pa.array(["Alice Wang", "Alice Wang"], type=pa.string()),
+                "signature_id": pa.array(signature_ids, type=pa.string()),
+                "query_view": pa.array(views, type=pa.string()),
+                "query_author": pa.array(["Alice Wang"] * len(signature_ids), type=pa.string()),
             }
         ),
     )
-
-    with pytest.raises(ValueError, match="duplicate signature_id"):
+    with pytest.raises(ValueError, match=message):
         _native_query_planner(paths, query_signatures_path)
 
-    query_signatures_path = tmp_path / "hidden_query_signatures.arrow"
-    # Write raw IPC so the Python request writer cannot reject the view first.
-    write_ipc(
-        query_signatures_path,
-        pa.table(
-            {
-                "signature_id": pa.array(["q1"], type=pa.string()),
-                "query_view": pa.array(["initial_only_no_specter"], type=pa.string()),
-                "query_author": pa.array(["Alice Wang"], type=pa.string()),
-            }
-        ),
-    )
 
-    with pytest.raises(ValueError, match="unknown query_view:.*initial_only_no_specter"):
-        _native_query_planner(paths, query_signatures_path)
-
+def test_raw_arrow_candidate_planner_requires_singleton_query_windows(tmp_path: Path) -> None:
+    paths = base_arrow_paths(tmp_path)
     planner = _raw_candidate_planner_from_query_signatures(paths, ["q1", "s1"])
 
     with pytest.raises(ValueError, match="singleton query windows"):
@@ -591,17 +650,9 @@ def test_reusable_raw_arrow_planner_applies_dynamic_disallows_without_retaining_
 
 def test_raw_arrow_candidate_plan_rejects_disallow_with_unknown_seed_endpoint(tmp_path: Path) -> None:
     paths = base_arrow_paths(tmp_path)
-    paths["cluster_seed_disallows"] = write_ipc(
-        tmp_path / "cluster_seed_disallows.arrow",
-        pa.table(
-            {
-                "signature_id_1": pa.array(["q1"], type=pa.string()),
-                "signature_id_2": pa.array(["missing_seed"], type=pa.string()),
-            }
-        ),
-    )
+    paths["cluster_seed_disallows"] = _write_seed_disallow(tmp_path, "q1", "missing_seed")
 
-    with pytest.raises(ValueError, match="unknown seed endpoint"):
+    with pytest.raises(ValueError, match='unknown seed endpoint for query "q1": "missing_seed"'):
         _raw_candidate_plan_arrow(paths, ["q1"])
 
 
@@ -619,46 +670,37 @@ def test_rust_featurizer_from_arrow_dataset_accepts_empty_specter_table(tmp_path
     paths, _index_metrics = write_raw_arrow_batch_lookup_indexes(paths, tmp_path)
 
     featurizer = _native_featurizer(paths, ["q1", "s1"], set())
-    signature_index = {str(signature_id): index for index, signature_id in enumerate(featurizer.signature_ids())}
-    matrix = np.asarray(
-        featurizer.featurize_pairs_matrix_indexed(
-            [(signature_index["q1"], signature_index["s1"])],
-            None,
-            1,
-        )
-    )
+    matrix = _indexed_pair_matrix(featurizer, [("q1", "s1")])
 
     assert matrix.shape == (1, 33)
     assert np.isnan(matrix).any()
 
 
-def test_rust_featurizer_requires_python_loaded_name_tuple_pairs(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("name_tuples", "message"),
+    [
+        pytest.param(None, "requires explicit name-tuple pairs; load artifacts in Python", id="missing-pairs"),
+        pytest.param("aliases.txt", "name_tuples must be an explicit collection of pairs", id="path-string"),
+    ],
+)
+def test_rust_featurizer_requires_python_loaded_name_tuple_pairs(
+    tmp_path: Path, name_tuples: str | None, message: str
+) -> None:
     paths = base_arrow_paths(tmp_path)
-    with pytest.raises((TypeError, ValueError), match="requires explicit name-tuple pairs"):
-        _native_featurizer(paths, ["q1", "s1"], None)
-    with pytest.raises((TypeError, ValueError), match="explicit collection of pairs"):
-        _native_featurizer(paths, ["q1", "s1"], "aliases.txt")
+    with pytest.raises((TypeError, ValueError), match=message):
+        _native_featurizer(paths, ["q1", "s1"], name_tuples)
 
 
 def test_raw_arrow_candidate_plan_batch_indexes_bound_rows(tmp_path: Path) -> None:
     irrelevant_count = 24
     signature_ids = ["q1", "s1", "s2"] + [f"junk_sig_{index}" for index in range(irrelevant_count)]
     paper_ids = ["p_q", "p1", "p2"] + [f"junk_paper_{index}" for index in range(irrelevant_count)]
-    signatures = pa.table(
-        {
-            "signature_id": pa.array(signature_ids, type=pa.string()),
-            "paper_id": pa.array(paper_ids, type=pa.string()),
-            "author_first": pa.array(["Alice", "Alice", "Bob"] + ["Noise"] * irrelevant_count, type=pa.string()),
-            "author_middle": pa.array(["", "", ""] + [""] * irrelevant_count, type=pa.string()),
-            "author_last": pa.array(["Wang", "Wang", "Jones"] + ["Ignored"] * irrelevant_count, type=pa.string()),
-            "author_suffix": pa.array(["", "", ""] + [""] * irrelevant_count, type=pa.string()),
-            "author_affiliations": pa.array(
-                [["AI Lab"], ["AI Lab"], ["Other Lab"]] + [[] for _ in range(irrelevant_count)],
-                type=pa.list_(pa.string()),
-            ),
-            "author_orcid": pa.array([None] * len(signature_ids), type=pa.string()),
-            "author_position": pa.array([0] * len(signature_ids), type=pa.int64()),
-        }
+    signatures = _signature_table(
+        signature_ids,
+        paper_ids,
+        ["Alice", "Alice", "Bob"] + ["Noise"] * irrelevant_count,
+        ["Wang", "Wang", "Jones"] + ["Ignored"] * irrelevant_count,
+        affiliations=[["AI Lab"], ["AI Lab"], ["Other Lab"]] + [[] for _ in range(irrelevant_count)],
     )
     papers = pa.table(
         {
@@ -694,19 +736,15 @@ def test_raw_arrow_candidate_plan_batch_indexes_bound_rows(tmp_path: Path) -> No
             ),
         }
     )
-    batch_size = 1
-    paths = {
-        "signatures": write_ipc_batches(tmp_path / "signatures.arrow", signatures, batch_size=batch_size),
-        "papers": write_ipc_batches(tmp_path / "papers.arrow", papers, batch_size=batch_size),
-        "paper_authors": write_ipc_batches(
-            tmp_path / "paper_authors.arrow",
-            paper_authors,
-            batch_size=batch_size,
-        ),
-        "cluster_seeds": write_ipc(tmp_path / "cluster_seeds.arrow", cluster_seeds),
-        "specter": write_ipc_batches(tmp_path / "specter.arrow", specter, batch_size=batch_size),
-    }
-    indexed_paths, index_metrics = write_raw_arrow_batch_lookup_indexes(paths, tmp_path)
+    indexed_paths, index_metrics = _write_indexed_arrow_tables(
+        tmp_path,
+        batch_size=1,
+        signatures=signatures,
+        papers=papers,
+        paper_authors=paper_authors,
+        cluster_seeds=cluster_seeds,
+        specter=specter,
+    )
 
     indexed_plan = _raw_candidate_plan_arrow(indexed_paths, ["q1"])
 
@@ -729,18 +767,12 @@ def test_raw_arrow_candidate_plan_batch_indexes_bound_rows(tmp_path: Path) -> No
 
 
 def test_raw_arrow_candidate_plan_extra_hash_selected_batch_is_exact_filtered(tmp_path: Path) -> None:
-    signatures = pa.table(
-        {
-            "signature_id": pa.array(["q1", "s1", "s2", "bad"], type=pa.string()),
-            "paper_id": pa.array(["p_q", "p1", "p2", None], type=pa.string()),
-            "author_first": pa.array(["Alice", "Alice", "Bob", "Bad"], type=pa.string()),
-            "author_middle": pa.array(["", "", "", ""], type=pa.string()),
-            "author_last": pa.array(["Wang", "Wang", "Jones", "Row"], type=pa.string()),
-            "author_suffix": pa.array(["", "", "", ""], type=pa.string()),
-            "author_affiliations": pa.array([["AI Lab"], ["AI Lab"], ["Other Lab"], []], type=pa.list_(pa.string())),
-            "author_orcid": pa.array([None, None, None, None], type=pa.string()),
-            "author_position": pa.array([0, 0, 0, 0], type=pa.int64()),
-        }
+    signatures = _signature_table(
+        ["q1", "s1", "s2", "bad"],
+        ["p_q", "p1", "p2", None],
+        ["Alice", "Alice", "Bob", "Bad"],
+        ["Wang", "Wang", "Jones", "Row"],
+        affiliations=[["AI Lab"], ["AI Lab"], ["Other Lab"], []],
     )
     papers = pa.table(
         {
@@ -764,13 +796,14 @@ def test_raw_arrow_candidate_plan_extra_hash_selected_batch_is_exact_filtered(tm
             "cluster_id": pa.array(["c_match", "c_other"], type=pa.string()),
         }
     )
-    paths = {
-        "signatures": write_ipc_batches(tmp_path / "signatures.arrow", signatures, batch_size=1),
-        "papers": write_ipc_batches(tmp_path / "papers.arrow", papers, batch_size=1),
-        "paper_authors": write_ipc_batches(tmp_path / "paper_authors.arrow", paper_authors, batch_size=1),
-        "cluster_seeds": write_ipc(tmp_path / "cluster_seeds.arrow", cluster_seeds),
-    }
-    indexed_paths, _index_metrics = write_raw_arrow_batch_lookup_indexes(paths, tmp_path)
+    indexed_paths, _index_metrics = _write_indexed_arrow_tables(
+        tmp_path,
+        batch_size=1,
+        signatures=signatures,
+        papers=papers,
+        paper_authors=paper_authors,
+        cluster_seeds=cluster_seeds,
+    )
     _append_batch_index_record(indexed_paths["signatures_batch_index"], key="q1", batch_index=3)
 
     plan = _raw_candidate_plan_arrow(indexed_paths, ["q1"])
@@ -821,7 +854,7 @@ def test_retained_index_requires_manifest_checksum(tmp_path: Path) -> None:
     payload[-1] ^= 1
     artifact_path.write_bytes(payload)
 
-    with pytest.raises(ValueError, match=f"files.{artifact_key} checksum mismatch"):
+    with pytest.raises(ValueError, match=rf"files\.{artifact_key} checksum mismatch"):
         ArrowDataset.open(tmp_path)
 
 
@@ -864,7 +897,7 @@ def test_manifest_rejects_same_size_same_mtime_source_change(tmp_path: Path) -> 
     signatures_path.write_bytes(payload[:rewrite_offset] + new_value + payload[rewrite_offset + len(old_value) :])
     os.utime(signatures_path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
-    with pytest.raises(ValueError, match="files.signatures checksum mismatch"):
+    with pytest.raises(ValueError, match=r"files\.signatures checksum mismatch"):
         ArrowDataset.open(tmp_path)
 
 
@@ -912,8 +945,7 @@ def test_repeated_plan_counts_match_with_retained_seed_rows(tmp_path: Path) -> N
 
 def test_rust_featurizer_from_arrow_dataset_reuses_cached_language(tmp_path: Path) -> None:
     paths = base_arrow_paths(tmp_path)
-    with pa.memory_map(paths["papers"], "r") as source:
-        papers = pa.ipc.open_file(source).read_all()
+    papers = _read_ipc(paths["papers"])
     papers = papers.append_column("predicted_language", pa.array(["en", "es", "fr"], type=pa.string()))
     papers = papers.append_column("is_reliable", pa.array([True, True, True], type=pa.bool_()))
     papers = papers.append_column("language_reliability", pa.array([0.91, 0.73, 0.64], type=pa.float64()))
@@ -934,27 +966,20 @@ def test_rust_featurizer_from_arrow_dataset_reuses_cached_language(tmp_path: Pat
 
 
 def test_raw_arrow_candidate_plan_orcid_override_returns_all_matches(tmp_path: Path) -> None:
-    signatures = pa.table(
-        {
-            "signature_id": pa.array(["q1", "s_good", "s_middle", "s_year", "s_none"], type=pa.string()),
-            "paper_id": pa.array(["p_q", "p_good", "p_middle", "p_year", "p_none"], type=pa.string()),
-            "author_first": pa.array(["Alice", "Alice", "Alice", "Alice", "Alice"], type=pa.string()),
-            "author_middle": pa.array(["Q", "Q", "Z", "Q", "Q"], type=pa.string()),
-            "author_last": pa.array(["Wang", "Wang", "Wang", "Wang", "Wang"], type=pa.string()),
-            "author_suffix": pa.array(["", "", "", "", ""], type=pa.string()),
-            "author_affiliations": pa.array([[], [], [], [], []], type=pa.list_(pa.string())),
-            "author_orcid": pa.array(
-                [
-                    "https://orcid.org/0000\u20100002\u20101825\u20100097",
-                    "0000\u20110002\u20111825\u20110097",
-                    "ORCID: 0000000218250097",
-                    "0000-0002-1825-0097",
-                    None,
-                ],
-                type=pa.string(),
-            ),
-            "author_position": pa.array([0, 0, 0, 0, 0], type=pa.int64()),
-        }
+    signatures = _signature_table(
+        ["q1", "s_good", "s_middle", "s_year", "s_none"],
+        ["p_q", "p_good", "p_middle", "p_year", "p_none"],
+        ["Alice"] * 5,
+        ["Wang"] * 5,
+        middle_names=["Q", "Q", "Z", "Q", "Q"],
+        affiliations=[[], [], [], [], []],
+        orcids=[
+            "https://orcid.org/0000\u20100002\u20101825\u20100097",
+            "0000\u20110002\u20111825\u20110097",
+            "ORCID: 0000000218250097",
+            "0000-0002-1825-0097",
+            None,
+        ],
     )
     papers = pa.table(
         {
@@ -978,13 +1003,9 @@ def test_raw_arrow_candidate_plan_orcid_override_returns_all_matches(tmp_path: P
             "cluster_id": pa.array(["c_good", "c_middle", "c_year", "c_none"], type=pa.string()),
         }
     )
-    paths = {
-        "signatures": write_ipc(tmp_path / "signatures.arrow", signatures),
-        "papers": write_ipc(tmp_path / "papers.arrow", papers),
-        "paper_authors": write_ipc(tmp_path / "paper_authors.arrow", paper_authors),
-        "cluster_seeds": write_ipc(tmp_path / "cluster_seeds.arrow", cluster_seeds),
-    }
-    paths, _index_metrics = write_raw_arrow_batch_lookup_indexes(paths, tmp_path)
+    paths, _index_metrics = _write_indexed_arrow_tables(
+        tmp_path, signatures=signatures, papers=papers, paper_authors=paper_authors, cluster_seeds=cluster_seeds
+    )
     plan = _raw_candidate_plan_arrow(paths, ["q1"], top_k=1, orcid_enabled=True)
     assert set(plan["row_component_keys"]) == {"c_good", "c_middle", "c_year"}
     left_ids, right_ids = plan_pair_ids(plan)
@@ -992,20 +1013,16 @@ def test_raw_arrow_candidate_plan_orcid_override_returns_all_matches(tmp_path: P
     assert set(right_ids) == {"s_good", "s_middle", "s_year"}
     assert plan["row_orcid_match"].tolist() == [1, 1, 1]
 
-    paths["cluster_seed_disallows"] = write_ipc(
-        tmp_path / "cluster_seed_disallows.arrow",
-        pa.table({"signature_id_1": ["q1"], "signature_id_2": ["s_good"]}),
-    )
+    paths["cluster_seed_disallows"] = _write_seed_disallow(tmp_path, "q1", "s_good")
     plan = _raw_candidate_plan_arrow(paths, ["q1"], top_k=1, orcid_enabled=True)
     assert set(plan["row_component_keys"]) == {"c_middle", "c_year"}
     assert plan["telemetry"]["cluster_seed_disallowed_candidate_count"] == 1
 
 
 @pytest.mark.parametrize("positions", [[None, 0, 0], [0, None, 0]], ids=["query", "seed"])
-def test_raw_arrow_candidate_plan_rejects_missing_author_position(tmp_path: Path, positions) -> None:
+def test_raw_arrow_candidate_plan_rejects_missing_author_position(tmp_path: Path, positions: list[int | None]) -> None:
     paths = base_arrow_paths(tmp_path, with_indexes=False)
-    with pa.memory_map(paths["signatures"], "r") as source:
-        signatures = pa.ipc.open_file(source).read_all()
+    signatures = _read_ipc(paths["signatures"])
     signatures = signatures.set_column(
         signatures.schema.get_field_index("author_position"), "author_position", pa.array(positions, type=pa.int64())
     )
@@ -1016,21 +1033,13 @@ def test_raw_arrow_candidate_plan_rejects_missing_author_position(tmp_path: Path
 
 
 def test_raw_arrow_candidate_plan_matches_multi_query_auto_views_and_specter(tmp_path: Path) -> None:
-    signatures = pa.table(
-        {
-            "signature_id": pa.array(["q_full", "q_initial", "s_full", "s_initial", "s_other"], type=pa.string()),
-            "paper_id": pa.array(["p_qf", "p_qi", "p_full", "p_initial", "p_other"], type=pa.string()),
-            "author_first": pa.array(["Alice", "A", "Alice", "A", "Carol"], type=pa.string()),
-            "author_middle": pa.array(["B", "", "B", "", ""], type=pa.string()),
-            "author_last": pa.array(["Wang", "Li", "Wang", "Li", "Jones"], type=pa.string()),
-            "author_suffix": pa.array(["", "", "", "", ""], type=pa.string()),
-            "author_affiliations": pa.array(
-                [["AI Lab"], ["Robotics Center"], ["AI Lab"], ["Robotics Center"], []],
-                type=pa.list_(pa.string()),
-            ),
-            "author_orcid": pa.array([None, None, None, None, None], type=pa.string()),
-            "author_position": pa.array([0, 0, 0, 0, 0], type=pa.int64()),
-        }
+    signatures = _signature_table(
+        ["q_full", "q_initial", "s_full", "s_initial", "s_other"],
+        ["p_qf", "p_qi", "p_full", "p_initial", "p_other"],
+        ["Alice", "A", "Alice", "A", "Carol"],
+        ["Wang", "Li", "Wang", "Li", "Jones"],
+        middle_names=["B", "", "B", "", ""],
+        affiliations=[["AI Lab"], ["Robotics Center"], ["AI Lab"], ["Robotics Center"], []],
     )
     papers = pa.table(
         {
@@ -1096,14 +1105,14 @@ def test_raw_arrow_candidate_plan_matches_multi_query_auto_views_and_specter(tmp
             ),
         }
     )
-    paths = {
-        "signatures": write_ipc(tmp_path / "signatures.arrow", signatures),
-        "papers": write_ipc(tmp_path / "papers.arrow", papers),
-        "paper_authors": write_ipc(tmp_path / "paper_authors.arrow", paper_authors),
-        "cluster_seeds": write_ipc(tmp_path / "cluster_seeds.arrow", cluster_seeds),
-        "specter": write_ipc(tmp_path / "specter.arrow", specter),
-    }
-    paths, _index_metrics = write_raw_arrow_batch_lookup_indexes(paths, tmp_path)
+    paths, _index_metrics = _write_indexed_arrow_tables(
+        tmp_path,
+        signatures=signatures,
+        papers=papers,
+        paper_authors=paper_authors,
+        cluster_seeds=cluster_seeds,
+        specter=specter,
+    )
 
     raw_plan = _raw_candidate_plan_arrow(paths, ["q_full", "q_initial"], query_view="auto")
 
@@ -1134,18 +1143,14 @@ def test_raw_arrow_candidate_plan_matches_multi_query_auto_views_and_specter(tmp
 
 
 def test_raw_arrow_candidate_plan_excludes_query_seed_and_handles_missing_metadata(tmp_path: Path) -> None:
-    signatures = pa.table(
-        {
-            "signature_id": pa.array(["q1", "s1", "s2"], type=pa.string()),
-            "paper_id": pa.array(["p_q", "p1", "p2"], type=pa.string()),
-            "author_first": pa.array(["Alice", "Alice", "Bob"], type=pa.string()),
-            "author_middle": pa.array([None, None, None], type=pa.string()),
-            "author_last": pa.array(["Wang", "Wang", "Jones"], type=pa.string()),
-            "author_suffix": pa.array([None, None, None], type=pa.string()),
-            "author_affiliations": pa.array([None, None, []], type=pa.list_(pa.string())),
-            "author_orcid": pa.array([None, None, None], type=pa.string()),
-            "author_position": pa.array([0, 0, 0], type=pa.int64()),
-        }
+    signatures = _signature_table(
+        ["q1", "s1", "s2"],
+        ["p_q", "p1", "p2"],
+        ["Alice", "Alice", "Bob"],
+        ["Wang", "Wang", "Jones"],
+        middle_names=[None, None, None],
+        suffixes=[None, None, None],
+        affiliations=[None, None, []],
     )
     papers = pa.table(
         {
@@ -1169,13 +1174,9 @@ def test_raw_arrow_candidate_plan_excludes_query_seed_and_handles_missing_metada
             "cluster_id": pa.array(["c_self", "c_self", "c_other"], type=pa.string()),
         }
     )
-    paths = {
-        "signatures": write_ipc(tmp_path / "signatures.arrow", signatures),
-        "papers": write_ipc(tmp_path / "papers.arrow", papers),
-        "paper_authors": write_ipc(tmp_path / "paper_authors.arrow", paper_authors),
-        "cluster_seeds": write_ipc(tmp_path / "cluster_seeds.arrow", cluster_seeds),
-    }
-    paths, _index_metrics = write_raw_arrow_batch_lookup_indexes(paths, tmp_path)
+    paths, _index_metrics = _write_indexed_arrow_tables(
+        tmp_path, signatures=signatures, papers=papers, paper_authors=paper_authors, cluster_seeds=cluster_seeds
+    )
 
     plan = _raw_candidate_plan_arrow(paths, ["q1"], query_view="auto")
 
@@ -1198,14 +1199,7 @@ def test_raw_arrow_candidate_plan_excludes_query_seed_and_handles_missing_metada
 
 def test_raw_arrow_candidate_plan_accepts_missing_papers_year_column(tmp_path: Path) -> None:
     paths = base_arrow_paths(tmp_path)
-    papers = pa.table(
-        {
-            "paper_id": pa.array(["p_q", "p1", "p2"], type=pa.string()),
-            "title": pa.array(["Graph Models", "Graph Models", "Different Topic"], type=pa.string()),
-            "venue": pa.array(["NeurIPS", "NeurIPS", "ICML"], type=pa.string()),
-            "journal_name": pa.array(["", "", ""], type=pa.string()),
-        }
-    )
+    papers = _read_ipc(paths["papers"]).drop(["year"])
     paths["papers"] = write_ipc(tmp_path / "papers_without_year.arrow", papers)
     paths, _index_metrics = write_raw_arrow_batch_lookup_indexes(paths, tmp_path)
 
@@ -1313,15 +1307,11 @@ def test_raw_arrow_plan_bundle_freezes_native_plan_values(monkeypatch: pytest.Mo
 def test_raw_arrow_labeled_plan_preserves_ordered_schema_and_native_dtypes(tmp_path: Path, empty: bool) -> None:
     paths = base_arrow_paths(tmp_path)
     row_count = 0 if empty else 1
-    plan = native_labeled_plan(
+    plan = _labeled_plan_for_q1(
         paths,
-        [] if empty else ["q1"],
-        [] if empty else ["full"],
-        [] if empty else ["q1-full"],
         [] if empty else ["c_match"],
         np.asarray([] if empty else [1], dtype=np.uint16),
         {} if empty else {"c_match": ["s1"]},
-        num_threads=1,
     )
     query_keys = ("query_views", "query_authors")
     row_identity_keys = (
@@ -1387,16 +1377,7 @@ def test_raw_arrow_labeled_plan_preserves_ordered_schema_and_native_dtypes(tmp_p
             "timings": {"total_secs": 0.0},
         }
     else:
-        another = native_labeled_plan(
-            paths,
-            ["q1"],
-            ["full"],
-            ["q1-full"],
-            ["c_match"],
-            np.asarray([1], dtype=np.uint16),
-            {"c_match": ["s1"]},
-            num_threads=1,
-        )
+        another = _labeled_plan_for_q1(paths, ["c_match"], np.asarray([1], dtype=np.uint16), {"c_match": ["s1"]})
         _assert_plan_arrays_are_independent(plan, another)
 
 
@@ -1416,25 +1397,19 @@ def _assert_plan_arrays_are_independent(first: dict[str, Any], second: dict[str,
 
 def test_raw_arrow_labeled_plan_rejects_unknown_row_component(tmp_path: Path) -> None:
     with pytest.raises(KeyError, match="missing from component_members.*c_unknown"):
-        native_labeled_plan(
-            base_arrow_paths(tmp_path), ["q1"], ["full"], ["q1-full"], ["c_unknown"], [1], {"c_match": ["s1"]}
-        )
+        _labeled_plan_for_q1(base_arrow_paths(tmp_path), ["c_unknown"], [1], {"c_match": ["s1"]}, num_threads=None)
 
 
 def test_raw_arrow_labeled_plan_scores_frozen_rows_without_cluster_seeds(tmp_path: Path) -> None:
     paths = base_arrow_paths(tmp_path)
     paths.pop("cluster_seeds")
 
-    raw_plan = native_labeled_plan(
+    component_members = {"c_match": ["s1"], "c_other": ["s2"]}
+    raw_plan = _labeled_plan_for_q1(
         paths,
-        ["q1", "q1"],
-        ["full", "full"],
-        ["q1-full", "q1-full"],
         ["c_other", "c_match"],
         np.asarray([1, 2], dtype=np.uint16),
-        {"c_match": ["s1"], "c_other": ["s2"]},
-        orcid_enabled=False,
-        num_threads=1,
+        component_members,
     )
 
     assert raw_plan["row_component_keys"] == ["c_other", "c_match"]
@@ -1459,19 +1434,7 @@ def test_raw_arrow_labeled_plan_scores_frozen_rows_without_cluster_seeds(tmp_pat
             row_group_indices=(0, 0),
         )
 
-    component_members = {"c_match": ["s1"], "c_other": ["s2"]}
-
-    one_row = native_labeled_plan(
-        paths,
-        ["q1"],
-        ["full"],
-        ["q1-full"],
-        ["c_match"],
-        np.asarray([1], dtype=np.uint16),
-        component_members,
-        orcid_enabled=False,
-        num_threads=1,
-    )
+    one_row = _labeled_plan_for_q1(paths, ["c_match"], np.asarray([1], dtype=np.uint16), component_members)
     assert one_row["telemetry"]["component_count"] == 2
     assert raw_plan["telemetry"]["component_count"] == 2
     np.testing.assert_allclose(one_row["retrieval_scores"][0], raw_plan["retrieval_scores"][1], rtol=1e-6, atol=1e-6)
@@ -1482,16 +1445,13 @@ def test_raw_arrow_candidate_plans_initial_view_keep_full_first_token(tmp_path: 
     labeled_paths = dict(paths)
     labeled_paths.pop("cluster_seeds")
 
-    raw_plan = native_labeled_plan(
+    raw_plan = _labeled_plan_for_q1(
         labeled_paths,
-        ["q1"],
-        ["initial_only"],
-        ["q1-initial"],
         ["c_match"],
         np.asarray([1], dtype=np.uint16),
         {"c_match": ["s1"]},
-        orcid_enabled=False,
-        num_threads=1,
+        view="initial_only",
+        group_id="q1-initial",
     )
 
     assert raw_plan["row_query_views"] == ["initial_only"]
@@ -1523,43 +1483,31 @@ def test_raw_arrow_candidate_plans_initial_view_keep_full_first_token(tmp_path: 
 )
 def test_raw_arrow_labeled_plan_selects_block_local_members(
     tmp_path: Path,
-    blocks,
-    affiliations,
-    component_key,
-    members,
-    left_ids,
-    right_ids,
-    size,
+    blocks: list[str],
+    affiliations: list[list[str]],
+    component_key: str,
+    members: list[str],
+    left_ids: list[str],
+    right_ids: list[str],
+    size: int,
 ) -> None:
     paths = base_arrow_paths(tmp_path)
     paths.pop("cluster_seeds")
-    signatures = pa.table(
-        {
-            "signature_id": pa.array(["q1", "s1", "s2"], type=pa.string()),
-            "paper_id": pa.array(["p_q", "p1", "p2"], type=pa.string()),
-            "author_first": pa.array(["Alice", "Alice", "Bob"], type=pa.string()),
-            "author_middle": pa.array(["", "", ""], type=pa.string()),
-            "author_last": pa.array(["Wang", "Wang", "Jones"], type=pa.string()),
-            "author_suffix": pa.array(["", "", ""], type=pa.string()),
-            "author_affiliations": pa.array(affiliations, type=pa.list_(pa.string())),
-            "author_orcid": pa.array([None, None, None], type=pa.string()),
-            "author_position": pa.array([0, 0, 0], type=pa.int64()),
-            "author_block": pa.array(blocks, type=pa.string()),
-        }
+    signatures = _read_ipc(paths["signatures"])
+    signatures = signatures.set_column(
+        signatures.schema.get_field_index("author_affiliations"),
+        "author_affiliations",
+        pa.array(affiliations, type=pa.list_(pa.string())),
     )
+    signatures = signatures.append_column("author_block", pa.array(blocks, type=pa.string()))
     paths["signatures"] = write_ipc(tmp_path / "signatures_with_blocks.arrow", signatures)
     paths, _index_metrics = write_raw_arrow_batch_lookup_indexes(paths, tmp_path)
 
-    raw_plan = native_labeled_plan(
+    raw_plan = _labeled_plan_for_q1(
         paths,
-        ["q1"],
-        ["full"],
-        ["q1-full"],
         [component_key],
         np.asarray([1], dtype=np.uint16),
         {component_key: members},
-        orcid_enabled=False,
-        num_threads=1,
     )
 
     assert raw_plan["left_signature_ids"] == left_ids
@@ -1616,15 +1564,7 @@ def test_raw_arrow_candidate_plan_emits_native_row_signals_from_name_counts_inde
 def test_rust_featurizer_from_arrow_dataset_applies_cluster_seed_disallows(tmp_path: Path) -> None:
     paths = base_arrow_paths(tmp_path)
     raw_plan = _raw_candidate_plan_arrow(paths, ["q1"])
-    paths["cluster_seed_disallows"] = write_ipc(
-        tmp_path / "cluster_seed_disallows.arrow",
-        pa.table(
-            {
-                "signature_id_1": pa.array(["q1"], type=pa.string()),
-                "signature_id_2": pa.array(["s2"], type=pa.string()),
-            }
-        ),
-    )
+    paths["cluster_seed_disallows"] = _write_seed_disallow(tmp_path, "q1", "s2")
     signature_order = RawArrowPlanBundle.from_native_mapping(raw_plan).signature_order
 
     direct = _native_featurizer(paths, list(signature_order.signature_ids), set())
@@ -1658,7 +1598,7 @@ def test_index_verification_rejects_out_of_bounds_record_and_runtime_open_stays_
 )
 def test_auto_query_planner_applies_year_contract(
     tmp_path: Path,
-    years: list[int],
+    years: list[int | None],
     year_options: dict[str, bool],
     query_year_missing: int,
     candidate_year_min: int,

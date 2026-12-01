@@ -33,6 +33,7 @@ from scripts.common.release_root_checks import validate_release_root
 from scripts.linker.linker_source_bundle import (
     assemble_source_bundle,
 )
+from tests.fixture_templates import copy_template
 from tests.helpers import tiny_name_counts_tuple
 
 pytestmark = pytest.mark.tooling
@@ -252,27 +253,39 @@ class _AssemblyInputs(TypedDict):
     output_data_root: Path
 
 
-def _inputs(tmp_path: Path, *, leak: bool = False) -> _AssemblyInputs:
-    source_root = tmp_path / "linker-input"
-    benchmark_root = tmp_path / "benchmark-arrow"
-    replay_root = tmp_path / "replay-arrow"
+def _input_paths(root: Path) -> _AssemblyInputs:
+    benchmark_root = root / "benchmark-arrow"
+    return {
+        "source_root": root / "linker-input",
+        "benchmark_arrow_root": benchmark_root,
+        "replay_arrow_root": root / "replay-arrow",
+        "name_counts_index": benchmark_root / "name_counts_index",
+        "model_plan": root / "model-plan.json",
+        "output_source_bundle": root / "source-final",
+        "output_data_root": root / "data-final",
+    }
+
+
+def _inputs(tmp_path: Path) -> _AssemblyInputs:
+    inputs = _input_paths(tmp_path)
+    source_root = inputs["source_root"]
+    benchmark_root = inputs["benchmark_arrow_root"]
     source_root.mkdir(parents=True)
-    _write_linker_inputs(source_root, leak=leak)
+    _write_linker_inputs(source_root, leak=False)
     _write_arrow_root(benchmark_root, dataset="benchmark_demo", replay=False)
     _write_arrow_root(
-        replay_root,
+        inputs["replay_arrow_root"],
         dataset="replay_demo",
         replay=True,
-        name_counts_source=benchmark_root / "name_counts_index",
+        name_counts_source=inputs["name_counts_index"],
     )
     model_files: dict[str, dict[str, str]] = {}
     for role in ("papers", "signatures", "specter_embeddings", "clusters"):
         path = tmp_path / "model-plan-inputs" / f"{role}.json"
         _write_json(path, {})
         model_files[role] = {"path": str(path.resolve()), "sha256": _sha256(path)}
-    model_plan = tmp_path / "model-plan.json"
     _write_json(
-        model_plan,
+        inputs["model_plan"],
         {
             "release_version": "1.3",
             "datasets": {"fixture": model_files},
@@ -283,15 +296,40 @@ def _inputs(tmp_path: Path, *, leak: bool = False) -> _AssemblyInputs:
             },
         },
     )
-    return {
-        "source_root": source_root,
-        "benchmark_arrow_root": benchmark_root,
-        "replay_arrow_root": replay_root,
-        "name_counts_index": benchmark_root / "name_counts_index",
-        "model_plan": model_plan,
-        "output_source_bundle": tmp_path / "source-final",
-        "output_data_root": tmp_path / "data-final",
-    }
+    return inputs
+
+
+@pytest.fixture(scope="module")
+def _clean_inputs_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("linker-source-inputs")
+    _inputs(root)
+    return root
+
+
+def _source_inputs(template: Path, tmp_path: Path, *, leak: bool = False) -> _AssemblyInputs:
+    inputs = _input_paths(template)
+    local = _input_paths(tmp_path)
+    # Assembly reads the Arrow roots, name counts, and model plan without modifying them.
+    if leak:
+        _write_linker_inputs(local["source_root"], leak=True)
+    else:
+        copy_template(inputs["source_root"], local["source_root"])
+    inputs["source_root"] = local["source_root"]
+    inputs["output_source_bundle"] = local["output_source_bundle"]
+    inputs["output_data_root"] = local["output_data_root"]
+    return inputs
+
+
+@pytest.fixture
+def clean_inputs(_clean_inputs_template: Path, tmp_path: Path) -> _AssemblyInputs:
+    return _source_inputs(_clean_inputs_template, tmp_path)
+
+
+@pytest.fixture
+def isolated_inputs(_clean_inputs_template: Path, tmp_path: Path) -> _AssemblyInputs:
+    # Arrow tampering needs private payloads, indexes, and manifests.
+    copy_template(_clean_inputs_template, tmp_path)
+    return _input_paths(tmp_path)
 
 
 @pytest.fixture
@@ -385,8 +423,8 @@ def test_assembled_source_bundle_is_valid_bound_and_portable(
         assert set(datasets) == {"replay_demo"}
 
 
-def test_assembly_rejects_a_missing_calibration_group(tmp_path: Path) -> None:
-    inputs = _inputs(tmp_path)
+def test_assembly_rejects_a_missing_calibration_group(clean_inputs: _AssemblyInputs) -> None:
+    inputs = clean_inputs
     labels = inputs["source_root"] / "labels" / "s2and_eval.parquet"
     assignments_path = inputs["source_root"] / "splits" / "assignments.csv"
     assignments = pd.read_csv(assignments_path)
@@ -406,8 +444,10 @@ def test_assembly_rejects_a_missing_calibration_group(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("problem", ["swapped", "undeclared", "wrong-extra-path"])
-def test_assembly_rejects_inconsistent_eval_table_paths_before_copy(tmp_path: Path, problem: str) -> None:
-    inputs = _inputs(tmp_path)
+def test_assembly_rejects_inconsistent_eval_table_paths_before_copy(
+    clean_inputs: _AssemblyInputs, problem: str
+) -> None:
+    inputs = clean_inputs
     bundle_path = inputs["source_root"] / "bundle.json"
     bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
     files = bundle["assets"]["featureless_rows"]["files"]
@@ -431,8 +471,8 @@ def test_assembly_rejects_inconsistent_eval_table_paths_before_copy(tmp_path: Pa
     assert not inputs["output_data_root"].exists()
 
 
-def test_assembly_rejects_labels_for_a_dataset_outside_the_replay_before_copy(tmp_path: Path) -> None:
-    inputs = _inputs(tmp_path)
+def test_assembly_rejects_labels_for_a_dataset_outside_the_replay_before_copy(clean_inputs: _AssemblyInputs) -> None:
+    inputs = clean_inputs
     train_path = inputs["source_root"] / "labels" / "train.parquet"
     pd.read_parquet(train_path).assign(dataset="unshipped").to_parquet(train_path, index=False)
 
@@ -444,8 +484,10 @@ def test_assembly_rejects_labels_for_a_dataset_outside_the_replay_before_copy(tm
 
 
 @pytest.mark.parametrize("duplicate_label", [0, 1])
-def test_assembly_rejects_duplicate_eval_candidates_before_copy(tmp_path: Path, duplicate_label: int) -> None:
-    inputs = _inputs(tmp_path)
+def test_assembly_rejects_duplicate_eval_candidates_before_copy(
+    clean_inputs: _AssemblyInputs, duplicate_label: int
+) -> None:
+    inputs = clean_inputs
     labels_path = inputs["source_root"] / "labels" / "hwang_eval.parquet"
     rows = pd.read_parquet(labels_path)
     pd.concat([rows, rows.assign(label=duplicate_label)]).to_parquet(labels_path, index=False)
@@ -458,8 +500,8 @@ def test_assembly_rejects_duplicate_eval_candidates_before_copy(tmp_path: Path, 
     assert not inputs["output_data_root"].exists()
 
 
-def test_assembly_rejects_query_ids_assigned_to_multiple_sources_before_copy(tmp_path: Path) -> None:
-    inputs = _inputs(tmp_path)
+def test_assembly_rejects_query_ids_assigned_to_multiple_sources_before_copy(clean_inputs: _AssemblyInputs) -> None:
+    inputs = clean_inputs
     source = inputs["source_root"]
     labels_path = source / "labels" / "hwang_eval.parquet"
     hwang_rows = pd.read_parquet(labels_path)
@@ -478,8 +520,10 @@ def test_assembly_rejects_query_ids_assigned_to_multiple_sources_before_copy(tmp
 
 
 @pytest.mark.parametrize("query_id", ["s2and:q1", "cal:q1", "hwang:q1"])
-def test_source_label_preflight_rejects_a_mismatched_base_group_id(tmp_path: Path, query_id: str) -> None:
-    source_root = _inputs(tmp_path)["source_root"]
+def test_source_label_preflight_rejects_a_mismatched_base_group_id(
+    clean_inputs: _AssemblyInputs, query_id: str
+) -> None:
+    source_root = clean_inputs["source_root"]
     assignments_path = source_root / "splits" / "assignments.csv"
     assignments = pd.read_csv(assignments_path)
     assignments.loc[assignments["query_group_id"].eq(query_id), "base_group_id"] = "other:base"
@@ -490,8 +534,8 @@ def test_source_label_preflight_rejects_a_mismatched_base_group_id(tmp_path: Pat
 
 
 @pytest.mark.parametrize("source_key", ["s2nad_eval", "calibration_source"])
-def test_assembly_rejects_unknown_assignment_sources(tmp_path: Path, source_key: str) -> None:
-    inputs = _inputs(tmp_path)
+def test_assembly_rejects_unknown_assignment_sources(clean_inputs: _AssemblyInputs, source_key: str) -> None:
+    inputs = clean_inputs
     assignments_path = inputs["source_root"] / "splits" / "assignments.csv"
     assignments = pd.read_csv(assignments_path)
     assignments.loc[assignments["query_group_id"].eq("cal:q1"), "source_key"] = source_key
@@ -506,9 +550,9 @@ def test_assembly_rejects_unknown_assignment_sources(tmp_path: Path, source_key:
     [("s2and_eval.parquet", "s2and:q1"), ("calibration.parquet", "cal:q1"), ("hwang_eval.parquet", "hwang:q1")],
 )
 def test_assembly_rejects_assignments_with_only_unlabeled_singletons(
-    tmp_path: Path, filename: str, query_id: str
+    clean_inputs: _AssemblyInputs, filename: str, query_id: str
 ) -> None:
-    inputs = _inputs(tmp_path)
+    inputs = clean_inputs
     path = inputs["source_root"] / "labels" / filename
     pd.read_parquet(path).assign(supervision_type="unlabeled_singleton_orcid").to_parquet(path, index=False)
 
@@ -516,8 +560,8 @@ def test_assembly_rejects_assignments_with_only_unlabeled_singletons(
         assemble_source_bundle(**inputs)
 
 
-def test_assembly_rejects_a_test_group_only_in_the_calibration_source(tmp_path: Path) -> None:
-    inputs = _inputs(tmp_path)
+def test_assembly_rejects_a_test_group_only_in_the_calibration_source(clean_inputs: _AssemblyInputs) -> None:
+    inputs = clean_inputs
     labels = inputs["source_root"] / "labels"
     test_path = labels / "hwang_eval.parquet"
     calibration_path = labels / "calibration.parquet"
@@ -529,8 +573,8 @@ def test_assembly_rejects_a_test_group_only_in_the_calibration_source(tmp_path: 
         assemble_source_bundle(**inputs)
 
 
-def test_assembly_rejects_an_eval_table_with_only_fallback_assignments(tmp_path: Path) -> None:
-    inputs = _inputs(tmp_path)
+def test_assembly_rejects_an_eval_table_with_only_fallback_assignments(clean_inputs: _AssemblyInputs) -> None:
+    inputs = clean_inputs
     labels = inputs["source_root"] / "labels"
     eval_path = labels / "s2and_eval.parquet"
     calibration_path = labels / "calibration.parquet"
@@ -574,9 +618,9 @@ def _write_singleton_orcid_views(
 
 @pytest.mark.parametrize(("view_count", "positive_view_count"), [(9, 0), (10, 1)])
 def test_assembly_accepts_small_or_reviewed_singleton_orcid_tables(
-    tmp_path: Path, view_count: int, positive_view_count: int
+    clean_inputs: _AssemblyInputs, view_count: int, positive_view_count: int
 ) -> None:
-    inputs = _inputs(tmp_path)
+    inputs = clean_inputs
     _write_singleton_orcid_views(
         inputs["source_root"], view_count=view_count, positive_view_count=positive_view_count, candidates_per_view=2
     )
@@ -592,9 +636,9 @@ def test_assembly_accepts_small_or_reviewed_singleton_orcid_tables(
 
 @pytest.mark.parametrize("positive_location", ["unmarked", "unlabeled", "other-dataset", "one-marked-view"])
 def test_assembly_rejects_singleton_orcid_views_below_the_positive_floor(
-    tmp_path: Path, positive_location: str
+    clean_inputs: _AssemblyInputs, positive_location: str
 ) -> None:
-    inputs = _inputs(tmp_path)
+    inputs = clean_inputs
     _write_singleton_orcid_views(inputs["source_root"], view_count=20)
     labels = inputs["source_root"] / "labels" / "s2and_eval.parquet"
     rows = pd.read_parquet(labels)
@@ -619,8 +663,10 @@ def test_assembly_rejects_singleton_orcid_views_below_the_positive_floor(
     assert not inputs["output_data_root"].exists()
 
 
-def test_assembly_accepts_unlabeled_singleton_orcid_views_without_split_assignments(tmp_path: Path) -> None:
-    inputs = _inputs(tmp_path)
+def test_assembly_accepts_unlabeled_singleton_orcid_views_without_split_assignments(
+    clean_inputs: _AssemblyInputs,
+) -> None:
+    inputs = clean_inputs
     _write_singleton_orcid_views(inputs["source_root"], view_count=11, positive_view_count=1)
     labels = inputs["source_root"] / "labels" / "s2and_eval.parquet"
     rows = pd.read_parquet(labels)
@@ -630,13 +676,15 @@ def test_assembly_accepts_unlabeled_singleton_orcid_views_without_split_assignme
     assert assemble_source_bundle(**inputs)["selected_source_rows"] == 14
 
 
-def test_assembly_rejects_source_leakage_and_published_arrow_inputs(tmp_path: Path) -> None:
-    inputs = _inputs(tmp_path, leak=True)
+def test_assembly_rejects_source_leakage_and_published_arrow_inputs(
+    _clean_inputs_template: Path, isolated_inputs: _AssemblyInputs, tmp_path: Path
+) -> None:
+    inputs = _source_inputs(_clean_inputs_template, tmp_path / "leak", leak=True)
 
     with pytest.raises(ValueError, match="base_group_id values in multiple splits"):
         assemble_source_bundle(**inputs)
 
-    published_inputs = _inputs(tmp_path / "published")
+    published_inputs = isolated_inputs
     manifest_path = published_inputs["benchmark_arrow_root"] / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["kind"] = PUBLIC_DATA_KIND
@@ -649,8 +697,10 @@ def test_assembly_rejects_source_leakage_and_published_arrow_inputs(tmp_path: Pa
     assert not published_inputs["output_data_root"].exists()
 
 
-def test_assembly_rejects_name_count_identity_mismatch_before_copy(tmp_path: Path) -> None:
-    inputs = _inputs(tmp_path)
+def test_assembly_rejects_name_count_identity_mismatch_before_copy(
+    clean_inputs: _AssemblyInputs, tmp_path: Path
+) -> None:
+    inputs = clean_inputs
     first, last, first_last, last_first_initial = tiny_name_counts_tuple()
     changed_first = dict(first)
     changed_key = next(iter(changed_first))
@@ -671,8 +721,8 @@ def test_assembly_rejects_name_count_identity_mismatch_before_copy(tmp_path: Pat
     assert not inputs["output_data_root"].exists()
 
 
-def test_assembly_rejects_reserved_support_root_collisions(tmp_path: Path) -> None:
-    inputs = _inputs(tmp_path)
+def test_assembly_rejects_reserved_support_root_collisions(clean_inputs: _AssemblyInputs) -> None:
+    inputs = clean_inputs
     (inputs["source_root"] / "datasets").mkdir()
 
     with pytest.raises(ValueError, match="reserved assembled paths"):
@@ -682,7 +732,7 @@ def test_assembly_rejects_reserved_support_root_collisions(tmp_path: Path) -> No
     assert not inputs["output_data_root"].exists()
 
 
-def test_assembly_rejects_output_path_overlaps_before_copy(tmp_path: Path) -> None:
+def test_assembly_rejects_output_path_overlaps_before_copy(_clean_inputs_template: Path, tmp_path: Path) -> None:
     for case_id, configure in (
         (
             "inside-input",
@@ -696,7 +746,7 @@ def test_assembly_rejects_output_path_overlaps_before_copy(tmp_path: Path) -> No
             ),
         ),
     ):
-        inputs = _inputs(tmp_path / case_id)
+        inputs = _source_inputs(_clean_inputs_template, tmp_path / case_id)
         configure(inputs)
 
         with pytest.raises(ValueError, match="output"):
@@ -706,8 +756,10 @@ def test_assembly_rejects_output_path_overlaps_before_copy(tmp_path: Path) -> No
         assert not inputs["output_data_root"].exists(), case_id
 
 
-def test_assembly_rejects_changed_payload_without_recertifying_it(tmp_path: Path) -> None:
-    inputs = _inputs(tmp_path)
+def test_assembly_rejects_changed_payload_without_recertifying_it(
+    isolated_inputs: _AssemblyInputs, tmp_path: Path
+) -> None:
+    inputs = isolated_inputs
     for dataset in (
         inputs["benchmark_arrow_root"] / "benchmark_demo",
         inputs["replay_arrow_root"] / "datasets" / "replay_demo",
@@ -733,8 +785,8 @@ def test_assembly_rejects_changed_payload_without_recertifying_it(tmp_path: Path
         lookup.write_bytes(original_lookup)
 
 
-def test_assembly_rejects_unrecognized_original_manifest_kind(tmp_path: Path) -> None:
-    inputs = _inputs(tmp_path)
+def test_assembly_rejects_unrecognized_original_manifest_kind(isolated_inputs: _AssemblyInputs) -> None:
+    inputs = isolated_inputs
     root = inputs["benchmark_arrow_root"]
     manifest_path = root / "benchmark_demo" / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

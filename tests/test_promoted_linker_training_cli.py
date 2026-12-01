@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Never, cast
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -15,6 +17,7 @@ from s2and.incremental_linking.contracts import INCREMENTAL_LINKER_FEATURE_CONTR
 from s2and.incremental_linking_training import classic as classic_training
 from scripts.intake.assign_block_roles import BlockSpec, assign_block_roles
 from scripts.linker import train_linker_and_finalize as promoted_train
+from tests.fixture_templates import copy_template
 from tests.helpers import build_arrow_training_dataset, build_dummy_dataset, write_minimal_arrow_prediction_bundle
 from tests.test_linker_source_bundle import _write_arrow_root, _write_linker_inputs, _write_singleton_orcid_views
 
@@ -31,82 +34,67 @@ def test_linker_json_replacement_uses_lf(tmp_path: Path, filename: str) -> None:
     assert actual == b'{\n  "a": "\\u00e9",\n  "z": 0\n}\n'
 
 
-COMMON_TRAINING_ARGS = (
-    "--source-bundle-root",
-    "source-bundle",
-    "--output-dir",
-    "linker-run",
-    "--pairwise-model-path",
-    "pairwise-stage",
-    "--target-json",
-    "target.json",
-    "--gate-cutoffs",
-    "0.7",
-    "0.72",
-    "--name-counts-index-root",
-    "name-counts-index",
-    "--n-jobs",
-    "1",
-)
-EXPLICIT_ARTIFACT_HASHES = {
-    "name_counts_manifest_sha256": "a" * 64,
-    "name_tuples_data_sha256": "b" * 64,
-    "orcid_prefix_counts_data_sha256": "c" * 64,
+TRAINING_OPTIONS = {
+    "source_bundle_root": "source-bundle",
+    "output_dir": "linker-run",
+    "pairwise_model_path": "pairwise-stage",
+    "target_json": "target.json",
+    "name_counts_index_root": "name-counts-index",
+    "n_jobs": "1",
 }
-FULL_MATERIALIZATION_SUMMARIES = tuple(
-    {"table_key": key, "rows": 1, "label_filtering": {"train_holdout": {"rows_removed": 0}}}
-    for key in promoted_train.REQUIRED_TABLE_KEYS
-)
+GATE_CUTOFFS = {"t_full": 0.7, "t_init": 0.72}
+PAIRWISE_BINDING = {"test": "binding"}
+EVALUATION_TABLE_KEYS = {"classic_gate_source_path", "s2and_eval_path", "hwang_eval_path"}
 
 
-def _stub_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        promoted_train,
-        "read_classic_holdout_identities",
-        lambda _bundle: classic_training.ClassicHoldoutIdentities(frozenset(), frozenset(), ()),
+def _training_args(**overrides: Path | str | None) -> list[str]:
+    args = ["--gate-cutoffs", *(str(value) for value in GATE_CUTOFFS.values())]
+    for name, value in (TRAINING_OPTIONS | overrides).items():
+        if value is not None:
+            args.extend((f"--{name.replace('_', '-')}", str(value)))
+    return args
+
+
+def _target(n_estimators: int = 1) -> dict[str, Any]:
+    return dict(
+        features=["f0"], feature_count=1, params={"n_estimators": n_estimators}, metrics={"stratified_test_errors": 0}
     )
-    monkeypatch.setattr(
-        promoted_train,
-        "load_packaged_artifact_authority",
-        lambda **_kwargs: SimpleNamespace(
-            hashes=dict(EXPLICIT_ARTIFACT_HASHES),
+
+
+def _stub_training(monkeypatch: pytest.MonkeyPatch, **overrides: Any) -> None:
+    hashes = {
+        "name_counts_manifest_sha256": "a" * 64,
+        "name_tuples_data_sha256": "b" * 64,
+        "orcid_prefix_counts_data_sha256": "c" * 64,
+    }
+    stubs = {
+        "_load_target": lambda _path: _target(),
+        "load_packaged_artifact_authority": lambda **_kwargs: SimpleNamespace(
+            hashes=hashes.copy(),
             name_tuples=SimpleNamespace(pairs=frozenset()),
         ),
-    )
-    monkeypatch.setattr(
-        promoted_train,
-        "preflight_source_rows",
-        lambda *_args, **_kwargs: (4, {}),
-    )
-    monkeypatch.setattr(promoted_train, "pairwise_bundle_binding", lambda _path, **_kwargs: {"test": "binding"})
-    monkeypatch.setattr(
-        promoted_train,
-        "validate_source_bundle_support_files",
-        lambda *_args, **_kwargs: ["test-support"],
-    )
+        "pairwise_bundle_binding": lambda _path, **_kwargs: PAIRWISE_BINDING.copy(),
+        "load_clusterer": lambda *_args, **_kwargs: SimpleNamespace(production_model_release_version="9.9"),
+        "require_arrow_name_counts_index_for_clusterer": lambda *_args, **_kwargs: None,
+    }
+    for name, stub in (stubs | overrides).items():
+        monkeypatch.setattr(promoted_train, name, stub)
 
 
-def test_linker_commands_require_name_counts_root() -> None:
-    arguments = list(COMMON_TRAINING_ARGS)
-    option_index = arguments.index("--name-counts-index-root")
-    del arguments[option_index : option_index + 2]
+@pytest.mark.parametrize("option", ["name_counts_index_root", "n_jobs"], ids=["name-counts-root", "n-jobs"])
+def test_linker_commands_require_training_options(option: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        promoted_train.build_parser().parse_args(_training_args(**{option: None}))
 
-    parser = promoted_train.build_parser()
-    with pytest.raises(SystemExit):
-        parser.parse_args(arguments)
-
-    arguments = list(COMMON_TRAINING_ARGS)
-    option_index = arguments.index("--n-jobs")
-    del arguments[option_index : option_index + 2]
-    with pytest.raises(SystemExit):
-        parser.parse_args(arguments)
+    assert exc.value.code == 2
+    assert f"the following arguments are required: --{option.replace('_', '-')}" in capsys.readouterr().err
 
 
 def test_output_paths_cannot_be_nested_under_input_bundles(tmp_path: Path) -> None:
     source_root = tmp_path / "source"
     pairwise_root = tmp_path / "pairwise"
 
-    with pytest.raises(SystemExit, match="immutable input bundles"):
+    with pytest.raises(SystemExit, match=r"^linker outputs must be outside immutable input bundles:"):
         promoted_train._assert_output_paths_outside_inputs(  # noqa: SLF001
             output_dir=pairwise_root / "linker-run",
             complete_model_dir=pairwise_root / "linker-run" / "production_model_v9.9",
@@ -122,10 +110,9 @@ def test_release_table_plan_keeps_frozen_test_queries_out_of_training(tmp_path: 
         "s2and_eval_path": "rows/s2and.parquet",
         "hwang_eval_path": "rows/hwang.parquet",
     }
+    (tmp_path / "rows").mkdir()
     for relative_path in paths.values():
-        path = tmp_path / relative_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
+        (tmp_path / relative_path).touch()
     assignments_path = tmp_path / "splits" / "assignments.csv"
     assignments_path.parent.mkdir()
     pd.DataFrame(
@@ -136,21 +123,12 @@ def test_release_table_plan_keeps_frozen_test_queries_out_of_training(tmp_path: 
             "base_group_id": ["calibration-base", "test-base"],
         }
     ).to_csv(assignments_path, index=False)
+    classic = paths | {
+        "stratified_eval_test_split": {"assignments_path": "splits/assignments.csv"},
+        "promoted_stratified_gate": {"calibration_splits": ["calibration_fit"], "test_split": "test"},
+    }
     bundle = promoted_train.OfficialBundle(
-        root=tmp_path.resolve(),
-        bundle_name="lifecycle",
-        assets={"featureless_rows": {"files": paths}},
-        models={
-            "classic": {
-                **paths,
-                "stratified_eval_test_split": {"assignments_path": "splits/assignments.csv"},
-                "promoted_stratified_gate": {
-                    "calibration_splits": ["calibration_fit"],
-                    "test_split": "test",
-                },
-            }
-        },
-        expected_metrics={},
+        tmp_path.resolve(), "lifecycle", {"featureless_rows": {"files": paths}}, {"classic": classic}, {}
     )
 
     training_keys, query_ids, evaluation_keys = promoted_train._release_table_plan(bundle)  # noqa: SLF001
@@ -160,60 +138,36 @@ def test_release_table_plan_keeps_frozen_test_queries_out_of_training(tmp_path: 
     assert evaluation_keys == ("s2and_eval_path", "hwang_eval_path")
 
 
-def test_run_rejects_name_count_binding_before_materialization(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    target = {
-        "features": ["f0"],
-        "feature_count": 1,
-        "params": {"n_estimators": 1},
-        "metrics": {"stratified_test_errors": 0},
-    }
-    bundle = promoted_train.OfficialBundle(
-        root=(tmp_path / "source").resolve(),
-        bundle_name="preflight",
-        assets={},
-        models={},
-        expected_metrics={},
-    )
+def test_run_rejects_name_count_binding_before_materialization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bundle = promoted_train.OfficialBundle(tmp_path / "source", "preflight", {}, {}, {})
     dataset_root = tmp_path / "arrow"
     write_minimal_arrow_prediction_bundle(dataset_root)
     clusterer = SimpleNamespace()
-    monkeypatch.setattr(promoted_train, "_load_target", lambda _path: target)  # noqa: SLF001
-    monkeypatch.setattr(promoted_train, "load_bundle", lambda _path: bundle)
-    _stub_preflight(monkeypatch)
-    monkeypatch.setattr(promoted_train, "load_clusterer", lambda *_args, **_kwargs: clusterer)
+    output_dir = tmp_path / "output"
 
-    def reject_binding(actual_clusterer: Any, actual_dataset: Any, *, context: str) -> None:
+    def reject_binding(actual_clusterer: Any, actual_dataset: ArrowDataset, *, context: str) -> None:
         assert actual_clusterer is clusterer
         assert actual_dataset is arrow_dataset
-        assert "toy" in context
+        assert context.endswith("dataset 'toy'")
         raise ValueError("name-count generation mismatch")
 
-    monkeypatch.setattr(promoted_train, "require_arrow_name_counts_index_for_clusterer", reject_binding)
-    monkeypatch.setattr(
-        promoted_train,
-        "_materialize_arrow_rust_feature_bundle",
-        lambda **_kwargs: pytest.fail("binding mismatch reached materialization"),
-    )
-    output_dir = tmp_path / "output"
-    args = promoted_train.build_parser().parse_args(
-        [
-            *COMMON_TRAINING_ARGS,
-            "--output-dir",
-            str(output_dir),
-        ]
-    )
-
     with ArrowDataset.open(dataset_root) as arrow_dataset:
-        monkeypatch.setattr(
-            promoted_train,
-            "preflight_source_rows",
-            lambda *_args, **_kwargs: (1, {"toy": arrow_dataset}),
+        _stub_training(
+            monkeypatch,
+            load_bundle=lambda _path: bundle,
+            read_classic_holdout_identities=lambda _bundle: classic_training.ClassicHoldoutIdentities(
+                frozenset(), frozenset(), ()
+            ),
+            preflight_source_rows=lambda *_args, **_kwargs: (1, {"toy": arrow_dataset}),
+            validate_source_bundle_support_files=lambda _bundle: ["test-support"],
+            load_clusterer=lambda *_args, **_kwargs: clusterer,
+            require_arrow_name_counts_index_for_clusterer=reject_binding,
+            _materialize_arrow_rust_feature_bundle=lambda **_kwargs: pytest.fail(
+                "binding mismatch reached materialization"
+            ),
         )
-        with pytest.raises(ValueError, match="name-count generation mismatch"):
-            promoted_train.run(args)
+        with pytest.raises(ValueError, match="^name-count generation mismatch$"):
+            promoted_train.run(promoted_train.build_parser().parse_args(_training_args(output_dir=output_dir)))
 
     assert not output_dir.exists()
 
@@ -239,10 +193,8 @@ def test_arrow_rust_materialization_passes_dataset_handle_to_native_planner(
             captured["reused_name_counts_index"] = plan["telemetry"]["reused_name_counts_index"]
             return plan
 
-    class CapturingRustModule:
-        RawArrowLabeledCandidatePlanner = CapturingPlanner
-
-    monkeypatch.setattr(promoted_train.feature_port, "_require_rust_runtime", lambda: CapturingRustModule)
+    runtime = SimpleNamespace(RawArrowLabeledCandidatePlanner=CapturingPlanner)
+    monkeypatch.setattr(promoted_train.feature_port, "_require_rust_runtime", lambda: runtime)
 
     def stop_after_native_plan(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError("native planner accepted the retained Arrow dataset")
@@ -264,20 +216,18 @@ def test_arrow_rust_materialization_passes_dataset_handle_to_native_planner(
         max_block_component_size=1,
     )
     rows = pd.DataFrame(
-        [
-            {
-                "query_signature_id": "0",
-                "query_view": "full",
-                "query_group_id": "group",
-                "candidate_component_key": "candidate",
-                "retrieval_rank": 1,
-                "label": 0,
-            }
-        ]
+        dict(
+            query_signature_id=["0"],
+            query_view="full",
+            query_group_id="group",
+            candidate_component_key="candidate",
+            retrieval_rank=1,
+            label=0,
+        )
     )
 
     try:
-        with pytest.raises(RuntimeError, match="native planner accepted the retained Arrow dataset"):
+        with pytest.raises(RuntimeError, match="^native planner accepted the retained Arrow dataset$"):
             promoted_train._materialize_arrow_rust_dataset_rows(  # noqa: SLF001
                 context=context,
                 rows=rows,
@@ -296,8 +246,8 @@ def test_arrow_rust_materialization_passes_dataset_handle_to_native_planner(
 
 
 def test_finalized_arrow_materialization_bundle_loads_all_optional_eval_paths(tmp_path: Path) -> None:
-    source_classic = {"retrieval_top_k": 7}
     retrieval_top_k = 7
+    source_models = {"classic": {"retrieval_top_k": retrieval_top_k}}
     source_root = tmp_path / "source"
     output_root = tmp_path / "output"
     source_files = {
@@ -306,46 +256,40 @@ def test_finalized_arrow_materialization_bundle_loads_all_optional_eval_paths(tm
         "s_lee_eval_path": "labels/s_lee.parquet",
         "extra_eval_paths.j_smith": "labels/j_smith.parquet",
     }
+    (source_root / "labels").mkdir(parents=True)
+    (output_root / "features_corrected").mkdir(parents=True)
     for index, relpath in enumerate(source_files.values()):
-        path = source_root / relpath
-        path.parent.mkdir(parents=True, exist_ok=True)
         pd.DataFrame([{"query_group_id": f"q{index}", "retrieval_rank": 1, "label": 1}]).to_parquet(
-            path,
+            source_root / relpath,
+            index=False,
+        )
+        filename = Path(relpath).name
+        pd.DataFrame([{"query_group_id": Path(relpath).stem}]).to_parquet(
+            output_root / "features_corrected" / filename,
             index=False,
         )
     payload = {
         "bundle_name": "arrow_source",
-        "assets": {
-            "featureless_rows": {
-                "root": "labels",
-                "files": source_files,
-            },
-        },
-        "models": {"classic": source_classic},
+        "assets": {"featureless_rows": {"root": "labels", "files": source_files}},
+        "models": source_models,
         "expected_metrics": {},
     }
-    source_root.mkdir(parents=True, exist_ok=True)
-    (source_root / "bundle.json").write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    manifest = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    for root in (source_root, output_root):
+        (root / "bundle.json").write_bytes(manifest)
     source_bytes = {
         path.relative_to(source_root): path.read_bytes() for path in source_root.rglob("*") if path.is_file()
     }
-    output_root.mkdir(parents=True, exist_ok=True)
-    (output_root / "bundle.json").write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    for relpath in source_files.values():
-        output_path = output_root / "features_corrected" / Path(relpath).name
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame([{"query_group_id": Path(relpath).stem}]).to_parquet(output_path, index=False)
-
     source_bundle = promoted_train.load_bundle(source_root)
     assert source_bundle.root == source_root.resolve()
     assert source_bundle.bundle_name == "arrow_source"
-    assert source_bundle.models == {"classic": source_classic}
+    assert source_bundle.models == source_models
     assert source_bundle.expected_metrics == {}
 
     bundle = promoted_train._finalize_arrow_rust_bundle_metadata(  # noqa: SLF001
         source_bundle=source_bundle,
         output_bundle_root=output_root,
-        target={"feature_count": 1, "features": ["f0"], "params": {"n_estimators": 10}, "metrics": {}},
+        target=_target(n_estimators=10) | {"metrics": {}},
         selected_keys=list(source_files),
         retrieval_top_k=retrieval_top_k,
     )
@@ -358,7 +302,7 @@ def test_finalized_arrow_materialization_bundle_loads_all_optional_eval_paths(tm
     assert b"\r" not in bundle_bytes
     assert bundle_bytes == (json.dumps(persisted, indent=2, sort_keys=True) + "\n").encode("utf-8")
     assert persisted["models"]["classic"]["retrieval_top_k"] == retrieval_top_k
-    assert source_bundle.models == {"classic": source_classic}
+    assert source_bundle.models == source_models
     assert {path: (source_root / path).read_bytes() for path in source_bytes} == source_bytes
     assert bundle.assets["corrected_feature_rows"]["root"] == "features_corrected"
     assert bundle.models["classic"]["s_park_eval_path"] == "features_corrected/s_park.parquet"
@@ -374,62 +318,86 @@ def test_finalized_arrow_materialization_bundle_loads_all_optional_eval_paths(tm
         assert len(pd.read_parquet(classic_training._resolve_path(bundle, path))) == 1  # noqa: SLF001
 
 
-def _valid_observed_metrics() -> dict[str, Any]:
-    return promoted_train._observed_official_metrics(  # noqa: SLF001
-        {
-            "training_summary": {"rows": 10, "positive_rows": 3},
-            "abstain_rule": {"promoted_logistic_gate": {"mode": "promoted_logistic_topk_multiclass_l2"}},
-            "stratified_eval_test_split": {
-                "overall": {
-                    "test": {
-                        "n_queries": 100,
-                        "accuracy": 0.9,
-                        "balanced_accuracy": 0.9,
-                        "error_rate": 0.1,
-                        "errors": 10,
-                        "false_abstain": 4,
-                        "false_link": 3,
-                        "wrong_candidate_link": 3,
-                    }
-                }
-            },
-        }
+def _evaluation_summary(rows: int, positive_rows: int, **test_metrics: int | float) -> dict[str, Any]:
+    return {
+        "training_summary": {"rows": rows, "positive_rows": positive_rows},
+        "stratified_eval_test_split": {"overall": {"test": test_metrics}},
+    }
+
+
+@pytest.fixture
+def observed_metrics() -> dict[str, Any]:
+    summary = _evaluation_summary(
+        10,
+        3,
+        n_queries=100,
+        accuracy=0.9,
+        balanced_accuracy=0.9,
+        error_rate=0.1,
+        errors=10,
+        false_abstain=4,
+        false_link=3,
+        wrong_candidate_link=3,
     )
+    summary["abstain_rule"] = {"promoted_logistic_gate": {"mode": "promoted_logistic_topk_multiclass_l2"}}
+    return promoted_train._observed_official_metrics(summary)  # noqa: SLF001
 
 
-def test_observed_official_metrics_validate_weighted_error_and_counts() -> None:
-    observed = _valid_observed_metrics()
-    promoted_train._validate_observed_official_metrics(observed)  # noqa: SLF001
+def test_observed_official_metrics_validate_weighted_error_and_counts(observed_metrics: dict[str, Any]) -> None:
+    promoted_train._validate_observed_official_metrics(observed_metrics)  # noqa: SLF001
 
-    assert observed["false_abstain_error_rate"] == pytest.approx(0.04)
-    assert observed["false_link_error_rate"] == pytest.approx(0.03)
-    assert observed["wrong_link_error_rate"] == pytest.approx(0.03)
-    assert observed["weighted_average_error"] == pytest.approx(((0.25 * 0.04) + 0.03 + (1.5 * 0.03)) / 2.75)
-
-    incomplete = observed.copy()
-    incomplete.pop("weighted_average_error")
-    with pytest.raises(ValueError, match="complete official metric set"):
-        promoted_train._validate_observed_official_metrics(incomplete)  # noqa: SLF001
-
-    for field, value, message in (
-        ("stratified_test_accuracy", float("nan"), "must be finite"),
-        ("stratified_test_accuracy", 1.1, r"must be in \[0, 1\]"),
-        ("stratified_test_errors", -1, "nonnegative integer"),
-        ("training_rows", 0, "training counts are inconsistent"),
-        ("stratified_test_errors", 101, "test counts are inconsistent"),
-    ):
-        with pytest.raises(ValueError, match=message):
-            promoted_train._validate_observed_official_metrics(observed | {field: value})  # noqa: SLF001
+    assert observed_metrics["false_abstain_error_rate"] == pytest.approx(0.04)
+    assert observed_metrics["false_link_error_rate"] == pytest.approx(0.03)
+    assert observed_metrics["wrong_link_error_rate"] == pytest.approx(0.03)
+    assert observed_metrics["weighted_average_error"] == pytest.approx(((0.25 * 0.04) + 0.03 + (1.5 * 0.03)) / 2.75)
 
 
-def test_observed_official_metrics_reject_invalid_error_weights() -> None:
-    observed = _valid_observed_metrics()
-    for value, message in ((0.0, "must be positive"), (2.0, "must equal the official value")):
-        weights = {**promoted_train.WEIGHTED_ERROR_WEIGHTS, "false_link_error_rate": value}
-        with pytest.raises(ValueError, match=message):
-            promoted_train._validate_observed_official_metrics(  # noqa: SLF001
-                observed | {"weighted_average_error_weights": weights},
-            )
+def test_observed_official_metrics_require_complete_set(observed_metrics: dict[str, Any]) -> None:
+    del observed_metrics["weighted_average_error"]
+    with pytest.raises(ValueError, match=r"complete official metric set: missing=\['weighted_average_error'\]"):
+        promoted_train._validate_observed_official_metrics(observed_metrics)  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("stratified_test_accuracy", float("nan"), "'stratified_test_accuracy' must be finite"),
+        ("stratified_test_accuracy", 1.1, "'stratified_test_accuracy' must be in [0, 1]"),
+        ("stratified_test_errors", -1, "'stratified_test_errors' must be a nonnegative integer"),
+        ("training_rows", 0, "observed training counts are inconsistent"),
+        ("stratified_test_errors", 101, "observed test counts are inconsistent"),
+    ],
+    ids=[
+        "nonfinite-accuracy",
+        "out-of-range-accuracy",
+        "negative-errors",
+        "zero-training-rows",
+        "errors-exceed-queries",
+    ],
+)
+def test_observed_official_metrics_reject_invalid_values(
+    observed_metrics: dict[str, Any],
+    field: str,
+    value: int | float,
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=re.escape(message) + "$"):
+        promoted_train._validate_observed_official_metrics(observed_metrics | {field: value})  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [(0.0, "must be positive"), (2.0, "must equal the official value 1.0")],
+    ids=["zero-weight", "nonofficial-weight"],
+)
+def test_observed_official_metrics_reject_invalid_error_weights(
+    observed_metrics: dict[str, Any],
+    value: float,
+    message: str,
+) -> None:
+    observed_metrics["weighted_average_error_weights"]["false_link_error_rate"] = value
+    with pytest.raises(ValueError, match=re.escape(f"weight 'false_link_error_rate' {message}") + "$"):
+        promoted_train._validate_observed_official_metrics(observed_metrics)  # noqa: SLF001
 
 
 def test_query_prediction_export_is_deterministic(tmp_path: Path) -> None:
@@ -461,253 +429,226 @@ def test_query_prediction_export_is_deterministic(tmp_path: Path) -> None:
     assert written["query_safe_target_source"].tolist() == ["manual_override", "retrieved_window"]
 
 
-@pytest.mark.parametrize("problem", [None, "unreviewed-singletons", "missing-test-group", "frozen"])
-def test_release_serializes_complete_bundle_before_evaluation(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    problem: str | None,
-) -> None:
-    target = {
-        "features": ["f0"],
-        "feature_count": 1,
-        "params": {"n_estimators": 1},
-        "metrics": {"stratified_test_errors": 0},
-    }
-    source_root = tmp_path / "source"
-    _write_arrow_root(source_root, dataset="replay_demo", replay=True)
-    _write_linker_inputs(source_root, leak=False)
-    _write_singleton_orcid_views(
-        source_root, view_count=10, positive_view_count=0 if problem == "unreviewed-singletons" else 1
-    )
-    if problem == "missing-test-group":
-        labels = source_root / "labels" / "hwang_eval.parquet"
-        pd.read_parquet(labels).assign(query_group_id="hwang:other").to_parquet(labels, index=False)
-    bundle = promoted_train.load_bundle(source_root)
-    bundle.models["classic"]["best_params"] = {"n_estimators": 1}
-    map_path = bundle.root / "incremental_patent_tasks" / "initial_query_source_map.jsonl"
-    map_path.parent.mkdir(parents=True)
+@pytest.fixture(scope="module")
+def release_source_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("linker_release") / "source"
+    _write_arrow_root(root, dataset="replay_demo", replay=True)
+    _write_linker_inputs(root, leak=False)
+    _write_singleton_orcid_views(root, view_count=10, positive_view_count=1)
+    map_path = root / "incremental_patent_tasks" / "initial_query_source_map.jsonl"
+    map_path.parent.mkdir()
     map_path.write_bytes(b"")
-    map_digest = hashlib.sha256(b"").hexdigest()
-    summary = {
-        "training_summary": {"rows": 3, "positive_rows": 1},
+    return root
+
+
+@pytest.fixture
+def release_source(tmp_path: Path, release_source_template: Path) -> Path:
+    source = tmp_path / "source"
+    copy_template(release_source_template, source)
+    return source
+
+
+def _release_args(source: Path, output: Path) -> list[str]:
+    return _training_args(
+        source_bundle_root=source, output_dir=output, name_counts_index_root=source / "name_counts_index"
+    )
+
+
+@pytest.fixture
+def release_summary() -> dict[str, Any]:
+    summary = _evaluation_summary(
+        3,
+        1,
+        n_queries=1,
+        accuracy=0.0,
+        balanced_accuracy=0.0,
+        error_rate=1.0,
+        errors=1,
+        false_abstain=1,
+        false_link=0,
+        wrong_candidate_link=0,
+    )
+    return summary | {
         "abstain_rule": {"calibration_metrics": {"accuracy": 0.75}},
         "overall_s2and_eval": {"w25": {"overall": {"accuracy": 0.5}}},
-        "stratified_eval_test_split": {
-            "overall": {
-                "test": {
-                    "accuracy": 0.0,
-                    "balanced_accuracy": 0.0,
-                    "error_rate": 1.0,
-                    "n_queries": 1,
-                    "errors": 1,
-                    "false_abstain": 1,
-                    "false_link": 0,
-                    "wrong_candidate_link": 0,
-                }
-            }
-        },
     }
-    order: list[str] = []
 
-    def save_artifact(model: Any, artifact_dir: Path, **kwargs: Any) -> dict[str, Any]:
-        order.append("serialize")
-        assert model is calibrated.model
-        assert kwargs["target_spec"] == target
-        artifact_dir.mkdir()
-        (artifact_dir / "booster.lgb").write_bytes(b"calibrated-booster\n")
-        return {
-            "booster_sha256": "a" * 64,
-            "pairwise_bundle_binding_digest": "b" * 64,
-            "target_spec_digest": "c" * 64,
-            "retrieval_top_k": 25,
-        }
 
-    monkeypatch.setattr(promoted_train, "_load_target", lambda _path: target)  # noqa: SLF001
-    monkeypatch.setattr(
-        promoted_train,
-        "load_packaged_artifact_authority",
-        lambda **_kwargs: SimpleNamespace(
-            hashes=dict(EXPLICIT_ARTIFACT_HASHES), name_tuples=SimpleNamespace(pairs=frozenset())
-        ),
-    )
-    monkeypatch.setattr(promoted_train, "pairwise_bundle_binding", lambda _path, **_kwargs: {"test": "binding"})
-    monkeypatch.setattr(promoted_train, "require_arrow_name_counts_index_for_clusterer", lambda *_a, **_kw: None)
-
-    training_authorities: list[Any] = []
-    stage_summaries: dict[str, list[dict[str, Any]]] = {}
-
-    def materialize(**_kwargs: Any) -> tuple[Any, list[dict[str, Any]]]:
-        stage = "materialize_training" if "materialize_training" not in order else "materialize_evaluation"
-        if stage == "materialize_training":
-            training_authorities.append(_kwargs["holdout_identities"])
-            assert _kwargs["table_keys"] == ("train_path",)
-        else:
-            assert "holdout_identities" not in _kwargs
-            assert set(_kwargs["table_keys"]) == {"classic_gate_source_path", "s2and_eval_path", "hwang_eval_path"}
-        order.append(stage)
-        stage_summaries[stage] = [{**item, "stage": stage} for item in FULL_MATERIALIZATION_SUMMARIES]
-        return bundle, stage_summaries[stage]
-
-    monkeypatch.setattr(
-        promoted_train,
-        "_materialize_arrow_rust_feature_bundle",
-        materialize,
-    )
-    output_dir = tmp_path / "out"
-    query_predictions_bytes = b"query_case_id\nquery-1\n"
+@pytest.fixture
+def release_steps(monkeypatch: pytest.MonkeyPatch, release_summary: dict[str, Any]) -> Mock:
+    steps = Mock()
+    model, artifact = object(), object()
     calibrated = classic_training.CalibratedClassicModel(
-        model=cast(Any, object()),
-        gate_config={"model_type": "test"},
-        retrieval_top_k=25,
-        training_summary=summary["training_summary"],
-        abstain_rule_summary={},
+        cast(Any, model), {"model_type": "test"}, 25, release_summary["training_summary"], {}
     )
+    predictions = b"query_case_id\nquery-1\n"
+    prediction_report = {
+        "sha256": hashlib.sha256(predictions).hexdigest(),
+        "bytes": len(predictions),
+        "rows": 1,
+        "columns": ["query_case_id"],
+    }
 
-    def fit_linker(_bundle: Any, **_kwargs: Any) -> Any:
-        assert _kwargs["gate_config"]["training_summary"] == {"t_full": 0.7, "t_init": 0.72}
-        if problem == "frozen":
-            assert set(_kwargs["frozen_task_rows"]) == {"fit_pool"}
-            assert "holdout_identities" not in _kwargs
-            assert not _bundle.assets
-        else:
-            assert _kwargs["holdout_identities"] is training_authorities[0]
-            assert _kwargs["pre_materialization_holdout_summary"] == {"rows_removed": 0}
-        order.append("fit")
-        return calibrated
-
-    def finalize_bundle(**kwargs: Any) -> Any:
-        order.append("finalize")
-        complete_model_dir = Path(kwargs["output_bundle_dir"])
-        complete_model_dir.mkdir()
-        manifest_path = complete_model_dir / "manifest.json"
-        manifest_path.write_text("{}\n", encoding="utf-8")
-        return SimpleNamespace(manifest_path=manifest_path)
-
-    loaded_artifact = SimpleNamespace()
-
-    def load_complete(path: Path, **_kwargs: Any) -> Any:
-        order.append("reload")
-        assert Path(path).is_dir()
-        return SimpleNamespace(incremental_linker_artifact=loaded_artifact)
-
-    def evaluate_linker(_bundle: Any, **kwargs: Any) -> Any:
-        order.append("evaluate")
-        assert kwargs["artifact"] is loaded_artifact
-        return classic_training.ClassicEvaluation(
-            summary=summary,
-            query_predictions={
-                "sha256": hashlib.sha256(query_predictions_bytes).hexdigest(),
-                "bytes": len(query_predictions_bytes),
-                "rows": 1,
-                "columns": ["query_case_id"],
-            },
+    def serialize(actual_model: object, directory: Path, **kwargs: Any) -> dict[str, Any]:
+        assert actual_model is model
+        assert kwargs["target_spec"] == _target()
+        directory.mkdir()
+        (directory / "booster.lgb").write_bytes(b"calibrated-booster\n")
+        return dict(
+            booster_sha256="a" * 64,
+            pairwise_bundle_binding_digest="b" * 64,
+            target_spec_digest="c" * 64,
+            retrieval_top_k=25,
         )
 
-    monkeypatch.setattr(promoted_train, "fit_linker", fit_linker)
-    monkeypatch.setattr(promoted_train, "evaluate_linker", evaluate_linker)
-    monkeypatch.setattr(promoted_train, "save_incremental_linking_artifact", save_artifact)
-    monkeypatch.setattr(promoted_train, "finalize_production_bundle", finalize_bundle)
-    monkeypatch.setattr(promoted_train, "load_production_model", load_complete)
-    validate_observed_metrics = promoted_train._validate_observed_official_metrics  # noqa: SLF001
+    def finalize(*, output_bundle_dir: Path, **_kwargs: Any) -> SimpleNamespace:
+        output_bundle_dir.mkdir()
+        manifest = output_bundle_dir / "manifest.json"
+        manifest.write_bytes(b"{}\n")
+        return SimpleNamespace(manifest_path=manifest)
 
-    def validate_metrics(metrics: dict[str, Any], *, ranker_refit: bool) -> None:
-        order.append("validate")
-        validate_observed_metrics(metrics, ranker_refit=ranker_refit)
+    def reload(path: Path, **_kwargs: Any) -> SimpleNamespace:
+        assert path.is_dir()
+        return SimpleNamespace(incremental_linker_artifact=artifact)
 
-    monkeypatch.setattr(promoted_train, "_validate_observed_official_metrics", validate_metrics)
-    monkeypatch.setattr(
-        promoted_train,
-        "load_clusterer",
-        lambda *_args, **_kwargs: SimpleNamespace(production_model_release_version="9.9"),
+    def evaluate(_bundle: Any, **kwargs: Any) -> classic_training.ClassicEvaluation:
+        assert kwargs["artifact"] is artifact
+        return classic_training.ClassicEvaluation(summary=release_summary, query_predictions=prediction_report)
+
+    steps.fit.return_value = calibrated
+    steps.serialize.side_effect = serialize
+    steps.finalize.side_effect = finalize
+    steps.reload.side_effect = reload
+    steps.evaluate.side_effect = evaluate
+    steps.validate.side_effect = promoted_train._validate_observed_official_metrics  # noqa: SLF001
+    _stub_training(
+        monkeypatch,
+        fit_linker=steps.fit,
+        save_incremental_linking_artifact=steps.serialize,
+        finalize_production_bundle=steps.finalize,
+        load_production_model=steps.reload,
+        evaluate_linker=steps.evaluate,
+        _validate_observed_official_metrics=steps.validate,
     )
-    args = [
-        *COMMON_TRAINING_ARGS,
-        "--name-counts-index-root",
-        str(source_root / "name_counts_index"),
-        "--output-dir",
-        str(output_dir),
-    ]
-    if problem == "frozen":
+    return steps
 
-        def reject_source(*_args: Any, **_kwargs: Any) -> Any:
-            pytest.fail("Frozen fit accessed 1.4 inputs or evaluation")
 
-        for name in ("load_bundle", "preflight_source_rows", "evaluate_linker"):
-            monkeypatch.setattr(promoted_train, name, reject_source)
-        role_names = ("fit_pool", "gate_thresh")
-        roles = tmp_path / "roles.json"
-        roles.write_text(
-            json.dumps(assign_block_roles([BlockSpec(f"test {i}", 2) for i in range(2)], dict.fromkeys(role_names, 1))),
-            encoding="utf-8",
-        )
-        manifest = tmp_path / "tasks.json"
-        manifest.write_text("{}", encoding="utf-8")
-        args.extend(
-            [
-                "--linker-task-manifest",
-                str(manifest),
-                "--block-role-assignments",
-                str(roles),
-            ]
-        )
+def test_release_serializes_complete_bundle_before_evaluation(
+    release_source: Path,
+    release_summary: dict[str, Any],
+    release_steps: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bundle = promoted_train.load_bundle(release_source)
+    bundle.models["classic"]["best_params"] = _target()["params"]
+    summaries = {
+        stage: [
+            {"table_key": key, "rows": 1, "label_filtering": {"train_holdout": {"rows_removed": 0}}, "stage": stage}
+            for key in promoted_train.REQUIRED_TABLE_KEYS
+        ]
+        for stage in ("training", "evaluation")
+    }
+    release_steps.materialize.side_effect = [(bundle, summaries[stage]) for stage in summaries]
+    monkeypatch.setattr(promoted_train, "_materialize_arrow_rust_feature_bundle", release_steps.materialize)
+    output = release_source.parent / "out"
+    promoted_train.main(_release_args(release_source, output))
 
-        def materialize_frozen_tasks(
-            path: Path, *_args: Any, **_kwargs: Any
-        ) -> tuple[dict[str, pd.DataFrame], list[dict[str, Any]]]:
-            assert path == manifest
-            order.append("materialize_training")
-            stage_summaries["materialize_training"] = []
-            return {"fit_pool": pd.DataFrame()}, []
-
-        monkeypatch.setattr(promoted_train, "_materialize_frozen_linker_tasks", materialize_frozen_tasks)
-    else:
-        args.extend(["--source-bundle-root", str(source_root)])
-    if problem in {"unreviewed-singletons", "missing-test-group"}:
-        message = {
-            "unreviewed-singletons": "0/10 marked negative_singleton_orcid views",
-            "missing-test-group": "did not all match source rows.*hwang:q1",
-        }[problem]
-        with pytest.raises(ValueError, match=message):
-            promoted_train.main(args)
-        assert not output_dir.exists()
-        assert not order
-        return
-
-    promoted_train.main(args)
-
+    expected_order = ["materialize", "fit", "serialize", "finalize", "reload", "materialize", "evaluate", "validate"]
+    assert [name for name, _, _ in release_steps.mock_calls] == expected_order
+    train, evaluate = (call.kwargs for call in release_steps.materialize.call_args_list)
+    assert train["table_keys"] == ("train_path",)
+    assert set(evaluate["table_keys"]) == EVALUATION_TABLE_KEYS
+    assert "holdout_identities" not in evaluate
+    fit = release_steps.fit.call_args.kwargs
+    assert fit["holdout_identities"] is train["holdout_identities"]
+    assert fit["pre_materialization_holdout_summary"] == {"rows_removed": 0}
+    assert fit["gate_config"]["training_summary"] == GATE_CUTOFFS
     result = json.loads(capsys.readouterr().out)
-    if problem == "frozen":
-        assert order == ["materialize_training", "fit", "serialize", "finalize", "reload"]
-        assert result["training_summary"] == summary["training_summary"]
-        assert result["feature_materialization_summaries"]["evaluation"] == []
-        assert json.loads((output_dir / "linker_training_report.json").read_text()) == result
-        return
-    assert order == [
-        "materialize_training",
+    assert result["pairwise_bundle_binding"] == PAIRWISE_BINDING
+    assert result["initial_query_sources_sha256"] == hashlib.sha256(b"").hexdigest()
+    assert result["complete_model_path"] == str(output / "pairwise-stage")
+    assert result["query_predictions"]["rows"] == 1
+    assert result["evaluation_summary"] == release_summary
+    assert result["feature_materialization_summaries"] == summaries
+    report = output / "linker_evaluation_report.json"
+    assert set(output.iterdir()) == {output / "pairwise-stage", report}
+    assert json.loads(report.read_text(encoding="utf-8")) == result
+
+
+@pytest.mark.parametrize(
+    ("filename", "column", "value", "message"),
+    [
+        ("s2and_eval.parquet", "label", 0, "0/10 marked negative_singleton_orcid views with a positive label"),
+        (
+            "hwang_eval.parquet",
+            "query_group_id",
+            "hwang:other",
+            "Stratified split assignments did not all match source rows:.*hwang:q1",
+        ),
+    ],
+    ids=["unreviewed-singletons", "missing-test-group"],
+)
+def test_release_rejects_invalid_source_before_materialization(
+    release_source: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+    column: str,
+    value: str | int,
+    message: str,
+) -> None:
+    path = release_source / "labels" / filename
+    rows = pd.read_parquet(path)
+    rows.loc[0, column] = value
+    rows.to_parquet(path, index=False)
+    materialize = Mock(side_effect=AssertionError("invalid source reached materialization"))
+    _stub_training(monkeypatch, _materialize_arrow_rust_feature_bundle=materialize)
+    output = release_source.parent / "out"
+    with pytest.raises(ValueError, match=message):
+        promoted_train.main(_release_args(release_source, output))
+
+    materialize.assert_not_called()
+    assert not output.exists()
+
+
+def test_frozen_release_serializes_without_legacy_inputs_or_evaluation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    release_summary: dict[str, Any],
+    release_steps: Mock,
+) -> None:
+    manifest, roles, output = (tmp_path / name for name in ("tasks.json", "roles.json", "out"))
+    manifest.write_bytes(b"{}")
+    blocks = [BlockSpec("test 0", 2), BlockSpec("test 1", 2)]
+    roles.write_text(json.dumps(assign_block_roles(blocks, {"fit_pool": 1, "gate_thresh": 1})), encoding="utf-8")
+
+    def reject_legacy_step(*_args: Any, **_kwargs: Any) -> Never:
+        pytest.fail("Frozen fit accessed legacy inputs or evaluation")
+
+    for name in ("load_bundle", "preflight_source_rows", "evaluate_linker"):
+        monkeypatch.setattr(promoted_train, name, reject_legacy_step)
+    release_steps.materialize.return_value = {"fit_pool": pd.DataFrame()}, []
+    monkeypatch.setattr(promoted_train, "_materialize_frozen_linker_tasks", release_steps.materialize)
+    promoted_train.main(_training_args(output_dir=output, linker_task_manifest=manifest, block_role_assignments=roles))
+
+    assert [name for name, _, _ in release_steps.mock_calls] == [
+        "materialize",
         "fit",
         "serialize",
         "finalize",
         "reload",
-        "materialize_evaluation",
-        "evaluate",
-        "validate",
     ]
-    assert result["pairwise_bundle_binding"] == {"test": "binding"}
-    assert result["initial_query_sources_sha256"] == map_digest
-    assert result["complete_model_path"] == str(output_dir / "pairwise-stage")
-    assert result["query_predictions"]["rows"] == 1
-    assert result["evaluation_summary"] == summary
-    assert result["feature_materialization_summaries"] == {
-        "training": stage_summaries["materialize_training"],
-        "evaluation": stage_summaries["materialize_evaluation"],
-    }
-    assert set(output_dir.iterdir()) == {
-        output_dir / "pairwise-stage",
-        output_dir / "linker_evaluation_report.json",
-    }
-    written_report = json.loads((output_dir / "linker_evaluation_report.json").read_text(encoding="utf-8"))
-    assert written_report == result
+    assert release_steps.materialize.call_args.args[0] == manifest
+    fit = release_steps.fit.call_args
+    assert set(fit.kwargs["frozen_task_rows"]) == {"fit_pool"}
+    assert "holdout_identities" not in fit.kwargs
+    assert not fit.args[0].assets
+    assert fit.kwargs["gate_config"]["training_summary"] == GATE_CUTOFFS
+    result = json.loads(capsys.readouterr().out)
+    assert result["training_summary"] == release_summary["training_summary"]
+    assert result["feature_materialization_summaries"]["evaluation"] == []
+    assert json.loads((output / "linker_training_report.json").read_text(encoding="utf-8")) == result
 
 
 def _fixed_ranker_fixture(tmp_path: Path, *, counts_hash: str | None = None) -> tuple[Path, Path, str]:
@@ -779,89 +720,103 @@ def _fixed_ranker_source_fixture(tmp_path: Path) -> Path:
     return source
 
 
-@pytest.mark.parametrize("check", ["run", "contract", "source_manifest"])
-def test_fixed_ranker_run_preserves_booster_with_cutoff_gate(
-    tmp_path: Path, check: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture(scope="module")
+def fixed_ranker_template(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
     from s2and._sha256 import sha256_file
+
+    root = tmp_path_factory.mktemp("fixed_ranker")
+    source = _fixed_ranker_source_fixture(root)
+    counts_hash = sha256_file(source / "datasets/replay_demo/name_counts_index/name_counts_index/manifest.json")
+    _, _, digest = _fixed_ranker_fixture(root, counts_hash=counts_hash)
+    return root, digest
+
+
+@pytest.fixture
+def fixed_ranker(tmp_path: Path, fixed_ranker_template: tuple[Path, str]) -> tuple[Path, str]:
+    template, digest = fixed_ranker_template
+    copy_template(template, tmp_path)
+    return tmp_path / "fixed", digest
+
+
+def _fixed_ranker_args(root: Path, fixed: Path, digest: str) -> list[str]:
+    source = root / "source"
+    return _training_args(
+        source_bundle_root=source,
+        output_dir=root / "out",
+        pairwise_model_path=root / "pairwise",
+        target_json=root / "target.json",
+        fixed_ranker_bundle=fixed,
+        expected_ranker_sha256=digest,
+        name_counts_index_root=source / "datasets/replay_demo/name_counts_index/name_counts_index",
+    )
+
+
+@pytest.mark.parametrize(
+    ("directory", "override", "message"),
+    [
+        ("fixed", {"format_version": 999}, "Production model bundle format_version must equal supported version"),
+        ("pairwise", {"feature_contract_version": 2}, "Unsupported production model bundle feature_contract_version"),
+    ],
+    ids=["ranker-manifest-version", "pairwise-feature-contract"],
+)
+def test_fixed_ranker_rejects_incompatible_manifest(
+    tmp_path: Path,
+    fixed_ranker: tuple[Path, str],
+    directory: str,
+    override: dict[str, int],
+    message: str,
+) -> None:
+    path = tmp_path / directory / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(manifest | override), encoding="utf-8")
+    fixed, digest = fixed_ranker
+    with pytest.raises(ValueError, match="^" + message):
+        if directory == "fixed":
+            promoted_train._load_fixed_ranker(fixed, digest)
+        else:
+            promoted_train.run(promoted_train.build_parser().parse_args(_fixed_ranker_args(tmp_path, fixed, digest)))
+    assert not (tmp_path / "out").exists()
+
+
+def test_fixed_ranker_run_preserves_booster_with_cutoff_gate(tmp_path: Path, fixed_ranker: tuple[Path, str]) -> None:
     from s2and.production_model import load_production_model
 
-    source = _fixed_ranker_source_fixture(tmp_path)
-    counts = source / "datasets" / "replay_demo" / "name_counts_index" / "name_counts_index"
-    pairwise, fixed, digest = _fixed_ranker_fixture(tmp_path, counts_hash=sha256_file(counts / "manifest.json"))
-    output = tmp_path / "out"
-    args = promoted_train.build_parser().parse_args(
-        [
-            "--source-bundle-root",
-            str(source),
-            "--output-dir",
-            str(output),
-            "--pairwise-model-path",
-            str(pairwise),
-            "--target-json",
-            str(tmp_path / "target.json"),
-            "--name-counts-index-root",
-            str(counts),
-            "--fixed-ranker-bundle",
-            str(fixed),
-            "--expected-ranker-sha256",
-            digest,
-            "--gate-cutoffs",
-            "0.7",
-            "0.72",
-            "--n-jobs",
-            "1",
-        ]
-    )
-    if check == "source_manifest":
-        path = fixed / "manifest.json"
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        path.write_text(json.dumps({**payload, "format_version": 999}), encoding="utf-8")
-        with pytest.raises(ValueError, match="format_version"):
-            promoted_train._load_fixed_ranker(fixed, digest)
-    elif check == "contract":
-        # Pairwise heads from an older feature contract cannot back a current ranker.
-        path = pairwise / "manifest.json"
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-        path.write_text(json.dumps({**manifest, "feature_contract_version": 2}), encoding="utf-8")
-        with pytest.raises(ValueError, match="Unsupported production model bundle feature_contract_version"):
-            promoted_train.run(args)
-        assert not output.exists()
-    else:
-        target_path = Path(args.target_json)
-        target = json.loads(target_path.read_text(encoding="utf-8"))
-        target["params"]["n_estimators"] = 999
-        target_path.write_text(json.dumps(target), encoding="utf-8")
-        report = promoted_train.run(args)
-        training_tables = {summary["table_key"] for summary in report["feature_materialization_summaries"]["training"]}
-        assert not training_tables
-        complete = Path(report["complete_model_path"])
-        assert report["evaluation_summary"]["training_summary"]["ranker_refit"] is False
-        fixed_booster, _ = promoted_train._load_fixed_ranker(fixed, digest)
-        assert report["n_estimators"] == report["model_params"]["n_estimators"] == fixed_booster.num_trees()
-        assert "training_rows" not in report["observed_metrics"]
-        assert report["observed_metrics"]["stratified_test_queries"] == 1
-        assert report["query_predictions"]["rows"] == 1
-        booster = Path("incremental_linker/booster.lgb")
-        assert (complete / booster).read_bytes() == (fixed / booster).read_bytes()
-        reloaded = load_production_model(complete).incremental_linker_artifact
-        assert reloaded is not None and reloaded.feature_contract_version == INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION
-        assert report["artifact_summary"]["gate_config"]["training_summary"] == {"t_full": 0.7, "t_init": 0.72}
-        assert report["evaluation_summary"]["abstain_rule"]["internal_eval_metrics"]["n_queries"] == 1
+    fixed, digest = fixed_ranker
+    target_path = tmp_path / "target.json"
+    target = json.loads(target_path.read_text(encoding="utf-8"))
+    target["params"]["n_estimators"] = 999
+    target_path.write_text(json.dumps(target), encoding="utf-8")
+    args = promoted_train.build_parser().parse_args(_fixed_ranker_args(tmp_path, fixed, digest))
+    report = promoted_train.run(args)
+
+    assert not report["feature_materialization_summaries"]["training"]
+    complete = Path(report["complete_model_path"])
+    assert report["evaluation_summary"]["training_summary"]["ranker_refit"] is False
+    fixed_booster, _ = promoted_train._load_fixed_ranker(fixed, digest)
+    assert report["n_estimators"] == report["model_params"]["n_estimators"] == fixed_booster.num_trees()
+    assert "training_rows" not in report["observed_metrics"]
+    assert report["observed_metrics"]["stratified_test_queries"] == 1
+    assert report["query_predictions"]["rows"] == 1
+    booster = Path("incremental_linker/booster.lgb")
+    assert (complete / booster).read_bytes() == (fixed / booster).read_bytes()
+    reloaded = load_production_model(complete).incremental_linker_artifact
+    assert reloaded is not None and reloaded.feature_contract_version == INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION
+    assert report["artifact_summary"]["gate_config"]["training_summary"] == GATE_CUTOFFS
+    assert report["evaluation_summary"]["abstain_rule"]["internal_eval_metrics"]["n_queries"] == 1
 
 
 @pytest.mark.parametrize("corrupt", ["digest", "staged_copy"])
 def test_fixed_ranker_publication_rechecks_booster_bytes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corrupt: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corrupt: str, fixed_ranker: tuple[Path, str]
 ) -> None:
-    import shutil
-
+    from s2and._sha256 import sha256_file
     from s2and.incremental_linking import artifact as artifact_module
     from s2and.incremental_linking.artifact import save_incremental_linking_artifact
     from tests.promoted_linking_helpers import tiny_logistic_gate_config
 
-    _, fixed, digest = _fixed_ranker_fixture(tmp_path)
-    source = fixed / "incremental_linker" / "booster.lgb"
+    fixed, digest = fixed_ranker
+    source = fixed / "incremental_linker/booster.lgb"
+    assert sha256_file(source) == digest
     output = tmp_path / "new-artifact"
     if corrupt == "digest":
         digest = digest[::-1]
@@ -875,7 +830,7 @@ def test_fixed_ranker_publication_rechecks_booster_bytes(
                 staged.write(b"x")
 
         monkeypatch.setattr(artifact_module.shutil, "copyfile", copy_then_alter)
-    with pytest.raises(ValueError, match="SHA-256 changed before publication"):
+    with pytest.raises(ValueError, match="^Fixed ranker SHA-256 changed before publication$"):
         save_incremental_linking_artifact(
             None,
             output,

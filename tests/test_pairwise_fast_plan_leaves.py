@@ -37,8 +37,9 @@ def test_leaf_cap_matches_native_lockstep_limit() -> None:
     assert max(samples) > MAX_FAST_PLAN_LEAVES // 2
 
 
-def test_shipped_incumbent_is_within_leaf_cap() -> None:
-    path = REPO_ROOT / "scripts/pairwise/pairwise_incumbent_h13.json"
+@pytest.mark.parametrize("name", ["pairwise_incumbent_h13.json", "pairwise_incumbent_v14.json"])
+def test_shipped_incumbent_is_within_leaf_cap(name: str) -> None:
+    path = REPO_ROOT / "scripts/pairwise" / name
     assert set(train_pairwise._load_incumbent_parameters(path)) == {"main", "nameless"}
 
 

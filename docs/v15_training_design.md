@@ -144,7 +144,9 @@ experimental fit with mining enabled, training samples from the same frozen part
 endpoints, fits only pairs with two ledger scores, and requires mined validation pairs. Judge-only
 `merged_unlabeled` pairs have a separate budget.
 
-For the released pairwise fit, save the recorded `incumbent_parameters` as `incumbents.json`.
+A new release fit competes against the shipped 1.4 recipes: copy
+`scripts/pairwise/pairwise_incumbent_v14.json` to `incumbents.json`. The fit records them as
+`incumbent_parameters`, which a later refit of that release reuses.
 The trainer requires an existing Arrow-backed model plan. Run `scripts.release.write_release_bundles`
 on the prepared snapshot with `--model` omitted. Copy the contents of the `dataset` bundle and the
 `inference/name_counts_index` directory into one fresh root. The dataset manifests resolve the index

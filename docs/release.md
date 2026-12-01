@@ -165,6 +165,7 @@ Run `train_pairwise.py` with that root's model plan and common index.
 Use a separate run output and matrix workspace.
 Search main and nameless models on the declared development data.
 Pass `--incumbent-parameters` to let a known configuration compete with each search winner.
+A new release fit passes `scripts/pairwise/pairwise_incumbent_v14.json`, the shipped 1.4 recipes.
 The training summary records the LightGBM parameters used to fit each winning incumbent.
 Use `--fixed-parameters` instead to refit both heads directly.
 The trainer writes an immutable pairwise-only stage with EPS marked `pending`.

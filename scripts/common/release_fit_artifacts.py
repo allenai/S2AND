@@ -174,11 +174,10 @@ def _check_fit_layout(fit: Path, files: dict[str, Path]) -> None:
     )
     evidence = read_json_object(fit / "evidence/manifest.json")
     requests = generic_dataset_manifests(fit / "requests")
-    if (
-        evidence["snapshot_root"] != "../requests"
-        or {row["dataset"] for row in evidence["blocks"].values()} != requests.keys()
-    ):
+    dataset_evidence = {row["dataset"]: row for row in evidence["blocks"].values()}
+    if evidence["snapshot_root"] != "../requests" or dataset_evidence.keys() != requests.keys():
         raise ValueError("Fit requests must match the accepted identity evidence")
+    check_digest(fit / "requests/manifest.json", evidence["snapshot_sha256"])
     _check_request_metadata(fit / "requests" / SNAPSHOT_BINDING, {FREEZE_SHA256_FIELD})
     for name, path in requests.items():
         base = f"requests/datasets/{name}"
@@ -192,6 +191,11 @@ def _check_fit_layout(fit: Path, files: dict[str, Path]) -> None:
             path.parent / INTAKE_SOURCE_RECORD,
             {"dataset_manifest_sha256", "source_bundle_sha256", "permission_filtered_papers_sha256"},
         )
+        accepted = dataset_evidence[name]
+        check_digest(path, accepted["dataset_manifest_sha256"])
+        check_digest(path.parent / INTAKE_SOURCE_RECORD, accepted["request_source_sha256"])
+        for key, filename in _REQUEST_FILES.items():
+            check_digest(path.parent / filename, manifest["files"][key]["sha256"])
         for table in DATASET_TABLES:
             with pa.memory_map(str(path.parent / _REQUEST_FILES[table]), "r") as stream:
                 _check_columns(

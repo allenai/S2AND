@@ -19,6 +19,7 @@ import pytest
 from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
 from s2and.feature_port import read_arrow_signature_ids
+from s2and.production_bundle import finalize_production_bundle, write_pairwise_production_bundle
 from s2and.production_bundle_contract import PAIRWISE_ONLY_MANIFEST_FILES, PAIRWISE_REPRODUCIBILITY_MANIFEST_FILES
 from s2and.production_training_contract import load_model_plan, load_packaged_artifact_authority
 from scripts.common.arrow_roots import write_root_manifest
@@ -30,11 +31,14 @@ from scripts.common.plan_datasets import (
 )
 from scripts.common.release_fit_artifacts import bind_fit_manifest, publish_fit_inputs
 from scripts.common.release_root_checks import validate_release_root
+from scripts.eps.sweep_eps_on_linking_gold import _hash_directory
 from scripts.intake.requests_to_datasets import convert_requests
 from scripts.release.write_release_bundles import write_release_bundles
 from tests.fixture_templates import copy_template
 from tests.helpers import request_bundle, write_arrow_tables_bundle
 from tests.pairwise_release_helpers import convert_release_arrow, write_pairwise_artifacts, write_pairwise_dataset
+from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
+from tests.test_production_model import _write_synthetic_linker
 
 pytestmark = pytest.mark.tooling
 
@@ -616,3 +620,101 @@ def test_fit_manifest_checks_public_metadata_and_frozen_roles(fit_view: Path, ch
     bind_fit_manifest(fit_view)
     with pytest.raises(ValueError, match=message):
         validate_release_root(fit_view)
+
+
+@pytest.fixture
+def complete_fit(snapshot: Path, fit_view: Path, tmp_path: Path) -> tuple[Path, Path]:
+    for path in (
+        snapshot / "manifest.json",
+        snapshot / "pairwise/model_plan.json",
+        fit_view / "pairwise/model_plan.json",
+    ):
+        _write(path, {**json.loads(path.read_bytes()), "release_version": "1.5"})
+    fit = tmp_path / "producer/fit"
+    pairwise = fit / "pairwise-model"
+    shutil.rmtree(pairwise)
+    authority = load_packaged_artifact_authority(name_counts_index_root=snapshot / "name_counts_index")
+    plan = load_model_plan(fit_view / "pairwise/model_plan.json")
+    clusterer = write_synthetic_pairwise_bundle(
+        tmp_path / "temporary-pairwise", artifact_hashes=authority.hashes, release_version="1.5"
+    )
+    write_pairwise_production_bundle(
+        clusterer,
+        pairwise,
+        release_version="1.5",
+        eps_calibration="calibrated",
+        pairwise_training_config={
+            "input_artifact_hashes": authority.hashes,
+            "source_dataset_names": list(plan.datasets),
+            "model_plan_content_sha256": plan.content_sha256,
+        },
+        pairwise_training_summary={"training_scope": "synthetic"},
+    )
+    linker = tmp_path / "linker"
+    target = _write_synthetic_linker(pairwise, linker, expected_artifact_hashes=authority.hashes)
+    shutil.copyfile(target, fit / "linker-target.json")
+    complete = tmp_path / "complete"
+    finalize_production_bundle(
+        pairwise_bundle_dir=pairwise,
+        incremental_linker_artifact_dir=linker,
+        target_json=target,
+        output_bundle_dir=complete,
+    )
+    _write(fit / "linker-inputs/inputs_binding.json", {"model_sha256": _hash_directory(pairwise)[2]})
+    evidence = fit / "evidence/manifest.json"
+    _write(
+        evidence,
+        {**json.loads(evidence.read_bytes()), "name_counts_index_sha256": authority.name_counts_index.manifest_sha256},
+    )
+    return complete, fit
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("clean", ""),
+        ("stale_table", "Fit artifact digest mismatch: papers.arrow"),
+        ("rewritten_manifest", "Fit artifact digest mismatch: manifest.json"),
+        ("rewritten_source", "Fit artifact digest mismatch: request_source.json"),
+    ],
+)
+def test_publish_complete_fit(
+    snapshot: Path, complete_fit: tuple[Path, Path], tmp_path: Path, change: str, message: str
+) -> None:
+    model, fit = complete_fit
+    output = tmp_path / "release"
+    if change == "clean":
+        write_release_bundles(snapshot, output, model=model, fit_root=fit, skip_source_bundle=True)
+        root = _user_root(output, tmp_path / "synced-final")
+        assert validate_release_root(root)["dataset_manifest_count"] == 1
+        return
+    if change in {"stale_table", "rewritten_manifest"}:
+        path = fit / "requests/datasets/a_lovelace/papers.arrow"
+        with pa.ipc.open_file(path) as reader:
+            table = reader.read_all()
+        table = table.set_column(table.schema.get_field_index("title"), "title", pa.array(["Revised fixture title"]))
+        with pa.OSFile(str(path), "wb") as stream, pa.ipc.new_file(stream, table.schema) as writer:
+            writer.write_table(table)
+        if change == "rewritten_manifest":
+            manifest = path.parent / "manifest.json"
+            payload = json.loads(manifest.read_bytes())
+            payload["files"]["papers"] = {"sha256": sha256_file(path), "byte_count": path.stat().st_size}
+            _write(manifest, payload)
+            collection = fit / "requests/manifest.json"
+            payload = json.loads(collection.read_bytes())
+            payload["dataset_manifests"]["a_lovelace"]["sha256"] = sha256_file(manifest)
+            _write(collection, payload)
+            evidence = fit / "evidence/manifest.json"
+            _write(evidence, {**json.loads(evidence.read_bytes()), "snapshot_sha256": sha256_file(collection)})
+    elif change == "rewritten_source":
+        path = fit / "requests/datasets/a_lovelace/request_source.json"
+        _write(path, {**json.loads(path.read_bytes()), "source_bundle_sha256": "0" * 64})
+    with pytest.raises(ValueError, match=message):
+        write_release_bundles(
+            snapshot,
+            output,
+            model=model,
+            fit_root=fit,
+            skip_source_bundle=True,
+        )
+    _assert_nothing_published(output)

@@ -864,11 +864,14 @@ def main(argv: list[str] | None = None) -> int:
                 copy.replace(out_json)
         else:
             _replace_json(out_json, result)
-        with (args.output_dir / "assignments.csv").open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(["block_key", "role"])
-            for key, role in result["block_to_role"].items():
-                writer.writerow([key, role])
+        # Replace the file so the released hardlink keeps the previous assignments.
+        with tempfile.TemporaryDirectory(dir=args.output_dir) as staging:
+            path = Path(staging) / "assignments.csv"
+            with path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["block_key", "role"])
+                writer.writerows(result["block_to_role"].items())
+            path.replace(args.output_dir / path.name)
         intake_path = evidence.snapshot_root / SNAPSHOT_BINDING
         intake = read_json_object(intake_path)
         _replace_json(intake_path, {**intake, FREEZE_SHA256_FIELD: assignment_digest(out_json)})

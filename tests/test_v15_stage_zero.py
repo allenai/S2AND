@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import tarfile
 from dataclasses import replace
 from datetime import datetime
@@ -1049,7 +1050,10 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         {"fit_pool": 2, "eps_cal": 1, "final_test": 3},
     )
     new_pins = _json(tmp_path / "new-pins.json", {"z last": "final_test"})
-    raised = tmp_path / "raised-freeze"
+    raised = appended_path.parent
+    released_csv = tmp_path / "released-assignments.csv"
+    os.link(raised / "assignments.csv", released_csv)
+    released_digest = sha256_file(released_csv)
     _run(
         assign_block_roles,
         "--blocks",
@@ -1062,9 +1066,11 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         appended_path,
         "--extra-pins-json",
         new_pins,
+        "--overwrite",
         "--output-dir",
         raised,
     )
+    assert sha256_file(released_csv) == released_digest
     assert load_block_roles(raised / "assignments.json").block_to_role == {
         **roles.block_to_role,
         "f aba": "fit_pool",

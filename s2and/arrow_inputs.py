@@ -26,7 +26,6 @@ from s2and.name_counts_index import NameCountsIndex
 ARROW_DATASET_KIND = "s2and_arrow_dataset"
 ARROW_COLLECTION_KIND = "s2and_arrow_collection"
 PUBLIC_DATA_KIND = "s2and_public_data"
-FIT_ARTIFACTS_FIELD = "fit_artifacts"
 
 
 @dataclass(frozen=True)
@@ -282,7 +281,7 @@ def read_arrow_collection_root(
     else:
         raise ValueError(f"{resolved_manifest_path} kind must be {ARROW_COLLECTION_KIND!r} or {PUBLIC_DATA_KIND!r}")
     if kind == PUBLIC_DATA_KIND:
-        expected_fields.update(root_manifest.keys() & {"replay_bundles", FIT_ARTIFACTS_FIELD})
+        expected_fields.update(root_manifest.keys() & {"replay_bundles", "fit_artifacts"})
     if set(root_manifest) != expected_fields:
         raise ValueError(
             f"{resolved_manifest_path} fields mismatch: "

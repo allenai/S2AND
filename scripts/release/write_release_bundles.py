@@ -1,91 +1,60 @@
-"""Write the published inference, dataset, and source bundles from one prepared snapshot.
-
-The snapshot is the output of ``package_corrected_datasets.py``. The dataset bundle
-trains and evaluates models from published Arrow data alone: one complete benchmark
-Arrow dataset per source with its held-out blocks and frozen test pairs, augmented
-Arrow data with fixed pairs, and the incremental linker tasks. The source bundle
-holds the editable records that regenerate the Arrow data. The inference bundle
-holds the common count index and, when supplied, the complete model.
-
-Each bundle mirrors one S3 prefix. Users sync bundles into one local root.
-Files are hardlinked when the output shares the snapshot's volume, otherwise copied.
-"""
+"""Publish inference and Minimal dataset bundles from the merged release work root."""
 
 from __future__ import annotations
 
 import argparse
 import errno
+import gzip
 import json
 import os
 import re
 import shutil
 import sys
 import tempfile
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+from packaging.version import Version
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from s2and._atomic_io import replace_json, write_fresh_json  # noqa: E402
+from s2and._atomic_io import write_fresh_json  # noqa: E402
 from s2and._sha256 import sha256_file  # noqa: E402
-from s2and.arrow_inputs import ArrowDataset, read_arrow_collection_root  # noqa: E402
-from s2and.arrow_provenance import PROVENANCE_FILENAME, verify_conversion_provenance  # noqa: E402
-from s2and.arrow_schema import validate_arrow_schema  # noqa: E402
-from s2and.feature_port import read_arrow_signature_ids  # noqa: E402
-from s2and.incremental_linking.policy import NAME_COUNTS_MANIFEST_SHA256_FIELD  # noqa: E402
-from s2and.name_counts_index import NameCountsIndex  # noqa: E402
-from s2and.production_bundle_contract import infer_bundle_kind  # noqa: E402
-from s2and.production_training_contract import load_model_plan  # noqa: E402
-from scripts.common.email_redaction import (  # noqa: E402
-    redact_source_tree,
-    scan_tree_for_plaintext_emails,
+from s2and.arrow_provenance import PROVENANCE_FILENAME  # noqa: E402
+from s2and.production_bundle_contract import COMPLETE_BUNDLE_KIND, infer_bundle_kind  # noqa: E402
+from scripts.common.arrow_roots import read_json_object, write_root_manifest  # noqa: E402
+from scripts.common.block_roles import (  # noqa: E402
+    BLOCK_BINDINGS_FIELD,
+    FIT_POOL_PROJECTION_VERSION,
+    load_block_roles,
 )
-from scripts.common.initial_query_sources import MAP_RELATIVE_PATH  # noqa: E402
-from scripts.common.plan_datasets import (  # noqa: E402
-    POPULATION_CORRECTIONS_NAME,
-    load_population_corrections,
-    require_arrow_plan,
+from scripts.common.email_redaction import redact_source_tree, scan_tree_for_plaintext_emails  # noqa: E402
+from scripts.common.identity_ledger import INTAKE_SOURCE_RECORD  # noqa: E402
+from scripts.common.release_root_checks import (  # noqa: E402
+    INDEX_FILES,
+    arrow_release_files,
+    pairwise_release_files,
+    permission_digests,
+    release_name,
+    require_directory_inventory,
+    validate_release_root,
 )
-from scripts.common.release_fit_artifacts import (  # noqa: E402
-    FIT_DIRECTORY,
-    check_digest,
-    publish_fit_inputs,
-    requires_fit,
-)
-from scripts.common.release_root_checks import validate_arrow_layout, validate_release_root  # noqa: E402
-from scripts.common.unknown_signatures import load_unknown_signatures  # noqa: E402
+from scripts.common.stage0_invariants import require_fit_pool_coverage, require_linker_task_binding  # noqa: E402
 
-# The giant-block ORCID B3 sweep reads the ORCID-error list from the data root.
-DATASET_FILES = (
-    "LICENSE.txt",
-    "manifest.json",
-    "replay_manifest.json",
-    "bundle.json",
-    "orcid_error_query_signatures.json",
-)
-DATASET_DIRS = ("benchmarks", "datasets", "labels", "components", "splits")
-DATASET_OPTIONAL_FILES = (Path("evaluation_inputs/gold_identity_cases_seed13.json"), MAP_RELATIVE_PATH)
-SOURCE_FILES = ("LICENSE.txt",)
-SOURCE_OPTIONAL_FILES = ("excluded_query_views.json",)
-SOURCE_DIRS = ("corrected_sources",)
-SOURCE_OPTIONAL_DIRS = ("corrected_replay",)
-# Windows reports a cross-volume hardlink as ERROR_NOT_SAME_DEVICE.
 _WINDOWS_NOT_SAME_DEVICE = 17
-# Folders an interrupted conversion leaves behind (".<dataset>.staging-*", ".<dataset>.previous-*").
-# A staging leftover can hold unredacted tables, so a release refuses to copy either kind.
-_STAGING_LEFTOVER = re.compile(r"\..+\.(?:staging|previous)-")
-
-
-def _read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
+_LOCAL_PATH = re.compile(
+    r"(?i)(?<![\w./:\\])(?:file:/|[a-z]:[\w./\\-]|~[\w.-]*[\\/]|"
+    r"[\\/]{2}(?=[\w?.])|[/\\](?=[\w.]))"
+)
+_TEXT_SUFFIXES = {".csv", ".json", ".jsonl", ".lgb", ".log", ".md", ".toml", ".txt", ".tsv", ".yaml", ".yml"}
 
 
 def _place(source: Path, target: Path) -> None:
-    """Hardlink one immutable file, or copy it across volumes."""
-
+    """Hardlink an immutable file, or copy it across volumes."""
+    if source.is_symlink() or not source.is_file():
+        raise ValueError(f"Expected a regular release file: {source}")
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.link(source, target)
@@ -95,440 +64,289 @@ def _place(source: Path, target: Path) -> None:
         shutil.copy2(source, target)
 
 
-def _place_tree(source: Path, target: Path) -> int:
-    count = 0
-    for path in sorted(source.rglob("*")):
-        relative = path.relative_to(source)
-        if any(_STAGING_LEFTOVER.match(part) for part in relative.parts):
-            raise ValueError(
-                f"{source.name}/{relative.as_posix()} is left over from an interrupted conversion; delete it, "
-                "then write the release again"
-            )
-        if path.is_file() and path.suffix != ".lock":
-            _place(path, target / path.relative_to(source))
-            count += 1
-    return count
+def _local_path_in(value: Any) -> bool:
+    if isinstance(value, str):
+        return _LOCAL_PATH.search(value) is not None
+    if isinstance(value, dict):
+        return any(_local_path_in(key) or _local_path_in(item) for key, item in value.items())
+    return isinstance(value, list) and any(map(_local_path_in, value))
+
+
+def _check_text(path: Path) -> None:
+    compressed = path.suffix.lower() == ".gz"
+    suffix = (path.with_suffix("") if compressed else path).suffix.lower()
+    if suffix not in _TEXT_SUFFIXES:
+        return
+    open_text = gzip.open if compressed else Path.open
+    with open_text(path, "rt", encoding="utf-8") as stream:
+        if suffix == ".json":
+            found = _local_path_in(json.load(stream))
+        elif suffix == ".jsonl":
+            found = any(_local_path_in(json.loads(line)) for line in stream if line.strip())
+        else:
+            found = any(_LOCAL_PATH.search(line) for line in stream)
+    if found:
+        raise ValueError(f"Machine-local path in {path.name}")
+
+
+def _place_pairwise(data: Path, dataset: Path, plan: dict[str, Any]) -> None:
+    files = pairwise_release_files(data, plan)
+    # Allow private working artifacts elsewhere in the work root.
+    selected = {path.parent for path in files if path.name in {"test_blocks.json", PROVENANCE_FILENAME}}
+    for directory in selected:
+        require_directory_inventory(data / directory, {path.name for path in files if path.parent == directory})
+    for relative in sorted(files):
+        source, target = data / relative, dataset / relative
+        if relative.name == PROVENANCE_FILENAME:
+            record = read_json_object(source)
+            for entry in record["sources"].values():
+                entry.pop("path", None)
+            write_fresh_json(target, record)
+        else:
+            _place(source, target)
+    legacy_test = dataset / "pairwise/heldout/augmented/test_pairs.json"
+    augmented_test = dataset / "pairwise/augmented/test_pairs.json"
+    if legacy_test.is_file() and not augmented_test.exists():
+        _place(legacy_test, augmented_test)
 
 
 def _place_model(source: Path, target: Path) -> None:
-    """Check and copy the model manifest's exact file allowlist."""
     if (source / "SMOKE_MODE_DO_NOT_SHIP.json").exists():
         raise ValueError("Cannot publish a model marked SMOKE_MODE_DO_NOT_SHIP")
-    manifest_path = source / "manifest.json"
-    hashes = _read_json(manifest_path)["sha256"]
-    infer_bundle_kind(hashes)
-    for name, digest in hashes.items():
-        check_digest(source / name, digest)
+    manifest = source / "manifest.json"
+    hashes = read_json_object(manifest)["sha256"]
+    if infer_bundle_kind(hashes) != COMPLETE_BUNDLE_KIND:
+        raise ValueError("Release requires a complete production model")
+    for name in hashes:
         _place(source / name, target / name)
-    _place(manifest_path, target / manifest_path.name)
+    _place(manifest, target / "manifest.json")
 
 
-def _validate_benchmark_training_metadata(arrow_dataset: ArrowDataset) -> None:
-    """Require the paper, position, and block metadata used to build training data."""
-    import pyarrow.compute as pc
-    import pyarrow.ipc as ipc
-
-    names = ("paper_id", "author_position", "author_block")
-    context = f"{arrow_dataset.root}: benchmark training signatures"
-    with arrow_dataset.use() as lease, lease.open_file("signatures") as source:
-        schema = ipc.open_file(source).schema
-        validate_arrow_schema(schema, table_name="signatures", columns=names)
-        columns = [schema.get_field_index(name) for name in names]
-        reader = ipc.open_file(source, options=ipc.IpcReadOptions(included_fields=columns))
-        for batch_index in range(reader.num_record_batches):
-            batch = reader.get_batch(batch_index)
-            for name in names:
-                values = batch.column(name)
-                if values.null_count:
-                    raise ValueError(f"{context} contain null {name} in batch {batch_index}")
-                if name != "author_position" and pc.any(pc.equal(values, "")).as_py():
-                    raise ValueError(f"{context} contain empty {name} in batch {batch_index}")
-
-
-def _require(condition: bool, message: str) -> None:
-    if not condition:
-        raise ValueError(message)
-
-
-def _random_block_roles(
-    name: str,
-    model: Mapping[str, Path],
-    evaluation: Mapping[str, Path],
-    *,
-    snapshot_benchmark: Path,
-    benchmark: Path,
-    pairwise: Path,
-) -> dict[str, Path]:
-    """Prove that the benchmark Arrow rebuilds the prepared populations, then declare them.
-
-    Reads use the snapshot copy, whose manifest still resolves the shared count index.
-    """
-
-    model_ids = set(_read_json(model["signatures"]))
-    evaluation_ids = set(_read_json(evaluation["signatures"]))
-    blocks = _read_json(evaluation["blocks"])
-    block_ids = {str(member) for members in blocks.values() for member in members}
-    with ArrowDataset.open(snapshot_benchmark) as arrow_dataset:
-        complete = read_arrow_signature_ids(arrow_dataset)
-        _require(bool(complete), f"{name}: benchmark Arrow signatures table has no rows")
-        _validate_benchmark_training_metadata(arrow_dataset)
-    _require(not model_ids & evaluation_ids, f"{name}: development and outer-test signatures overlap")
-    _require(block_ids == evaluation_ids, f"{name}: held-out blocks differ from the outer-test signatures")
-    _require(model_ids | evaluation_ids <= complete, f"{name}: prepared signatures are missing from the benchmark")
-    clusters = _read_json(snapshot_benchmark / f"{name}_clusters.json")
-    selected: dict[str, Any] = {}
-    for cluster_id, cluster in clusters.items():
-        members = [member for member in cluster["signature_ids"] if str(member) in model_ids]
-        if members:
-            selected[cluster_id] = {**cluster, "signature_ids": members}
-    _require(selected == _read_json(model["clusters"]), f"{name}: benchmark clusters do not rebuild the model labels")
-    pair_ids = {
-        str(row[key]) for row in _read_json(evaluation["pairs"]) for key in ("signature_id_1", "signature_id_2")
-    }
-    _require(pair_ids <= block_ids, f"{name}: held-out pairs use signatures outside the held-out blocks")
-    unknown = load_unknown_signatures({"clusters": snapshot_benchmark / f"{name}_clusters.json"})
-    for population, files, ids in (("development", model, model_ids), ("outer-test", evaluation, evaluation_ids)):
-        declared = load_unknown_signatures(files).ids
-        _require(declared == unknown.ids & ids, f"{name}: the {population} unknown list is not the benchmark list")
-
-    heldout = pairwise / "heldout" / name
-    _place(evaluation["blocks"], heldout / "test_blocks.json")
-    _place(evaluation["pairs"], heldout / "test_pairs.json")
-    roles = {
-        "arrow": benchmark / "manifest.json",
-        "clusters": benchmark / f"{name}_clusters.json",
-        "heldout_blocks": heldout / "test_blocks.json",
-        "heldout_pairs": heldout / "test_pairs.json",
-    }
-    if unknown.path is not None:
-        roles["unknown_signatures"] = benchmark / unknown.path.name
-    excluded = complete - model_ids - evaluation_ids
-    if excluded:
-        # Producers can reserve signatures outside both development and the outer test.
-        roles["excluded_signatures"] = pairwise / "excluded" / f"{name}.json"
-        roles["excluded_signatures"].parent.mkdir(parents=True, exist_ok=True)
-        write_fresh_json(roles["excluded_signatures"], sorted(excluded))
-    return roles
-
-
-def _fixed_pair_roles(
-    name: str,
-    model: Mapping[str, Path],
-    evaluation: Mapping[str, Path],
-    *,
-    arrow_source: Path,
+def _place_linker(
+    data: Path,
     dataset: Path,
-    source: Path | None,
-) -> dict[str, Path]:
-    """Publish one Arrow copy with its fixed pairs, and optionally its editable records as source."""
-
-    target = dataset / "pairwise" / name
-    for path in sorted(arrow_source.iterdir()):
-        if path.is_file() and path.name != "manifest.json" and path.suffix != ".lock":
-            _place(path, target / path.name)
-    manifest = _read_json(arrow_source / "manifest.json")
-    # The dataset moves, so only its relative path to the shared count index changes.
-    index = Path(os.path.relpath(dataset / "name_counts_index", target)).as_posix()
-    manifest["paths"]["name_counts_index"] = index
-    write_fresh_json(target / "manifest.json", manifest)
-    _place(model["train_pairs"], target / "train_pairs.csv")
-    _place(model["val_pairs"], target / "val_pairs.csv")
-    _place(evaluation["pairs"], target / "test_pairs.json")
-    if source is not None:
-        for role in ("signatures", "papers", "specter_embeddings"):
-            _place(model[role], source / name / model[role].name)
-    return {
-        "arrow": target / "manifest.json",
-        "train_pairs": target / "train_pairs.csv",
-        "val_pairs": target / "val_pairs.csv",
-        "heldout_pairs": target / "test_pairs.json",
-    }
-
-
-def _resolve_inputs(snapshot: Path) -> tuple[dict[str, Any], dict[str, dict[str, dict[str, Path]]]]:
-    pairwise = snapshot / "pairwise"
-    inputs = _read_json(pairwise / "inputs.json")
-    files = {
-        mode: {
-            name: {role: (pairwise / spec["path"]).resolve() for role, spec in roles.items()}
-            for name, roles in sources.items()
+    tasks_path: Path,
+    assignments: Path,
+    requests_root: Path | None,
+) -> None:
+    manifest = read_json_object(tasks_path)
+    roles = load_block_roles(assignments)
+    table = manifest["tables"]["fit_pool"]
+    blocks = table["blocks"]
+    require_fit_pool_coverage(roles, blocks)
+    if roles.evidence_sha256 is None:
+        raise ValueError("Publishing linker tasks requires ledger-backed block roles")
+    roles.require_assignment(manifest, context="Frozen linker tasks")
+    bindings = manifest.get(BLOCK_BINDINGS_FIELD)
+    selected_bindings = {block: bindings.get(block) for block in blocks} if isinstance(bindings, dict) else None
+    roles.require_bindings({BLOCK_BINDINGS_FIELD: selected_bindings}, blocks, context="Frozen linker tasks")
+    index = data / "name_counts_index"
+    index_digest = sha256_file(index / "manifest.json")
+    binding = require_linker_task_binding(manifest, index_sha256=index_digest)
+    permissions = permission_digests(data / "pairwise/permissions.json")
+    linker = dataset / "linker"
+    tasks = linker / "tasks"
+    _place(tasks_path.parent / table["path"], tasks / "fit_pool.parquet")
+    public_blocks = {}
+    for block, spec in blocks.items():
+        name = release_name(block.replace(" ", "_"))
+        source = tasks_path.parent / spec["arrow_dir"]
+        if (
+            source.is_symlink()
+            or source.name != name
+            or source.parent.name != "datasets"
+            or (requests_root is not None and source.resolve() != requests_root / "datasets" / name)
+        ):
+            raise ValueError(f"Unexpected request dataset for fit_pool block {block!r}: {source}")
+        files = arrow_release_files(source, index)
+        require_directory_inventory(source, files, source_only={INTAKE_SOURCE_RECORD})
+        receipt = source / INTAKE_SOURCE_RECORD
+        if permission_digests(receipt) != permissions:
+            raise ValueError(f"Request permission digests differ from pairwise/permissions.json for {block!r}")
+        if read_json_object(receipt).get("dataset_manifest_sha256") != sha256_file(source / "manifest.json"):
+            raise ValueError(f"Request receipt does not bind the Arrow manifest for {block!r}")
+        request = linker / "requests/datasets" / name
+        for file in sorted(files):
+            _place(source / file, request / file)
+        seed = f"seeds/{name}.parquet"
+        _place(tasks_path.parent / spec["seeds"], tasks / seed)
+        public_blocks[block] = {
+            "arrow_dir": f"../requests/datasets/{name}",
+            "arrow_generation_id": spec["arrow_generation_id"],
+            "seeds": seed,
+            "seeds_sha256": spec["seeds_sha256"],
+            "counts": {"rows": spec["counts"]["rows"]},
         }
-        for mode, sources in inputs["sources"].items()
-    }
-    return inputs, files
+    write_fresh_json(
+        tasks / "manifest.json",
+        {
+            **binding,
+            "retrieval_top_k": manifest["retrieval_top_k"],
+            "tables": {"fit_pool": {"path": "fit_pool.parquet", "sha256": table["sha256"], "blocks": public_blocks}},
+        },
+    )
+    freeze = linker / "freeze"
+    freeze.mkdir()
+    write_fresh_json(
+        freeze / "assignments.json",
+        {
+            "format_version": FIT_POOL_PROJECTION_VERSION,
+            "roles": {"fit_pool": sorted(blocks)},
+            "block_to_role": dict.fromkeys(blocks, "fit_pool"),
+            "pairwise_validation_blocks": sorted(roles.pairwise_validation_blocks),
+            "verification": {"cross_role_orcid_overlap": 0},
+        },
+    )
+
+
+def _verify_privacy(output: Path, *, verify_plaintext: bool) -> None:
+    for directory in ("benchmarks", "pairwise", "linker"):
+        tree = output / "dataset" / directory
+        if tree.is_dir():
+            pending = redact_source_tree(tree, check_only=True)
+            if any(pending.values()):
+                raise ValueError(f"{directory}/ contains emails intake did not redact: {pending}")
+    for path in output.rglob("*"):
+        if path.is_file():
+            _check_text(path)
+    if verify_plaintext and (findings := scan_tree_for_plaintext_emails(output, strict=True)):
+        sample = ", ".join(f"{item['path']} ({item['location']})" for item in findings[:5])
+        raise ValueError(f"Plaintext email scan found {len(findings)} match(es) or unreadable files: {sample}")
+
+
+def _verify_user_root(output: Path, *, linker_training_report: Path | None) -> None:
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=f"{output.name}.verify-") as temporary:
+        view = Path(temporary)
+        for bundle in ("inference", "dataset"):
+            tree = output / bundle
+            for path in tree.rglob("*"):
+                if path.is_file() and not (bundle == "inference" and path.name == "LICENSE.txt"):
+                    _place(path, view / path.relative_to(tree))
+        validate_release_root(view, linker_training_report=linker_training_report)
 
 
 def write_release_bundles(
-    snapshot: Path,
+    data_root: Path,
     output_root: Path,
     *,
     model: Path | None = None,
-    fit_root: Path | None = None,
-    skip_source_bundle: bool = False,
-    scrub_free_text_emails: bool = True,
+    linker_tasks: Path | None = None,
+    requests_root: Path | None = None,
+    block_role_assignments: Path | None = None,
+    linker_training_report: Path | None = None,
     verify_no_plaintext_emails: bool = True,
 ) -> dict[str, Any]:
-    """Write ``inference``, ``dataset``, and optionally ``source`` under ``output_root``.
+    """Stage immutable release inputs, verify the merged view, and publish atomically.
 
     Args:
-        snapshot: Prepared snapshot from ``package_corrected_datasets.py``.
-        output_root: New directory for the bundles.
-        model: Optional complete model directory for the inference bundle.
-        fit_root: Frozen 1.5 fit artifacts and calibrated pairwise model to publish.
-        skip_source_bundle: Omit the ``source`` bundle (recommended for 1.5+).
-        scrub_free_text_emails: Scrub plaintext emails from free-text fields in addition
-            to hashing structured email columns (default on).
-        verify_no_plaintext_emails: Scan every staged file with both email detectors, reject
-            file types, text encodings and Arrow column types the scan cannot read, and fail if any
-            plaintext email remains. Always scan when publishing a model or fit inputs.
-
-    Returns:
-        File counts, byte counts, the dataset model-plan digest, and email redaction counts per tree.
-
-    Raises:
-        FileExistsError: If ``output_root`` exists.
-        ValueError: If the model is bound to another name-count index, the Arrow data
-            does not rebuild the prepared populations, a replay, benchmark or pairwise dataset
-            still needs redaction, an input holds a leftover conversion folder, the staged
-            dataset root fails the normal release-root reader or its conversion provenance, or
-            plaintext emails remain in a scanned bundle.
+        data_root: Work root with the frozen pairwise plan and shared index.
+        output_root: New directory for the inference and dataset bundles.
+        model: Complete production model directory.
+        linker_tasks: Private manifest whose fit pool is projected into the release.
+        requests_root: Optional request collection root to check against task paths.
+        block_role_assignments: Full frozen assignments used to build the tasks.
+        linker_training_report: Private receipt binding the fit tasks to the model.
+        verify_no_plaintext_emails: Scan all staged files. Always scan when publishing a model.
     """
-
-    snapshot = snapshot.resolve()
-    final_root = output_root.resolve()
-    if final_root.exists():
-        raise FileExistsError(final_root)
-    # Assemble and verify in a private sibling directory; only a finished, verified release is
-    # renamed to output_root, and any failure removes the staging tree.
-    final_root.parent.mkdir(parents=True, exist_ok=True)
-    output_root = Path(tempfile.mkdtemp(dir=final_root.parent, prefix=f".{final_root.name}.staging-"))
-    try:
-        result = _assemble_release(
-            snapshot,
-            output_root,
-            model=model,
-            fit_root=fit_root.resolve() if fit_root is not None else None,
-            skip_source_bundle=skip_source_bundle,
-            scrub_free_text_emails=scrub_free_text_emails,
-            verify_no_plaintext_emails=verify_no_plaintext_emails,
+    if linker_tasks is not None and (model is None or block_role_assignments is None or linker_training_report is None):
+        raise ValueError("--linker-tasks requires --model, --block-role-assignments, and --linker-training-report")
+    if linker_tasks is None and any(
+        value is not None for value in (requests_root, block_role_assignments, linker_training_report)
+    ):
+        raise ValueError(
+            "--requests-root, --block-role-assignments, and --linker-training-report require --linker-tasks"
         )
-        _verify_user_root(output_root, publishing=model is not None or fit_root is not None)
-        if final_root.exists():
-            raise FileExistsError(final_root)
-        output_root.replace(final_root)
-    except BaseException:
-        shutil.rmtree(output_root, ignore_errors=True)
-        raise
-    return {**result, "output_root": str(final_root)}
-
-
-def _verify_user_root(output_root: Path, *, publishing: bool) -> None:
-    """Open the staged bundles as a user does after syncing ``inference`` and ``dataset`` into one root.
-
-    Every dataset that the root and replay manifests bind must pass the normal release-root reader,
-    every conversion provenance record must still describe its tables, and every benchmark must
-    carry one. So a release cannot publish a bundle that the normal reader rejects.
-    """
-    view = Path(tempfile.mkdtemp(dir=output_root.parent, prefix=f"{output_root.name}.verify-"))
-    try:
-        # Links, not copies: the view costs no disk space and is removed afterwards.
-        _place_tree(output_root / "dataset", view)
-        inference = output_root / "inference"
-        _place_tree(inference / "name_counts_index", view / "name_counts_index")
-        for model in inference.iterdir():
-            if model.is_dir() and model.name != "name_counts_index":
-                for name in ("manifest.json", *_read_json(model / "manifest.json")["sha256"]):
-                    _place(model / name, view / model.name / name)
-        if publishing:
-            validate_release_root(view)
-        else:
-            validate_arrow_layout(view)
-        for record in sorted(view.rglob(PROVENANCE_FILENAME)):
-            verify_conversion_provenance(record.parent, expected_source_sha256={})
-        benchmarks, _, _ = read_arrow_collection_root(view / "manifest.json")
-        missing = sorted(name for name, path in benchmarks.items() if not (path.parent / PROVENANCE_FILENAME).is_file())
-        _require(not missing, f"Benchmark datasets have no conversion provenance: {missing}")
-    finally:
-        shutil.rmtree(view, ignore_errors=True)
-
-
-def _assemble_release(
-    snapshot: Path,
-    output_root: Path,
-    *,
-    model: Path | None,
-    fit_root: Path | None,
-    skip_source_bundle: bool,
-    scrub_free_text_emails: bool,
-    verify_no_plaintext_emails: bool,
-) -> dict[str, Any]:
-    snapshot_pairwise = snapshot / "pairwise"
-    old_plan = _read_json(snapshot_pairwise / "model_plan.json")
-    corrections = load_population_corrections(snapshot_pairwise)
-    version = old_plan["release_version"]
-    if model is not None and fit_root is None and requires_fit(version):
-        raise ValueError("Publishing a complete 1.5 or later model requires --fit-root")
-    if fit_root is not None and model is None and requires_fit(version):
-        raise ValueError("Publishing 1.5 or later fit inputs requires --model")
-    inputs, files = _resolve_inputs(snapshot)
-    inference, dataset, source = (output_root / name for name in ("inference", "dataset", "source"))
-
-    # Runtime opens skip the full digest and record checks, so check the index before publishing it.
-    index = NameCountsIndex.open(snapshot / "name_counts_index", verify=True)
-    if model is not None:
-        # A model bound to another index fails at its first prediction; refuse it before writing.
-        contract = _read_json(model.resolve() / "clusterer.json")["feature_contract"]
-        bound = contract.get(NAME_COUNTS_MANIFEST_SHA256_FIELD)
-        # A model that uses no name counts declares no binding.
-        if bound is not None and bound != index.manifest_sha256:
-            raise ValueError(
-                f"Model {model} is bound to name-count index {bound}, not the packaged {index.manifest_sha256}; "
-                "rebind it with scripts/release/rebind_name_counts_index.py"
+    data = data_root.resolve()
+    if output_root.exists() or output_root.is_symlink():
+        raise FileExistsError(output_root)
+    final = output_root.resolve()
+    final.parent.mkdir(parents=True, exist_ok=True)
+    plan = read_json_object(data / "pairwise/model_plan.json")
+    version = plan["release_version"]
+    Version(version)
+    with tempfile.TemporaryDirectory(dir=final.parent, prefix=f".{final.name}.staging-") as temporary:
+        staging = Path(temporary) / "release"
+        dataset, inference = staging / "dataset", staging / "inference"
+        index = data / "name_counts_index"
+        require_directory_inventory(index, INDEX_FILES)
+        for name in sorted(INDEX_FILES):
+            _place(index / name, inference / "name_counts_index" / name)
+        license_path = data / "LICENSE.txt"
+        if not license_path.exists():
+            license_path = REPO_ROOT / "LICENSE-DATA"
+        for tree in (inference, dataset):
+            _place(license_path, tree / "LICENSE.txt")
+        _place_pairwise(data, dataset, plan)
+        if model is not None:
+            _place_model(model, inference / f"production_model_v{version}")
+        if linker_tasks is not None:
+            assert block_role_assignments is not None
+            _place_linker(
+                data,
+                dataset,
+                linker_tasks,
+                block_role_assignments,
+                requests_root.resolve() if requests_root is not None else None,
             )
-    _place_tree(snapshot / "name_counts_index", inference / "name_counts_index")
-    _place(snapshot / "LICENSE.txt", inference / "LICENSE.txt")
-
-    for name in DATASET_FILES:
-        _place(snapshot / name, dataset / name)
-    for name in DATASET_DIRS:
-        _place_tree(snapshot / name, dataset / name)
-    for relative in DATASET_OPTIONAL_FILES:
-        directory = snapshot / relative.parent
-        if directory.is_dir() and any(path.name != relative.name for path in directory.iterdir()):
-            raise ValueError(f"Unexpected files in {relative.parent}")
-        if (snapshot / relative).is_file():
-            _place(snapshot / relative, dataset / relative)
-    if not skip_source_bundle:
-        for name in SOURCE_FILES:
-            _place(snapshot / name, source / name)
-        for name in SOURCE_OPTIONAL_FILES:
-            if (snapshot / name).is_file():
-                _place(snapshot / name, source / name)
-        for name in SOURCE_DIRS:
-            _place_tree(snapshot / name, source / name)
-        for name in SOURCE_OPTIONAL_DIRS:
-            if (snapshot / name).is_dir():
-                _place_tree(snapshot / name, source / name)
-
-    pairwise = dataset / "pairwise"
-    plan_roles: dict[str, dict[str, Path]] = {}
-    for name in old_plan["datasets"]:
-        model_files, evaluation_files = files["model"][name], files["evaluation"][name]
-        if "clusters" in model_files:
-            plan_roles[name] = _random_block_roles(
-                name,
-                model_files,
-                evaluation_files,
-                snapshot_benchmark=snapshot / "benchmarks" / name,
-                benchmark=dataset / "benchmarks" / name,
-                pairwise=pairwise,
-            )
-        else:
-            plan_roles[name] = _fixed_pair_roles(
-                name,
-                model_files,
-                evaluation_files,
-                arrow_source=(snapshot / "pairwise" / inputs["arrow"]["model"] / name).resolve(),
-                dataset=dataset,
-                source=None if skip_source_bundle else source,
-            )
-    plan = {
-        "release_version": old_plan["release_version"],
-        "datasets": {
-            name: {
-                role: {"path": Path(os.path.relpath(path, pairwise)).as_posix(), "sha256": sha256_file(path)}
-                for role, path in roles.items()
-            }
-            for name, roles in plan_roles.items()
-        },
-        "eps": old_plan["eps"],
-    }
-    plan_path = pairwise / "model_plan.json"
-    write_fresh_json(plan_path, plan, sort_keys=False)
-    if corrections:
-        _place(snapshot_pairwise / POPULATION_CORRECTIONS_NAME, pairwise / POPULATION_CORRECTIONS_NAME)
-    published_plan = load_model_plan(plan_path)
-    require_arrow_plan(published_plan.datasets)
-    for record in sorted(dataset.rglob(PROVENANCE_FILENAME)):
-        provenance = _read_json(record)
-        for entry in provenance["sources"].values():
-            entry.pop("path", None)
-        replace_json(record, provenance)
-    if model is not None:
-        name = f"production_model_v{version}" if fit_root is not None else model.name
-        _place_model(model.resolve(), inference / name)
-    if fit_root is not None:
-        publish_fit_inputs(fit_root, dataset, place=_place)
-    # Replay datasets, benchmarks and pairwise data were redacted at intake and are pinned by root
-    # manifests and conversion provenance, so here they are only verified: a value redaction would
-    # still change means intake must be re-run. The source JSON is redacted before any hash below is
-    # computed; rewrites replace files, so the snapshot files placed by link stay unchanged.
-    email_redaction: dict[str, Any] = {}
-    for tree in (dataset / "datasets", dataset / "benchmarks", pairwise, dataset / FIT_DIRECTORY):
-        if not tree.is_dir():
-            continue
-        pending = redact_source_tree(tree, scrub_free_text=scrub_free_text_emails, check_only=True)
-        if any(pending.values()):
-            raise ValueError(
-                f"{tree.name}/ holds emails intake did not redact ({pending}); re-run intake "
-                "(scripts/intake/convert_to_arrow.py), then repackage the snapshot"
-            )
-        email_redaction[tree.name] = pending
-    if source.is_dir():
-        email_redaction[source.name] = redact_source_tree(source, scrub_free_text=scrub_free_text_emails)
-    if verify_no_plaintext_emails or model is not None or fit_root is not None:
-        findings = scan_tree_for_plaintext_emails(output_root, strict=True)
-        if findings:
-            # Paths and locations are masked by the scanner; the matched text is never printed.
-            sample = ", ".join(f"{item['path']} ({item['location']})" for item in findings[:5])
-            raise ValueError(f"Plaintext email scan found {len(findings)} match(es) or unreadable files: {sample}")
-    bundles = (inference, dataset) if skip_source_bundle else (inference, dataset, source)
-    bundle_files = {bundle.name: [path for path in bundle.rglob("*") if path.is_file()] for bundle in bundles}
-    return {
-        "output_root": str(output_root),
-        "files": {name: len(paths) for name, paths in bundle_files.items()},
-        "bytes": {name: sum(path.stat().st_size for path in paths) for name, paths in bundle_files.items()},
-        "model_plan_sha256": sha256_file(plan_path),
-        "email_redaction": email_redaction,
-    }
+        write_root_manifest(
+            dataset,
+            dataset_manifests={
+                name: f"benchmarks/{name}/manifest.json" for name in plan["datasets"] if name != "augmented"
+            },
+            release_version=version,
+        )
+        write_fresh_json(
+            dataset / "checksums.json",
+            {
+                path.relative_to(dataset).as_posix(): sha256_file(path)
+                for path in dataset.rglob("*")
+                if path.is_file() and path != dataset / "manifest.json"
+            },
+        )
+        _verify_privacy(staging, verify_plaintext=verify_no_plaintext_emails or model is not None)
+        _verify_user_root(staging, linker_training_report=linker_training_report)
+        bundle_files = {
+            tree.name: [path for path in tree.rglob("*") if path.is_file()] for tree in (dataset, inference)
+        }
+        result = {
+            "output_root": str(final),
+            "files": {name: len(paths) for name, paths in bundle_files.items()},
+            "bytes": {name: sum(path.stat().st_size for path in paths) for name, paths in bundle_files.items()},
+            "model_plan_sha256": sha256_file(dataset / "pairwise/model_plan.json"),
+        }
+        if final.exists() or final.is_symlink():
+            raise FileExistsError(final)
+        staging.rename(final)
+    return result
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--snapshot", type=Path, required=True, help="Prepared snapshot root.")
-    parser.add_argument("--output-root", type=Path, required=True, help="New directory for the bundles.")
-    parser.add_argument("--model", type=Path, help="Complete model directory for the inference bundle.")
-    parser.add_argument("--fit-root", type=Path, help="Frozen fit inputs and calibrated pairwise model for 1.5.")
-    parser.add_argument("--skip-source-bundle", action="store_true", help="Omit the redundant source bundle.")
     parser.add_argument(
-        "--no-scrub-free-text-emails",
-        dest="scrub_free_text_emails",
-        action="store_false",
-        default=True,
-        help="Only hash email fields; leave free-text email mentions (not for public releases).",
+        "--data-root", type=Path, required=True, help="Work root with benchmarks, pairwise, and name_counts_index."
+    )
+    parser.add_argument("--output-root", type=Path, required=True, help="New directory for the two release bundles.")
+    parser.add_argument("--model", type=Path, help="Complete production model directory.")
+    parser.add_argument("--linker-tasks", type=Path, help="Private linker_tasks.json to project to its fit pool.")
+    parser.add_argument(
+        "--requests-root", type=Path, help="Check that the tasks reference this private request collection."
+    )
+    parser.add_argument("--block-role-assignments", type=Path, help="Full frozen assignments used to build the tasks.")
+    parser.add_argument(
+        "--linker-training-report", type=Path, help="Private report binding the fit pool to the ranker."
     )
     parser.add_argument(
         "--no-verify-no-plaintext-emails",
         dest="verify_no_plaintext_emails",
         action="store_false",
-        default=True,
-        help="Skip the plaintext-email scan when staging pre-fit inputs.",
+        help="Skip the strict plaintext-email scan when staging data without a model.",
     )
     args = parser.parse_args(argv)
-    print(
-        json.dumps(
-            write_release_bundles(
-                args.snapshot,
-                args.output_root,
-                model=args.model,
-                fit_root=args.fit_root,
-                skip_source_bundle=args.skip_source_bundle,
-                scrub_free_text_emails=args.scrub_free_text_emails,
-                verify_no_plaintext_emails=args.verify_no_plaintext_emails,
-            ),
-            indent=2,
-        )
-    )
+    try:
+        result = write_release_bundles(**vars(args))
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

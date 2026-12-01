@@ -32,7 +32,7 @@ gate arithmetic rules in [Production inference](production_inference.md).
 | Pairwise | [`prepare_pairwise_inputs.py`](../scripts/pairwise/prepare_pairwise_inputs.py), [`package_pairwise_inputs.py`](../scripts/pairwise/package_pairwise_inputs.py), [`train_pairwise.py`](../scripts/pairwise/train_pairwise.py), [`release_pairwise.py`](../scripts/pairwise/release_pairwise.py) | Portable pairwise inputs, both boosters and benchmark EPS. `release_pairwise.py evaluate-heldout` scores the held-out test after the linker stage writes a complete model |
 | Linker | [`build_linker_task_tables.py`](../scripts/linker/build_linker_task_tables.py), [`train_linker_and_finalize.py`](../scripts/linker/train_linker_and_finalize.py) | Frozen task tables, a complete model, and a task-to-ranker report |
 | Clustering threshold (EPS) | [`sweep_eps_on_linking_gold.py`](../scripts/eps/sweep_eps_on_linking_gold.py), [`plot_b3_eps_sweeps.py`](../scripts/eps/plot_b3_eps_sweeps.py), [`apply_reviewed_eps.py`](../scripts/eps/apply_reviewed_eps.py) | ORCID B-cubed curves and a complete bundle with the reviewed threshold |
-| Release (runs before pairwise training; see release Stage 2 in [`release.md`](release.md)) | [`package_corrected_datasets.py`](../scripts/release/package_corrected_datasets.py), [`write_release_bundles.py`](../scripts/release/write_release_bundles.py) | A corrected snapshot and the published `inference`, `dataset`, and optional `source` bundles |
+| Release publication | [`write_release_bundles.py`](../scripts/release/write_release_bundles.py) | Verified `inference` and `dataset` bundles from the merged work root |
 
 ## Where is it?
 

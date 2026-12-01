@@ -159,8 +159,7 @@ The snapshot uses Arrow IPC, Parquet, JSON, and CSV according to the current con
 It is not an all-IPC dataset.
 Precomputed features are derived caches and do not replace the corrected master.
 
-Publish the `inference`, `dataset`, and `source` bundles that `write_release_bundles.py` writes.
-Do not publish the snapshot itself.
+Publish the `inference` and `dataset` bundles from `write_release_bundles.py`.
 Verify one local root that combines `inference` and `dataset`.
 
 See [the production commands](../release/README.md) for the model fit and EPS calibration.

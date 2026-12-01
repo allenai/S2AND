@@ -54,10 +54,14 @@ def build_stage0_world(
     sampling_hazard: str | None = None,
     with_query: bool = False,
     validation_negative: bool = False,
+    name_counts_index: Path | None = None,
 ) -> Stage0World:
     """Build a real intake and frozen assignments with optional handoff hazards."""
-    _, name_counts, _ = write_pairwise_artifacts(root)
-    snapshot = root / "snapshot"
+    if name_counts_index is None:
+        _, name_counts, _ = write_pairwise_artifacts(root)
+    else:
+        name_counts = name_counts_index
+    snapshot = root / ("snapshot" if name_counts_index is None else "requests")
     papers = {"a ross": [10, 11, 12, 13, 14], "b crane": [20, 21], "c lane": [30]}
     clusters = {"a ross": ["x", "y", "x", "z", "x"], "b crane": ["x", "x"]}
     if validation_negative:

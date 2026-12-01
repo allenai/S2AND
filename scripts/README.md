@@ -13,7 +13,7 @@ Follow the [release process](../docs/release.md) for production runs.
 | `pairwise/prepare_pairwise_inputs.py` | Prepare corrected benchmark splits (`benchmarks`), generate omission variants (`augmentation`), and attach vectors and verify populations (`finalize`) |
 | `pairwise/package_pairwise_inputs.py` | Copy prepared pairwise sources and Arrow data into one portable directory |
 | `release/package_corrected_datasets.py` | Package the final corrected records, pairwise populations, and complete incremental tasks with one common index |
-| `release/write_release_bundles.py` | Write the published `inference`, `dataset`, and optional `source` (`--skip-source-bundle`) bundles from the prepared snapshot, scanning for plaintext emails by default |
+| `release/write_release_bundles.py` | Verify and publish `inference` and `dataset` from the work root, including the model-bound linker fit pool |
 | `linker/train_linker_and_finalize.py` | Fit the ranker from frozen tasks, finalize a complete bundle, and record its provenance |
 | `pairwise/release_pairwise.py` | Validation-only EPS calibration (`calibrate-eps`) and outer-test evaluation (`evaluate-heldout`) |
 | `release/rebind_name_counts_index.py` | Bind a copy of a complete model to a rebuilt `name_counts_index/` without refitting |
@@ -79,7 +79,7 @@ Use [the data guide](../docs/data.md) to download them.
 | `eps/sweep_eps_on_linking_gold.py` | Sweep EPS on frozen calibration blocks with hidden-ORCID B3 and reusable native distances |
 | `eps/plot_b3_eps_sweeps.py` | Plot completed giant-block B3 curves for manual EPS review |
 | `eps/apply_reviewed_eps.py` | Stamp reviewed EPS, close-pair settings, and linker cutoffs into a fresh complete model |
-| `release/verification/validate_local_arrow_release.py` | Non-network local Arrow release-root smoke; checks manifests, checksum fields, required files, batch-index paths, replay bundle manifests, and `name_counts_index` targets without scanning large Arrow tables |
+| `release/verification/validate_local_arrow_release.py` | Verify a merged release locally, including dataset checksums, Arrow datasets, the shared index, and model and linker bindings |
 | `release/verification/verify_production_model_distributions.py` | Verify wheel/sdist bytes, require canonical tuple/ORCID assets and an exact `s2and` package inventory, reject packaged default/model paths, and check license notices with `--with-rust-licenses` |
 | `release/verification/smoke_installed_incremental_arrow.py` | Installed-wheel synthetic canonical Arrow/linker smoke; the release runbook additionally requires one smoke with the real v1.3 bundle |
 | `release/verification/evaluate_incremental_gold.py` | Freeze bounded gold identity cases before scores; test positive and author-absent profiles through the complete model's public Arrow API |

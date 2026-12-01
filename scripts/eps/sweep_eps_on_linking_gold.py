@@ -39,9 +39,7 @@ from s2and._sha256 import sha256_file as _hash_file
 from s2and.arrow_inputs import ArrowDataset, arrow_block_name
 from s2and.corrections.block_corrections import arrow_small_block_signatures, year_gap_split_enabled
 from s2and.incremental_linking.attach_reuse import AttachReuse
-
-# Keep the alias for release_fit_artifacts until the release writer stops using it.
-from scripts.common.bundle_hashes import hash_directory as _hash_directory
+from scripts.common.bundle_hashes import hash_directory
 from scripts.common.orcid_free_arrow import write_orcid_free_dataset
 from scripts.eps.sweep_curves import (
     CLUSTERING_SOURCE,
@@ -568,7 +566,7 @@ def _model_fingerprint(args: argparse.Namespace) -> dict[str, Any]:
     if cached is not None and cached[0] == cache_key:
         return dict(cached[1])
     if model_path.is_dir():
-        model_size, model_mtime_ns, model_sha256 = _hash_directory(model_path)
+        model_size, model_mtime_ns, model_sha256 = hash_directory(model_path)
     else:
         model_size = int(model_stat.st_size)
         model_mtime_ns = int(model_stat.st_mtime_ns)

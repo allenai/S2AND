@@ -24,12 +24,12 @@ Academic Graph (S2AG) and abstract-sharing allowlists. For `gate_thresh`, export
 `position` rows with `inserted`, `updated`, and `clusterer` from Athena's `content_ext.paper_authors`.
 Interpret timestamps in UTC and use the export window start as the inclusive cutoff.
 
-Use `work/fit` for the publishable inputs. Place the selected count index at `work/name_counts_index`.
-Keep permissions, source archives, Gold, arrivals, and other preparation inputs outside `fit/`.
-Intake and seed builders keep their private work files in `work/.fit-work`.
+Use `work/linker` for the private fit inputs. Place the selected count index at `work/name_counts_index`.
+Keep permissions, source archives, Gold, and arrivals outside `work/linker`.
+The release writer projects the fitting tasks and their requests from this work root.
 
 ~~~sh
-FIT=work/fit
+FIT=work/linker
 uv run --offline --no-sync python -m scripts.intake.requests_to_datasets requests/full \
   --output-root "$FIT/requests" --name-counts-index work/name_counts_index \
   --allowed-papers s2ag-papers.json --abstract-allowed-papers shareable-abstracts.json
@@ -93,7 +93,6 @@ with benchmark and augmentation pairs. The mining command replays a separate exp
 
 ~~~sh
 ROOT=release-root
-FIT="$ROOT/fit"
 MODEL="$ROOT/production_model_v1.5"
 uv run --offline --no-sync python -m scripts.release.verification.validate_local_arrow_release \
   --release-root "$ROOT"
@@ -104,16 +103,17 @@ uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --random-seed 1111 --n-iter 50 --train-pairs-size 100000 --validation-pairs-size 10000 \
   --output-dir refit-pairwise --n-jobs N --run-full
 uv run --offline --no-sync python -m scripts.linker.train_linker_and_finalize \
-  --linker-task-manifest "$FIT/linker-tasks/linker_tasks.json" \
-  --block-role-assignments "$FIT/freeze/assignments.json" --target-json "$FIT/linker-target.json" \
-  --pairwise-model-path "$FIT/pairwise-model" --name-counts-index-root "$ROOT/name_counts_index" \
+  --linker-task-manifest "$ROOT/linker/tasks/manifest.json" \
+  --block-role-assignments "$ROOT/linker/freeze/assignments.json" \
+  --target-json "$MODEL/reproducibility/incremental_linker_training_target.json" \
+  --pairwise-model-path "$MODEL" --name-counts-index-root "$ROOT/name_counts_index" \
   --output-dir refit-linker --gate-cutoffs T_FULL T_INIT --n-jobs N
 ~~~
 
 Read `T_FULL` and `T_INIT` from `gate_config.training_summary` in the released
 `incremental_linker/metadata.json`. Apply the released EPS from `clusterer.json` to
-`refit-linker/pairwise-model` with `apply_reviewed_eps`. If you use freshly calibrated heads, rebuild the
-linker seeds and task windows first. The mining inputs support a separate `mine_pairwise_pairs` replay.
+the freshly trained pairwise model with `apply_reviewed_eps`. Rebuild the linker seeds and task windows
+before fitting against freshly calibrated heads.
 
 ### 1. Seed and fit the pairwise heads
 
@@ -148,32 +148,26 @@ A new release fit competes against the shipped 1.4 recipes: copy
 `scripts/pairwise/pairwise_incumbent_v14.json` to `incumbents.json`. The fit records them as
 `incumbent_parameters`, which a later refit of that release reuses. Each head selects the best trial by mean per-dataset validation ROC AUC,
 and the incumbent replaces it if its mean is at least as high.
-The trainer requires an existing Arrow-backed model plan. Run `scripts.release.write_release_bundles`
-on the prepared snapshot with `--model` omitted. Copy the contents of the `dataset` bundle and the
-`inference/name_counts_index` directory into one fresh root. The dataset manifests resolve the index
-relative to that combined root. Use its plan and index for both training and calibration.
+Use the Arrow-backed plan written by `prepare_pairwise_inputs.py plan --work-root work` for training
+and calibration. The Arrow manifests resolve the shared index under `work/name_counts_index`.
 Create a fresh, empty `matrix-work` directory before training.
 
 ~~~sh
-uv run --offline --no-sync python -m scripts.release.write_release_bundles \
-  --snapshot prepared-snapshot --output-root pairwise-fit-data --skip-source-bundle
-mkdir pairwise-fit-root matrix-work
-cp -R pairwise-fit-data/dataset/. pairwise-fit-root/
-cp -R pairwise-fit-data/inference/name_counts_index pairwise-fit-root/
+mkdir matrix-work
 uv run --offline --no-sync python -m scripts.pairwise.mine_pairwise_pairs \
   --identity-evidence "$FIT/evidence/manifest.json" --block-role-assignments "$FIT/freeze/assignments.json" \
   --block-inputs "$FIT/mining-inputs/inputs.json" --pairs-per-block 2000 --verified-pair-fraction 0.05 \
   --pairs-per-block-floor 100 --output "$FIT/mined/pairs.csv"
 uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
-  --model-plan pairwise-fit-root/pairwise/model_plan.json \
-  --name-counts-index-root pairwise-fit-root/name_counts_index \
+  --model-plan work/pairwise/model_plan.json \
+  --name-counts-index-root work/name_counts_index \
   --incumbent-parameters incumbents.json --matrix-work-dir matrix-work \
   --random-seed 1111 --n-iter 50 --train-pairs-size 100000 --validation-pairs-size 10000 \
   --output-dir pending-pairwise --n-jobs N --run-full
 uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate-eps \
-  --source-bundle pending-pairwise --model-plan pairwise-fit-root/pairwise/model_plan.json \
+  --source-bundle pending-pairwise --model-plan work/pairwise/model_plan.json \
   --output-bundle "$FIT/pairwise-model" --output-report benchmark-eps.json \
-  --name-counts-index-root pairwise-fit-root/name_counts_index --n-jobs N
+  --name-counts-index-root work/name_counts_index --n-jobs N
 ~~~
 
 ### 2. Reseed, freeze tasks, and fit the linker
@@ -206,7 +200,8 @@ uv run --offline --no-sync python -m scripts.linker.train_linker_and_finalize \
 Freeze native top-25 windows with real names and native first tokens. Hold out whole authors before
 retrieval for constructed fitting abstentions. Check purity across all gold-labeled seed members.
 Keep all `fit_pool` tasks and input receipts. The trainer checks the seed model, count index, and seed
-digests and writes `linker_training_report.json`. Ship the validated fit without pooling train and validation.
+digests and writes `linker_training_report.json`. Pass that report to the
+[release writer](../scripts/release/README.md#release-bundles) to verify the public fit-pool task digest.
 For a diagnostic fit, `--max-query-groups-per-table` writes `smoke_model_DO_NOT_SHIP`.
 Use the full frozen task tables for the candidate bundle consumed by release assembly.
 

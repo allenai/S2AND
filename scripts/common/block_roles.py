@@ -25,6 +25,7 @@ def assignment_digest(path: Path) -> str:
 
 FINAL_TEST_ROLE = "final_test"
 VALID_ROLES = ("fit_pool", "eps_cal", "gate_thresh", "dev_test", FINAL_TEST_ROLE)
+FIT_POOL_PROJECTION_VERSION = 3
 _WHITESPACE_OR_UNDERSCORE = re.compile(r"[\s_]+")
 
 
@@ -59,9 +60,15 @@ class BlockRoles:
     excluded_orcid_groups_sha256: str | None = None
     gate_block_orcids: dict[str, frozenset[str]] = field(default_factory=dict)
     pairwise_validation_blocks: frozenset[str] = frozenset()
+    projected: bool = False
+
+    def _require_full_roles(self) -> None:
+        if self.projected:
+            raise ValueError("This operation requires full frozen block roles")
 
     def require_assignment(self, payload: Mapping[str, object], *, context: str) -> None:
         """Check that an artifact was built with this exact role assignment."""
+        self._require_full_roles()
         if payload.get(ROLE_SHA256_FIELD) != self.sha256:
             raise ValueError(f"{context} does not match the master block role assignment")
 
@@ -76,6 +83,7 @@ class BlockRoles:
 
     def bindings_for(self, blocks: Collection[str]) -> dict[str, dict[str, str]]:
         """Bind each requested block to its evidence and effective eligibility."""
+        self._require_full_roles()
         bindings = {}
         for block in sorted({normalize_block_key(key) for key in blocks}):
             role = self.role_for(block)
@@ -111,16 +119,19 @@ class BlockRoles:
 
     def scores(self, block_key: str, orcid: str) -> bool:
         """Return whether a normalized ORCID can score in the assigned block."""
+        self._require_full_roles()
         role = self.role_for(block_key)
         if orcid not in self.block_orcids[normalize_block_key(block_key)]:
             raise ValueError(f"ORCID {orcid!r} is absent from frozen block {block_key!r}")
         return self.identity_roles[orcid] == {role}
 
 
-def load_block_roles(path: Path) -> BlockRoles:
-    """Load the scored assignments and reject inconsistent manifests."""
+def load_block_roles(path: Path, *, allow_fit_pool_projection: bool = False) -> BlockRoles:
+    """Load frozen assignments, with explicit opt-in for public fit-pool projections."""
     content = path.read_bytes()
     payload = json.loads(content.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"Expected a block role manifest object: {path}")
     roles = payload.get("roles")
     block_to_role = payload.get("block_to_role")
     if (isinstance(roles, dict) and "gate_fit" in roles) or (
@@ -139,7 +150,7 @@ def load_block_roles(path: Path) -> BlockRoles:
         if not isinstance(blocks, list):
             raise ValueError(f"Expected a list of blocks for role {role!r} in {path}")
         for block in blocks:
-            key = normalize_block_key(block)
+            key = normalize_block_key(block) if isinstance(block, str) else ""
             if not key or key in by_block:
                 raise ValueError(f"Empty or duplicate block {block!r} in role manifest {path}")
             by_block[key] = role
@@ -152,6 +163,25 @@ def load_block_roles(path: Path) -> BlockRoles:
         or len(set(validation)) != len(validation)
     ):
         raise ValueError(f"Expected unique fit_pool keys in pairwise_validation_blocks in {path}")
+    if payload.get("format_version") == FIT_POOL_PROJECTION_VERSION:
+        if not allow_fit_pool_projection:
+            raise ValueError(f"Full frozen block roles required: {path}")
+        if (
+            set(payload) != {"format_version", "roles", "block_to_role", "pairwise_validation_blocks", "verification"}
+            or roles.keys() != {"fit_pool"}
+            or not by_block
+            or set(roles["fit_pool"]) != by_block.keys()
+            or verification != {"cross_role_orcid_overlap": 0}
+            or type(verification["cross_role_orcid_overlap"]) is not int
+        ):
+            raise ValueError(f"Invalid fit_pool role projection: {path}")
+        return BlockRoles(
+            by_block,
+            canonical_json_digest(payload),
+            {},
+            pairwise_validation_blocks=frozenset(cast(list[str], validation)),
+            projected=True,
+        )
     bound = payload.get("format_version") == 2
     raw_orcids = payload.get("block_orcids")
     evidence_blocks = payload.get("evidence_blocks", {}) if bound else {}

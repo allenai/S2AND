@@ -12,7 +12,7 @@ Historical correction archives are not required.
 | Bundle | Use | Contents | Size |
 | --- | --- | --- | --- |
 | `inference/` | Run the production model | Complete production model and binary name-count index | 3.0 GB (`1.4`) |
-| `dataset/` | Train, tune, and evaluate models | Benchmark and replay Arrow, labels, fixed pairs, the model plan, and from `1.5` the frozen fit inputs under `fit/` | 12.3 GB (`1.4`) |
+| `dataset/` | Train, tune, and evaluate models | Benchmark Arrow, labels, fixed pairs, and the model plan. From `1.5`, includes frozen linker fitting inputs. | 12.3 GB (`1.4`, including replay Arrow) |
 | `source/` | Correct records and prepare the next release | Editable JSON records with full paper text, SPECTER2 pickles, and giant-block replay records | 25.6 GB (`1.3` only) |
 
 Inference needs `inference/` only.
@@ -96,40 +96,31 @@ Each future refresh of the index is a staff step.
 
 ## Folder layout
 
+For `1.5`, sync the bundles into one fresh directory:
+
 ```text
-s2and/data/
-  path_config.json  s2and_name_tuples_*.txt  s2and_unnormalized_filtered_name_tuples.txt  # tracked files
-  s2and_surname_variants_canonical.txt               # tracked surname variants
-  first_k_letter_counts_from_orcid*.json             # tracked 1.3.x ORCID prefix counts and manifest
-  orcid_prefix_counts_v1_4/                          # tracked 1.4 ORCID prefix counts and manifest
+release-root/
+  LICENSE.txt
   name_counts_index/          # inference: binary name-count index
-  production_model_v1.4/      # inference: complete model
-  manifest.json               # dataset: public-data manifest
+  production_model_v1.5/      # inference: complete model
+  manifest.json               # dataset: format-1 public-data manifest
+  checksums.json              # dataset: SHA-256 map for its payload
   benchmarks/<source>/        # dataset: Arrow tables, <source>_clusters.json, unknown-signature list
   pairwise/
     model_plan.json           # dataset: training populations, held-out tests, EPS policy
+    permissions.json          # dataset: paper and abstract permission digests
     population_corrections.json   # dataset: original and published population of each benchmark
     heldout/<source>/         # dataset: test_blocks.json and test_pairs.json
+    dev_splits/<source>.json  # dataset: frozen development folds
+    excluded/<source>.json    # dataset: optional reserved signatures
     augmented/                # dataset: augmented Arrow tables and fixed pairs
-  replay_manifest.json        # dataset: incremental Arrow catalog
-  bundle.json                 # dataset: incremental source configuration
-  datasets/                   # dataset: incremental Arrow datasets
-  labels/  components/  splits/   # dataset: incremental tasks
-  evaluation_inputs/          # dataset: frozen identity-gold cases
-  incremental_patent_tasks/   # dataset: initial-query source map
-  fit/                        # dataset: present from 1.5
-    manifest.json             # path and SHA-256 for each published fit file
+  linker/
     requests/datasets/<block>/  # permission-gated signatures, papers, authors, vectors and lookup indexes
-    evidence/                 # identity ledger partitions and manifest
-    freeze/                   # assignments.json and assignments.csv
-    mining-inputs/  mined/    # seed partitions, query IDs, receipts, and sampled pairs
-    linker-inputs/            # calibrated seed partitions, natural gate query IDs, and receipts
-    linker-tasks/             # fitting windows, unlabeled gate windows, and manifest
-    pairwise-model/           # calibrated pairwise bundle, including both boosters
-    linker-target.json        # linker features and fit parameters
-  corrected_sources/          # source: editable benchmark records
-  corrected_replay/           # source: giant-block replay records and vectors
-  augmented/                  # source: editable augmented records
+    freeze/assignments.json   # fit_pool role projection
+    tasks/
+      manifest.json          # fit_pool binding and artifact paths
+      fit_pool.parquet       # frozen candidate windows
+      seeds/<block>.parquet  # frozen seed membership in stored row order
 ```
 
 The model plan names one complete benchmark Arrow dataset per source.
@@ -143,10 +134,8 @@ A released model records the population it was fit on, and `evaluate-heldout` re
 `pairwise/population_corrections.json` pairs each benchmark's original population fingerprint with its corrected one, so the command scores a released model on the corrected held-out blocks.
 Every corrected block is a subset of the same original block.
 
-The release owner writes the bundles from an internal snapshot with
+The release owner writes the bundles from the merged work root with
 [`write_release_bundles.py`](../scripts/release/README.md#release-bundles).
-That snapshot also holds pre-cut pairwise copies, correction ledgers, and audit records.
-They are not published.
 [Stage 0 of the release process](release.md#stage-0-choose-the-input-snapshot) records the selected snapshot.
 Patent records and research task packets remain outside the release inputs.
 

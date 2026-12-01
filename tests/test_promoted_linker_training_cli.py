@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +19,7 @@ from s2and.production_bundle_contract import COMPLETE_MANIFEST_FILES
 from s2and.production_model import load_production_model, pairwise_bundle_binding
 from s2and.production_training_contract import load_packaged_artifact_authority
 from scripts.common.arrow_roots import relative_artifact_path
+from scripts.common.stage0_invariants import fit_pool_task_content_digest
 from scripts.linker import build_linker_inputs, train_linker_and_finalize
 from scripts.linker.build_linker_task_tables import build_linker_task_tables
 from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
@@ -60,6 +62,7 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
         holdout_fraction=1,
         identity_evidence=world.evidence_path,
     )
+    content_digest = fit_pool_task_content_digest(tasks, manifest_dir=private)
     public = tmp_path / "minimal" / "tasks"
     seeds_dir = public / "seeds"
     seeds_dir.mkdir(parents=True)
@@ -72,9 +75,24 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
         spec["arrow_dir"] = relative_artifact_path(private / spec["arrow_dir"], public)
         del spec["input_manifest"]
     del tasks["linker_input_binding"]
+    del tasks["block_role_assignments_sha256"]
+    del tasks["block_bindings"]
     tasks["s2and_version"] = "1.5.0b1"
     manifest_path = public / "manifest.json"
     manifest_path.write_text(json.dumps(tasks), encoding="utf-8")
+    roles_path = public / "assignments.json"
+    roles_path.write_text(
+        json.dumps(
+            {
+                "format_version": 3,
+                "roles": {"fit_pool": sorted(world.inputs)},
+                "block_to_role": dict.fromkeys(world.inputs, "fit_pool"),
+                "pairwise_validation_blocks": sorted(world.roles.pairwise_validation_blocks),
+                "verification": {"cross_role_orcid_overlap": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
 
     features = promoted_linker_feature_columns()
     target = {"feature_count": len(features), "features": features, "params": {"n_estimators": 2}, "metrics": {}}
@@ -84,7 +102,7 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
     args = train_linker_and_finalize.build_parser().parse_args(
         [
             f"--linker-task-manifest={manifest_path}",
-            f"--block-role-assignments={world.roles_path}",
+            f"--block-role-assignments={roles_path}",
             f"--target-json={target_path}",
             f"--pairwise-model-path={source}",
             f"--name-counts-index-root={world.name_counts}",
@@ -96,7 +114,7 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
         ]
     )
     with pytest.raises(SystemExit, match="outside --pairwise-model-path"):
-        train_linker_and_finalize.run(SimpleNamespace(**(vars(args) | {"output_dir": source / "refit"})))
+        train_linker_and_finalize.run(Namespace(**(vars(args) | {"output_dir": source / "refit"})))
 
     for field, invalid, message in (
         ("pairwise_bundle_binding_digest", "0" * 64, "matching pairwise_bundle_binding_digest"),
@@ -113,6 +131,12 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
             train_linker_and_finalize.run(args)
         assert not output.exists()
 
+    removed = fit_pool["blocks"].pop("b crane")
+    manifest_path.write_text(json.dumps(tasks), encoding="utf-8")
+    with pytest.raises(ValueError, match="Expected all fit_pool blocks"):
+        train_linker_and_finalize.run(args)
+    assert not output.exists()
+    fit_pool["blocks"]["b crane"] = removed
     manifest_path.write_text(json.dumps(tasks), encoding="utf-8")
     seed_path = next(seeds_dir.iterdir())
     seed_bytes = seed_path.read_bytes()
@@ -130,6 +154,7 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
     booster = COMPLETE_MANIFEST_FILES["incremental_linker_booster"]
     assert report["training_summary"]["ranker_refit"]
     assert report["linker_task_manifest_sha256"] == sha256_file(manifest_path)
+    assert report["fit_pool_task_content_sha256"] == content_digest
     assert report["ranker_booster_sha256"] == sha256_file(model / booster) != sha256_file(source / booster)
     assert report["pairwise_bundle_binding_digest"] == canonical_json_digest(source_binding)
     assert report["use_default_constraints_as_supervision"] is tasks["use_default_constraints_as_supervision"]

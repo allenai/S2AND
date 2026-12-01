@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 from pathlib import Path
 
 import pytest
 
 from s2and.arrow_inputs import (
-    ARROW_COLLECTION_KIND,
     PUBLIC_DATA_KIND,
     build_arrow_artifact_manifest,
 )
@@ -34,12 +32,7 @@ def _touch_file(path: Path) -> None:
     path.write_bytes(b"")
 
 
-def _write_root_manifest(
-    release_root: Path,
-    dataset_name: str,
-    *,
-    replay_bundles: dict[str, dict[str, str]] | None = None,
-) -> None:
+def _write_root_manifest(release_root: Path, dataset_name: str) -> None:
     dataset_manifest_path = release_root / dataset_name / "manifest.json"
     dataset_manifest_bytes = dataset_manifest_path.read_bytes()
     root_manifest = {
@@ -53,8 +46,6 @@ def _write_root_manifest(
             }
         },
     }
-    if replay_bundles is not None:
-        root_manifest["replay_bundles"] = replay_bundles
     _touch_json(release_root / "manifest.json", root_manifest)
 
 
@@ -175,7 +166,6 @@ def test_release_validation_follows_verified_artifacts(tmp_path: Path) -> None:
     assert validate_release_root(release_root) == {
         "release_root": str(release_root.resolve()),
         "dataset_manifest_count": 1,
-        "replay_dataset_manifest_count": 0,
         "name_counts_index": str(release_root.resolve() / "name_counts_index"),
         "network_access": False,
     }
@@ -205,73 +195,4 @@ def test_release_validation_follows_verified_artifacts(tmp_path: Path) -> None:
     del paths["specter_batch_index"]
     _rewrite_dataset_manifest_paths(release_root, dataset_name, paths)
     with pytest.raises(ValueError, match="both specter and specter_batch_index"):
-        validate_release_root(release_root)
-
-
-def test_validate_release_root_threads_publication_root_into_replay_bundles(tmp_path: Path) -> None:
-    release_root, dataset_name = _build_arrow_release_fixture(tmp_path)
-    source_dataset_root = release_root / dataset_name
-    replay_root = release_root / "replay"
-    replay_dataset_root = replay_root / "datasets" / "nested"
-    shutil.copytree(source_dataset_root, replay_dataset_root)
-
-    copied_manifest = json.loads((replay_dataset_root / "manifest.json").read_text(encoding="utf-8"))
-    replay_paths = {
-        key: (
-            str(release_root / "name_counts_index")
-            if key == "name_counts_index"
-            else str(replay_dataset_root / Path(value).name)
-        )
-        for key, value in copied_manifest["paths"].items()
-    }
-    _touch_json(
-        replay_dataset_root / "manifest.json",
-        build_arrow_artifact_manifest(replay_paths, replay_dataset_root),
-    )
-    replay_dataset_manifest_bytes = (replay_dataset_root / "manifest.json").read_bytes()
-    _touch_json(
-        replay_root / "manifest.json",
-        {
-            "kind": ARROW_COLLECTION_KIND,
-            "format_version": PUBLIC_DATA_FORMAT_VERSION,
-            "dataset_manifests": {
-                "nested": {
-                    "path": "datasets/nested/manifest.json",
-                    "sha256": hashlib.sha256(replay_dataset_manifest_bytes).hexdigest(),
-                }
-            },
-        },
-    )
-    _write_root_manifest(
-        release_root,
-        dataset_name,
-        replay_bundles={
-            "mini-replay": {
-                "path": "replay/manifest.json",
-                "sha256": hashlib.sha256((replay_root / "manifest.json").read_bytes()).hexdigest(),
-            }
-        },
-    )
-
-    metrics = validate_release_root(release_root)
-    assert metrics["replay_dataset_manifest_count"] == 1
-
-    replay_manifest = replay_root / "manifest.json"
-    original = json.loads(replay_manifest.read_text(encoding="utf-8"))
-    replay_manifest.unlink()
-    with pytest.raises(ValueError, match=r"replay_bundles\.mini-replay manifest does not exist"):
-        validate_release_root(release_root)
-
-    _touch_json(replay_manifest, {**original, "replay_bundles": {}})
-    _write_root_manifest(
-        release_root,
-        dataset_name,
-        replay_bundles={
-            "mini-replay": {
-                "path": "replay/manifest.json",
-                "sha256": hashlib.sha256(replay_manifest.read_bytes()).hexdigest(),
-            }
-        },
-    )
-    with pytest.raises(ValueError, match="fields mismatch.*replay_bundles"):
         validate_release_root(release_root)

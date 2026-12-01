@@ -1,10 +1,9 @@
 # Production commands
 
-The release owner prepares one corrected snapshot, then writes the published release bundles from it.
-Every production fit, including the owner's fit, uses the published `inference` and `dataset` bundles.
-Public users therefore run the same commands as the owner.
+The release owner fits against one merged work root, then publishes its frozen inputs and complete model.
+Public users can refit from the published `inference` and `dataset` bundles.
 The [release process](../../docs/release.md) separates data preparation, fit, acceptance, and publication.
-The [data guide](../../docs/data.md) defines the three bundles.
+The [data guide](../../docs/data.md) defines the bundles.
 The [reproduction guide](../../docs/reproduce.md) lists the public commands in order.
 
 The [data guide](../../docs/data.md#download) lists the release `1.3` populations.
@@ -20,41 +19,32 @@ See [snapshot packaging](../intake/README.md#package-the-current-inputs) for the
 
 ## Release bundles
 
-Write the 1.5 inference and dataset bundles from the snapshot and fit inputs:
+Write the 1.5 inference and dataset bundles from the merged work root:
 
 ```powershell
 uv run --no-sync python scripts/release/write_release_bundles.py `
-  --snapshot <combined-snapshot> `
-  --fit-root <work-root>/fit `
+  --data-root <work-root> `
   --output-root <new-bundle-root> `
   --model <complete-model-dir> `
-  --skip-source-bundle
+  --linker-tasks <work-root>/linker/linker-tasks/linker_tasks.json `
+  --block-role-assignments <work-root>/linker/freeze/assignments.json `
+  --linker-training-report <fit-output>/linker_training_report.json
 ```
 
-Follow the [fit layout commands](../../docs/v15_training_design.md#freeze-block-roles) to write `requests/`,
-`evidence/`, `freeze/`, `mining-inputs/`, `mined/`, `linker-inputs/`, `linker-tasks/`, the calibrated
-`pairwise-model/`, and `linker-target.json` straight into `fit/`.
-Request intake enforces paper and abstract permissions before writing those Arrow files.
-The writer checks the file and column allowlists and rejects judged gate labels. It copies the checked fit files unchanged.
-`fit_artifacts` binds the inventory and hashes in `fit/manifest.json`.
-Omit `--model` and `--fit-root` to stage pre-fit Arrow inputs. A published release from 1.5 requires both.
+Place `benchmarks/`, `pairwise/`, and `name_counts_index/` at their final relative locations under the work root.
+Use the same paper and abstract permission lists for benchmark and request intake.
+The writer locates the requests from the frozen task manifest. Pass `--requests-root` to check their collection root explicitly.
+The public linker files contain the `fit_pool` requests, projected roles, table, and seeds.
+The training report binds those tasks to the shipped ranker. The report stays in the internal fit output.
+Supply only `--data-root` and `--output-root` to stage data for a fit.
 
-It hashes and scrubs emails in the source tree and verifies that intake already redacted the replay, benchmark, and pairwise trees.
-When publishing a model or fit inputs it always scans every staged file and fails on remaining addresses,
-retired email tokens, or unreadable content. The optional evaluation and patent-task folders accept only
-the documented gold-case file and initial-query map. The writer rejects diagnostic models marked `SMOKE_MODE_DO_NOT_SHIP`.
-Last, it opens the dataset bundle with the normal release-root reader and checks every conversion provenance record.
-It refuses leftover `.<name>.staging-*` and `.<name>.previous-*` conversion folders in the snapshot.
-It builds the release in a sibling staging folder and renames it into place only after every check passes.
-The command writes `inference`, `dataset`, and optionally `source` under the output root.
-Each bundle mirrors one S3 prefix.
-Files are hardlinked on the snapshot's volume and copied across volumes.
-
-The [data guide](../../docs/data.md#folder-layout) defines the roles in the dataset model plan, `pairwise/model_plan.json`.
-Before it writes the plan, the command proves that the Arrow data rebuilds the snapshot's prepared populations.
-Development equals the benchmark minus the held-out blocks and any reserved signatures.
-The command also checks the clusters and the unknown-signature lists.
-The pre-cut pairwise copies, correction ledgers, and audit records stay in the internal snapshot.
+The writer preserves the model plan, Arrow manifests, and seed files byte for byte. It removes source paths
+from conversion provenance and writes `dataset/checksums.json` alongside the format-1 dataset manifest.
+It checks file and column allowlists, permission digests, redaction, and machine-local paths.
+The strict plaintext-email scan is mandatory when publishing a model. The writer rejects diagnostic
+models marked `SMOKE_MODE_DO_NOT_SHIP` and models trained with mined pairs.
+It opens the merged bundles in a sibling staging directory and renames the output into place after verification.
+Files are hardlinked on the work root's volume and copied across volumes. The data license defaults to `LICENSE-DATA`.
 
 Sync `inference` and `dataset` into one folder to train or evaluate.
 The examples below call that folder `$Root`.

@@ -178,10 +178,10 @@ def _dataset_roles(
         roles[UNKNOWN_SIGNATURES_ROLE] = target = directory / unknown.path.name
         copies[target] = unknown.path
     for role, path in sidecars.items():
-        # Augmented held-out pairs use the same layout as benchmark held-out pairs.
-        target = (
-            pairwise / "heldout" / name / path.name if role == "heldout_pairs" else pairwise / path.relative_to(gated)
-        )
+        if role == "heldout_pairs":
+            target = (directory if name == "augmented" else pairwise / "heldout" / name) / path.name
+        else:
+            target = pairwise / path.relative_to(gated)
         roles[role] = target
         copies[target] = path
     return roles, len(complete)

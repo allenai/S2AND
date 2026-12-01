@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from s2and._sha256 import is_lowercase_sha256, sha256_file
+from s2and.incremental_linking.contracts import canonical_json_digest
 from s2and.production_bundle_contract import PAIRWISE_FEATURE_CONTRACT_VERSION
 from scripts.common.block_roles import ROLE_SHA256_FIELD, BlockRoles
 from scripts.common.distance_policy import DISTANCE_POLICY_VERSION
@@ -130,10 +131,48 @@ def require_linker_task_binding(
     )
     if missing := sorted(set(required_fields) - manifest.keys()):
         raise ValueError(f"Linker tasks lack seeding provenance: {missing}")
+    if type(manifest["use_default_constraints_as_supervision"]) is not bool:
+        raise ValueError("Linker tasks require boolean use_default_constraints_as_supervision")
     return {
         **{key: manifest[key] for key in required_fields},
         **{key: manifest[key] for key in ("seeding_close_pair", "seeding_batching_threshold") if key in manifest},
     }
+
+
+def fit_pool_task_content_digest(manifest: Mapping[str, Any], *, manifest_dir: Path) -> str:
+    """Hash the verified fit table, seeds, and bindings shared by both task layouts."""
+    table = manifest["tables"]["fit_pool"]
+    table_path = manifest_dir / table["path"]
+    table_digest = sha256_file(table_path)
+    if table_digest != table["sha256"]:
+        raise ValueError(f"Frozen linker table changed: {table_path}")
+    blocks = {}
+    for block, spec in table["blocks"].items():
+        seed_path = manifest_dir / spec["seeds"]
+        seeds_digest = sha256_file(seed_path)
+        if seeds_digest != spec["seeds_sha256"]:
+            raise ValueError(f"Frozen linker seed assignments changed: {seed_path}")
+        blocks[block] = {
+            "arrow_generation_id": spec["arrow_generation_id"],
+            "seeds_sha256": seeds_digest,
+            "rows": spec["counts"]["rows"],
+        }
+    return canonical_json_digest(
+        {
+            "fit_pool_table_sha256": table_digest,
+            **{
+                key: manifest[key]
+                for key in (
+                    "pairwise_bundle_binding_digest",
+                    "distance_policy_version",
+                    "feature_contract_version",
+                    "name_counts_index_sha256",
+                    "use_default_constraints_as_supervision",
+                )
+            },
+            "blocks": blocks,
+        }
+    )
 
 
 def require_linker_input_receipt(

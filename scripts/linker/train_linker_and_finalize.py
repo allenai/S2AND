@@ -23,7 +23,6 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from s2and import feature_port  # noqa: E402
-from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.arrow_inputs import ArrowDataset  # noqa: E402
 from s2and.incremental_linking.array_validation import as_retrieval_rank_uint16_1d  # noqa: E402
 from s2and.incremental_linking.artifact import (  # noqa: E402
@@ -73,6 +72,8 @@ from scripts.common.linker_seeds import (  # noqa: E402
     read_frozen_seeds,
 )
 from scripts.common.stage0_invariants import (  # noqa: E402
+    fit_pool_task_content_digest,
+    require_fit_pool_coverage,
     require_linker_input_binding,
     require_linker_input_receipt,
     require_linker_task_binding,
@@ -635,10 +636,15 @@ def _validate_frozen_task_bindings(
     manifest_dir: Path = Path("."),
 ) -> None:
     """Check the roles and block provenance of every frozen task table."""
+    tables = manifest["tables"]
+    if roles.projected:
+        if tables.keys() != {"fit_pool"} or task_role not in (None, "fit_pool"):
+            raise ValueError("Projected roles require a single fit_pool task table")
+        require_fit_pool_coverage(roles, tables["fit_pool"]["blocks"])
+        return
     roles.require_current_exclusions()
     roles.require_assignment(manifest, context="Frozen linker tasks")
     bound_blocks = set()
-    tables = manifest["tables"]
     if task_role is not None:
         if task_role not in tables:
             raise ValueError(f"Missing frozen linker table for {task_role!r}")
@@ -690,7 +696,7 @@ def _materialize_frozen_linker_tasks(
     n_jobs: int,
     total_ram_bytes: int,
     max_query_groups: int | None,
-) -> tuple[pd.DataFrame, list[dict[str, Any]], str]:
+) -> tuple[pd.DataFrame, list[dict[str, Any]], str, str]:
     """Verify frozen fit-pool tasks and attach features to the original windows."""
     role = "fit_pool"
     manifest_bytes = manifest_path.read_bytes()
@@ -716,8 +722,7 @@ def _materialize_frozen_linker_tasks(
     summaries = []
     table = manifest["tables"][role]
     table_path = manifest_path.parent / table["path"]
-    if sha256_file(table_path) != table["sha256"]:
-        raise ValueError(f"Frozen linker table changed: {table_path}")
+    content_digest = fit_pool_task_content_digest(manifest, manifest_dir=manifest_path.parent)
     rows = pd.read_parquet(table_path)
     expected_counts = {
         block: spec["counts"]["rows"] for block, spec in table["blocks"].items() if spec["counts"]["rows"]
@@ -729,18 +734,19 @@ def _materialize_frozen_linker_tasks(
     materialized = []
     blocks = table["blocks"]
     blocks_with_rows = rows.groupby("dataset", sort=False)
-    for block in blocks.keys() - blocks_with_rows.indices.keys():
-        read_frozen_seeds(blocks[block], manifest_dir=manifest_path.parent)
-    for block, block_rows in blocks_with_rows:
+    for block in (*blocks_with_rows.indices, *sorted(blocks.keys() - blocks_with_rows.indices.keys())):
         spec = blocks[block]
         seeds = read_frozen_seeds(spec, manifest_dir=manifest_path.parent)
-        members = members_by_component(seeds)
         with ArrowDataset.open(
             manifest_path.parent / spec["arrow_dir"], require_specter=True, require_name_counts_index=True
         ) as arrow:
             if arrow.generation_id != spec["arrow_generation_id"]:
                 raise ValueError(f"Frozen linker Arrow generation changed for {block!r}")
             require_arrow_name_counts_index_for_clusterer(clusterer, arrow, context=f"frozen linker task {block!r}")
+            if block not in blocks_with_rows.indices:
+                continue
+            block_rows = rows.iloc[blocks_with_rows.indices[block]]
+            members = members_by_component(seeds)
             context = ArrowRustDatasetContext(
                 dataset_name=str(block),
                 row_component_scope="block-local",
@@ -774,7 +780,12 @@ def _materialize_frozen_linker_tasks(
                 _release_arrow_rust_dataset_context(context)
     if not materialized:
         raise ValueError(f"No fit_pool candidate rows in {table_path}")
-    return pd.concat(materialized, ignore_index=True), summaries, hashlib.sha256(manifest_bytes).hexdigest()
+    return (
+        pd.concat(materialized, ignore_index=True),
+        summaries,
+        hashlib.sha256(manifest_bytes).hexdigest(),
+        content_digest,
+    )
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
@@ -790,12 +801,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     gate_config = cutoff_gate_config(*args.gate_cutoffs)
     target = _load_target(args.target_json)
     authority = load_packaged_artifact_authority(name_counts_index_root=args.name_counts_index_root)
-    roles = load_block_roles(args.block_role_assignments)
+    roles = load_block_roles(args.block_role_assignments, allow_fit_pool_projection=True)
     pairwise_binding = pairwise_bundle_binding(pairwise_path, expected_artifact_hashes=authority.hashes)
     binding_digest = canonical_json_digest(pairwise_binding)
     clusterer = load_clusterer(pairwise_path, n_jobs=args.n_jobs, expected_artifact_hashes=authority.hashes)
     started = time.perf_counter()
-    rows, featureization_summaries, task_digest = _materialize_frozen_linker_tasks(
+    rows, featureization_summaries, task_digest, content_digest = _materialize_frozen_linker_tasks(
         args.linker_task_manifest,
         roles,
         target_features=target["features"],
@@ -851,6 +862,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "elapsed_seconds": round(time.perf_counter() - started, 3),
         "block_role_assignments_sha256": roles.sha256,
         "linker_task_manifest_sha256": task_digest,
+        "fit_pool_task_content_sha256": content_digest,
         "ranker_booster_sha256": artifact_metadata["booster_sha256"],
         "pairwise_bundle_binding_digest": binding_digest,
         "use_default_constraints_as_supervision": clusterer.use_default_constraints_as_supervision,

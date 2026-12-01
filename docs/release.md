@@ -124,27 +124,14 @@ Pass `--eligible-mask` with the frozen eligible population and give positive lim
 The cases bind the published benchmark files, so evaluation needs only the `dataset` bundle.
 Freeze them again after any change to the benchmark Arrow data or the count index.
 
-Write the published bundles with `write_release_bundles.py`.
-For 1.5 point `--fit-root` at the `fit/` tree written by the stages in the [training runbook](v15_training_design.md).
-Run request intake with the chosen S2AG paper and abstract permissions before building the ledger and freezing roles.
-Reuse that generation for mining, linker input preparation, and linker fitting.
-If permissions change, rebuild those inputs from the newly gated Arrow and record the changed cohort before fitting.
-The command proves that the benchmark Arrow data rebuilds the snapshot's prepared populations.
-It hashes and scrubs emails in the source tree, then writes the dataset model plan.
-It verifies intake redaction in the replay, benchmark, pairwise, and request Arrow trees whose manifests pin their hashes.
-If a value there still needs redaction, re-run intake and repackage the snapshot.
-It refuses `.<name>.staging-*` and `.<name>.previous-*` folders that an interrupted conversion left in the snapshot.
-Last, it scans every staged file, including file names, gzip members, UTF-16 and UTF-32 text, Arrow and Parquet text and
-binary columns, and schema and field metadata.
-It fails on any remaining address or retired email token, on undecodable text, and on any file type or Arrow column type
-the scan cannot read.
-It opens the staged dataset and inference bundles together with the normal release-root reader
-and checks that every conversion provenance record still describes its tables.
-The `fit_artifacts` entry pins `fit/manifest.json` in the existing dataset manifest format.
-The reader checks the fit file inventory, hashes, local paths, gate label privacy, and linkage to the inference model.
-The writer allowlists the fit files and table columns and copies the stage outputs byte for byte.
-The command builds the release in a sibling staging folder and renames it into place only after every check passes.
-A failure leaves nothing at the output path.
+For 1.5, prepare the Arrow-backed plan in the merged work root and use it for training.
+Use the same S2AG paper and abstract permission lists for benchmark and request intake.
+If permissions change, rebuild the gated inputs and record the changed cohort before fitting.
+After fitting, run `write_release_bundles.py` with the complete model, frozen tasks and roles, and linker training report.
+It projects the fitting requests, roles, and task table and checks that their content matches the shipped ranker.
+The writer verifies intake redaction, scans staged files for plaintext emails and local paths, and checks the model and data bindings.
+The format-1 dataset manifest identifies the benchmarks, and `checksums.json` covers the dataset payload.
+The command verifies a merged view and atomically publishes the two bundles from a sibling staging directory.
 
 Email fields hold plain SHA-256 hashes of the normalized local part and of the domain, as in `1.4`,
 and free-text emails become `[***]`. Addresses in publications are public, so this is privacy hygiene, not secrecy.
@@ -159,9 +146,8 @@ Training and external evaluation must satisfy the declared identity overlap rule
 
 ## Stage 3: train the pairwise model
 
-Sync the `inference` and `dataset` bundles into one root.
-For 1.5 follow the [bundle refit commands](v15_training_design.md#refit-from-the-published-bundles).
-Run `train_pairwise.py` with that root's model plan and common index.
+Run `train_pairwise.py` with the work root's model plan and common index.
+To refit a published model, use the [bundle refit commands](v15_training_design.md#refit-from-the-published-bundles).
 Use a separate run output and matrix workspace.
 For both heads, rank search trials by the unweighted mean of per-dataset validation ROC AUCs, with any mined validation pairs scored as one group.
 Pass `--incumbent-parameters` to compete on the same mean. The incumbent wins ties.

@@ -22,7 +22,7 @@ from scripts.common.release_root_checks import validate_release_root  # noqa: E4
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Validate a local Arrow release root and any published fit inputs without network access."
+        description="Validate a merged inference and dataset release without network access."
     )
     parser.add_argument("--release-root", type=Path, default=Path("s2and/data"))
     parser.add_argument("--write-json", type=Path, default=None)
@@ -33,7 +33,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         metrics = validate_release_root(args.release_root)
-    except ValueError as exc:
+    except (KeyError, OSError, TypeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 

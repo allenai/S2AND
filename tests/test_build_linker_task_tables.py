@@ -320,7 +320,7 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
         feature_contract={NAME_COUNTS_MANIFEST_SHA256_FIELD: world.ledger.evidence.name_counts_index_sha256},
     )
     roles = world.roles
-    fit_rows, summaries, digest = _materialize_frozen_linker_tasks(
+    fit_rows, summaries, digest, _ = _materialize_frozen_linker_tasks(
         output / TASK_MANIFEST,
         roles,
         target_features=promoted_linker_feature_columns(),

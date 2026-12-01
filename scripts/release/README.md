@@ -42,7 +42,7 @@ Omit `--model` and `--fit-root` to stage pre-fit Arrow inputs. A published relea
 It hashes and scrubs emails in the source tree and verifies that intake already redacted the replay, benchmark, and pairwise trees.
 When publishing a model or fit inputs it always scans every staged file and fails on remaining addresses,
 retired email tokens, or unreadable content. The optional evaluation and patent-task folders accept only
-the documented gold-case file and initial-query map.
+the documented gold-case file and initial-query map. The writer rejects diagnostic models marked `SMOKE_MODE_DO_NOT_SHIP`.
 Last, it opens the dataset bundle with the normal release-root reader and checks every conversion provenance record.
 It refuses leftover `.<name>.staging-*` and `.<name>.previous-*` conversion folders in the snapshot.
 It builds the release in a sibling staging folder and renames it into place only after every check passes.

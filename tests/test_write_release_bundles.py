@@ -690,6 +690,7 @@ def complete_fit(snapshot: Path, fit_view: Path, tmp_path: Path) -> tuple[Path, 
         ("rewritten_source", "Fit artifact digest mismatch: request_source.json"),
         ("private_file", "Unexpected files in evaluation_inputs"),
         ("email", "Plaintext email scan found"),
+        ("smoke", "SMOKE_MODE_DO_NOT_SHIP"),
     ],
 )
 def test_publish_complete_fit(
@@ -732,6 +733,9 @@ def test_publish_complete_fit(
         _write(snapshot / "evaluation_inputs/private-judgments.json", {"verdict": "same"})
     elif change == "email":
         _write(fit / "mined/pairs.csv.manifest.json", {"note": "Contact someone@example.org"})
+    else:
+        model = model.rename(tmp_path / "smoke_model_DO_NOT_SHIP")
+        _write(model / "SMOKE_MODE_DO_NOT_SHIP.json", {"smoke_mode": True})
     with pytest.raises(ValueError, match=message):
         write_release_bundles(
             snapshot,

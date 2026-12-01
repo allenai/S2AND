@@ -108,6 +108,8 @@ def _place_tree(source: Path, target: Path) -> int:
 
 def _place_model(source: Path, target: Path) -> None:
     """Check and copy the model manifest's exact file allowlist."""
+    if (source / "SMOKE_MODE_DO_NOT_SHIP.json").exists():
+        raise ValueError("Cannot publish a model marked SMOKE_MODE_DO_NOT_SHIP")
     manifest_path = source / "manifest.json"
     hashes = _read_json(manifest_path)["sha256"]
     infer_bundle_kind(hashes)

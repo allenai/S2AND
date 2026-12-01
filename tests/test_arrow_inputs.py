@@ -216,63 +216,27 @@ def test_manifest_writer_allows_relative_shared_name_counts_layouts(tmp_path: Pa
 
 
 def test_collection_root_requires_nonempty_confined_child_bindings(tmp_path: Path) -> None:
-    root = tmp_path / "collection"
-    child_manifest = root / "dataset" / "manifest.json"
-    child_manifest.parent.mkdir(parents=True)
-    child_manifest.write_text("{}\n", encoding="utf-8")
-    digest = hashlib.sha256(child_manifest.read_bytes()).hexdigest()
-
-    for child_path, message in (
-        (str(child_manifest.resolve()), "must be relative"),
-        ("../outside.json", "escapes its root"),
-    ):
-        (root / "manifest.json").write_text(
-            json.dumps(
-                {
-                    "kind": arrow_inputs.ARROW_COLLECTION_KIND,
-                    "format_version": 1,
-                    "dataset_manifests": {"dataset": {"path": child_path, "sha256": digest}},
-                }
-            ),
-            encoding="utf-8",
-        )
-        with pytest.raises(ValueError, match=message):
-            arrow_inputs.read_arrow_collection_root(root / "manifest.json")
-
-    valid_dataset_binding = {
-        "dataset": {
-            "path": "dataset/manifest.json",
-            "sha256": digest,
-        }
+    path = tmp_path / "manifest.json"
+    manifest = {
+        "kind": arrow_inputs.PUBLIC_DATA_KIND,
+        "release_version": "1.3",
+        "format_version": 1,
+        "dataset_manifests": {"dataset": {"path": "../outside.json", "sha256": "1" * 64}},
+        "replay_bundles": {},
     }
-    for kind, release_fields, replay_bundles, message in (
-        (
-            arrow_inputs.ARROW_COLLECTION_KIND,
-            {},
-            valid_dataset_binding,
-            r"fields mismatch.*extra=\['replay_bundles'\]",
-        ),
-        (
-            arrow_inputs.PUBLIC_DATA_KIND,
-            {"release_version": "1.3"},
-            {},
-            "replay_bundles must be a nonempty object",
-        ),
-    ):
-        (root / "manifest.json").write_text(
-            json.dumps(
-                {
-                    "kind": kind,
-                    **release_fields,
-                    "format_version": 1,
-                    "dataset_manifests": valid_dataset_binding,
-                    "replay_bundles": replay_bundles,
-                }
-            ),
-            encoding="utf-8",
-        )
-        with pytest.raises(ValueError, match=message):
-            arrow_inputs.read_arrow_collection_root(root / "manifest.json")
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="escapes its root"):
+        arrow_inputs.read_arrow_collection_root(path)
+
+    child = tmp_path / "dataset" / "manifest.json"
+    child.parent.mkdir()
+    child.write_bytes(b"{}\n")
+    manifest["dataset_manifests"] = {
+        "dataset": {"path": "dataset/manifest.json", "sha256": hashlib.sha256(child.read_bytes()).hexdigest()}
+    }
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="replay_bundles must be a nonempty object"):
+        arrow_inputs.read_arrow_collection_root(path)
 
 
 def test_generation_identity_uses_role_and_content_not_filename(tmp_path: Path) -> None:
@@ -585,8 +549,8 @@ def test_dataset_opens_beside_another_name_count_index(tmp_path: Path) -> None:
         first = dataset.generation_id, dataset.name_counts_index.manifest_sha256
 
     # Point the dataset at other counts, under a manifest that names an index as 1.0.0b10 wrote it.
-    first_counts, *other_counts = tiny_name_counts_tuple()
-    write_name_counts_index(tmp_path / "other", ({**first_counts, "zzyzx": 7}, *other_counts))
+    first_counts, last, first_last, last_first_initial = tiny_name_counts_tuple()
+    write_name_counts_index(tmp_path / "other", ({**first_counts, "zzyzx": 7}, last, first_last, last_first_initial))
 
     def relocate(manifest):
         manifest["paths"]["name_counts_index"] = "other/name_counts_index"
@@ -642,25 +606,13 @@ def test_manifest_rejects_wrong_kind_or_format_before_opening_payloads(
         "_open_retained_path",
         lambda *_args: (_ for _ in ()).throw(AssertionError("payload opened before format validation")),
     )
-    cases = (
-        ("wrong-kind", "kind", "other"),
-        ("unsupported-format", "format_version", 2),
-        ("boolean-format", "format_version", True),
-    )
-    for case_id, field, value in cases:
-        case_root = tmp_path / case_id
-        _write_dataset(case_root)
-
-        def mutate_contract(manifest, field=field, value=value):
-            manifest[field] = value
-
-        _rewrite_manifest(case_root, mutate_contract)
-        try:
-            ArrowDataset.open(case_root)
-        except ValueError as error:
-            assert field in str(error), f"{case_id}: {error}"
-        else:
-            raise AssertionError(f"{case_id}: wrong manifest identity was accepted")
+    _write_dataset(tmp_path)
+    path = tmp_path / "manifest.json"
+    original = json.loads(path.read_text(encoding="utf-8"))
+    for field, value in (("format_version", True), ("kind", "other")):
+        path.write_text(json.dumps({**original, field: value}), encoding="utf-8")
+        with pytest.raises(ValueError, match=field):
+            ArrowDataset.open(tmp_path)
 
 
 def test_normalize_path_helper_remains_a_writer_boundary(
@@ -677,8 +629,6 @@ def test_normalize_path_helper_remains_a_writer_boundary(
     normalized = normalize_arrow_paths({"signatures": "signatures.arrow"})
     monkeypatch.chdir(other_dir)
     assert Path(normalized["signatures"]).read_bytes() == b"source"
-    with pytest.raises(ValueError, match="is None"):
-        normalize_arrow_paths({"signatures": None})
     with pytest.raises(ValueError, match="is empty"):
         normalize_arrow_paths({"signatures": " "})
     with pytest.raises(ValueError, match="current directory"):

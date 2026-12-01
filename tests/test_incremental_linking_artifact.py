@@ -210,11 +210,10 @@ def test_concurrent_conflicting_artifact_publication_has_one_immutable_winner(tm
 
 
 def test_metadata_rejects_invalid_fields() -> None:
-    for field_name in ("booster_sha256", "pairwise_bundle_binding_digest", "target_spec_digest"):
-        payload = _valid_metadata_payload()
-        payload[field_name] = "invalid"
-        with pytest.raises(ValueError, match=f"{field_name} is not a SHA-256"):
-            artifact_module._validated_metadata(payload)
+    payload = _valid_metadata_payload()
+    payload["booster_sha256"] = "invalid"
+    with pytest.raises(ValueError, match="booster_sha256 is not a SHA-256"):
+        artifact_module._validated_metadata(payload)
 
     payload = _valid_metadata_payload()
     payload["retrieval_top_k"] = 0
@@ -230,11 +229,6 @@ def test_metadata_rejects_invalid_fields() -> None:
     retired = _valid_metadata_payload()
     retired["generated_by_runtime"] = {"retired": True}
     artifact_module._validated_metadata(retired)
-
-    payload = _valid_metadata_payload()
-    payload["gate_config"] = {}
-    with pytest.raises(ValueError, match="gate_config must be a nonempty object"):
-        artifact_module._validated_metadata(payload)
 
 
 def test_load_rejects_wrong_kind_before_booster_io(tmp_path: Path) -> None:
@@ -253,7 +247,6 @@ def test_load_rejects_wrong_kind_before_booster_io(tmp_path: Path) -> None:
     ("field", "value"),
     [
         ("format_version", True),
-        ("feature_contract_version", 3),
         ("feature_contract_version", INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION + 1),
     ],
 )

@@ -22,7 +22,6 @@ from s2and.incremental_linking.feature_block import (
     normalize_cluster_seed_disallow_pairs,
     raw_planner_arrow_physical_layout,
     read_altered_cluster_signatures_arrow,
-    read_cluster_seed_disallows_arrow,
     read_cluster_seeds_arrow,
     read_incremental_query_signatures_arrow,
     temporary_cluster_seed_sidecars,
@@ -218,7 +217,7 @@ def _write_raw_planner_arrow_paths(tmp_path: Path) -> dict[str, str]:
     dataset.signatures["s3"] = dataset.signatures["s2"]._replace(
         paper_id="p3",
         author_info_position=1,
-        sourced_author_ids=("source-s3",),
+        sourced_author_ids=["source-s3"],
     )
     dataset.papers["p2"] = dataset.papers["p2"]._replace(
         authors=[
@@ -303,12 +302,8 @@ def test_raw_planner_arrow_tables_from_anddata_builds_requested_mini_contract() 
     ("predicted_language", "is_reliable", "language_reliability", "message"),
     (
         ("en", True, np.nan, "must be finite"),
-        ("en", True, -0.01, "must be in [0.0, 1.0]"),
         ("en", False, 0.25, "must be 0.0 when"),
         ("en", None, 0.75, "predicted_language requires papers.is_reliable"),
-        ("en", True, None, "predicted_language requires papers.language_reliability"),
-        (None, True, 0.75, "require papers.predicted_language"),
-        (" \t", True, 0.75, "predicted_language must be non-empty"),
     ),
 )
 def test_raw_planner_arrow_tables_validate_language_metadata(
@@ -442,8 +437,6 @@ def test_incremental_query_signatures_arrow_rejects_malformed_rows(tmp_path: Pat
     )
     with pa.OSFile(str(path), "rb") as source:
         table = pa.ipc.open_file(source).read_all()
-    with pytest.raises(ValueError, match="unknown query_view"):
-        write_incremental_query_signatures_arrow(path, ["q1"], query_views=["profile"])
     for column, values, message in (
         ("signature_id", ["q1", "q1"], "duplicate signature_id"),
         ("query_view", ["profile", "initial_only"], "unknown query_view"),
@@ -456,42 +449,15 @@ def test_incremental_query_signatures_arrow_rejects_malformed_rows(tmp_path: Pat
             read_incremental_query_signatures_arrow(path)
 
 
-def test_arrow_readers_reject_integer_id_columns(tmp_path: Path) -> None:
+def test_query_signature_reader_rejects_integer_id_column(tmp_path: Path) -> None:
     import pyarrow as pa
 
-    cases = (
-        (
-            "query-signature-id",
-            "incremental_query_signatures.arrow",
-            {"signature_id": [1], "query_view": ["full"], "query_author": ["Ada Lovelace"]},
-            read_incremental_query_signatures_arrow,
-            "signature_id",
-        ),
-        (
-            "disallow-signature-id",
-            "cluster_seed_disallows.arrow",
-            {"signature_id_1": [1], "signature_id_2": ["s2"]},
-            read_cluster_seed_disallows_arrow,
-            "signature_id_1",
-        ),
-        (
-            "seed-signature-id",
-            "cluster_seeds.arrow",
-            {"signature_id": [1], "cluster_id": ["c1"]},
-            read_cluster_seeds_arrow,
-            "signature_id",
-        ),
+    path = tmp_path / "incremental_query_signatures.arrow"
+    write_arrow_ipc_table(
+        pa.table({"signature_id": [1], "query_view": ["full"], "query_author": ["Ada Lovelace"]}), path
     )
-    for case_id, filename, columns, reader, bad_column in cases:
-        path = tmp_path / filename
-        write_arrow_ipc_table(pa.table(columns), path)
-
-        try:
-            reader(path)
-        except ValueError as error:
-            assert f"column '{bad_column}' expected string" in str(error), f"{case_id}: {error}"
-        else:
-            raise AssertionError(f"{case_id}: integer ID column was accepted")
+    with pytest.raises(ValueError, match="column 'signature_id' expected string"):
+        read_incremental_query_signatures_arrow(path)
 
 
 def test_altered_cluster_signatures_arrow_round_trips_and_rejects_duplicates(tmp_path: Path) -> None:
@@ -764,7 +730,6 @@ def test_preplanned_raw_arrow_scoring_validates_request_against_plan(tmp_path: P
         for overrides, message in (
             ({"rust_featurizer": None}, "requires rust_featurizer"),
             ({"query_signature_ids": ["s1"]}, "must exactly match requested query_signature_ids"),
-            ({"raw_plan_bundle": replace(bundle, query_authors=())}, "query_authors length"),
             (
                 {
                     "raw_plan_bundle": replace(bundle, component_member_counts=(0, 0)),

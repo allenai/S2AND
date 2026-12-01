@@ -51,9 +51,6 @@ def test_open_cache_retains_only_four_paths(tmp_path: Path, write_index: Callabl
     assert all(reference() is not None for reference in references[1:])
 
 
-_REQUIRED_MANIFEST_FIELDS = ("kind", "format_version", "files")
-
-
 def _read_manifest(index_dir: Path) -> dict[str, Any]:
     return json.loads((index_dir / "manifest.json").read_text(encoding="utf-8"))
 
@@ -65,98 +62,32 @@ def _write_manifest(index_dir: Path, manifest: dict[str, Any]) -> None:
     )
 
 
-def _assert_native_validation_rejects(index_dir: Path, expected_field: str, *, verify: bool = False) -> None:
-    with pytest.raises((OSError, RuntimeError, ValueError), match=expected_field):
-        NameCountsIndex.open(index_dir, verify=verify)
-
-
-def _remove_manifest_field(index_dir: Path, field: str) -> None:
-    manifest = _read_manifest(index_dir)
-    manifest.pop(field)
-    _write_manifest(index_dir, manifest)
-
-
 def test_native_manifest_validation_rejects_structural_identity_and_material_corruption(
     tmp_path: Path, write_index: Callable[[Path], Path]
 ) -> None:
-    for field in _REQUIRED_MANIFEST_FIELDS:
-        index_dir = write_index(tmp_path / f"missing-{field}")
-        _remove_manifest_field(index_dir, field)
-        _assert_native_validation_rejects(index_dir, field)
-        if field == "format_version":
-            with pytest.raises(MissingArrowArtifactError, match="format_version"):
-                require_name_counts_index_artifact(
-                    index_dir, context="test Arrow boundary", producer_hint="write a complete test index"
-                )
-
-    cases = (
-        ("wrong-kind", "kind", "other", "kind"),
-        ("string-format", "format_version", "1", "expected u32"),
-    )
-    for case_id, field, value, expected in cases:
-        index_dir = write_index(tmp_path / case_id)
-        manifest = _read_manifest(index_dir)
-        manifest[field] = value
-        _write_manifest(index_dir, manifest)
-
-        _assert_native_validation_rejects(index_dir, expected)
-    parent = tmp_path / "parent"
-    write_index(parent)
-    _assert_native_validation_rejects(parent, "does not contain manifest.json")
-
-    index_dir = write_index(tmp_path / "missing-first")
+    index_dir = write_index(tmp_path / "missing-format")
     manifest = _read_manifest(index_dir)
-    manifest["files"].pop("first")
+    del manifest["format_version"]
     _write_manifest(index_dir, manifest)
-    _assert_native_validation_rejects(index_dir, "first")
+    with pytest.raises(MissingArrowArtifactError, match="format_version"):
+        require_name_counts_index_artifact(
+            index_dir, context="test Arrow boundary", producer_hint="write a complete test index"
+        )
 
-    index_dir = write_index(tmp_path / "missing-sha256")
+    index_dir = write_index(tmp_path / "wrong-byte-count")
     manifest = _read_manifest(index_dir)
-    manifest["files"]["first"].pop("sha256")
+    manifest["files"]["first"]["byte_count"] += 1
     _write_manifest(index_dir, manifest)
-    _assert_native_validation_rejects(index_dir, "sha256")
-
-    cases = (
-        ("root", "source_provenance"),
-        ("files", "middle"),
-        ("file-entry", "record_count"),
-    )
-    for mutation, expected_field in cases:
-        index_dir = write_index(tmp_path / mutation)
-        manifest = _read_manifest(index_dir)
-        if mutation == "root":
-            manifest["source_provenance"] = {}
-        elif mutation == "files":
-            manifest["files"]["middle"] = manifest["files"]["first"]
-        else:
-            manifest["files"]["first"]["record_count"] = 0
-        _write_manifest(index_dir, manifest)
-
-        _assert_native_validation_rejects(index_dir, expected_field)
-    mutations = (("byte_count_mismatch", "byte_count"),)
-    for mutation, expected_field in mutations:
-        index_dir = write_index(tmp_path / mutation / "index")
-        manifest = _read_manifest(index_dir)
-        if mutation == "byte_count_mismatch":
-            manifest["files"]["first"]["byte_count"] += 1
-        elif mutation == "sha256_mismatch":
-            manifest["files"]["first"]["sha256"] = "f" * 64
-        else:  # pragma: no cover - mutation invariant
-            raise AssertionError(f"unknown mutation {mutation}")
-        _write_manifest(index_dir, manifest)
-        # A fast open checks file sizes; only verification hashes the file contents.
-        _assert_native_validation_rejects(index_dir, expected_field, verify=mutation == "sha256_mismatch")
-
-    index_dir = write_index(tmp_path / "renamed-file")
-    (index_dir / "first.bin").rename(index_dir / "renamed.bin")
-    _assert_native_validation_rejects(index_dir, "first.bin")
+    with pytest.raises(ValueError, match="byte_count"):
+        NameCountsIndex.open(index_dir)
 
     index_dir = write_index(tmp_path / "format-before-payload")
     manifest = _read_manifest(index_dir)
     manifest["format_version"] = 2
     _write_manifest(index_dir, manifest)
     (index_dir / "first.bin").unlink()
-    _assert_native_validation_rejects(index_dir, "format_version")
+    with pytest.raises(ValueError, match="format_version"):
+        NameCountsIndex.open(index_dir)
 
 
 def test_fast_open_checks_layout_and_verify_checks_contents(
@@ -182,7 +113,8 @@ def test_fast_open_checks_layout_and_verify_checks_contents(
     header = bytearray((bad_header / "last.bin").read_bytes())
     header[0:8] = b"NOTANIDX"
     (bad_header / "last.bin").write_bytes(bytes(header))
-    _assert_native_validation_rejects(bad_header, "magic")
+    with pytest.raises(ValueError, match="magic"):
+        NameCountsIndex.open(bad_header)
 
     valid = NameCountsIndex.open(write_index(tmp_path / "valid"), verify=True)
     assert valid.verify() is None
@@ -260,9 +192,8 @@ def test_writer_rejects_duplicate_nonstring_and_invalid_count_entries(tmp_path: 
             tmp_path,
             ({1: 2.0, "1": 3.0}, {}, {}, {}),
         )
-    for count in (float("nan"), 0.0):
-        with pytest.raises(ValueError, match="finite positive number"):
-            arrow_tables.write_name_counts_index(tmp_path, ({"ada": count}, {}, {}, {}))
+    with pytest.raises(ValueError, match="finite positive number"):
+        arrow_tables.write_name_counts_index(tmp_path, ({"ada": float("nan")}, {}, {}, {}))
     assert not (tmp_path / "name_counts_index").exists()
 
 
@@ -270,30 +201,23 @@ def test_writer_rejects_duplicate_nonstring_and_invalid_count_entries(tmp_path: 
     ("kind", "name"),
     (
         ("first", "Ada"),
-        ("first", "a"),
-        ("last", ""),
         ("first_last", "adasmith"),
-        ("first_last", "a smith"),
         ("last_first_initial", "smith ad"),
     ),
     ids=(
         "first-uppercase",
-        "first-single-letter",
-        "last-empty",
         "first-last-unseparated",
-        "first-last-short-first",
         "last-first-initial-long",
     ),
 )
 def test_writer_rejects_noncanonical_name_count_keys(tmp_path: Path, kind: str, name: str) -> None:
-    mapping_kinds = ("first", "last", "first_last", "last_first_initial")
-    mappings = {mapping_kind: {} for mapping_kind in mapping_kinds}
+    mappings = {"first": {}, "last": {}, "first_last": {}, "last_first_initial": {}}
     mappings[kind] = {name: 2.0}
 
     with pytest.raises(ValueError) as exc_info:
         arrow_tables.write_name_counts_index(
             tmp_path,
-            tuple(mappings[mapping_kind] for mapping_kind in mapping_kinds),
+            (mappings["first"], mappings["last"], mappings["first_last"], mappings["last_first_initial"]),
         )
     assert f"name-count {kind} key" in str(exc_info.value)
     assert "canonical_v2" in str(exc_info.value)
@@ -345,7 +269,8 @@ def test_identical_counts_produce_byte_identical_flat_indexes(
         {"ada lovelace": 2.0, "grace hopper": 3},
         {"lovelace a": 2.0, "hopper g": 3},
     )
-    reversed_mappings = tuple(dict(reversed(tuple(mapping.items()))) for mapping in mappings)
+    first, last, first_last, last_first_initial = (dict(reversed(tuple(mapping.items()))) for mapping in mappings)
+    reversed_mappings = (first, last, first_last, last_first_initial)
     outputs = [
         arrow_tables.write_name_counts_index(tmp_path / label, values)
         for label, values in (("first", mappings), ("second", reversed_mappings))

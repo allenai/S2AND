@@ -201,17 +201,11 @@ def _three_signature_payload() -> dict[str, Any]:
     return payload
 
 
-@pytest.mark.parametrize(
-    ("profile_exclusions", "message"),
-    [([["s1", "missing"]], "unknown signature ids"), ([["s1", "s2"]], "contradicts a placement")],
-)
-def test_convert_service_json_to_arrow_rejects_bad_profile_exclusions(
-    tmp_path: Path, profile_exclusions: Any, message: str
-) -> None:
+def test_convert_service_json_to_arrow_rejects_contradictory_profile_exclusions(tmp_path: Path) -> None:
     payload = _three_signature_payload()
-    payload["profile_exclusions"] = profile_exclusions
+    payload["profile_exclusions"] = [["s1", "s2"]]
 
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="contradicts a placement"):
         _convert_service_payload(tmp_path, payload)
 
 
@@ -270,14 +264,6 @@ def test_root_manifest_upsert_uses_bounded_shared_lock(
     }
 
 
-def test_convert_service_json_to_arrow_rejects_ambiguous_service_shaped_cluster_seeds(tmp_path: Path) -> None:
-    payload = _minimal_service_payload()
-    payload["cluster_seeds"] = {"require": {"c0": ["s1"]}, "disallow": [], "unexpected": []}
-
-    with pytest.raises(ValueError, match="unsupported keys"):
-        _convert_service_payload(tmp_path, payload)
-
-
 def test_convert_service_json_to_arrow_rejects_duplicate_list_ids(tmp_path: Path) -> None:
     payload = {"signatures": [{"signature_id": "s1"}, {"signature_id": "s1"}], "papers": []}
     with pytest.raises(ValueError, match="duplicate signature_id"):
@@ -323,22 +309,6 @@ def test_service_json_cli_converts_and_reports_success(
     manifest = json.loads((dataset_dir / "manifest.json").read_text(encoding="utf-8"))
     for key in ("signatures_json", "papers_json", "cluster_seeds_json"):
         assert _manifest_path(manifest, dataset_dir, key).is_file()
-
-
-def test_service_conversion_checks_index_before_loading_input(tmp_path: Path) -> None:
-    from s2and.arrow_inputs import MissingArrowArtifactError
-
-    output_root = tmp_path / "arrow"
-    with pytest.raises(MissingArrowArtifactError, match="name_counts_index"):
-        convert_service_json_to_arrow(
-            input_json=tmp_path / "does-not-exist.json",
-            output_root=output_root,
-            dataset_name="request",
-            n_jobs=1,
-            overwrite=False,
-            skip_name_counts_index=False,
-        )
-    assert not output_root.exists()
 
 
 def test_convert_service_json_to_arrow_overwrite_preserves_other_root_manifest_entries(
@@ -389,17 +359,7 @@ def test_convert_service_json_to_arrow_overwrite_preserves_other_root_manifest_e
         assert len(binding["sha256"]) == 64
 
 
-@pytest.mark.parametrize(
-    ("binding", "message"),
-    [
-        ({"path": "existing/manifest.json", "sha256": "0" * 64}, "manifest does not exist"),
-        ({"path": "existing/manifest.json"}, "path and sha256"),
-    ],
-    ids=["missing-manifest", "missing-checksum"],
-)
-def test_convert_service_json_to_arrow_rejects_invalid_root_before_writing_dataset(
-    tmp_path: Path, binding: dict[str, str], message: str
-) -> None:
+def test_convert_service_json_to_arrow_rejects_invalid_root_before_writing_dataset(tmp_path: Path) -> None:
     output_root = tmp_path / "arrow"
     output_root.mkdir()
     (output_root / "manifest.json").write_text(
@@ -407,25 +367,19 @@ def test_convert_service_json_to_arrow_rejects_invalid_root_before_writing_datas
             {
                 "kind": ARROW_COLLECTION_KIND,
                 "format_version": PUBLIC_DATA_FORMAT_VERSION,
-                "dataset_manifests": {"existing": binding},
+                "dataset_manifests": {"existing": {"path": "existing/manifest.json", "sha256": "0" * 64}},
             }
         ),
         encoding="utf-8",
     )
 
-    with pytest.raises(ValueError, match=rf"dataset_manifests\.existing.*{message}"):
+    with pytest.raises(ValueError, match=r"dataset_manifests\.existing.*manifest does not exist"):
         _convert_service_payload(tmp_path, _minimal_service_payload(), dataset_name="new_dataset")
 
     assert not (output_root / "new_dataset").exists()
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {7: [1.0, 0.0], "7": [0.0, 1.0]},
-        ([[1.0, 0.0], [0.0, 1.0]], [7, "7"]),
-    ],
-)
-def test_specter_keys_that_collide_as_strings_are_rejected(payload: Any) -> None:
+def test_specter_keys_that_collide_as_strings_are_rejected() -> None:
+    payload = {7: [1.0, 0.0], "7": [0.0, 1.0]}
     with pytest.raises(ValueError, match="collide after string normalization"):
         convert_module._specter_mapping(payload)

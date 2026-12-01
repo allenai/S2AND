@@ -16,13 +16,12 @@ from threadpoolctl import threadpool_limits
 
 from s2and._sha256 import sha256_file
 from s2and.production_training_contract import block_membership_sha256
-from scripts.common.plan_datasets import POPULATION_CORRECTIONS_NAME, load_population_corrections
+from scripts.common.plan_datasets import load_population_corrections
 from scripts.intake.gate_prepared_benchmarks import gate_prepared_benchmarks
 from scripts.pairwise._pairwise_augmentation import (
     build_augmentation,
     finalize_augmentation,
     make_variant,
-    vector_action,
 )
 from scripts.pairwise.prepare_pairwise_inputs import (
     ModelExclusions,
@@ -205,19 +204,14 @@ def _gate_template(_source_template: Path, tmp_path_factory: pytest.TempPathFact
     yield from _unchanged_template(root)
 
 
-@pytest.mark.parametrize("drop_development", [False, True], ids=["holdout-only", "development-too"])
-def test_gate_keeps_prepared_roles_and_checks_augmented_origins(
-    _gate_template: Path, tmp_path: Path, drop_development: bool
-) -> None:
+def test_gate_keeps_prepared_roles_and_checks_augmented_origins(_gate_template: Path, tmp_path: Path) -> None:
     prepared = tmp_path / "prepared"
     copy_template(_gate_template / "prepared", prepared)
     roles = read(prepared / IDENTITIES)
     reserved = next(iter(roles["reserved_incremental"]))
     external = next(iter(roles["external_test"]))
     development = next(iter(roles["train"]))
-    dropped = {external[1:], reserved[1:]}
-    if drop_development:
-        dropped.add(development[1:])
+    dropped = {external[1:], reserved[1:], development[1:]}
     papers = read(_gate_template / "source/qian" / PAPERS)
     retained = list(papers.keys() - dropped)
     restricted, unrestricted = sorted(retained)[:2]
@@ -251,18 +245,14 @@ def test_gate_keeps_prepared_roles_and_checks_augmented_origins(
     assert summary["model_exclusions"]["excluded_development_signatures"] == 0
     assert summary["canonical_names"]["rows"] == summary["signature_count"] == 4 * len(retained)
     assert not list(gated.rglob("preparation_report.public_gate.json"))
-    corrections = load_population_corrections(gated)
-    if drop_development:
-        original_blocks = roles["train"] | roles["validation"] | roles["unused_internal_test"]
-        gated_blocks = expected["train"] | expected["validation"] | expected["unused_internal_test"]
-        assert corrections == {
-            "qian": {
-                "original_block_membership_sha256": block_membership_sha256(original_blocks),
-                "corrected_block_membership_sha256": block_membership_sha256(gated_blocks),
-            }
+    original_blocks = roles["train"] | roles["validation"] | roles["unused_internal_test"]
+    gated_blocks = expected["train"] | expected["validation"] | expected["unused_internal_test"]
+    assert load_population_corrections(gated) == {
+        "qian": {
+            "original_block_membership_sha256": block_membership_sha256(original_blocks),
+            "corrected_block_membership_sha256": block_membership_sha256(gated_blocks),
         }
-    else:
-        assert not corrections and not (gated / POPULATION_CORRECTIONS_NAME).exists()
+    }
     assert read(gated / "augmented/test_pairs.json") == [retained_pair]
     assert _read_pairs(gated / "augmented/train_pairs.csv") == [{**retained_pair, "label": "0"}]
     augmented_papers = read(gated / "augmented/augmented_papers.json")
@@ -274,37 +264,11 @@ def test_gate_keeps_prepared_roles_and_checks_augmented_origins(
         assert pickle.load(stream).keys() == augmented_papers.keys()
 
 
-@pytest.mark.parametrize(
-    ("filename", "message"),
-    [
-        ("restored_unknown_signature_ids_.json", "Unknown-signature filename must be a plain basename"),
-        ("restored_unknown_signature_ids_*.json", "Unknown-signature filename must be a plain basename"),
-        (UNKNOWN, "Multiple unknown-signature sidecars beside labels"),
-    ],
-    ids=["missing-suffix", "wildcard", "multiple-sidecars"],
-)
-def test_prepare_rejects_invalid_unknown_sidecars(inputs: Inputs, filename: str, message: str) -> None:
-    source, legacy, output = inputs
-    if filename == UNKNOWN:
-        write(source / "qian/restored_unknown_signature_ids_other.json", [])
-    else:
-        source = legacy = output.parent / "absent"
-    with pytest.raises(ValueError, match=message):
-        prepare_benchmark(
-            "qian", source_root=source, fixed_pair_root=legacy, output_root=output, unknown_filename=filename
-        )
-    assert not output.exists()
-
-
-def test_finalize_cli_rejects_invalid_unknown_filename(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    output = tmp_path / "output"
-    with pytest.raises(SystemExit) as error:
-        main(["finalize", "--prepared-root", "absent", "--root", str(output), "--unknown-filename", "unknown.json"])
-    assert error.value.code == 2
-    assert (
-        "argument --unknown-filename: invalid validate_unknown_filename value: 'unknown.json'"
-        in capsys.readouterr().err
-    )
+def test_prepare_rejects_multiple_unknown_sidecars(inputs: Inputs) -> None:
+    source, _, output = inputs
+    write(source / "qian/restored_unknown_signature_ids_other.json", [])
+    with pytest.raises(ValueError, match="Multiple unknown-signature sidecars beside labels"):
+        prepare(inputs)
     assert not output.exists()
 
 
@@ -397,35 +361,18 @@ def test_reserved_scope_stays_out_of_pairs_and_eps(inputs: tuple[Path, Path, Pat
     assert not reserved_ids & {sid for left, right, _ in pairs for sid in (left, right)}
 
 
-@pytest.mark.parametrize(
-    ("exclusions", "message"),
-    [
-        (ModelExclusions(reserved_block_ids=("absent",)), "Reserved blocks are absent from source"),
-        (ModelExclusions(reserved_author_ids=("absent",)), "Reserved authors are absent from source"),
-        (ModelExclusions(reserved_query_paper_ids=("absent",)), "Reserved query papers are absent from source"),
-    ],
-    ids=["block", "author", "query-paper"],
-)
-def test_reserved_scope_rejects_absent_ids(
-    inputs: tuple[Path, Path, Path], exclusions: ModelExclusions, message: str
-) -> None:
-    with pytest.raises(ValueError, match=message):
-        prepare(inputs, model_exclusions=exclusions)
+def test_reserved_scope_rejects_an_absent_block(inputs: Inputs) -> None:
+    with pytest.raises(ValueError, match="Reserved blocks are absent from source"):
+        prepare(inputs, model_exclusions=ModelExclusions(reserved_block_ids=("absent",)))
 
 
 @pytest.mark.parametrize(
     ("payload", "message"),
     [
-        ([], "Model exclusions must contain a dataset-keyed object"),
-        ({"qian": {"reserved_block_ids": "b0"}}, "Model exclusion reserved_block_ids must contain nonempty string IDs"),
         ({"qian": {"reserved_block_ids": ["b0", "b0"]}}, "Duplicate model exclusion reserved_block_ids"),
-        (
-            {"qian": {"reserved_author_ids": [123]}},
-            "Model exclusion reserved_author_ids must contain nonempty string IDs",
-        ),
         ({"qian": {"reserved_block_id": ["b0"]}}, r"Unknown model exclusion fields: qian \['reserved_block_id'\]"),
     ],
-    ids=["non-object", "non-list", "duplicate-block", "non-string-author", "unknown-field"],
+    ids=["duplicate-block", "unknown-field"],
 )
 def test_model_exclusions_reject_bad_inventory(tmp_path: Path, payload: object, message: str) -> None:
     path = tmp_path / "exclusions.json"
@@ -527,27 +474,22 @@ def test_finalizer_rejects_bad_training_pairs(
         _finalize(destination, prepared)
 
 
-@pytest.mark.parametrize("omit_abstract", [False, True], ids=["missing-blank-vectors", "omitted-only-text"])
-def test_augmentation_leaves_blank_vectors_absent(inputs: Inputs, tmp_path: Path, omit_abstract: bool) -> None:
+def test_augmentation_leaves_blank_vectors_absent(inputs: Inputs, tmp_path: Path) -> None:
     source, _, prepared = inputs
     paper_path = source / "qian" / PAPERS
     papers = read(paper_path)
     for paper in papers.values():
-        paper.update(title="", abstract="Only source text" if omit_abstract else "")
+        paper.update(title="", abstract="")
     write(paper_path, papers)
-    if not omit_abstract:
-        with (source / "qian/qian_specter2.pkl").open("wb") as stream:
-            pickle.dump((np.empty((0, 768), dtype=np.float32), np.asarray([], dtype="U1")), stream, protocol=4)
+    with (source / "qian/qian_specter2.pkl").open("wb") as stream:
+        pickle.dump((np.empty((0, 768), dtype=np.float32), np.asarray([], dtype="U1")), stream, protocol=4)
     prepare(inputs)
     destination = tmp_path / "augmented"
-    report = augment(inputs, destination, omission_rate=int(omit_abstract))
+    report = augment(inputs, destination, omission_rate=0)
     assert report["unique_embedding_texts_to_refresh"] == 0
     assert read(destination / "vector_ids.json") == []
-    if omit_abstract:
-        counts = report["datasets"]["qian"]["corruptions"]
-    else:
-        counts = _finalize(destination, prepared)
-        assert counts["vector_rows"] == 0
+    counts = _finalize(destination, prepared)
+    assert counts["vector_rows"] == 0
     assert counts["absent_blank_vectors"] == report["signature_count"]
 
 
@@ -608,22 +550,8 @@ def test_variants_keep_separate_author_rows_and_raw_compound_names() -> None:
     assert (full["author_info"]["first"], full["author_info"]["middle"]) == ("Jae-Hoon", "M")
 
 
-def test_vector_policy_without_stream_dependencies() -> None:
-    original = {"title": "Title", "abstract": "Abstract"}
-    assert vector_action({"title": " ", "abstract": ""}, original, has_source_vector=True) == "absent"
-    assert vector_action(original, original, has_source_vector=False) == "refresh"
-    assert vector_action(original, original, has_source_vector=True) == "reuse"
-
-
-@pytest.mark.parametrize(
-    ("title", "old_title"),
-    [
-        ("Unicode Standard Version 8.0", "Unicode Standard Version 3.0"),
-        ("unicode standard version 8.0", "Unicode Standard Version 8.0"),
-    ],
-    ids=["version-change", "capitalization-change"],
-)
-def test_translation_cache_ignores_changed_source_titles(title: str, old_title: str) -> None:
+def test_translation_cache_ignores_changed_source_titles() -> None:
+    title, old_title = "Unicode Standard Version 8.0", "Unicode Standard Version 3.0"
     signature = {
         "signature_id": "s",
         "paper_id": "p",

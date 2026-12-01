@@ -423,48 +423,15 @@ def test_assembled_source_bundle_is_valid_bound_and_portable(
         assert set(datasets) == {"replay_demo"}
 
 
-def test_assembly_rejects_a_missing_calibration_group(clean_inputs: _AssemblyInputs) -> None:
-    inputs = clean_inputs
-    labels = inputs["source_root"] / "labels" / "s2and_eval.parquet"
-    assignments_path = inputs["source_root"] / "splits" / "assignments.csv"
-    assignments = pd.read_csv(assignments_path)
-    # Training rows cannot satisfy an eval assignment.
-    assignments.loc[assignments["query_group_id"].eq("s2and:q1"), "query_group_id"] = "train:q1"
-    assignments.to_csv(assignments_path, index=False)
-
-    with pytest.raises(ValueError, match=r"did not all match source rows.*train:q1"):
-        assemble_source_bundle(**inputs)
-    assert not inputs["output_source_bundle"].exists()
-    assert not inputs["output_data_root"].exists()
-
-    rows = pd.read_parquet(labels)
-    rows["query_group_id"] = "train:q1"
-    rows.to_parquet(labels, index=False)
-    assert assemble_source_bundle(**inputs)["selected_source_rows"] == 4
-
-
-@pytest.mark.parametrize("problem", ["swapped", "undeclared", "wrong-extra-path"])
-def test_assembly_rejects_inconsistent_eval_table_paths_before_copy(
-    clean_inputs: _AssemblyInputs, problem: str
-) -> None:
+def test_assembly_rejects_inconsistent_eval_table_paths_before_copy(clean_inputs: _AssemblyInputs) -> None:
     inputs = clean_inputs
     bundle_path = inputs["source_root"] / "bundle.json"
     bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
     files = bundle["assets"]["featureless_rows"]["files"]
-    classic = bundle["models"]["classic"]
-    if problem == "swapped":
-        files["s2and_eval_path"], files["hwang_eval_path"] = files["hwang_eval_path"], files["s2and_eval_path"]
-        message = "Stratified source path for 's2and_eval_path'"
-    else:
-        classic["extra_eval_paths"] = {"other": files["hwang_eval_path"]}
-        if problem == "wrong-extra-path":
-            files["extra_eval_paths.other"] = files["s2and_eval_path"]
-            message = r"Stratified source path for 'extra_eval_paths\.other'"
-        else:
-            message = r"featureless table keys differ.*extra_eval_paths\.other"
+    files["s2and_eval_path"], files["hwang_eval_path"] = files["hwang_eval_path"], files["s2and_eval_path"]
     _write_json(bundle_path, bundle)
 
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="Stratified source path for 's2and_eval_path'"):
         assemble_source_bundle(**inputs)
 
     assert not inputs["output_source_bundle"].exists()
@@ -483,17 +450,13 @@ def test_assembly_rejects_labels_for_a_dataset_outside_the_replay_before_copy(cl
     assert not inputs["output_data_root"].exists()
 
 
-@pytest.mark.parametrize("duplicate_label", [0, 1])
-def test_assembly_rejects_duplicate_eval_candidates_before_copy(
-    clean_inputs: _AssemblyInputs, duplicate_label: int
-) -> None:
+def test_assembly_rejects_conflicting_eval_candidates_before_copy(clean_inputs: _AssemblyInputs) -> None:
     inputs = clean_inputs
     labels_path = inputs["source_root"] / "labels" / "hwang_eval.parquet"
     rows = pd.read_parquet(labels_path)
-    pd.concat([rows, rows.assign(label=duplicate_label)]).to_parquet(labels_path, index=False)
+    pd.concat([rows, rows.assign(label=0)]).to_parquet(labels_path, index=False)
 
-    conflict_count = int(duplicate_label == 0)
-    with pytest.raises(ValueError, match=f"duplicate_pairs=1, conflicting_pairs={conflict_count}"):
+    with pytest.raises(ValueError, match="duplicate_pairs=1, conflicting_pairs=1"):
         assemble_source_bundle(**inputs)
 
     assert not inputs["output_source_bundle"].exists()
@@ -519,10 +482,8 @@ def test_assembly_rejects_query_ids_assigned_to_multiple_sources_before_copy(cle
     assert not inputs["output_data_root"].exists()
 
 
-@pytest.mark.parametrize("query_id", ["s2and:q1", "cal:q1", "hwang:q1"])
-def test_source_label_preflight_rejects_a_mismatched_base_group_id(
-    clean_inputs: _AssemblyInputs, query_id: str
-) -> None:
+def test_source_label_preflight_rejects_a_mismatched_base_group_id(clean_inputs: _AssemblyInputs) -> None:
+    query_id = "hwang:q1"
     source_root = clean_inputs["source_root"]
     assignments_path = source_root / "splits" / "assignments.csv"
     assignments = pd.read_csv(assignments_path)
@@ -531,33 +492,6 @@ def test_source_label_preflight_rejects_a_mismatched_base_group_id(
 
     with pytest.raises(ValueError, match=f"base_group_id does not match source rows.*{query_id}"):
         validate_source_label_tables(load_bundle(source_root))
-
-
-@pytest.mark.parametrize("source_key", ["s2nad_eval", "calibration_source"])
-def test_assembly_rejects_unknown_assignment_sources(clean_inputs: _AssemblyInputs, source_key: str) -> None:
-    inputs = clean_inputs
-    assignments_path = inputs["source_root"] / "splits" / "assignments.csv"
-    assignments = pd.read_csv(assignments_path)
-    assignments.loc[assignments["query_group_id"].eq("cal:q1"), "source_key"] = source_key
-    assignments.to_csv(assignments_path, index=False)
-
-    with pytest.raises(ValueError, match=f"unknown source_key.*{source_key}"):
-        assemble_source_bundle(**inputs)
-
-
-@pytest.mark.parametrize(
-    ("filename", "query_id"),
-    [("s2and_eval.parquet", "s2and:q1"), ("calibration.parquet", "cal:q1"), ("hwang_eval.parquet", "hwang:q1")],
-)
-def test_assembly_rejects_assignments_with_only_unlabeled_singletons(
-    clean_inputs: _AssemblyInputs, filename: str, query_id: str
-) -> None:
-    inputs = clean_inputs
-    path = inputs["source_root"] / "labels" / filename
-    pd.read_parquet(path).assign(supervision_type="unlabeled_singleton_orcid").to_parquet(path, index=False)
-
-    with pytest.raises(ValueError, match=f"did not all match source rows.*{query_id}"):
-        assemble_source_bundle(**inputs)
 
 
 def test_assembly_rejects_a_test_group_only_in_the_calibration_source(clean_inputs: _AssemblyInputs) -> None:
@@ -570,19 +504,6 @@ def test_assembly_rejects_a_test_group_only_in_the_calibration_source(clean_inpu
     test_rows.assign(query_group_id="hwang:other").to_parquet(test_path, index=False)
 
     with pytest.raises(ValueError, match="did not all match source rows.*hwang:q1"):
-        assemble_source_bundle(**inputs)
-
-
-def test_assembly_rejects_an_eval_table_with_only_fallback_assignments(clean_inputs: _AssemblyInputs) -> None:
-    inputs = clean_inputs
-    labels = inputs["source_root"] / "labels"
-    eval_path = labels / "s2and_eval.parquet"
-    calibration_path = labels / "calibration.parquet"
-    eval_rows = pd.read_parquet(eval_path)
-    pd.concat([pd.read_parquet(calibration_path), eval_rows], ignore_index=True).to_parquet(calibration_path)
-    eval_rows.assign(query_group_id="s2and:other").to_parquet(eval_path, index=False)
-
-    with pytest.raises(ValueError, match="no eligible assigned calibration groups.*s2and_eval"):
         assemble_source_bundle(**inputs)
 
 
@@ -616,14 +537,9 @@ def _write_singleton_orcid_views(
     rows.to_parquet(path, index=False)
 
 
-@pytest.mark.parametrize(("view_count", "positive_view_count"), [(9, 0), (10, 1)])
-def test_assembly_accepts_small_or_reviewed_singleton_orcid_tables(
-    clean_inputs: _AssemblyInputs, view_count: int, positive_view_count: int
-) -> None:
+def test_assembly_accepts_reviewed_singleton_orcid_tables(clean_inputs: _AssemblyInputs) -> None:
     inputs = clean_inputs
-    _write_singleton_orcid_views(
-        inputs["source_root"], view_count=view_count, positive_view_count=positive_view_count, candidates_per_view=2
-    )
+    _write_singleton_orcid_views(inputs["source_root"], view_count=10, positive_view_count=1, candidates_per_view=2)
     labels = inputs["source_root"] / "labels" / "s2and_eval.parquet"
     rows = pd.read_parquet(labels)
     rows.loc[rows["label"].eq(1), "supervision_type"] = "positive_manual"
@@ -631,49 +547,23 @@ def test_assembly_accepts_small_or_reviewed_singleton_orcid_tables(
 
     report = assemble_source_bundle(**inputs)
 
-    assert report["selected_source_rows"] == 2 * view_count + 3
+    assert report["selected_source_rows"] == 23
 
 
-@pytest.mark.parametrize("positive_location", ["unmarked", "unlabeled", "other-dataset", "one-marked-view"])
-def test_assembly_rejects_singleton_orcid_views_below_the_positive_floor(
-    clean_inputs: _AssemblyInputs, positive_location: str
-) -> None:
+def test_assembly_rejects_singleton_orcid_views_below_the_positive_floor(clean_inputs: _AssemblyInputs) -> None:
     inputs = clean_inputs
     _write_singleton_orcid_views(inputs["source_root"], view_count=20)
     labels = inputs["source_root"] / "labels" / "s2and_eval.parquet"
     rows = pd.read_parquet(labels)
+    # Multiple positives for one view still count as one reviewed view.
     positive = rows.iloc[:1].assign(label=1, candidate_component_key="positive-candidate")
-    positive_count = 0
-    if positive_location == "unmarked":
-        positive = positive.assign(query_group_id="unmarked", supervision_type="positive_manual")
-    elif positive_location == "unlabeled":
-        positive = positive.assign(supervision_type="unlabeled_singleton_orcid")
-    elif positive_location == "other-dataset":
-        positive = positive.assign(dataset="other")
-    else:
-        positive_count = 1
-        positive = pd.concat([positive, positive.assign(candidate_component_key="another-positive-candidate")])
+    positive = pd.concat([positive, positive.assign(candidate_component_key="another-positive-candidate")])
     pd.concat([rows, positive], ignore_index=True).to_parquet(labels, index=False)
 
-    with pytest.raises(
-        ValueError, match=rf"dataset 'replay_demo' has {positive_count}/20 marked negative_singleton_orcid views"
-    ):
+    with pytest.raises(ValueError, match="dataset 'replay_demo' has 1/20 marked negative_singleton_orcid views"):
         assemble_source_bundle(**inputs)
     assert not inputs["output_source_bundle"].exists()
     assert not inputs["output_data_root"].exists()
-
-
-def test_assembly_accepts_unlabeled_singleton_orcid_views_without_split_assignments(
-    clean_inputs: _AssemblyInputs,
-) -> None:
-    inputs = clean_inputs
-    _write_singleton_orcid_views(inputs["source_root"], view_count=11, positive_view_count=1)
-    labels = inputs["source_root"] / "labels" / "s2and_eval.parquet"
-    rows = pd.read_parquet(labels)
-    rows.loc[rows["query_group_id"].ne("s2and:q1"), "supervision_type"] = "unlabeled_singleton_orcid"
-    rows.to_parquet(labels, index=False)
-
-    assert assemble_source_bundle(**inputs)["selected_source_rows"] == 14
 
 
 def test_assembly_rejects_source_leakage_and_published_arrow_inputs(

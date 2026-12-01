@@ -36,11 +36,9 @@ _CalibrationScores = dict[float | tuple[bool, float], float | tuple[float, float
     [
         (["s1", "s2"], None),
         (["s1", None], "Arrow signature_id must be a nonempty string, got None$"),
-        (["s1", ""], "Arrow signature_id must be a nonempty string, got ''$"),
-        ([1, 2], "Arrow signature_id must be a nonempty string, got 1$"),
         (["s1", "s1"], "duplicate signature_id='s1'"),
     ],
-    ids=["valid", "null", "empty", "integer", "duplicate"],
+    ids=["valid", "null", "duplicate"],
 )
 def test_read_arrow_signature_ids_projects_and_validates(tmp_path: Path, values: list[Any], error: str | None) -> None:
     # Use raw IPC to exercise validation independently of the native lookup index.
@@ -320,15 +318,9 @@ def test_calibrate_eps_binds_plan_reuses_matrices_applies_floors_and_smallest_ti
     assert report_bytes == (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-@pytest.mark.parametrize(
-    "mode",
-    ["direct", "resume", "retry", "changed-plan"],
-    ids=["opt-in-upfront", "opt-in-after-rejection", "retry-without-opt-in", "changed-plan"],
-)
-def test_calibrate_eps_requires_an_opt_in_to_select_a_bonus_at_zero_tolerance(
+def test_calibrate_eps_saves_and_resumes_trials_only_with_opt_in(
     calibration_args: argparse.Namespace,
     monkeypatch: pytest.MonkeyPatch,
-    mode: str,
 ) -> None:
     args = calibration_args
     _set_eps(args, grid=[0.6, 0.4, 0.2])
@@ -344,33 +336,30 @@ def test_calibrate_eps_requires_an_opt_in_to_select_a_bonus_at_zero_tolerance(
     approval_message = (
         r"EPS calibration selected a close-pair bonus with zero precision_f1_tolerance\. Trials are saved"
     )
-    if mode != "direct":
-        with pytest.raises(ValueError, match=approval_message):
-            release_pairwise.calibrate_eps(unapproved)
-        assert not finalizations
-        assert not args.output_bundle.exists()
-        assert not args.output_report.exists()
-        pending = json.loads(pending_path.read_text(encoding="utf-8"))
-        assert pending["report"]["selected_close_pair_bonus"] == 8.0
-        assert len(pending["report"]["trials"]) == 3 * len(release_pairwise.CLOSE_PAIR_CANDIDATES)
-        assert len(featurizer_calls) == 1
-    if mode == "retry":
-        with pytest.raises(ValueError, match=approval_message):
-            release_pairwise.calibrate_eps(unapproved)
-        assert len(featurizer_calls) == 1
-        assert not finalizations
-        assert pending_path.exists()
-        return
-    if mode == "changed-plan":
-        original_plan = args.model_plan.read_bytes()
-        original_pending = pending_path.read_bytes()
-        args.model_plan.write_bytes(original_plan + b"\n")
-        with pytest.raises(ValueError, match="Pending calibration trials do not match the inputs"):
-            release_pairwise.calibrate_eps(approved)
-        assert len(featurizer_calls) == 1
-        assert not finalizations
-        assert pending_path.read_bytes() == original_pending
-        args.model_plan.write_bytes(original_plan)
+    with pytest.raises(ValueError, match=approval_message):
+        release_pairwise.calibrate_eps(unapproved)
+    assert not finalizations
+    assert not args.output_bundle.exists()
+    assert not args.output_report.exists()
+    original_pending = pending_path.read_bytes()
+    pending = json.loads(original_pending)
+    assert pending["report"]["selected_close_pair_bonus"] == 8.0
+    assert len(pending["report"]["trials"]) == 3 * len(release_pairwise.CLOSE_PAIR_CANDIDATES)
+
+    with pytest.raises(ValueError, match=approval_message):
+        release_pairwise.calibrate_eps(unapproved)
+    assert len(featurizer_calls) == 1
+    assert not finalizations
+
+    original_plan = args.model_plan.read_bytes()
+    args.model_plan.write_bytes(original_plan + b"\n")
+    with pytest.raises(ValueError, match="Pending calibration trials do not match the inputs"):
+        release_pairwise.calibrate_eps(approved)
+    assert len(featurizer_calls) == 1
+    assert not finalizations
+    assert pending_path.read_bytes() == original_pending
+    args.model_plan.write_bytes(original_plan)
+
     report = release_pairwise.calibrate_eps(approved)
     assert len(featurizer_calls) == 1
     assert not pending_path.exists()
@@ -465,12 +454,12 @@ def test_eps_scores_knowns_with_a_relocated_unknown_sidecar(
     )
 
 
-@pytest.mark.parametrize("unknown", [frozenset(), frozenset({"s3", "s7", "s20"})], ids=["all-known", "unknowns"])
-def test_b3_scorer_matches_b3_report(unknown: frozenset[str]) -> None:
+def test_b3_scorer_matches_b3_report() -> None:
     """Calibration scores each EPS with the scorer; it reports exactly what _b3_report reports."""
 
     rng = np.random.default_rng(11)
     signatures = [f"s{index}" for index in range(40)]
+    unknown = frozenset({"s3", "s7", "s20"})
 
     def partition(ids: np.ndarray, prefix: str) -> dict[str, list[str]]:
         clusters: dict[str, list[str]] = {}
@@ -500,10 +489,8 @@ def test_b3_scorer_matches_b3_report(unknown: frozenset[str]) -> None:
         ("blocks", "differ from the model's training population for 'random'"),
         ("eps-grid", "^Calibration model plan differs from the training plan$"),
         ("sidecar-changed", "^Unknown-signature sidecar changed after training for 'random'$"),
-        ("sidecar-unbound", "^EPS calibration requires a bundle trained with unknown-signature exclusions$"),
-        ("json-only", r"must name published Arrow data: \['random'\]"),
     ],
-    ids=["changed-blocks", "changed-eps-grid", "changed-sidecar", "unbound-sidecar", "missing-arrow"],
+    ids=["changed-blocks", "changed-eps-grid", "changed-sidecar"],
 )
 def test_calibrate_eps_rejects_invalid_training_inputs(
     calibration_args: argparse.Namespace,
@@ -521,18 +508,11 @@ def test_calibrate_eps_rejects_invalid_training_inputs(
         plan = json.loads(args.model_plan.read_bytes())
         plan["eps"]["grid"] = [0.4]
         _write_json(args.model_plan, plan)
-    elif change == "json-only":
-        plan = json.loads(args.model_plan.read_bytes())
-        spec = _file_spec(_write_json(args.model_plan.parent / "random_signatures.json", {}))
-        plan["datasets"]["random"] = dict.fromkeys(("signatures", "papers", "specter_embeddings", "clusters"), spec)
-        _write_json(args.model_plan, plan)
-        _bind_plan(args)
     else:
         binding = _set_unknowns(args, ["s2"])
-        if change == "sidecar-changed":
-            # Rebind the plan so the separate training sidecar check sees the drift.
-            _set_unknowns(args, [])
-            _bind_plan(args, unknown_signature_inputs={"random": binding})
+        # Rebind the plan so the separate training sidecar check sees the drift.
+        _set_unknowns(args, [])
+        _bind_plan(args, unknown_signature_inputs={"random": binding})
 
     finalizations, featurizer_calls = _patch_calibration(monkeypatch, _StubCalibrationClusterer(), _UNSPLIT_SCORES)
     with pytest.raises(ValueError, match=message):

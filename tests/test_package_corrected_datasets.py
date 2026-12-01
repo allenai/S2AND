@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import shutil
-from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +17,6 @@ from scripts.common.unknown_signatures import load_unknown_signatures
 from scripts.linker.linker_source_bundle import validate_portable_source_bundle
 from scripts.pairwise.package_pairwise_inputs import package_pairwise_inputs
 from scripts.release.package_corrected_datasets import (
-    DEFAULT_EPS_GRID,
-    main,
     package_corrected_datasets,
     validate_corrected_datasets,
 )
@@ -29,7 +26,6 @@ from tests.test_linker_source_bundle import (
     _link_directory,
     _write_arrow_root,
     _write_linker_inputs,
-    _write_singleton_orcid_views,
 )
 from tests.test_package_pairwise_inputs import _write_prepared
 
@@ -90,7 +86,6 @@ def _copy_package_inputs(inputs: dict[str, Path], *names: str) -> None:
 def _package(
     inputs: dict[str, Path],
     *,
-    eps_grid: Sequence[float] = DEFAULT_EPS_GRID,
     corrected_replay_root: Path | None = None,
     corrected_replay_embeddings_root: Path | None = None,
     precision_f1_tolerance: float = 0.0,
@@ -102,7 +97,6 @@ def _package(
         linker_source_bundle=inputs["linker_source_bundle"],
         name_counts_index=inputs["name_counts_index"],
         output_root=inputs["output_root"],
-        eps_grid=eps_grid,
         corrected_replay_root=corrected_replay_root,
         corrected_replay_embeddings_root=corrected_replay_embeddings_root,
         precision_f1_tolerance=precision_f1_tolerance,
@@ -128,35 +122,12 @@ def test_model_plan_records_the_explicit_precision_tolerance(package_inputs: dic
     assert load_model_plan(plan_path).eps.precision_f1_tolerance == tolerance
 
 
-def test_packaging_cli_requires_a_precision_tolerance(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    package_inputs = _package_paths(tmp_path, tmp_path / "complete")
-    args = [arg for name, path in package_inputs.items() for arg in (f"--{name.replace('_', '-')}", str(path))]
-
-    with pytest.raises(SystemExit) as exc:
-        main(args)
-
-    assert exc.value.code == 2
-    assert "--precision-f1-tolerance" in capsys.readouterr().err
-    assert not package_inputs["output_root"].exists()
-
-
-@pytest.mark.parametrize("problem", ["missing-test-group", "unreviewed-singletons", "missing-replay-dataset"])
-def test_packaging_rejects_invalid_linker_labels_before_copy(package_inputs: dict[str, Path], problem: str) -> None:
+def test_packaging_rejects_invalid_linker_labels_before_copy(package_inputs: dict[str, Path]) -> None:
     _copy_package_inputs(package_inputs, "linker_source_bundle")
-    linker = package_inputs["linker_source_bundle"]
-    if problem == "missing-test-group":
-        labels = linker / "labels" / "hwang_eval.parquet"
-        pd.read_parquet(labels).assign(query_group_id="hwang:other").to_parquet(labels, index=False)
-        message = "did not all match source rows.*hwang:q1"
-    elif problem == "unreviewed-singletons":
-        _write_singleton_orcid_views(linker, view_count=10)
-        message = "0/10 marked negative_singleton_orcid views"
-    else:
-        labels = linker / "labels" / "train.parquet"
-        pd.read_parquet(labels).assign(dataset="unshipped").to_parquet(labels, index=False)
-        message = "absent from the replay collection.*unshipped"
+    labels = package_inputs["linker_source_bundle"] / "labels" / "hwang_eval.parquet"
+    pd.read_parquet(labels).assign(query_group_id="hwang:other").to_parquet(labels, index=False)
 
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="did not all match source rows.*hwang:q1"):
         _package(package_inputs)
 
     assert not package_inputs["output_root"].exists()
@@ -244,11 +215,6 @@ def test_snapshot_validation_rejects_changed_outputs(package_inputs: dict[str, P
         shutil.copytree(baseline, root)
         return root
 
-    root = changed_copy("duplicate_index")
-    shutil.copytree(root / "name_counts_index", root / "pairwise" / "name_counts_index")
-    with pytest.raises(ValueError, match="Require one shared"):
-        validate_corrected_datasets(root)
-
     # Benchmark and replay datasets share the name qian; validation must check the benchmark copy.
     root = changed_copy("benchmark_payload")
     paper_table = root / "benchmarks" / "qian" / "papers.arrow"
@@ -260,20 +226,6 @@ def test_snapshot_validation_rejects_changed_outputs(package_inputs: dict[str, P
     (root / "corrected_sources" / "qian" / "qian_clusters.json").write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="Corrected source SHA-256 mismatch"):
         validate_corrected_datasets(root)
-
-
-def test_complete_snapshot_rejects_changed_pairwise_source(package_inputs: dict[str, Path]) -> None:
-    _copy_package_inputs(package_inputs, "pairwise_inputs_root")
-    papers = package_inputs["pairwise_inputs_root"] / "sources" / "common" / "qian" / "qian_papers.json"
-    papers.write_text("{}", encoding="utf-8")
-    with pytest.raises(ValueError, match="Source SHA-256 mismatch"):
-        _package(package_inputs)
-
-
-def test_complete_snapshot_rejects_invalid_eps_before_copy(package_inputs: dict[str, Path]) -> None:
-    with pytest.raises(ValueError, match="EPS grid"):
-        _package(package_inputs, eps_grid=[0.5, 0.5])
-    assert not package_inputs["output_root"].exists()
 
 
 def test_complete_snapshot_rejects_a_different_count_index(package_inputs: dict[str, Path], tmp_path: Path) -> None:

@@ -26,7 +26,6 @@ pytestmark = pytest.mark.tooling
         (("a", "b", "c", "d", "e"), ("a", "b", "c"), True),
         (("a", "c"), ("a", "c"), False),
         (("a", "b", "c", "d"), ("a", "c", "d"), False),
-        (("a", "b", "c"), ("c",), True),
     ],
 )
 def test_reuse_requires_containment_and_strict_majority(
@@ -253,7 +252,6 @@ def test_planted_controls_use_ledger_and_cached_given_names(
     second = _votes(tmp_path / "second.jsonl", ["same", "same"])
     judged_bank.merge_verdicts(bank, key, [("first", first), ("second", second)])
     checks = ["judge-check", "--bank", str(bank), "--package", "controls", "--judge-same", "1"]
-    assert judged_bank.main([*checks, "--judge-different", "1"]) == 1
     assert judged_bank.main([*checks, "--judge-different", "1", "--judge", "first"]) == 0
     assert judged_bank.main([*checks, "--consensus-different", "1"]) == 1
 

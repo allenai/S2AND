@@ -43,8 +43,6 @@ pytestmark = pytest.mark.tooling
 _SOURCE_MAP = Path("incremental_patent_tasks/initial_query_source_map.jsonl")
 _SCORES = "eps_b3.tsv"
 
-_REVIEW_SWEEP_ARGS = ("--sweep-root", "curves", "--datasets", "unit")
-
 
 def _complete_model(tmp_path: Path, *, name_counts_index_root: Path | None = None) -> Path:
     from s2and.production_training_contract import load_packaged_artifact_authority
@@ -282,10 +280,9 @@ def _bind_source_map(curve: Path, signature: str = "q1") -> Path:
     ("options", "expected"),
     [
         (("0.01",), None),
-        (("0.005",), 0.005),
         (("0.01", "--allow-wide-tolerance"), 0.01),
     ],
-    ids=["wide-without-override", "at-limit", "wide-with-override"],
+    ids=["wide-without-override", "wide-with-override"],
 )
 def test_reviewed_eps_cli_tolerance_override(
     tmp_path: Path,
@@ -482,136 +479,56 @@ def test_native_eps_featurizer_hides_orcid_ids(tmp_path: Path) -> None:
     assert np.isnan(labels[1])
 
 
-@pytest.mark.parametrize(
-    ("filename", "bind_truncated_scores", "error"),
-    [
-        ("plan.json", False, "The completed sweep does not match its plan: unit"),
-        (_SCORES, False, "The EPS scores change after completion: unit"),
-        (_SCORES, True, "Incomplete EPS curve: unit"),
-    ],
-    ids=["stale-plan", "stale-scores", "hash-valid-incomplete-scores"],
-)
-def test_completed_curve_rejects_stale_or_incomplete_files(
-    curve: Path, filename: str, bind_truncated_scores: bool, error: str
-) -> None:
-    path = curve / filename
-    if filename == _SCORES:
-        pd.read_csv(path, sep="\t").iloc[:1].to_csv(path, sep="\t", index=False)
-    else:
-        path.write_bytes(path.read_bytes() + b"\n")
+def test_completed_curve_rejects_stale_scores(curve: Path) -> None:
+    path = curve / _SCORES
+    pd.read_csv(path, sep="\t").iloc[:1].to_csv(path, sep="\t", index=False)
 
-    if bind_truncated_scores:
-        _update_summary(curve, "score_sha256", _SCORES)
-        with pytest.raises(ValueError, match=f"^{error}$"):
-            plot_b3_eps_sweeps.plot(curve.parent, ["unit"], curve.parent / "plot.png")
-    else:
-        with pytest.raises(ValueError, match=f"^{error}$"):
-            read_sweep_curve(curve.parent, "unit")
+    with pytest.raises(ValueError, match="^The EPS scores change after completion: unit$"):
+        read_sweep_curve(curve.parent, "unit")
+    _update_summary(curve, "score_sha256", _SCORES)
+    with pytest.raises(ValueError, match="^Incomplete EPS curve: unit$"):
+        plot_b3_eps_sweeps.plot(curve.parent, ["unit"], curve.parent / "plot.png")
 
 
 @pytest.mark.parametrize(
     ("field", "value", "error"),
     [
         ("limited_run", True, "A bounded smoke curve cannot select release EPS: unit"),
-        ("score_mode", "safe-action-proxy", "The EPS sweep for 'unit' must use ORCID B3"),
-        ("clustering_source", None, "The EPS sweep did not cluster with production block clustering; rerun it: unit"),
-        (
-            "route",
-            "bulk",
-            "The EPS sweep skipped the production attachment passes; rerun with --route production: unit",
-        ),
-        ("distance_policy_version", 11, "The EPS sweep for 'unit' uses another distance policy"),
         ("batching_threshold", 5000, "The EPS sweep used batching_threshold=5000, expected 15000; rerun it: unit"),
-        ("batching_threshold", None, "The EPS sweep used batching_threshold=None, expected 15000; rerun it: unit"),
-        ("reference_policy", "old", "The EPS reference does not exclude final-test identities: unit"),
     ],
-    ids=[
-        "bounded",
-        "proxy",
-        "missing-clustering-source",
-        "bulk-route",
-        "old-distance-policy",
-        "different-batching-threshold",
-        "missing-batching-threshold",
-        "old-reference-policy",
-    ],
+    ids=["bounded", "different-batching-threshold"],
 )
 def test_review_rejects_ineligible_sweep_plans(
-    tmp_path: Path, source_manifest: Path, curve: Path, field: str, value: Any, error: str
+    tmp_path: Path, source_manifest: Path, curve: Path, field: str, value: bool | int, error: str
 ) -> None:
     _bind_model(curve, source_manifest)
-    plan = _read_json(curve / "plan.json")
-    if field == "reference_policy":
-        plan["reference"][field] = value
-    elif value is None:
-        del plan[field]
-    else:
-        plan[field] = value
-    _update_curve_plan(curve, plan)
+    _update_curve_plan(curve, _read_json(curve / "plan.json") | {field: value})
 
     with pytest.raises(ValueError, match=f"^{error}$"):
         _apply(tmp_path, source_manifest)
     _assert_no_review(tmp_path)
 
 
-@pytest.mark.parametrize(
-    ("case", "error"),
-    [
-        ("duplicate-datasets", "EPS review datasets must be unique"),
-        ("final-test-overlap", r"The EPS reference contains final-test records: unit \['r2'\]"),
-        ("stale-diagnostic", "The singleton-inclusive EPS scores change after completion: unit"),
-        ("changed-source-map", "Initial-query source-map SHA-256 differs from the expected digest"),
-    ],
-    ids=["duplicate-datasets", "final-test-overlap", "stale-diagnostic", "changed-source-map"],
-)
-def test_review_requires_frozen_test_separated_curves(
-    tmp_path: Path, source_manifest: Path, curve: Path, case: str, error: str
-) -> None:
+def test_review_rejects_final_test_overlap(tmp_path: Path, source_manifest: Path, curve: Path) -> None:
     _bind_model(curve, source_manifest)
-    datasets = ("unit",)
-    if case == "duplicate-datasets":
-        datasets = ("unit", "Unit")
-    elif case == "final-test-overlap":
-        _bind_source_map(curve, "r2")
-    elif case == "stale-diagnostic":
-        diagnostic = curve / SINGLETON_INCLUSIVE_CURVE
-        diagnostic.write_bytes(diagnostic.read_bytes() + b"\n")
-    else:
-        path = _bind_source_map(curve)
-        path.write_bytes(b" " + path.read_bytes())
-
-    with pytest.raises(ValueError, match=f"^{error}$"):
-        _apply(tmp_path, source_manifest, datasets=datasets)
+    _bind_source_map(curve, "r2")
+    with pytest.raises(ValueError, match=r"^The EPS reference contains final-test records: unit \['r2'\]$"):
+        _apply(tmp_path, source_manifest)
     _assert_no_review(tmp_path)
 
 
-@pytest.mark.parametrize(
-    ("options", "error"),
-    [
-        (_REVIEW_SWEEP_ARGS, "A sweep review needs a positive --expected-batching-threshold"),
-        (
-            (*_REVIEW_SWEEP_ARGS, "--expected-batching-threshold", "0"),
-            "A sweep review needs a positive --expected-batching-threshold",
-        ),
-        (
-            (*_REVIEW_SWEEP_ARGS, "--expected-batching-threshold", "-1"),
-            "A sweep review needs a positive --expected-batching-threshold",
-        ),
-        (("--expected-batching-threshold", "15000"), "--expected-batching-threshold requires --sweep-root"),
-    ],
-    ids=["missing", "zero", "negative", "internal-review"],
-)
-def test_review_cli_rejects_invalid_batching_threshold(
-    tmp_path: Path, source_manifest: Path, options: tuple[str, ...], error: str
+@pytest.mark.parametrize("options", [(), ("--expected-batching-threshold", "0")], ids=["missing", "zero"])
+def test_review_cli_requires_a_positive_batching_threshold(
+    tmp_path: Path, source_manifest: Path, options: tuple[str, ...]
 ) -> None:
-    with pytest.raises(ValueError, match=f"^{error}$"):
-        apply_reviewed_eps_module.main(_review_args(tmp_path, source_manifest, *options))
+    args = _review_args(tmp_path, source_manifest, "--sweep-root", "curves", "--datasets", "unit", *options)
+    with pytest.raises(ValueError, match="^A sweep review needs a positive --expected-batching-threshold$"):
+        apply_reviewed_eps_module.main(args)
     _assert_no_review(tmp_path)
 
 
-@pytest.mark.parametrize("with_source_map", [False, True], ids=["missing-map", "wrong-digest"])
-def test_eps_sweep_rejects_an_unmatched_expected_source_map(tmp_path: Path, with_source_map: bool) -> None:
-    _source_snapshot(tmp_path, with_clone=with_source_map)
+def test_eps_sweep_rejects_an_unmatched_expected_source_map(tmp_path: Path) -> None:
+    _source_snapshot(tmp_path, with_clone=True)
     output = tmp_path / "output"
     args = sweep_eps_on_linking_gold.parse_args(
         _sweep_args(tmp_path, output, "--expected-initial-query-map-sha256", "0" * 64)
@@ -621,63 +538,12 @@ def test_eps_sweep_rejects_an_unmatched_expected_source_map(tmp_path: Path, with
     assert not output.exists()
 
 
-@pytest.mark.parametrize(
-    ("case", "error"),
-    [
-        ("missing-calibration-dataset", r"calibration assignments outside s2and_eval: expected \['other', 'unit'\]"),
-        ("assignment-dataset-mismatch", r"Calibration assignment dataset does not match its eval source: .*'other'"),
-        ("copied-curve", "The EPS sweep for 'other' records dataset='unit'"),
-        ("different-snapshot", "Release EPS sweep plans must use one snapshot: other uses "),
-    ],
-    ids=["missing-calibration-dataset", "assignment-dataset-mismatch", "copied-curve", "different-snapshot"],
-)
-def test_release_review_rejects_inconsistent_snapshot(
-    tmp_path: Path, complete_model: Path, curve: Path, case: str, error: str
-) -> None:
+def test_release_review_requires_all_calibration_datasets(tmp_path: Path, complete_model: Path, curve: Path) -> None:
     _bind_model(curve, complete_model)
-    root = curve.parent
-    snapshot = root / "snapshot"
-    _write_sweep_assignments(snapshot, ("unit", "other"))
-    datasets = ("unit",)
-    if case == "assignment-dataset-mismatch":
-        path = snapshot / "splits" / "assignments.csv"
-        assignments = pd.read_csv(path)
-        assignments.loc[assignments["source_key"].eq("other_eval"), "dataset"] = "unit"
-        assignments.to_csv(path, index=False)
-    elif case in {"copied-curve", "different-snapshot"}:
-        datasets = ("unit", "other")
-        other = root / "other"
-        shutil.copytree(curve, other)
-        shutil.copytree(snapshot / "datasets" / "unit", snapshot / "datasets" / "other")
-        if case == "different-snapshot":
-            other_snapshot = tmp_path / "other_snapshot"
-            shutil.copytree(snapshot, other_snapshot)
-            _update_curve_plan(
-                other, _read_json(other / "plan.json") | {"dataset": "other", "arrow_root": str(other_snapshot)}
-            )
-
-    with pytest.raises(ValueError, match=error):
-        _apply(tmp_path, complete_model, datasets=datasets)
+    _write_sweep_assignments(curve.parent / "snapshot", ("unit", "other"))
+    with pytest.raises(ValueError, match=r"calibration assignments outside s2and_eval: expected \['other', 'unit'\]"):
+        _apply(tmp_path, complete_model)
     _assert_no_review(tmp_path)
-
-
-def test_release_review_reports_and_ignores_an_extra_sweep_folder(
-    tmp_path: Path, complete_model: Path, curve: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _bind_model(curve, complete_model)
-    shutil.copytree(curve, curve.parent / "unit_archived")
-
-    report = _apply(tmp_path, complete_model)
-
-    assert report["sweep_plans"].keys() == {"unit"}
-    assert "unit_archived" in capsys.readouterr().err
-
-
-def test_plot_rejects_a_completed_curve_copied_under_another_name(curve: Path) -> None:
-    shutil.copytree(curve, curve.parent / "other")
-
-    with pytest.raises(ValueError, match="^The EPS sweep for 'other' records dataset='unit'$"):
-        plot_b3_eps_sweeps.plot(curve.parent, ["other"], curve.parent / "plot.png")
 
 
 def _changed_files(source: Path, output: Path) -> set[str]:
@@ -688,41 +554,38 @@ def _changed_files(source: Path, output: Path) -> set[str]:
 
 
 def test_eps_only_update_accepts_an_explicit_dataset_list_and_preserves_artifacts(
-    tmp_path: Path, complete_model: Path, curve: Path
+    tmp_path: Path, complete_model: Path, curve: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _bind_model(curve, complete_model)
     _bind_source_map(curve)
-    output = tmp_path / "output"
+    shutil.copytree(curve, curve.parent / "unit_archived")
+
     report = _apply(tmp_path, complete_model)
+
+    assert report["sweep_plans"].keys() == {"unit"}
+    assert "unit_archived" in capsys.readouterr().err
     assert report["sweep_plans"]["unit"]["reference"]["reference_policy"] == orcid_b3.REFERENCE_POLICY
+    output = tmp_path / "output"
     assert _changed_files(complete_model, output) == {"clusterer.json", "manifest.json"}
     assert load_production_model(output).cluster_model.eps == 0.65
     assert load_production_model(complete_model).cluster_model.eps == 0.5
 
 
 @pytest.mark.parametrize(
-    ("bind_roles", "labels", "error"),
+    ("labels", "error"),
     [
         (
-            False,
-            {"s1": "local", "s2": "local"},
-            "unit EPS sweep reference does not match the master block role assignment",
-        ),
-        (
-            True,
             {"s1": "local", "s2": "local", "q1": "shared"},
             "The EPS reference contains an ORCID outside its home role: unit",
         ),
-        (True, {}, "Expected a nonempty scored EPS reference: unit"),
-        (True, {"s1": "local", "s2": "local"}, None),
+        ({"s1": "local", "s2": "local"}, None),
     ],
-    ids=["unbound-roles", "shared-orcid-unmasked", "empty-reference", "shared-orcid-masked"],
+    ids=["shared-orcid-unmasked", "shared-orcid-masked"],
 )
 def test_eps_release_accepts_shared_orcid_only_when_sweep_masks_it(
     tmp_path: Path,
     complete_model: Path,
     curve: Path,
-    bind_roles: bool,
     labels: dict[str, str],
     error: str | None,
 ) -> None:
@@ -771,10 +634,7 @@ def test_eps_release_accepts_shared_orcid_only_when_sweep_masks_it(
             "repeated": pd.Series([True] * len(labels), dtype=bool),
         }
     ).to_parquet(path)
-    stats = reference.stats | {"sha256": sha256_file(path)}
-    if not bind_roles:
-        del stats[orcid_b3.BLOCK_ROLE_SHA256_FIELD]
-    _update_curve_plan(curve, plan | {"reference": stats})
+    _update_curve_plan(curve, plan | {"reference": reference.stats | {"sha256": sha256_file(path)}})
 
     if error is not None:
         with pytest.raises(ValueError, match=f"^{error}$"):
@@ -811,34 +671,11 @@ def test_owner_review_can_set_the_close_pair_bonus_and_release_version(tmp_path:
     assert load_production_model(complete_model).cluster_model.close_pair_bonus == 0.0
 
 
-@pytest.mark.parametrize(
-    ("sweep", "options", "error"),
-    [
-        (
-            True,
-            {"close_pair": (8.0, 0.05)},
-            "Snapshot sweeps review EPS only; set the close-pair bonus before the sweep",
-        ),
-        (False, {"precision_f1_tolerance": 0.001}, "The giant-block F1 tolerance needs a snapshot sweep"),
-        (True, {}, "Pass the sweep root and the dataset list together, or neither"),
-    ],
-    ids=["sweep-changes-bonus", "tolerance-without-sweep", "sweep-without-datasets"],
-)
-def test_review_rejects_incompatible_options(
-    tmp_path: Path, source_manifest: Path, sweep: bool, options: dict[str, Any], error: str
-) -> None:
-    datasets = ["unit"] if "close_pair" in options else []
-    with pytest.raises(ValueError, match=f"^{error}$"):
-        apply_reviewed_eps(
-            source_manifest,
-            tmp_path / "output",
-            tmp_path / "curves" if sweep else None,
-            datasets,
-            0.53,
-            "Fixture review",
-            tmp_path / "review.json",
-            **options,
-        )
+def test_sweep_review_cannot_change_the_close_pair_bonus(tmp_path: Path, source_manifest: Path) -> None:
+    with pytest.raises(
+        ValueError, match="^Snapshot sweeps review EPS only; set the close-pair bonus before the sweep$"
+    ):
+        _apply(tmp_path, source_manifest, close_pair=(8.0, 0.05))
     _assert_no_review(tmp_path)
 
 

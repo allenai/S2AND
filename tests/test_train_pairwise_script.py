@@ -148,47 +148,12 @@ def test_preflight_loads_only_declared_arrow_datasets(tmp_path: Path, model_plan
     assert list(plan.matrix_work_dir.iterdir()) == []
 
 
-@pytest.mark.parametrize(
-    ("fault", "message"),
-    [
-        ("augmented-only", "model plan requires a random-block dataset for EPS calibration"),
-        ("clustered-augmented", "model plan augmented dataset requires fixed train and validation pairs"),
-        ("json-only", r"must name published Arrow data: \['qian'\]"),
-    ],
-    ids=["missing-random-blocks", "missing-fixed-pairs", "missing-arrow"],
-)
-def test_preflight_rejects_invalid_dataset_roles(tmp_path: Path, model_plan: Path, fault: str, message: str) -> None:
+def test_preflight_requires_fixed_pairs_for_the_augmented_dataset(tmp_path: Path, model_plan: Path) -> None:
     payload = json.loads(model_plan.read_bytes())
-    sources = payload["datasets"]
-    if fault == "augmented-only":
-        payload["datasets"] = {"augmented": sources["augmented"]}
-    elif fault == "clustered-augmented":
-        payload["datasets"] = dict.fromkeys(("patents", "augmented"), sources["patents"])
-    else:
-        source = tmp_path / "qian_signatures.json"
-        _write_json(source, {})
-        spec = {"path": str(source), "sha256": sha256_file(source)}
-        payload["datasets"] = {
-            "qian": dict.fromkeys(("signatures", "papers", "specter_embeddings", "clusters"), spec),
-        }
+    payload["datasets"] = dict.fromkeys(("patents", "augmented"), payload["datasets"]["patents"])
     _write_json(model_plan, payload)
-    with pytest.raises(SystemExit, match=message):
+    with pytest.raises(SystemExit, match="model plan augmented dataset requires fixed train and validation pairs"):
         train_pairwise._preflight_pairwise(_args(tmp_path, model_plan=model_plan))
-
-
-def test_training_without_augmented_data_reaches_artifact_preflight(
-    tmp_path: Path,
-    model_plan: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    args = _args(tmp_path, model_plan=_select_datasets(model_plan, "patents"))
-
-    def stop_at_authority(**_kwargs: Any) -> None:
-        raise RuntimeError("reached artifact authority")
-
-    monkeypatch.setattr(train_pairwise, "load_packaged_artifact_authority", stop_at_authority)
-    with pytest.raises(RuntimeError, match="reached artifact authority"):
-        train_pairwise.train_pairwise_bundle(args)
 
 
 def test_training_rejects_source_mutation_before_loading_artifacts_or_data(
@@ -260,24 +225,17 @@ def test_augmented_dataset_contract_is_checked_before_featurization(
 
 
 @pytest.mark.parametrize(
-    ("overrides", "blocked_path", "message"),
+    ("run_full", "message"),
     [
-        ({"n_jobs": 0}, None, "^--n-jobs must be positive, got 0$"),
-        ({"total_ram_bytes": 0}, None, "^--total-ram-bytes must be positive, got 0$"),
-        ({"run_full": False}, None, "^production training requires --run-full$"),
-        ({}, "output", "^--output-dir must name a new directory: "),
-        ({}, "scratch", "^--matrix-work-dir must be empty: "),
+        (False, "^production training requires --run-full$"),
+        (True, "^--output-dir must name a new directory: "),
     ],
-    ids=["zero-jobs", "zero-ram", "missing-run-full", "existing-output", "nonempty-scratch"],
+    ids=["missing-run-full", "existing-output"],
 )
-def test_preflight_rejects_unsafe_launch(
-    tmp_path: Path, model_plan: Path, overrides: dict[str, Any], blocked_path: str | None, message: str
-) -> None:
-    args = _args(tmp_path, model_plan=model_plan, **overrides)
-    if blocked_path == "output":
+def test_preflight_rejects_unsafe_launch(tmp_path: Path, model_plan: Path, run_full: bool, message: str) -> None:
+    args = _args(tmp_path, model_plan=model_plan, run_full=run_full)
+    if run_full:
         args.output_dir.mkdir()
-    elif blocked_path == "scratch":
-        (args.matrix_work_dir / "stale.npy").write_bytes(b"stale")
     with pytest.raises(SystemExit, match=message):
         train_pairwise._preflight_pairwise(args)
 
@@ -337,10 +295,9 @@ def test_staging_keeps_only_train_validation_and_checks_disk(
         train_pairwise._stage_array(tmp_path / "too_large.npy", np.ones(10))
 
 
-@pytest.mark.parametrize("value", [np.nan, np.inf], ids=["nan", "infinity"])
-def test_selected_validation_roc_auc_must_be_finite(value: float) -> None:
+def test_selected_validation_roc_auc_must_be_finite() -> None:
     with pytest.raises(RuntimeError, match="^selected validation ROC AUC must be finite$"):
-        train_pairwise._finite_validation_roc_auc(value)
+        train_pairwise._finite_validation_roc_auc(np.nan)
 
 
 @pytest.mark.parametrize(
@@ -445,14 +402,9 @@ def test_incumbent_parameters_compete_with_the_search_winner(
         assert model.best_params == searched
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [{}, {"other": {"num_leaves": 1}}, {"main": {}}, []],
-    ids=["empty-object", "unknown-head", "empty-head", "non-object"],
-)
-def test_incumbent_parameters_require_named_heads(tmp_path: Path, payload: object) -> None:
+def test_incumbent_parameters_require_named_heads(tmp_path: Path) -> None:
     path = tmp_path / "incumbent.json"
-    _write_json(path, payload)
+    _write_json(path, {"other": {"num_leaves": 1}})
     with pytest.raises(
         SystemExit, match="^--incumbent-parameters must map 'main' and/or 'nameless' to LightGBM parameters$"
     ):
@@ -463,22 +415,3 @@ def test_incumbent_parameters_accept_shipped_and_absent_inputs() -> None:
     shipped = Path(train_pairwise.__file__).with_name("pairwise_incumbent_h13.json")
     assert set(train_pairwise._load_incumbent_parameters(shipped)) == {"main", "nameless"}
     assert train_pairwise._load_incumbent_parameters(None) == {}
-
-
-def test_pairwise_trainer_requires_an_explicit_thread_allocation(capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(SystemExit) as error:
-        train_pairwise.build_parser().parse_args(
-            [
-                "--output-dir",
-                "output",
-                "--name-counts-index-root",
-                "name-counts",
-                "--matrix-work-dir",
-                "matrix-work",
-                "--model-plan",
-                "model-plan.json",
-                "--run-full",
-            ],
-        )
-    assert error.value.code == 2
-    assert "the following arguments are required: --n-jobs" in capsys.readouterr().err

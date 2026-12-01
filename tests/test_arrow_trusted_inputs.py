@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import struct
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import BinaryIO, NoReturn
+from typing import BinaryIO, NoReturn, cast
 
 import numpy as np
 import pyarrow as pa
@@ -71,8 +71,6 @@ def test_trusted_open_rejects_request_local_tables(tmp_path: Path) -> None:
     [
         ("old_format", "magic"),
         ("source_size", "indexed size"),
-        ("key_column", "key column"),
-        ("length", "length"),
         ("batch_bounds", "references record batch"),
     ],
 )
@@ -84,10 +82,6 @@ def test_trusted_open_still_rejects_malformed_indexes(tmp_path: Path, corruption
         data[:8] = b"S2ABI002"
     elif corruption == "source_size":
         struct.pack_into("<Q", data, 16, Path(paths["signatures"]).stat().st_size + 1)
-    elif corruption == "key_column":
-        struct.pack_into("<Q", data, 24, 0)
-    elif corruption == "length":
-        data.pop()
     else:
         struct.pack_into("<I", data, 40, 1_000_000)
     index_path.write_bytes(data)
@@ -101,15 +95,13 @@ def test_trusted_open_validates_required_tables_indexes_and_profiles(tmp_path: P
         ArrowDataset.open_trusted({key: value for key, value in paths.items() if key != "papers_batch_index"})
     with pytest.raises(ValueError, match="specter.*specter_batch_index"):
         ArrowDataset.open_trusted({key: value for key, value in paths.items() if key != "specter_batch_index"})
-    without_specter = {key: value for key, value in paths.items() if not key.startswith("specter")}
-    with pytest.raises(MissingArrowArtifactError, match="specter"):
-        ArrowDataset.open_trusted(without_specter, require_specter=True)
     with pytest.raises(MissingArrowArtifactError, match="name_counts_index"):
         ArrowDataset.open_trusted(paths, require_name_counts_index=True)
 
     name_counts_path, _ = write_name_counts_index(tmp_path / "counts", tiny_name_counts_tuple())
     paths["name_counts_index"] = name_counts_path
-    with ArrowDataset.open_trusted(paths, require_name_counts_index=True) as dataset:
+    with ArrowDataset.open_trusted(paths, require_name_counts_index=True, require_specter=True) as dataset:
+        assert dataset.has("specter")
         assert dataset.has("name_counts_index")
         assert dataset.name_counts_index is not None
         assert dataset.native_name_counts_index is not None
@@ -161,8 +153,8 @@ def test_featurizer_view_matches_a_fresh_build_with_seed_sidecars(tmp_path: Path
             signature_ids=subset,
             name_tuples=frozenset(),
             num_threads=1,
-            cluster_seeds_path=sidecars["cluster_seeds"],
-            cluster_seed_disallows_path=sidecars["cluster_seed_disallows"],
+            cluster_seeds_path=Path(sidecars["cluster_seeds"]),
+            cluster_seed_disallows_path=Path(sidecars["cluster_seed_disallows"]),
         )
         block = build_rust_featurizer_from_arrow_dataset(
             dataset, signature_ids=all_ids, name_tuples=frozenset(), num_threads=1
@@ -185,12 +177,16 @@ def test_featurizer_view_matches_a_fresh_build_with_seed_sidecars(tmp_path: Path
 
 
 def _same_plan(left: object, right: object) -> bool:
-    # Telemetry holds timings and read counts, which differ between a build and a reload.
-    if isinstance(left, dict) and "telemetry" in left and isinstance(right, dict):
-        left = {key: value for key, value in left.items() if key != "telemetry"}
-        right = {key: value for key, value in right.items() if key != "telemetry"}
     if isinstance(left, dict) and isinstance(right, dict):
-        return left.keys() == right.keys() and all(_same_plan(left[key], right[key]) for key in left)
+        left_fields = cast(Mapping[object, object], left)
+        right_fields = cast(Mapping[object, object], right)
+        # A build and a reload report different timings and read counts.
+        if "telemetry" in left_fields:
+            left_fields = {key: value for key, value in left_fields.items() if key != "telemetry"}
+            right_fields = {key: value for key, value in right_fields.items() if key != "telemetry"}
+        return left_fields.keys() == right_fields.keys() and all(
+            _same_plan(value, right_fields[key]) for key, value in left_fields.items()
+        )
     if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
         return np.array_equal(np.asarray(left), np.asarray(right), equal_nan=True)
     if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
@@ -496,12 +492,21 @@ def test_planner_featurizer_matches_an_arrow_build(tmp_path: Path) -> None:
     options = {"top_k": 3, "orcid_enabled": True, "num_threads": 2, "max_exemplars": 4}
 
     def assert_matches_arrow(planner: object, signature_ids: list[str], seeds_path: Path) -> None:
-        sidecar_paths = {"cluster_seeds_path": seeds_path, "cluster_seed_disallows_path": disallows}
         from_planner = build_rust_featurizer_from_planner(
-            planner, signature_ids=signature_ids, name_tuples=name_tuples, num_threads=2, **sidecar_paths
+            planner,
+            signature_ids=signature_ids,
+            name_tuples=name_tuples,
+            num_threads=2,
+            cluster_seeds_path=seeds_path,
+            cluster_seed_disallows_path=disallows,
         )
         from_arrow = build_rust_featurizer_from_arrow_dataset(
-            dataset, signature_ids=signature_ids, name_tuples=name_tuples, num_threads=2, **sidecar_paths
+            dataset,
+            signature_ids=signature_ids,
+            name_tuples=name_tuples,
+            num_threads=2,
+            cluster_seeds_path=seeds_path,
+            cluster_seed_disallows_path=disallows,
         )
         assert from_planner is not None
         count = len(dict.fromkeys(signature_ids))

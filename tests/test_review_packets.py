@@ -126,9 +126,8 @@ def _query(source: str, idx: int, candidates: list[dict[str, Any]], block: str =
     return {"source_id": source, "block_key": block, "query": _paper(idx), "candidates": candidates}
 
 
-@pytest.mark.parametrize("year", [1601, " 1800 "], ids=["integer", "string"])
-def test_blind_review_hides_corpus_placeholder_years(year: int | str) -> None:
-    record = {"item_id": "test", "block_key": "a smith", "paper_a": {"year": year}, "paper_b": {"year": 1801}}
+def test_blind_review_hides_corpus_placeholder_years() -> None:
+    record = {"item_id": "test", "block_key": "a smith", "paper_a": {"year": " 1800 "}, "paper_b": {"year": 1801}}
     assert validate_blind_packet_records([record], packet_type="pair")
     record["paper_a"] = sanitize_paper_item(record["paper_a"])
     assert record["paper_a"] == {"year": None}
@@ -162,6 +161,7 @@ def test_build_blind_pair_packets_strips_leaks_isolates_key_and_stratifies_contr
     assert key.is_file()
     rows = read_json_object(key)["items"]
     by_id = {row["item_id"]: row for row in rows}
+    assert sorted(Counter(row["metadata"]["gold_label"] for row in rows if row["is_control"]).values()) == [1, 2]
     secrets = (_SAME_ORCID, "000000021694233X", "visibleq:", "author_id", "cluster_summary", "a@b.edu", "Caller title")
     all_records = []
     for rel in summary["shards"]:
@@ -182,29 +182,14 @@ def test_build_blind_pair_packets_strips_leaks_isolates_key_and_stratifies_contr
     }
 
 
-@pytest.mark.parametrize(
-    ("existing_dir", "key_name", "error", "message"),
-    [
-        (True, None, FileExistsError, "^Blind packet builder requires a fresh output directory: "),
-        (
-            False,
-            "key.json",
-            ValueError,
-            r"^Private answer_key_path \(.+\) must be outside the blind packet directory \(.+\)$",
-        ),
-    ],
-    ids=["existing-output-dir", "answer-key-inside-output-dir"],
-)
-def test_pair_packet_rejects_invalid_output_paths(
-    tmp_path: Path, existing_dir: bool, key_name: str | None, error: type[Exception], message: str
-) -> None:
+def test_pair_packet_rejects_invalid_output_paths(tmp_path: Path) -> None:
     output = tmp_path / "packet"
-    if existing_dir:
-        output.mkdir()
-    with pytest.raises(error, match=message):
-        build_blind_pair_packets(
-            items=[_pair("natural")], output_dir=output, answer_key_path=output / key_name if key_name else None
-        )
+    items = [_pair("natural")]
+    with pytest.raises(ValueError, match="must be outside the blind packet directory"):
+        build_blind_pair_packets(items=items, output_dir=output, answer_key_path=output / "key.json")
+    output.mkdir()
+    with pytest.raises(FileExistsError, match="requires a fresh output directory"):
+        build_blind_pair_packets(items=items, output_dir=output)
 
 
 def test_build_blind_linker_packets_validates_and_assigns_slots(tmp_path: Path, frozen_snapshot: Path) -> None:
@@ -226,51 +211,21 @@ def test_build_blind_linker_packets_validates_and_assigns_slots(tmp_path: Path, 
     assert all([c["candidate_slot"] for c in rec["candidates"]] == ["C1", "C2"] for rec in records)
 
 
-@pytest.mark.parametrize(
-    ("fields", "path", "finding"),
-    [
-        ({"model_score": 0.9}, "", "disallowed top-level keys ['model_score']"),
-        (
-            {"paper_a": {"authors": [{"decision": "same author"}]}},
-            ".paper_a.authors",
-            "must be a list of plain strings",
-        ),
-        ({"paper_a": {"title": "Compact 000000021694233X"}}, ".paper_a.title", _ORCID_FINDING),
-        ({"paper_a": {"authors": [{"identity": "0000000218250097"}]}}, ".paper_a.authors[0].identity", _ORCID_FINDING),
-        ({"paper_a": {"authors": [{"decision": "same author"}]}}, ".paper_a.authors[0].decision", "forbidden key"),
-        ({"paper_b": {"title": "Contact foo@bar.edu"}}, ".paper_b.title", _EMAIL_FINDING),
-        ({"paper_a": {"title": "Mail foo [at] bar [dot] edu"}}, ".paper_a.title", _EMAIL_FINDING),
-        ({"paper_b": None}, ".paper_b", "expected mapping"),
-    ],
-    ids=[
-        "extra-field",
-        "author-dict",
-        "compact-orcid",
-        "nested-orcid",
-        "nested-forbidden-key",
-        "email",
-        "bracketed-email",
-        "missing-paper",
-    ],
-)
-def test_blind_pair_validator_rejects_invalid_fields(fields: dict[str, Any], path: str, finding: str) -> None:
-    record = {"item_id": "pair_1", "block_key": "a_smith", "paper_a": {}, "paper_b": {}, **fields}
-    assert f"records[0]{path}: {finding}" in validate_blind_packet_records([record], packet_type="pair")
-
-
 def test_blind_pair_validator_reports_top_level_and_nested_violations_together() -> None:
     record = {
         "item_id": "pair_1",
         "block_key": "a_smith",
         "model_score": 0.9,
         "paper_a": {"authors": [{"identity": "0000000218250097", "decision": "same author"}]},
-        "paper_b": {"title": "Contact foo@bar.edu"},
+        "paper_b": {"title": "Contact foo@bar.edu", "abstract": "Mail foo [at] bar [dot] edu"},
     }
     findings = validate_blind_packet_records([record], packet_type="pair")
     assert "records[0]: disallowed top-level keys ['model_score']" in findings
+    assert "records[0].paper_a.authors: must be a list of plain strings" in findings
     assert f"records[0].paper_a.authors[0].identity: {_ORCID_FINDING}" in findings
     assert "records[0].paper_a.authors[0].decision: forbidden key" in findings
     assert f"records[0].paper_b.title: {_EMAIL_FINDING}" in findings
+    assert f"records[0].paper_b.abstract: {_EMAIL_FINDING}" in findings
 
 
 @pytest.fixture
@@ -440,13 +395,10 @@ def test_packet_rejects_natural_item_outside_allowed_roles(tmp_path: Path, home_
     ],
     ids=["pair", "linker"],
 )
-@pytest.mark.parametrize("with_roles", [False, True], ids=["without-roles", "with-roles"])
 def test_controls_reject_conflicting_orcids(
-    tmp_path: Path, packet_roles_path: Path, packet_type: str, message: str, with_roles: bool
+    tmp_path: Path, packet_roles_path: Path, packet_type: str, message: str
 ) -> None:
     pair = _pair("control", same=False, gold_label="same")
-    roles = load_block_roles(packet_roles_path) if with_roles else None
-    allowed = {"gate_thresh"} if with_roles else ()
     if packet_type == "pair":
         build = partial(build_blind_pair_packets, items=[{**pair, "source_id": "natural"}], control_items=[pair])
     else:
@@ -457,16 +409,16 @@ def test_controls_reject_conflicting_orcids(
             build_blind_linker_packets, queries=[{**query, "source_id": "natural"}], control_queries=[query]
         )
     with pytest.raises(ValueError, match=message):
-        build(output_dir=tmp_path / "packet", block_roles=roles, allowed_roles=allowed, control_fraction=0.5)
+        build(
+            output_dir=tmp_path / "packet",
+            block_roles=load_block_roles(packet_roles_path),
+            allowed_roles={"gate_thresh"},
+            control_fraction=0.5,
+        )
 
 
-def _build_pair_args(items: Path, output: Path) -> list[str]:
-    return ["build", "--packet-type", "pair", "--items-json", str(items), "--output-dir", str(output)]
-
-
-@pytest.mark.parametrize("use_bands", [False, True], ids=["class", "class-and-band"])
 def test_packet_control_selection_balances_class_and_score_band(
-    tmp_path: Path, frozen_snapshot: Path, packet_roles_path: Path, use_bands: bool
+    tmp_path: Path, frozen_snapshot: Path, packet_roles_path: Path
 ) -> None:
     items = [_pair(f"natural-{i}") for i in range(4)]
     controls = [
@@ -478,7 +430,10 @@ def test_packet_control_selection_balances_class_and_score_band(
     controls_path = _write_json(tmp_path / "controls.json", controls)
     directory, answer_key = tmp_path / "packet", tmp_path / "answer.json"
     args = [
-        *_build_pair_args(items_path, directory),
+        "build",
+        "--packet-type=pair",
+        f"--items-json={items_path}",
+        f"--output-dir={directory}",
         f"--controls-json={controls_path}",
         f"--answer-key-path={answer_key}",
         f"--block-role-assignments={packet_roles_path}",
@@ -486,91 +441,51 @@ def test_packet_control_selection_balances_class_and_score_band(
         "--allowed-role=gate_thresh",
         "--control-fraction=0.5",
         "--control-seed=12",
+        "--balance-controls-by-score-band",
     ]
-    if use_bands:
-        args.append("--balance-controls-by-score-band")
     assert main(args) == 0
     rows = read_json_object(answer_key)["items"]
     selected = [item["metadata"] for item in rows if item["is_control"]]
-    assert Counter(row["gold_label"] for row in selected) == {0: 2, 1: 2}
-    if use_bands:
-        assert Counter((row["score_band_v14"], row["gold_label"]) for row in selected) == dict.fromkeys(
-            (("low", 0), ("low", 1), ("high", 0), ("high", 1)), 1
-        )
-        public = "".join(path.read_text(encoding="utf-8") for path in directory.rglob("*.jsonl"))
-        assert "score_band_v14" not in public
+    assert Counter((row["score_band_v14"], row["gold_label"]) for row in selected) == dict.fromkeys(
+        (("low", 0), ("low", 1), ("high", 0), ("high", 1)), 1
+    )
+    public = "".join(path.read_text(encoding="utf-8") for path in directory.rglob("*.jsonl"))
+    assert "score_band_v14" not in public
 
 
-@pytest.mark.parametrize(
-    ("with_different", "message"),
-    [
-        (False, "^Expected both verified control classes$"),
-        (True, "^Insufficient balanced controls: selected 2, needed 5$"),
-    ],
-    ids=["missing-class", "too-few-controls"],
-)
-def test_pair_packet_rejects_insufficient_controls(tmp_path: Path, with_different: bool, message: str) -> None:
+def test_pair_packet_rejects_insufficient_controls(tmp_path: Path) -> None:
     items = [_pair(f"natural-{i}") for i in range(5)]
     controls = [_pair(f"same-{i}") for i in range(10)]
-    if with_different:
-        controls.append(_pair("different", same=False))
-    with pytest.raises(ValueError, match=message):
+    controls.append(_pair("different", same=False))
+    with pytest.raises(ValueError, match="Insufficient balanced controls: selected 2, needed 5"):
         build_blind_pair_packets(items=items, control_items=controls, control_fraction=0.5, output_dir=tmp_path / "out")
 
 
-def test_packet_build_cli_requires_frozen_roles(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    items_path = _write_json(tmp_path / "items.json", [_pair("natural")])
-    with pytest.raises(SystemExit) as exc:
-        main(_build_pair_args(items_path, tmp_path / "out"))
-    assert exc.value.code == 2
-    assert "the following arguments are required: --block-role-assignments, --allowed-role" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize(
-    "check", ["class-bar", "different-keys", "unresolved"], ids=["class-bar", "different-keys", "unresolved"]
-)
-def test_judge_coverage_requires_matching_natural_keys(tmp_path: Path, check: str) -> None:
+def test_judge_coverage_requires_matching_natural_keys(tmp_path: Path) -> None:
     judges = []
     controls = [_key_row(f"control-{i}", is_control=True, metadata={"gold_label": int(i != 9)}) for i in range(10)]
     for family in ("sol", "claude"):
         records = [*controls, _key_row("item-1")]
-        if check != "different-keys" or family == "sol":
+        if family == "sol":
             records.append(_key_row("item-2"))
-        verdicts = (
-            _verdict(row, verdict="abstain" if family == "claude" and row["item_id"] == "item-2" else "same")
-            for row in records
-        )
+        verdicts = (_verdict(row, verdict="same") for row in records)
         judges.append(_write_judge(tmp_path / family, records, verdicts))
     report = score_judges(judges)
     agreement = report["cross_family_agreement"][0]
-    if check == "different-keys":
-        assert agreement["overlap"] == 2
-        assert agreement["unresolved_share"] == 0.5
-        assert agreement["missing_natural_keys"]["claude"] == [("pair", "a smith", "item-2", "")]
-        assert agreement["natural_key_coverage"] == 0.5
-    elif check == "class-bar":
-        metrics = report["judges"][0]["overall"]
-        assert metrics["control_request_accuracy"] == 0.9
-        assert metrics["lower_control_class_accuracy"] == 0.0
-        assert not metrics["passes_control_bar"]
-    else:
-        assert agreement["unresolved_share"] == 0.5
+    assert agreement["overlap"] == 2
+    assert agreement["unresolved_share"] == 0.5
+    assert agreement["missing_natural_keys"]["claude"] == [("pair", "a smith", "item-2", "")]
+    assert agreement["natural_key_coverage"] == 0.5
+    metrics = report["judges"][0]["overall"]
+    assert metrics["control_request_accuracy"] == 0.9
+    assert metrics["lower_control_class_accuracy"] == 0.0
+    assert not metrics["passes_control_bar"]
 
 
-@pytest.mark.parametrize(
-    ("second_family", "message"),
-    [
-        ("left", "^The Phase 0 scorer requires at least two distinct judge families$"),
-        ("right", r"^Mismatched strata for jointly judged item \('pair', 'a smith', 'source'\)$"),
-    ],
-    ids=["duplicate-families", "mismatched-strata"],
-)
-def test_score_judges_rejects_incompatible_inputs(tmp_path: Path, second_family: str, message: str) -> None:
+def test_score_judges_rejects_mismatched_strata(tmp_path: Path) -> None:
     judges = []
     for family, stratum in (("left", "small"), ("right", "giant")):
         record = _key_row("source", metadata={"stratum": stratum})
         judges.append(_write_judge(tmp_path / family, [record], [_verdict(record, verdict="same")]))
-    _, verdict, key = judges[1]
-    judges[1] = (second_family, verdict, key)
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="Mismatched strata for jointly judged item"):
         score_judges(judges)

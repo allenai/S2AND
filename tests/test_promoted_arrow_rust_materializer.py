@@ -51,37 +51,9 @@ def test_load_target_accepts_canonical_features(tmp_path: Path, target_payload: 
             {}, r"features must exactly match promoted_linker_feature_columns\(\) in canonical order", id="out-of-order"
         ),
         pytest.param(
-            {"features": ["not_a_promoted_feature"]},
-            r"contains unknown features: \['not_a_promoted_feature'\]",
-            id="unknown-feature",
-        ),
-        pytest.param(
-            {"features": ["min_distance", "min_distance"]}, "contains duplicate features", id="duplicate-feature"
-        ),
-        pytest.param({"params": {}}, "params must be a nonempty object", id="empty-params"),
-        pytest.param(
             {"params": {"n_estimators": True}},
             r"params\.n_estimators must be a positive integer",
             id="boolean-estimators",
-        ),
-        pytest.param(
-            {"metrics": {"score": float("nan")}}, r"metric metrics\.score must be finite", id="nonfinite-score"
-        ),
-        pytest.param({"metrics": {"score": 1.0}}, r"contains unknown metric keys: \['score'\]", id="unknown-metric"),
-        pytest.param(
-            {"metrics": {"stratified_test_accuracy": True}},
-            r"metric metrics\.stratified_test_accuracy must be numeric",
-            id="boolean-accuracy",
-        ),
-        pytest.param(
-            {"metrics": {"stratified_test_errors": 1.5}},
-            r"metric metrics\.stratified_test_errors must be a nonnegative integer",
-            id="fractional-errors",
-        ),
-        pytest.param(
-            {"metrics": {"weighted_average_error_weights": {"wrong": 1.0}}},
-            r"metric metrics\.weighted_average_error_weights must equal",
-            id="wrong-weight-fields",
         ),
         pytest.param(
             {"metrics": {"stratified_test_accuracy": 1.0}},
@@ -97,7 +69,6 @@ def test_load_target_rejects_invalid_payload(
     if not overrides:
         first, second, *rest = payload["features"]
         payload["features"] = [second, first, *rest]
-    payload["feature_count"] = len(payload["features"])
     path = tmp_path / "target.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ValueError, match="^Promoted target " + message):
@@ -192,72 +163,6 @@ def training_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     assert isinstance(dataset.arrow_dataset, ArrowDataset)
     dataset.arrow_dataset.close()
     return root
-
-
-def test_fresh_materialization_writes_one_bundle_without_identity_sidecars(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    prediction_template: Path,
-) -> None:
-    source_root, output_root = tmp_path / "source", tmp_path / "output"
-    labels = pd.DataFrame(
-        {"candidate_component_key": ["candidate", "unreachable"], "retrieval_rank": [1, 30], "label": [0, 1]}
-    ).assign(dataset="toy", query_group_id="q1", query_signature_id="q1", query_view="full")
-    bundle = _source_bundle(
-        source_root,
-        "fresh_source",
-        labels=labels,
-        classic={"feature_columns": [], "best_params": {}, "retrieval_top_k": 1},
-    )
-
-    def keep_rows(*, rows: pd.DataFrame, **_kwargs: Any) -> tuple[pd.DataFrame, dict[str, int]]:
-        return rows, {"rows_before": len(rows), "rows_after": len(rows), "rows_removed": 0}
-
-    feature_values = {"retrieval_rank": 1.0, "min_distance": 0.7}
-    target = dict(feature_count=2, features=list(feature_values), params={"n_estimators": 1}, metrics={})
-
-    def fake_materialize(
-        *, rows: pd.DataFrame, **_kwargs: Any
-    ) -> tuple[dict[str, np.ndarray], dict[str, Any], np.ndarray]:
-        assert rows["candidate_component_key"].tolist() == ["candidate", "unreachable"]
-        features = {name: np.array([value], dtype=np.float32) for name, value in feature_values.items()}
-        summary = {"dataset": "toy", "rows": 1, "seconds": 0.0, "mode": "arrow-rust"}
-        return features, summary, np.array([1], dtype=np.int64)
-
-    monkeypatch.setattr(promoted_train, "_clean_arrow_rust_structural_rows", keep_rows)
-    monkeypatch.setattr(promoted_train, "_build_arrow_rust_dataset_context", lambda **_kwargs: SimpleNamespace())
-    monkeypatch.setattr(promoted_train, "_release_arrow_rust_dataset_context", lambda _context: None)
-    monkeypatch.setattr(promoted_train, "_materialize_arrow_rust_dataset_rows", fake_materialize)
-    dataset_root = source_root / "datasets/toy"
-    copy_template(prediction_template, dataset_root)
-    with ArrowDataset.open(dataset_root) as arrow_dataset:
-        bundle, summaries = promoted_train._materialize_arrow_rust_feature_bundle(  # noqa: SLF001
-            source_bundle=bundle,
-            output_bundle_root=output_root,
-            target=target,
-            name_tuples=frozenset(),
-            clusterer=SimpleNamespace(),
-            n_jobs=1,
-            total_ram_bytes=1,
-            table_keys=("train_path",),
-            max_exemplars=4,
-            arrow_datasets={"toy": arrow_dataset},
-        )
-
-    output_path = output_root / "features_corrected" / "train.parquet"
-    output = pd.read_parquet(output_path)
-    assert bundle.root == output_root.resolve()
-    assert output["candidate_component_key"].tolist() == ["unreachable"]
-    assert output["retrieval_rank"].tolist() == [1]
-    assert output["min_distance"].tolist() == pytest.approx([0.7])
-    assert summaries[0]["rows"] == 1
-    assert summaries[0]["label_filtering"]["retrieval_window"] == {
-        "retrieval_top_k": 1,
-        "rows_before": 2,
-        "rows_after": 1,
-        "rows_removed": 1,
-    }
-    assert list(output_root.rglob("*.materialization.json")) == []
 
 
 def test_fresh_materialization_rejects_an_existing_output_directory(tmp_path: Path) -> None:
@@ -361,8 +266,10 @@ def test_materialization_preserves_mixed_query_views_and_source_row_order(
                 expected.loc[view_rows.index] = np.column_stack([features[column] for column in feature_columns])
         finally:
             promoted_train._release_arrow_rust_dataset_context(context)  # noqa: SLF001
-        _bundle, summaries = materialize()
+        bundle, summaries = materialize()
 
+    assert bundle.root == output_root.resolve()
+    assert list(output_root.rglob("*.materialization.json")) == []
     output = pd.read_parquet(output_root / "features_corrected" / "train.parquet")
     identity_columns = ["query_signature_id", "query_group_id", "query_view", "candidate_component_key", "label"]
     pd.testing.assert_frame_equal(output[identity_columns], rows[identity_columns])

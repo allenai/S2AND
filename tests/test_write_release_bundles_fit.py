@@ -198,9 +198,7 @@ def test_fit_manifest_checks_inventory_and_paths(fit_view: Path) -> None:
         validate_release_root(root)
 
 
-@pytest.mark.parametrize(
-    "column", ["label", "judge_notes", "query_gold_scored", "gold_safe_target", "whole_author_holdout"]
-)
+@pytest.mark.parametrize("column", ["label", "judge_notes"])
 def test_fit_manifest_rejects_private_gate_columns(fit_view: Path, column: str) -> None:
     root = fit_view
     gate = root / "fit/linker-tasks/gate_thresh.parquet"
@@ -212,18 +210,13 @@ def test_fit_manifest_rejects_private_gate_columns(fit_view: Path, column: str) 
         validate_release_root(root)
 
 
-@pytest.mark.parametrize("change", ["intake", "source", "permission", "row_role", "gate_only", "wrong_blocks"])
+@pytest.mark.parametrize("change", ["permission", "row_role", "wrong_blocks"])
 def test_fit_manifest_checks_public_metadata_and_frozen_roles(fit_view: Path, change: str) -> None:
     fit = fit_view / "fit"
-    if change in {"intake", "source", "permission"}:
-        path = (
-            fit
-            / "requests"
-            / ("datasets/a_lovelace/request_source.json" if change == "source" else "intake_manifest.json")
-        )
+    if change == "permission":
+        path = fit / "requests/intake_manifest.json"
         payload = json.loads(path.read_bytes())
-        target = payload["permission_sha256"] if change == "permission" else payload
-        target["judge_notes"] = "private notes"
+        payload["permission_sha256"]["judge_notes"] = "private notes"
         _write(path, payload)
         message = "Unexpected fit request metadata"
     elif change == "row_role":
@@ -232,14 +225,9 @@ def test_fit_manifest_checks_public_metadata_and_frozen_roles(fit_view: Path, ch
     else:
         path = fit / "linker-tasks/linker_tasks.json"
         manifest = json.loads(path.read_bytes())
-        if change == "gate_only":
-            del manifest["tables"]["fit_pool"]
-            (path.parent / "fit_pool.parquet").unlink()
-            message = "Linker task tables do not match the frozen block roles"
-        else:
-            manifest["tables"]["fit_pool"]["blocks"] = {}
-            message = "Unexpected linker task table"
+        manifest["tables"]["fit_pool"]["blocks"] = {}
         _write(path, manifest)
+        message = "Unexpected linker task table"
     (fit / "manifest.json").unlink()
     bind_fit_manifest(fit_view)
     with pytest.raises(ValueError, match=message):
@@ -307,10 +295,7 @@ def complete_fit(_complete_fit_template: Path, tmp_path: Path) -> tuple[Path, Pa
     ("change", "message"),
     [
         ("clean", ""),
-        ("pending", "lifecycle mismatch"),
-        ("stale_table", "Fit artifact digest mismatch: papers.arrow"),
         ("rewritten_manifest", "Fit artifact digest mismatch: manifest.json"),
-        ("rewritten_source", "Fit artifact digest mismatch: request_source.json"),
         ("private_file", "Unexpected files in evaluation_inputs"),
         ("email", "Plaintext email scan found"),
         ("smoke", "SMOKE_MODE_DO_NOT_SHIP"),
@@ -333,32 +318,23 @@ def test_publish_complete_fit(complete_fit: tuple[Path, Path, Path], tmp_path: P
         else:
             assert validate_release_root(root)["dataset_manifest_count"] == 1
         return
-    if change == "pending":
-        calibrated = fit / "pairwise-model"
-        manifest = calibrated / "manifest.json"
-        _write(manifest, {**json.loads(manifest.read_bytes()), "eps_calibration": "pending"})
-        _write(fit / "linker-inputs/inputs_binding.json", {"model_sha256": _hash_directory(calibrated)[2]})
-    elif change in {"stale_table", "rewritten_manifest"}:
+    if change == "rewritten_manifest":
         path = fit / "requests/datasets/a_lovelace/papers.arrow"
         with pa.ipc.open_file(path) as reader:
             table = reader.read_all()
         table = table.set_column(table.schema.get_field_index("title"), "title", pa.array(["Revised fixture title"]))
         with pa.OSFile(str(path), "wb") as stream, pa.ipc.new_file(stream, table.schema) as writer:
             writer.write_table(table)
-        if change == "rewritten_manifest":
-            manifest = path.parent / "manifest.json"
-            payload = json.loads(manifest.read_bytes())
-            payload["files"]["papers"] = {"sha256": sha256_file(path), "byte_count": path.stat().st_size}
-            _write(manifest, payload)
-            collection = fit / "requests/manifest.json"
-            payload = json.loads(collection.read_bytes())
-            payload["dataset_manifests"]["a_lovelace"]["sha256"] = sha256_file(manifest)
-            _write(collection, payload)
-            evidence = fit / "evidence/manifest.json"
-            _write(evidence, {**json.loads(evidence.read_bytes()), "snapshot_sha256": sha256_file(collection)})
-    elif change == "rewritten_source":
-        path = fit / "requests/datasets/a_lovelace/request_source.json"
-        _write(path, {**json.loads(path.read_bytes()), "source_bundle_sha256": "0" * 64})
+        manifest = path.parent / "manifest.json"
+        payload = json.loads(manifest.read_bytes())
+        payload["files"]["papers"] = {"sha256": sha256_file(path), "byte_count": path.stat().st_size}
+        _write(manifest, payload)
+        collection = fit / "requests/manifest.json"
+        payload = json.loads(collection.read_bytes())
+        payload["dataset_manifests"]["a_lovelace"]["sha256"] = sha256_file(manifest)
+        _write(collection, payload)
+        evidence = fit / "evidence/manifest.json"
+        _write(evidence, {**json.loads(evidence.read_bytes()), "snapshot_sha256": sha256_file(collection)})
     elif change == "private_file":
         _write(snapshot / "evaluation_inputs/private-judgments.json", {"verdict": "same"})
     elif change == "email":

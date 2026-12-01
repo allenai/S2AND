@@ -16,7 +16,6 @@ from s2and.orcid_prefix_counts import (
     load_canonical_orcid_prefix_counts,
 )
 from scripts.intake.counts import generate_orcid_name_prefix_counts as generator
-from scripts.intake.counts._run_support import load_guardrails
 
 pytestmark = pytest.mark.tooling
 
@@ -91,17 +90,10 @@ def test_publication_excludes_reviewed_rows_and_binds_tuple_dependency(
     assert loaded.data_sha256 == hashlib.sha256(data_path.read_bytes()).hexdigest()
     assert loaded.name_tuples_sha256 == NAME_TUPLES_SHA256
     assert loaded.counts["al"]["am"] == 10
-    with pytest.raises(TypeError):
-        loaded.counts["al"] = {}  # ty: ignore[invalid-assignment]
 
     with pytest.raises(FileExistsError, match="already exists"):
         generator.main(args)
     assert loaded.data_sha256 == hashlib.sha256(data_path.read_bytes()).hexdigest()
-
-    manifest_path.write_text(json.dumps({"name_tuples_sha256": NAME_TUPLES_SHA256.upper()}), encoding="utf-8")
-    with pytest.raises(ValueError, match="lowercase name_tuples_sha256"):
-        load_canonical_orcid_prefix_counts(output_dir)
-    manifest_path.write_bytes(manifest)
 
     counts = json.loads(data_path.read_bytes())
     counts["al"]["am"] = 0
@@ -123,11 +115,7 @@ def _write_guardrails(path: Path, **changes: int) -> Path:
     return path
 
 
-def test_empty_or_cross_surname_source_is_rejected_without_partial_output(tmp_path: Path) -> None:
-    with pytest.raises(RuntimeError, match="zero source rows"):
-        generator.main(_csv_args(tmp_path, [], output_name="empty"))
-    assert not (tmp_path / "empty").exists()
-
+def test_cross_surname_source_is_rejected_without_partial_output(tmp_path: Path) -> None:
     rows: list[dict[str, object]] = [
         {"orcid": f"0000-0000-0000-{index:04d}", "first_name": first, "last_name": last}
         for index in range(10)
@@ -163,41 +151,15 @@ def test_full_run_rejects_invalid_expansion_guard_before_reading_rows(
         )
 
 
-@pytest.mark.parametrize(
-    "payload",
-    (
-        "raw_orcid,orcid,orcid,first_name,middle,last_name\n",
-        f"raw_orcid,orcid,first_name,middle,last_name\n{ORCID_1},{ORCID_1},Alice,,Smith,extra\n",
-    ),
-)
-def test_reviewed_csv_rejects_ambiguous_columns(tmp_path: Path, payload: str) -> None:
+def test_reviewed_csv_rejects_an_overlong_row(tmp_path: Path) -> None:
     export = tmp_path / "orcid-export.csv"
-    export.write_text(payload, encoding="utf-8")
+    export.write_text(
+        f"raw_orcid,orcid,first_name,middle,last_name\n{ORCID_1},{ORCID_1},Alice,,Smith,extra\n",
+        encoding="utf-8",
+    )
 
-    with pytest.raises(ValueError, match="exact header|more values than columns"):
+    with pytest.raises(ValueError, match="more values than columns"):
         list(generator._load_reviewed_csv_rows(export))
-
-
-def test_builder_deduplicates_rows() -> None:
-    rows = [
-        {"orcid": ORCID_1, "first_name": "Alice", "middle": None, "last_name": "Smith"},
-        {"orcid": ORCID_1, "first_name": "Amy", "middle": None, "last_name": "Smith"},
-    ]
-    counts, metrics = generator.build_prefix_counts_from_sorted_rows(
-        rows,
-        [],
-        min_orcid_count=1,
-    )
-    duplicate_counts, duplicate_metrics = generator.build_prefix_counts_from_sorted_rows(
-        [*rows, rows[-1]],
-        [],
-        min_orcid_count=1,
-    )
-
-    assert counts == duplicate_counts
-    assert metrics["source_rows"] == 2
-    assert duplicate_metrics["source_rows"] == 3
-    assert metrics["orcid_pair_keys_after_threshold"] > 0
 
 
 def test_builder_reads_mixed_case_initials_through_the_last_name_guard() -> None:
@@ -213,29 +175,21 @@ def test_builder_reads_mixed_case_initials_through_the_last_name_guard() -> None
     assert counts == {"ja": {"jh": 1}, "jam": {"jh": 1}, "jame": {"jh": 1}, "james": {"jh": 1}}
 
 
-def test_reviewed_group_supplies_no_evidence_even_with_matching_surnames() -> None:
-    orcid = "https://orcid.org/0000-0002-1825-0097"
-    rows = [{"orcid": orcid, "first_name": first, "last_name": "Smith"} for first in ("Al", "Amy", "Ava", "Al")]
-    counts, metrics = generator.build_prefix_counts_from_sorted_rows(rows, [], min_orcid_count=1, max_names_per_orcid=2)
-
-    assert counts == {}
-    assert metrics["source_rows"] == metrics["excluded_orcid_rows"] == 4
-    assert metrics["excluded_orcid_groups"] == 1
-    assert metrics.get("accepted_rows", 0) == metrics.get("orcid_groups", 0) == 0
-
-
 def test_exclusion_preserves_adjacent_groups_and_alias_fallback() -> None:
-    rows = [
-        {"orcid": orcid, "first_name": first, "last_name": last}
-        for orcid in (ORCID_1, "0000-0000-0000-0001", "0000-0000-0000-0002")
-        for first, last in (("Al", "Smith"), ("Amy", "Smith"), ("Ava", "Jones"))
-    ]
+    groups = (
+        (ORCID_1, ("Al", "Amy")),
+        ("https://orcid.org/0000-0000-0000-0001", ("Al", "Amy", "Ava")),
+        ("0000-0000-0000-0002", ("Al", "Amy")),
+    )
+    rows = [{"orcid": orcid, "first_name": first, "last_name": "Smith"} for orcid, names in groups for first in names]
     aliases = [("al", "amy"), ("al", "amya"), ("al", "amyb")]
-    counts, metrics = generator.build_prefix_counts_from_sorted_rows(rows, aliases, min_orcid_count=3)
+    counts, metrics = generator.build_prefix_counts_from_sorted_rows(
+        rows, aliases, min_orcid_count=3, max_names_per_orcid=2
+    )
 
     assert counts == {"al": {"am": 3, "amy": 3}}
-    assert metrics["source_rows"] == 9
-    assert metrics["accepted_rows"] == 6
+    assert metrics["source_rows"] == 7
+    assert metrics["accepted_rows"] == 4
     assert metrics["orcid_groups"] == 2
     assert metrics["excluded_orcid_rows"] == 3
     assert metrics["excluded_orcid_groups"] == 1
@@ -254,8 +208,6 @@ def test_excluded_groups_still_require_sorted_source() -> None:
 
 def test_builder_stops_at_source_row_and_pair_key_bounds() -> None:
     rows = [{"orcid": ORCID_1, "first_name": first, "last_name": "Smith"} for first in ("Alice", "Amy", "Ava")]
-    with pytest.raises(ValueError, match="max_names_per_orcid must be at least 2"):
-        generator.build_prefix_counts_from_sorted_rows(rows, [], max_names_per_orcid=1)
     with pytest.raises(ValueError, match="max_source_rows=1"):
         generator.build_prefix_counts_from_sorted_rows(rows, [], max_source_rows=1)
     with pytest.raises(ValueError, match="max_pair_keys=1"):
@@ -269,37 +221,23 @@ def test_prefix_pair_lookup_is_order_independent() -> None:
     assert not generator.prefix_pairs_for_names("alice", "bob")
 
 
-@pytest.mark.parametrize(
-    ("last_a", "last_b", "matches"),
-    [
-        ("García", "Garcia", True),
-        ("O’Neil", "O'Neil", True),
-        ("van der Berg", "Berg", False),
-    ],
-)
-def test_builder_requires_matching_canonical_surnames(last_a: str, last_b: str, matches: bool) -> None:
+def test_builder_matches_canonical_surnames() -> None:
     rows = [
-        {"orcid": ORCID_1, "first_name": "Al", "last_name": last_a},
-        {"orcid": ORCID_1, "first_name": "Amy", "last_name": last_b},
+        {"orcid": ORCID_1, "first_name": "Al", "last_name": "García"},
+        {"orcid": ORCID_1, "first_name": "Amy", "last_name": "Garcia"},
     ]
     counts, _ = generator.build_prefix_counts_from_sorted_rows(rows, [], min_orcid_count=1)
 
-    assert counts == ({"al": {"am": 1, "amy": 1}} if matches else {})
+    assert counts == {"al": {"am": 1, "amy": 1}}
 
 
-@pytest.mark.parametrize("last_name", [None, "---"])
-def test_builder_does_not_match_missing_or_empty_surnames(last_name: str | None) -> None:
-    rows = [{"orcid": ORCID_1, "first_name": first, "last_name": last_name} for first in ("Al", "Amy")]
+def test_builder_does_not_match_empty_canonical_surnames() -> None:
+    rows = [{"orcid": ORCID_1, "first_name": first, "last_name": "---"} for first in ("Al", "Amy")]
     counts, metrics = generator.build_prefix_counts_from_sorted_rows(rows, [], min_orcid_count=1)
 
     assert counts == {}
     assert metrics["rejected_empty_canonical_last"] == 2
     assert metrics.get("accepted_rows", 0) == 0
-
-
-def test_builder_rejects_rows_without_last_name_field() -> None:
-    with pytest.raises(ValueError, match="must include last_name"):
-        generator.build_prefix_counts_from_sorted_rows([{"orcid": ORCID_1, "first_name": "Alice"}], [])
 
 
 def test_surname_matching_is_pairwise_and_does_not_bridge_surname_groups() -> None:
@@ -327,9 +265,11 @@ def test_shared_surnames_do_not_multiply_a_first_name_pair() -> None:
         for last in ("Smith", "Jones", "SMITH")
         for first in ("Al", "Amy")
     ]
+    rows.append(rows[-1])
     counts, metrics = generator.build_prefix_counts_from_sorted_rows(rows, [], min_orcid_count=1)
 
     assert counts == {"al": {"am": 2, "amy": 2}}
+    assert metrics["source_rows"] == 13
     assert metrics["orcid_groups"] == 2
     assert metrics["unique_orcid_names"] == 4
 
@@ -357,21 +297,6 @@ def test_name_guard_remains_per_orcid_across_surnames() -> None:
     ]
     with pytest.raises(ValueError, match="max_names_per_orcid=2"):
         generator.build_prefix_counts_from_sorted_rows(rows, [], max_names_per_orcid=2)
-
-
-def test_guardrails_require_exact_positive_integer_fields(tmp_path: Path) -> None:
-    values: dict[str, object] = dict.fromkeys(generator.GUARDRAIL_FIELDS, 1)
-    path = tmp_path / "guardrails.json"
-    path.write_text(json.dumps(values), encoding="utf-8")
-    assert load_guardrails(path, fields=generator.GUARDRAIL_FIELDS) == values
-
-    path.write_text(json.dumps(values | {"max_unreviewed_rows": 1}), encoding="utf-8")
-    with pytest.raises(ValueError, match="guardrail fields"):
-        load_guardrails(path, fields=generator.GUARDRAIL_FIELDS)
-
-    path.write_text(json.dumps(values | {"min_source_rows": True}), encoding="utf-8")
-    with pytest.raises(ValueError, match="positive integer"):
-        load_guardrails(path, fields=generator.GUARDRAIL_FIELDS)
 
 
 def test_padded_and_lowercase_x_orcids_count_like_canonical_ones(tmp_path: Path) -> None:

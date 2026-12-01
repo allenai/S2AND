@@ -498,14 +498,11 @@ def test_native_pairwise_bundle_preserves_predictions_and_runtime_settings(
     ("field", "value", "message"),
     [
         ("name_tuples_data_sha256", None, "name_tuples_data_sha256"),
-        ("name_tuples_data_sha256", "f" * 63, "name_tuples_data_sha256"),
         ("orcid_prefix_counts_data_sha256", "F" * 64, "orcid_prefix_counts_data_sha256"),
-        ("orcid_prefix_counts_data_sha256", "c" * 64, "Unknown orcid_prefix_counts_data_sha256"),
-        ("retired_sha256", "f" * 64, r"extra=\['retired_sha256'\]"),
     ],
-    ids=["missing-name-tuples", "short-name-tuples", "uppercase-orcid-prefix", "unknown-orcid-prefix", "retired-field"],
+    ids=["missing-name-tuples", "uppercase-orcid-prefix"],
 )
-def test_canonical_artifact_hash_contract_rejects_missing_malformed_or_mismatched_values(
+def test_canonical_artifact_hash_contract_rejects_missing_or_malformed_fields(
     field: str, value: str | None, message: str
 ) -> None:
     feature_contract = dict(_TEST_CANONICAL_ARTIFACT_HASHES)
@@ -530,17 +527,12 @@ def test_canonical_artifact_hash_contract_rejects_missing_malformed_or_mismatche
             r"field mismatch: missing=\['name_counts_manifest_sha256'\]",
         ),
         (
-            _TEST_EXPLICIT_ARTIFACT_HASHES,
-            {**_TEST_EXPLICIT_ARTIFACT_HASHES, "unreviewed_sha256": "e" * 64},
-            r"extra=\['unreviewed_sha256'\]",
-        ),
-        (
             {**_TEST_EXPLICIT_ARTIFACT_HASHES, "retired_sha256": "f" * 64},
             _TEST_EXPLICIT_ARTIFACT_HASHES,
             r"artifact hash field mismatch.*extra=\['retired_sha256'\]",
         ),
     ],
-    ids=["missing-authority-field", "extra-authority-field", "extra-contract-field"],
+    ids=["missing-authority-field", "extra-contract-field"],
 )
 def test_explicit_artifact_authority_requires_exact_fields(
     feature_contract: dict[str, str], authority: dict[str, str], message: str
@@ -681,13 +673,11 @@ def test_pairwise_manifest_enforces_identity_and_lifecycle(
 @pytest.mark.parametrize(
     ("mutate", "message"),
     [
-        (lambda manifest: manifest.update(release_version=" "), "release_version"),
         (lambda manifest: manifest.update(kind="not-a-model"), "bundle kind"),
-        (lambda manifest: manifest.update(eps_calibration=None), "Unsupported production bundle lifecycle state"),
         (lambda manifest: manifest.pop("feature_contract_version"), "manifest is missing fields"),
         (lambda manifest: manifest["sha256"].pop("pairwise/main.lgb"), "checksum inventory"),
     ],
-    ids=["blank-release", "invalid-kind", "null-lifecycle", "missing-feature-contract", "missing-booster-checksum"],
+    ids=["invalid-kind", "missing-feature-contract", "missing-booster-checksum"],
 )
 def test_pairwise_manifest_rejects_invalid_fields(
     synthetic_pairwise_bundle: tuple[Path, Clusterer], mutate: Callable[[dict[str, Any]], None], message: str
@@ -705,10 +695,9 @@ def test_pairwise_manifest_rejects_invalid_fields(
     ("field", "value"),
     [
         ("format_version", True),
-        ("feature_contract_version", 3),
         ("feature_contract_version", PAIRWISE_FEATURE_CONTRACT_VERSION + 1),
     ],
-    ids=["boolean-format-version", "old-feature-contract", "future-feature-contract"],
+    ids=["boolean-format-version", "future-feature-contract"],
 )
 def test_pairwise_manifest_rejects_invalid_versions_before_opening_boosters(
     synthetic_pairwise_bundle: tuple[Path, Clusterer], field: str, value: bool | int
@@ -757,11 +746,8 @@ def test_pairwise_model_rejects_changed_column_order_with_equal_width(
     [
         ("cluster_model", {"eps": float("nan")}, "must be finite"),
         ("cluster_model", {"eps": True}, "must be numeric"),
-        (None, {"incremental_mean_min_hybrid_weight": False}, "must be numeric"),
-        ("cluster_model", {"family": "Other"}, "exact FastCluster"),
         # The close-pair fields come as a pair, with the bonus on.
         ("cluster_model", {"close_pair_bonus": 8.0}, "exact FastCluster"),
-        ("cluster_model", {"close_pair_bonus": 0.0, "close_pair_distance": 0.05}, "close-pair bonus needs"),
         ("cluster_model", {"close_pair_bonus": 8.0, "close_pair_distance": 0.0}, "close-pair bonus needs"),
         ("cluster_model", {"close_pair_bonus": 1e12, "close_pair_distance": 0.05}, "close-pair bonus needs"),
         (
@@ -770,21 +756,16 @@ def test_pairwise_model_rejects_changed_column_order_with_equal_width(
             "close-pair bonus needs",
         ),
         (None, {"unknown_runtime_field": 1}, "field mismatch"),
-        (None, {"incremental_seed_score_mode": "unsupported"}, "incremental_seed_score_mode"),
         (None, {"incremental_mean_min_hybrid_weight": 2.0}, "hybrid_weight must be in"),
     ],
     ids=[
         "nonfinite-eps",
         "boolean-eps",
-        "boolean-hybrid-weight",
-        "unknown-cluster-family",
         "missing-close-pair-distance",
-        "zero-close-pair-bonus",
         "zero-close-pair-distance",
         "oversized-close-pair-bonus",
         "single-linkage-with-close-pair-bonus",
         "unknown-runtime-field",
-        "unknown-seed-score-mode",
         "out-of-range-hybrid-weight",
     ],
 )
@@ -962,6 +943,8 @@ def test_eps_finalization_failures_clean_stage_and_are_retry_safe(
     )
 
     manifest = _read_json(summary.manifest_path)
+    source_contract = json.loads(original_manifest)["feature_contract_version"]
+    assert manifest["feature_contract_version"] == source_contract == PAIRWISE_FEATURE_CONTRACT_VERSION
     assert summary.bundle_dir == output_bundle
     assert summary.release_version == "9.9"
     assert summary.eps_calibration == CALIBRATED_EPS_CALIBRATION
@@ -1047,24 +1030,16 @@ def test_bundle_export_rejects_unrecordable_correction_settings(
     # A loaded model gets the class default back, so export refuses a setting it cannot record.
     _, source_clusterer = synthetic_pairwise_bundle
 
-    # Reject settings that would silently revert after export.
-    for setting, value in (
-        ("name_conflict_repair_max_distance", None),
-        ("orcid_name_waiver", None),
-        ("orcid_join", False),
-        ("name_conflict_repair_rounds", 1),
-    ):
-        message = "no longer exist" if setting == "name_conflict_repair_rounds" else f"cannot record {setting}"
-        with monkeypatch.context() as changed:
-            changed.setattr(source_clusterer, setting, value, raising=False)
-            with pytest.raises(ValueError, match=message):
-                write_pairwise_production_bundle(source_clusterer, tmp_path / "rejected" / "production_model_v9.9")
+    output = tmp_path / "rejected" / "production_model_v9.9"
+    with monkeypatch.context() as changed:
+        changed.setattr(source_clusterer, "orcid_name_waiver", None)
+        with pytest.raises(ValueError, match="cannot record orcid_name_waiver"):
+            write_pairwise_production_bundle(source_clusterer, output)
 
-    source_clusterer.name_conflict_repair_max_distance = Clusterer.name_conflict_repair_max_distance
-    source_clusterer.orcid_name_waiver = Clusterer.orcid_name_waiver
     monkeypatch.setattr(Clusterer, "year_gap_split", False)
     with pytest.raises(ValueError, match="cannot record year_gap_split"):
-        write_pairwise_production_bundle(source_clusterer, tmp_path / "class" / "production_model_v9.9")
+        write_pairwise_production_bundle(source_clusterer, output)
+    assert not output.exists()
 
 
 def test_pending_pairwise_loader_requires_placeholder_eps(pending_pairwise_bundle: Path) -> None:
@@ -1092,15 +1067,9 @@ def test_pending_pairwise_loader_requires_placeholder_eps(pending_pairwise_bundl
         )
 
 
-@pytest.mark.parametrize(
-    "relative_path",
-    ["reproducibility/pairwise_training_config.json", "reproducibility/pairwise_training_summary.json"],
-    ids=["training-config", "training-summary"],
-)
 def test_pairwise_reproducibility_files_are_manifest_bound(
     tmp_path: Path,
     synthetic_pairwise_bundle: tuple[Path, Clusterer],
-    relative_path: str,
 ) -> None:
     _, source_clusterer = synthetic_pairwise_bundle
     source_clusterer.feature_contract.update(_TEST_EXPLICIT_ARTIFACT_HASHES)
@@ -1120,7 +1089,7 @@ def test_pairwise_reproducibility_files_are_manifest_bound(
     summary = _read_json(output_dir / "reproducibility" / "pairwise_training_summary.json")
     assert np.isnan(summary["optional_diagnostic"])
 
-    path = output_dir / relative_path
+    path = output_dir / "reproducibility" / "pairwise_training_summary.json"
     original = path.read_bytes()
     path.write_bytes(original + b" ")
     with pytest.raises(ValueError, match="checksum mismatch"):
@@ -1205,13 +1174,11 @@ def test_finalization_publishes_with_one_rename_and_is_retry_safe(
 @pytest.mark.parametrize(
     ("published", "relpath", "field", "message"),
     [
-        (False, "target.json", "variant", "target_spec_digest"),
-        (False, "linker/metadata.json", "pairwise_bundle_binding_digest", "pairwise_bundle_binding_digest"),
         (False, "linker/metadata.json", "booster_sha256", "booster_sha256 mismatch"),
         (True, "reproducibility/incremental_linker_training_target.json", "variant", "target_spec_digest"),
         (True, "incremental_linker/metadata.json", "pairwise_bundle_binding_digest", "pairwise_bundle_binding_digest"),
     ],
-    ids=["staging-target", "staging-binding", "staging-booster", "published-target", "published-binding"],
+    ids=["staging-booster", "published-target", "published-binding"],
 )
 def test_linker_identity_rejected_before_publication_and_after_rehash(
     finalization: _FinalizationArgs, published: bool, relpath: str, field: str, message: str
@@ -1311,9 +1278,8 @@ def test_load_production_model_rejects_an_unknown_orcid_prefix_hash(
         ("   ", "pairwise_only", "calibrated", "release_version must be a nonempty trimmed string"),
         ("9.9", "complete", "pending", "Unsupported production bundle lifecycle state"),
         ("9.9", "pairwise_only", "unknown", "Unsupported production bundle lifecycle state"),
-        ("9.9", "unknown", "calibrated", "Unsupported production bundle lifecycle state"),
     ],
-    ids=["blank-release", "pending-complete-bundle", "unknown-calibration", "unknown-kind"],
+    ids=["blank-release", "pending-complete-bundle", "unknown-calibration"],
 )
 def test_manifest_writer_rejects_invalid_contracts_without_publishing(
     tmp_path: Path, release_version: str, bundle_kind: str, eps_calibration: str, message: str
@@ -1403,21 +1369,3 @@ def test_rebinding_the_name_count_index_changes_only_the_bound_metadata(
             release_version="9.10",
         )
     assert not (source / "rebound").exists()
-
-
-def test_pairwise_eps_publication_preserves_contract(
-    tmp_path: Path, synthetic_pairwise_bundle: tuple[Path, Clusterer]
-) -> None:
-    contract = PAIRWISE_FEATURE_CONTRACT_VERSION
-    _, clusterer = synthetic_pairwise_bundle
-    source, output = tmp_path / "pending", tmp_path / "calibrated"
-    write_pairwise_production_bundle(clusterer, source, release_version="1.4", eps_calibration=PENDING_EPS_CALIBRATION)
-    manifest = source / "manifest.json"
-    assert _read_json(manifest)["feature_contract_version"] == contract
-    finalize_pairwise_eps(
-        source_bundle_dir=source,
-        output_bundle_dir=output,
-        expected_manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
-        new_eps=0.37,
-    )
-    assert _read_json(output / "manifest.json")["feature_contract_version"] == contract

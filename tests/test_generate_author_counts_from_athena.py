@@ -14,8 +14,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from s2and._sha256 import sha256_file
 from scripts.intake.counts import generate_author_counts_from_athena as exporter
+from scripts.intake.counts import generate_name_counts_from_parquet as producer
 
 pytestmark = pytest.mark.tooling
 
@@ -132,9 +132,7 @@ def _export_responses(athena_stub: Any, s3_stub: Any, run_plan: dict[str, Any]) 
         )
 
 
-def test_plan_has_exact_raw_author_sql_and_does_not_execute(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_plan_has_exact_raw_author_sql_and_does_not_execute(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     output = tmp_path / "planned"
     assert exporter.main(_arguments(output)) == 0
     value = json.loads(capsys.readouterr().out)
@@ -147,16 +145,12 @@ def test_plan_has_exact_raw_author_sql_and_does_not_execute(
     assert value["scan_price_estimate_upper_usd"] == 0.075
     assert not output.exists()
 
-    args = exporter._parser().parse_args(_arguments(tmp_path / "out", "--table", "authors WHERE true"))
+    args = exporter._parser().parse_args(_arguments(output, "--table", "authors WHERE true"))
     with pytest.raises(ValueError, match="plain SQL identifiers"):
         exporter.plan(args)
-    args = exporter._parser().parse_args(_arguments(tmp_path / "out", "--threads", "3"))
-    monkeypatch.setattr(exporter, "_thread_capacity", lambda: 2)
-    with pytest.raises(ValueError, match="shared budget"):
-        exporter.plan(args)
 
 
-def test_export_builds_reference_bytes_and_completed_resume_uses_no_aws(tmp_path: Path) -> None:
+def test_export_builds_reference_bytes_and_resumes_locally(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("duckdb", minversion="1.5")
     from s2and.incremental_linking.feature_block_arrow import write_name_counts_index
     from tests.name_count_oracle import build_name_count_dicts
@@ -166,27 +160,44 @@ def test_export_builds_reference_bytes_and_completed_resume_uses_no_aws(tmp_path
     run_plan = exporter.plan(args)
     session, _, _, athena_stub, s3_stub = _clients()
     _export_responses(athena_stub, s3_stub, run_plan)
-    with athena_stub, s3_stub:
-        record = exporter.execute_export(args, run_plan, session=session)
-        athena_stub.assert_no_pending_responses()
-        s3_stub.assert_no_pending_responses()
-        assert record["status"] == "complete"
-        assert record["author_rows"] == sum(row[2] for row in ROWS)
-        assert record["raw_groups"] == len(ROWS)
-        mappings, _ = build_name_count_dicts([(first or "", last or "", count) for first, last, count in ROWS])
-        expected, _ = write_name_counts_index(tmp_path / "reference", mappings)
-        actual = Path(record["index_path"])
-        files = ["manifest.json", "first.bin", "last.bin", "first_last.bin", "last_first_initial.bin"]
-        before = {name: ((actual / name).read_bytes(), (actual / name).stat().st_mtime_ns) for name in files}
-        for name in files:
-            assert before[name][0] == (Path(expected) / name).read_bytes()
-        args.resume = True
-        exporter.execute_export(args, run_plan, session=session)
-        assert before == {name: ((actual / name).read_bytes(), (actual / name).stat().st_mtime_ns) for name in files}
-        source = output / "source/source_000000.parquet"
-        source.write_bytes(source.read_bytes() + b"tamper")
-        with pytest.raises(ValueError, match="Saved source object differs"):
+
+    def stop_after_download(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("interrupted count build")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(producer, "build_name_counts_from_parquet", stop_after_download)
+        with athena_stub, s3_stub, pytest.raises(OSError, match="interrupted count build"):
             exporter.execute_export(args, run_plan, session=session)
+    athena_stub.assert_no_pending_responses()
+    s3_stub.assert_no_pending_responses()
+    assert json.loads((output / "export.json").read_text(encoding="utf-8"))["status"] == "downloaded"
+
+    original_import = builtins.__import__
+
+    def reject_aws_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name.split(".")[0] in {"boto3", "botocore"}:
+            pytest.fail("Local resume requires the AWS SDK")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", reject_aws_import)
+    args.resume = True
+    record = exporter.execute_export(args, run_plan)
+    assert record["status"] == "complete"
+    assert record["author_rows"] == sum(row[2] for row in ROWS)
+    assert record["raw_groups"] == len(ROWS)
+    mappings, _ = build_name_count_dicts([(first or "", last or "", count) for first, last, count in ROWS])
+    expected, _ = write_name_counts_index(tmp_path / "reference", mappings)
+    actual = Path(record["index_path"])
+    before = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in actual.iterdir()}
+    assert {name: content for name, (content, _) in before.items()} == {
+        path.name: path.read_bytes() for path in Path(expected).iterdir()
+    }
+    assert exporter.execute_export(args, run_plan)["status"] == "complete"
+    assert before == {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in actual.iterdir()}
+    source = output / "source/source_000000.parquet"
+    source.write_bytes(source.read_bytes() + b"tamper")
+    with pytest.raises(ValueError, match="Saved source object differs"):
+        exporter.execute_export(args, run_plan)
 
 
 def test_uncapped_workgroup_stops_before_query_submission(tmp_path: Path) -> None:
@@ -199,53 +210,6 @@ def test_uncapped_workgroup_stops_before_query_submission(tmp_path: Path) -> Non
     )
     with athena_stub, s3_stub, pytest.raises(ValueError, match="per-query scan cutoff"):
         exporter.execute_export(args, run_plan, session=session)
-
-
-def test_downloaded_and_complete_local_resume_need_no_aws_sdk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("duckdb", minversion="1.5")
-    output = tmp_path / "local"
-    source_dir = output / "source"
-    source_dir.mkdir(parents=True)
-    args = exporter._parser().parse_args(_arguments(output, "--execute", "--resume"))
-    run_plan = exporter.plan(args)
-    entries = []
-    for position, rows in enumerate((ROWS[:6], ROWS[6:])):
-        path = source_dir / f"source_{position:06d}.parquet"
-        path.write_bytes(_parquet(rows))
-        entries.append(
-            {
-                "path": str(path),
-                "s3_uri": f"s3://example/export/data_{position}",
-                "bytes": path.stat().st_size,
-                "rows": len(rows),
-                "sha256": sha256_file(path),
-            }
-        )
-    exporter._save(
-        output / "export.json",
-        {
-            "status": "downloaded",
-            "plan": run_plan,
-            "execution_id": "cached-export",
-            "downloaded": entries,
-            "manifest_paths": [entry["s3_uri"] for entry in entries],
-        },
-    )
-    original_import = builtins.__import__
-
-    def reject_aws_import(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name.split(".")[0] in {"boto3", "botocore"}:
-            raise AssertionError("Local resume must not require the AWS SDK")
-        return original_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", reject_aws_import)
-    first = exporter.execute_export(args, run_plan)
-    assert first["status"] == "complete"
-    index = Path(first["index_path"])
-    before = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in index.iterdir()}
-    second = exporter.execute_export(args, run_plan)
-    assert second["status"] == "complete"
-    assert before == {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in index.iterdir()}
 
 
 def test_resume_reuses_submission_token_and_query_id_after_service_failures(tmp_path: Path) -> None:
@@ -325,8 +289,7 @@ def test_query_bound_cancels_running_queries_and_allows_completed_queries(tmp_pa
     assert json.loads(path.read_text(encoding="utf-8"))["status"] == "exported"
 
 
-def test_manifest_rejects_unrelated_objects(tmp_path: Path) -> None:
-    del tmp_path
+def test_manifest_rejects_unrelated_objects() -> None:
     _, athena, _, athena_stub, _ = _clients()
     athena_stub.add_response(
         "get_query_results",

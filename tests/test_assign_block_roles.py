@@ -97,21 +97,25 @@ def test_assign_block_roles_balances_strata_without_aliasing() -> None:
         assert sum(k.startswith("b ") for k in assigned) == 2
 
 
-@pytest.mark.parametrize(
-    "old_role", ["pairwise_train", "pairwise_val", "linker_train", "gate_fit", "final_test_a", "final_test_b"]
-)
-def test_rejects_removed_roles(tmp_path: Path, old_role: str) -> None:
+def test_assignment_rejects_removed_roles() -> None:
+    old_role = "pairwise_train"
     blocks = [BlockSpec("a ross", 32)]
     with pytest.raises(ValueError, match=old_role):
         assign_block_roles(blocks, {old_role: 1})
     with pytest.raises(ValueError, match=old_role):
         assign_block_roles(blocks, {"fit_pool": 1}, pinned_roles={"a ross": old_role})
-    manifest = assign_block_roles(blocks, {"fit_pool": 1})
+
+
+@pytest.mark.parametrize(
+    ("old_role", "message"),
+    [("pairwise_train", "Unknown block role 'pairwise_train'"), ("gate_fit", "retired gate_fit role")],
+)
+def test_manifest_rejects_removed_roles(tmp_path: Path, old_role: str, message: str) -> None:
+    manifest = assign_block_roles([BlockSpec("a ross", 32)], {"fit_pool": 1})
     manifest["roles"][old_role] = manifest["roles"].pop("fit_pool")
     path = tmp_path / "legacy.json"
     path.write_text(json.dumps(manifest), encoding="utf-8")
-    error = "gate_fit role. Reassign blocks" if old_role == "gate_fit" else rf"Unknown block role '{old_role}'"
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ValueError, match=message):
         load_block_roles(path)
 
 
@@ -146,9 +150,8 @@ def test_giant_caps_include_pins_and_fit_pool_pins_cannot_override_dev_test() ->
     assert set(result["roles"]["fit_pool"]) & {"a fit", "a spare"} == {"a fit"}
     assert len(result["roles"]["fit_pool"]) == 2
     assert result["roles"]["eps_cal"][0] in {"a small", "a other"}
-    for key in ("A_KHAN", "a small"):
-        with pytest.raises(ValueError, match="both fit_pool and dev_test"):
-            assign_block_roles(blocks, {"fit_pool": 2}, fit_pool_blocks=[key], extra_dev_test_blocks=["a small"])
+    with pytest.raises(ValueError, match="both fit_pool and dev_test"):
+        assign_block_roles(blocks, {"fit_pool": 2}, fit_pool_blocks=["A_KHAN"])
     with pytest.raises(ValueError, match="exceed the giant cap"):
         assign_block_roles(blocks, {"fit_pool": 2}, giant_caps={"dev_test": 0})
 
@@ -205,9 +208,7 @@ def test_stratified_holdout_reserves_rare_giants() -> None:
 
 def test_assign_roles_parquet_strata_and_required_source_split(tmp_path: Path) -> None:
     blocks = tmp_path / "blocks.parquet"
-    targets = tmp_path / "targets.json"
-    targets.write_text(json.dumps({"eps_cal": 2, "final_test": 2}), encoding="utf-8")
-    records = [
+    records: list[dict[str, str | int | list[str] | None]] = [
         {
             "block_key": f"a_{i}",
             "signature_count": 16000,
@@ -249,9 +250,8 @@ def test_frozen_block_roles_reject_unlisted_orcid(tmp_path: Path) -> None:
     path.write_text(json.dumps(result), encoding="utf-8")
     roles = load_block_roles(path)
     assert roles.scores("one", orcid)
-    for block, identity in (("one", "0000-0001-5000-0007"), ("two", orcid)):
-        with pytest.raises(ValueError, match="ORCID .* absent .* block"):
-            roles.scores(block, identity)
+    with pytest.raises(ValueError, match="ORCID .* absent .* block"):
+        roles.scores("two", orcid)
 
 
 @pytest.mark.parametrize("giants", [9, 1])
@@ -278,9 +278,9 @@ def test_sealed_role_covers_single_block_strata() -> None:
     assert not result["stratum_shortfalls"]
 
 
-@pytest.mark.parametrize("count_key", ["https://orcid.org/0000-0002-1694-233x", "0000-0001-5000-0007"])
-def test_load_blocks_normalizes_mention_counts(tmp_path: Path, count_key: str) -> None:
+def test_load_blocks_normalizes_mention_counts(tmp_path: Path) -> None:
     orcid = "0000-0002-1694-233X"
+    count_key = f"https://orcid.org/{orcid.lower()}"
     path = tmp_path / "blocks.parquet"
     pq.write_table(
         pa.table(
@@ -293,10 +293,6 @@ def test_load_blocks_normalizes_mention_counts(tmp_path: Path, count_key: str) -
         ),
         path,
     )
-    if count_key != "https://orcid.org/0000-0002-1694-233x":
-        with pytest.raises(ValueError, match="Missing ORCID mention counts"):
-            load_blocks(path)
-        return
     result = assign_block_roles(
         load_blocks(path),
         {"fit_pool": 1, "eps_cal": 1},

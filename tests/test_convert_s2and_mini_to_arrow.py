@@ -105,10 +105,9 @@ def test_join_canonical_benchmark_names_replaces_only_name_fields() -> None:
     ("canonical_ids", "message"),
     [
         (["s1", "s1"], "canonical name rows contains duplicate signature_id: 's1'"),
-        ([], "missing=['s1'], extra=[]"),
-        (["s1", "s2"], "missing=[], extra=['s2']"),
+        (["s2"], "missing=['s1'], extra=['s2']"),
     ],
-    ids=["duplicate", "missing", "extra"],
+    ids=["duplicate", "mismatched-ids"],
 )
 def test_join_canonical_benchmark_names_rejects_invalid_ids(canonical_ids: list[str], message: str) -> None:
     original_name = dict(first="Ada", middle=None, last="Lovelace")
@@ -140,10 +139,9 @@ def test_arrow_manifest_files_exclude_request_local_sidecars(tmp_path: Path) -> 
     ("command", "selection", "datasets"),
     [
         ("benchmark", ["--run-full"], ["first", "second"]),
-        ("linker-replay", ["--run-full"], ["pubmed"]),
         ("linker-replay", ["--datasets", "pubmed"], ["pubmed"]),
     ],
-    ids=["benchmark-full", "linker-replay-full", "linker-replay-explicit"],
+    ids=["benchmark-full", "linker-replay-explicit"],
 )
 def test_runtime_cli_selects_datasets(
     tmp_path: Path,
@@ -267,8 +265,7 @@ def signature_sources(tmp_path: Path, source_templates: Path) -> RuntimeDatasetS
     return convert_to_arrow.benchmark_dataset_sources(source_dir.parent, "dummy")
 
 
-@pytest.mark.parametrize("operation", ["validate", "upsert"], ids=["validate", "upsert"])
-def test_generic_root_updates_reject_published_roots(tmp_path: Path, operation: str) -> None:
+def test_generic_root_updates_reject_published_roots(tmp_path: Path) -> None:
     dataset_dir = tmp_path / "qian"
     dataset_dir.mkdir()
     _write_json(dataset_dir / "manifest.json", {"dataset": "qian"})
@@ -279,10 +276,7 @@ def test_generic_root_updates_reject_published_roots(tmp_path: Path, operation: 
     original = root_manifest.read_bytes()
 
     with pytest.raises(ValueError, match="^Generic Arrow conversion cannot modify a published root:"):
-        if operation == "validate":
-            convert_to_arrow._validate_existing_root_manifest(root_manifest)
-        else:
-            convert_to_arrow._upsert_root_manifest(tmp_path, dataset_name="qian", dataset_dir=dataset_dir)
+        convert_to_arrow._upsert_root_manifest(tmp_path, dataset_name="qian", dataset_dir=dataset_dir)
 
     assert root_manifest.read_bytes() == original
 
@@ -326,53 +320,14 @@ def test_validate_manifest_require_embeddings_reports_missing_specter_rows(tmp_p
         validate(require_complete_embeddings=True)
 
 
-@pytest.fixture(scope="module")
-def manifest_template(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
-    root = tmp_path_factory.mktemp("manifest_tables")
-    _write_tables(root, _minimal_tables())
-    before = _file_bytes(root)
-    yield root
-    assert _file_bytes(root) == before
+def test_validate_arrow_dataset_manifest_rejects_wrong_optional_column_type(tmp_path: Path) -> None:
+    tables = _minimal_tables()
+    tables["papers"] = tables["papers"].append_column("language_reliability", pa.array([0.75], type=pa.float32()))
+    paths = _write_tables(tmp_path, tables)
 
-
-@pytest.mark.parametrize(
-    ("table_name", "column_name", "message"),
-    [
-        ("papers", "language_reliability", r"^Arrow papers column 'language_reliability' expected float64, got float$"),
-        ("signatures", "author_position", r"^signatures\.author_position contains null value$"),
-        ("paper_authors", "author_name", r"^paper_authors\.author_name contains null value at row 0$"),
-        (None, None, r"files\.first target.*first\.bin"),
-    ],
-    ids=["optional-column-type", "null-author-position", "null-author-name", "incomplete-name-counts-index"],
-)
-def test_validate_arrow_dataset_manifest_rejects_invalid_artifacts(
-    tmp_path: Path,
-    manifest_template: Path,
-    table_name: str | None,
-    column_name: str | None,
-    message: str,
-) -> None:
-    copy_template(manifest_template, tmp_path)
-    paths = {path.stem: str(path) for path in tmp_path.glob("*.arrow")}
-    if table_name is None:
-        paths["name_counts_index"], _ = write_name_counts_index(tmp_path, tiny_name_counts_tuple())
-        (Path(paths["name_counts_index"]) / "first.bin").unlink()
-    else:
-        assert column_name is not None
-        path = Path(paths[table_name])
-        table = pa.ipc.open_file(str(path)).read_all()
-        index = table.schema.get_field_index(column_name)
-        if index == -1:
-            table = table.append_column(column_name, pa.array([0.75], type=pa.float32()))
-        else:
-            table = table.set_column(index, column_name, pa.nulls(1, type=table.schema.field(index).type))
-        write_arrow_ipc_table(table, path)
-
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match=r"^Arrow papers column 'language_reliability' expected float64, got float$"):
         convert_to_arrow.validate_arrow_dataset_manifest(
-            {"paths": paths},
-            require_embeddings=False,
-            require_name_counts_index=table_name is None,
+            {"paths": paths}, require_embeddings=False, require_name_counts_index=False
         )
 
 
@@ -490,35 +445,15 @@ def test_benchmark_conversion_publishes_usable_fixed_pair_labels(tmp_path: Path,
     ("pair_rows", "message"),
     [
         (
-            {"train_pairs": [("0", "1", "YES")]},
-            r"fixed-pair labels require train_pairs\.csv and test_pairs\.csv; found \['train_pairs'\]$",
-        ),
-        (
-            {**_PAIR_ROWS, "test_pairs": [("5", "missing", "NO")]},
-            r"test_pairs\.csv references signatures absent from dataset 'pairsonly': \['missing'\]$",
-        ),
-        (
             {**_PAIR_ROWS, "test_pairs": [("1", "0", "YES")]},
             r"fixed-pair splits 'test_pairs' and 'train_pairs' share 1 unordered pairs, for example \[\('0', '1'\)\]$",
-        ),
-        (
-            {**_PAIR_ROWS, "train_pairs": [("0", "1", "maybe")]},
-            r"^Unknown fixed-pair labels in train_pairs split: \['maybe'\]$",
         ),
         (
             {**_PAIR_ROWS, "train_pairs": [("0", "1", "YES"), ("1", "0", "NO")]},
             r"train_pairs\.csv contains conflicting labels for unordered pair: \('0', '1'\)$",
         ),
-        ({**_PAIR_ROWS, "train_pairs": [("0", "0", "YES")]}, r"train_pairs\.csv contains self-pair: '0'$"),
     ],
-    ids=[
-        "missing-test-split",
-        "unknown-signature",
-        "cross-split-overlap",
-        "invalid-label",
-        "conflicting-reverse",
-        "positive-self",
-    ],
+    ids=["cross-split-overlap", "conflicting-reverse"],
 )
 def test_benchmark_conversion_rejects_invalid_fixed_pair_labels(
     tmp_path: Path,

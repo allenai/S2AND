@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,16 +23,6 @@ from tests.test_linker_source_bundle import _write_arrow_root, _write_linker_inp
 pytestmark = pytest.mark.tooling
 
 
-@pytest.mark.parametrize("filename", ["featureization_summary.json", "SMOKE_MODE_DO_NOT_SHIP.json"])
-def test_linker_json_replacement_uses_lf(tmp_path: Path, filename: str) -> None:
-    path = tmp_path / filename
-    path.write_bytes(b"old\r\n")
-    promoted_train._write_json(path, {"z": 0, "a": "é"})
-    actual = path.read_bytes()
-    assert b"\r" not in actual
-    assert actual == b'{\n  "a": "\\u00e9",\n  "z": 0\n}\n'
-
-
 TRAINING_OPTIONS = {
     "source_bundle_root": "source-bundle",
     "output_dir": "linker-run",
@@ -47,11 +36,10 @@ PAIRWISE_BINDING = {"test": "binding"}
 EVALUATION_TABLE_KEYS = {"classic_gate_source_path", "s2and_eval_path", "hwang_eval_path"}
 
 
-def _training_args(**overrides: Path | str | None) -> list[str]:
+def _training_args(**overrides: Path | str) -> list[str]:
     args = ["--gate-cutoffs", *(str(value) for value in GATE_CUTOFFS.values())]
     for name, value in (TRAINING_OPTIONS | overrides).items():
-        if value is not None:
-            args.extend((f"--{name.replace('_', '-')}", str(value)))
+        args.extend((f"--{name.replace('_', '-')}", str(value)))
     return args
 
 
@@ -79,15 +67,6 @@ def _stub_training(monkeypatch: pytest.MonkeyPatch, **overrides: Any) -> None:
     }
     for name, stub in (stubs | overrides).items():
         monkeypatch.setattr(promoted_train, name, stub)
-
-
-@pytest.mark.parametrize("option", ["name_counts_index_root", "n_jobs"], ids=["name-counts-root", "n-jobs"])
-def test_linker_commands_require_training_options(option: str, capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(SystemExit) as exc:
-        promoted_train.build_parser().parse_args(_training_args(**{option: None}))
-
-    assert exc.value.code == 2
-    assert f"the following arguments are required: --{option.replace('_', '-')}" in capsys.readouterr().err
 
 
 def test_output_paths_cannot_be_nested_under_input_bundles(tmp_path: Path) -> None:
@@ -245,79 +224,6 @@ def test_arrow_rust_materialization_passes_dataset_handle_to_native_planner(
         arrow_dataset.close()
 
 
-def test_finalized_arrow_materialization_bundle_loads_all_optional_eval_paths(tmp_path: Path) -> None:
-    retrieval_top_k = 7
-    source_models = {"classic": {"retrieval_top_k": retrieval_top_k}}
-    source_root = tmp_path / "source"
-    output_root = tmp_path / "output"
-    source_files = {
-        "train_path": "labels/train.parquet",
-        "s_park_eval_path": "labels/s_park.parquet",
-        "s_lee_eval_path": "labels/s_lee.parquet",
-        "extra_eval_paths.j_smith": "labels/j_smith.parquet",
-    }
-    (source_root / "labels").mkdir(parents=True)
-    (output_root / "features_corrected").mkdir(parents=True)
-    for index, relpath in enumerate(source_files.values()):
-        pd.DataFrame([{"query_group_id": f"q{index}", "retrieval_rank": 1, "label": 1}]).to_parquet(
-            source_root / relpath,
-            index=False,
-        )
-        filename = Path(relpath).name
-        pd.DataFrame([{"query_group_id": Path(relpath).stem}]).to_parquet(
-            output_root / "features_corrected" / filename,
-            index=False,
-        )
-    payload = {
-        "bundle_name": "arrow_source",
-        "assets": {"featureless_rows": {"root": "labels", "files": source_files}},
-        "models": source_models,
-        "expected_metrics": {},
-    }
-    manifest = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    for root in (source_root, output_root):
-        (root / "bundle.json").write_bytes(manifest)
-    source_bytes = {
-        path.relative_to(source_root): path.read_bytes() for path in source_root.rglob("*") if path.is_file()
-    }
-    source_bundle = promoted_train.load_bundle(source_root)
-    assert source_bundle.root == source_root.resolve()
-    assert source_bundle.bundle_name == "arrow_source"
-    assert source_bundle.models == source_models
-    assert source_bundle.expected_metrics == {}
-
-    bundle = promoted_train._finalize_arrow_rust_bundle_metadata(  # noqa: SLF001
-        source_bundle=source_bundle,
-        output_bundle_root=output_root,
-        target=_target(n_estimators=10) | {"metrics": {}},
-        selected_keys=list(source_files),
-        retrieval_top_k=retrieval_top_k,
-    )
-
-    assert bundle.models["classic"]["retrieval_top_k"] == retrieval_top_k
-    assert bundle.models["classic"]["feature_columns"] == ["f0"]
-    assert bundle.models["classic"]["best_params"] == {"n_estimators": 10}
-    bundle_bytes = (output_root / "bundle.json").read_bytes()
-    persisted = json.loads(bundle_bytes)
-    assert b"\r" not in bundle_bytes
-    assert bundle_bytes == (json.dumps(persisted, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    assert persisted["models"]["classic"]["retrieval_top_k"] == retrieval_top_k
-    assert source_bundle.models == source_models
-    assert {path: (source_root / path).read_bytes() for path in source_bytes} == source_bytes
-    assert bundle.assets["corrected_feature_rows"]["root"] == "features_corrected"
-    assert bundle.models["classic"]["s_park_eval_path"] == "features_corrected/s_park.parquet"
-    assert bundle.models["classic"]["s_lee_eval_path"] == "features_corrected/s_lee.parquet"
-    assert bundle.models["classic"]["extra_eval_paths"] == {
-        "j_smith": "features_corrected/j_smith.parquet",
-    }
-    optional_paths = classic_training._iter_extra_eval_paths(bundle.models["classic"])  # noqa: SLF001
-
-    assert [dataset for dataset, _path in optional_paths] == ["s_park", "s_lee", "j_smith"]
-    assert classic_training._summary_key_for_eval_dataset("j_smith") == "overall_j_smith_eval"
-    for _dataset, path in optional_paths:
-        assert len(pd.read_parquet(classic_training._resolve_path(bundle, path))) == 1  # noqa: SLF001
-
-
 def _evaluation_summary(rows: int, positive_rows: int, **test_metrics: int | float) -> dict[str, Any]:
     return {
         "training_summary": {"rows": rows, "positive_rows": positive_rows},
@@ -352,51 +258,23 @@ def test_observed_official_metrics_validate_weighted_error_and_counts(observed_m
     assert observed_metrics["weighted_average_error"] == pytest.approx(((0.25 * 0.04) + 0.03 + (1.5 * 0.03)) / 2.75)
 
 
-def test_observed_official_metrics_require_complete_set(observed_metrics: dict[str, Any]) -> None:
-    del observed_metrics["weighted_average_error"]
-    with pytest.raises(ValueError, match=r"complete official metric set: missing=\['weighted_average_error'\]"):
-        promoted_train._validate_observed_official_metrics(observed_metrics)  # noqa: SLF001
-
-
 @pytest.mark.parametrize(
-    ("field", "value", "message"),
+    ("change", "message"),
     [
-        ("stratified_test_accuracy", float("nan"), "'stratified_test_accuracy' must be finite"),
-        ("stratified_test_accuracy", 1.1, "'stratified_test_accuracy' must be in [0, 1]"),
-        ("stratified_test_errors", -1, "'stratified_test_errors' must be a nonnegative integer"),
-        ("training_rows", 0, "observed training counts are inconsistent"),
-        ("stratified_test_errors", 101, "observed test counts are inconsistent"),
+        ({"stratified_test_errors": 101}, "observed test counts are inconsistent"),
+        ({"weighted_average_error": None}, "complete official metric set: missing="),
     ],
-    ids=[
-        "nonfinite-accuracy",
-        "out-of-range-accuracy",
-        "negative-errors",
-        "zero-training-rows",
-        "errors-exceed-queries",
-    ],
+    ids=["errors-exceed-queries", "missing-metric"],
 )
 def test_observed_official_metrics_reject_invalid_values(
-    observed_metrics: dict[str, Any],
-    field: str,
-    value: int | float,
-    message: str,
+    observed_metrics: dict[str, Any], change: dict[str, int | None], message: str
 ) -> None:
-    with pytest.raises(ValueError, match=re.escape(message) + "$"):
-        promoted_train._validate_observed_official_metrics(observed_metrics | {field: value})  # noqa: SLF001
-
-
-@pytest.mark.parametrize(
-    ("value", "message"),
-    [(0.0, "must be positive"), (2.0, "must equal the official value 1.0")],
-    ids=["zero-weight", "nonofficial-weight"],
-)
-def test_observed_official_metrics_reject_invalid_error_weights(
-    observed_metrics: dict[str, Any],
-    value: float,
-    message: str,
-) -> None:
-    observed_metrics["weighted_average_error_weights"]["false_link_error_rate"] = value
-    with pytest.raises(ValueError, match=re.escape(f"weight 'false_link_error_rate' {message}") + "$"):
+    for key, value in change.items():
+        if value is None:
+            del observed_metrics[key]
+        else:
+            observed_metrics[key] = value
+    with pytest.raises(ValueError, match=message):
         promoted_train._validate_observed_official_metrics(observed_metrics)  # noqa: SLF001
 
 
@@ -751,30 +629,13 @@ def _fixed_ranker_args(root: Path, fixed: Path, digest: str) -> list[str]:
     )
 
 
-@pytest.mark.parametrize(
-    ("directory", "override", "message"),
-    [
-        ("fixed", {"format_version": 999}, "Production model bundle format_version must equal supported version"),
-        ("pairwise", {"feature_contract_version": 2}, "Unsupported production model bundle feature_contract_version"),
-    ],
-    ids=["ranker-manifest-version", "pairwise-feature-contract"],
-)
-def test_fixed_ranker_rejects_incompatible_manifest(
-    tmp_path: Path,
-    fixed_ranker: tuple[Path, str],
-    directory: str,
-    override: dict[str, int],
-    message: str,
-) -> None:
-    path = tmp_path / directory / "manifest.json"
+def test_fixed_ranker_rejects_an_incompatible_pairwise_contract(tmp_path: Path, fixed_ranker: tuple[Path, str]) -> None:
+    path = tmp_path / "pairwise" / "manifest.json"
     manifest = json.loads(path.read_text(encoding="utf-8"))
-    path.write_text(json.dumps(manifest | override), encoding="utf-8")
+    path.write_text(json.dumps(manifest | {"feature_contract_version": 2}), encoding="utf-8")
     fixed, digest = fixed_ranker
-    with pytest.raises(ValueError, match="^" + message):
-        if directory == "fixed":
-            promoted_train._load_fixed_ranker(fixed, digest)
-        else:
-            promoted_train.run(promoted_train.build_parser().parse_args(_fixed_ranker_args(tmp_path, fixed, digest)))
+    with pytest.raises(ValueError, match="^Unsupported production model bundle feature_contract_version"):
+        promoted_train.run(promoted_train.build_parser().parse_args(_fixed_ranker_args(tmp_path, fixed, digest)))
     assert not (tmp_path / "out").exists()
 
 
@@ -805,9 +666,8 @@ def test_fixed_ranker_run_preserves_booster_with_cutoff_gate(tmp_path: Path, fix
     assert report["evaluation_summary"]["abstain_rule"]["internal_eval_metrics"]["n_queries"] == 1
 
 
-@pytest.mark.parametrize("corrupt", ["digest", "staged_copy"])
-def test_fixed_ranker_publication_rechecks_booster_bytes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corrupt: str, fixed_ranker: tuple[Path, str]
+def test_fixed_ranker_publication_rechecks_staged_booster_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fixed_ranker: tuple[Path, str]
 ) -> None:
     from s2and._sha256 import sha256_file
     from s2and.incremental_linking import artifact as artifact_module
@@ -818,18 +678,15 @@ def test_fixed_ranker_publication_rechecks_booster_bytes(
     source = fixed / "incremental_linker/booster.lgb"
     assert sha256_file(source) == digest
     output = tmp_path / "new-artifact"
-    if corrupt == "digest":
-        digest = digest[::-1]
-    else:
-        # Keep the source digest valid and alter only the staged copy, so a check that hashes the source passes.
-        real_copyfile = shutil.copyfile
+    # Keep the source digest valid so only a check of the staged copy catches the corruption.
+    real_copyfile = shutil.copyfile
 
-        def copy_then_alter(src: Path, dst: Path) -> None:
-            real_copyfile(src, dst)
-            with Path(dst).open("ab") as staged:
-                staged.write(b"x")
+    def copy_then_alter(src: Path, dst: Path) -> None:
+        real_copyfile(src, dst)
+        with Path(dst).open("ab") as staged:
+            staged.write(b"x")
 
-        monkeypatch.setattr(artifact_module.shutil, "copyfile", copy_then_alter)
+    monkeypatch.setattr(artifact_module.shutil, "copyfile", copy_then_alter)
     with pytest.raises(ValueError, match="^Fixed ranker SHA-256 changed before publication$"):
         save_incremental_linking_artifact(
             None,

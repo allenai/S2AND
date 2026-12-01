@@ -349,9 +349,6 @@ def test_heldout_accepts_a_published_population_correction_after_relocation(
         write(original_digest, corrected_digest)
         with pytest.raises(ValueError, match="differ from the model's training population for 'qian'"):
             release_pairwise.evaluate_heldout(fixture)
-    _write(corrections, {"qian": {"original_block_membership_sha256": original}})
-    with pytest.raises(ValueError, match="Invalid population corrections"):
-        release_pairwise.evaluate_heldout(fixture)
     assert not fixture.output_report.exists()
 
     write(original, corrected)

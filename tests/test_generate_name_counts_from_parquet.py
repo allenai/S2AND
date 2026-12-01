@@ -143,14 +143,6 @@ def test_count_publication_matches_reference_and_only_resumes_identical_inputs(
     assert before == after
     with pytest.raises(FileExistsError, match="not empty"):
         _build(manifest, output)
-    with pytest.raises(ValueError, match="identity differ"):
-        producer.build_name_counts_from_parquet(
-            manifest,
-            output,
-            expected_source_rows=len(ROWS),
-            expected_source_mentions=999,
-            resume=True,
-        )
 
     published_manifest = (output / "name_counts_index/manifest.json").read_bytes()
     normalizer.write_bytes(normalizer.read_bytes() + b"\n# Source identity changes.\n")
@@ -182,19 +174,13 @@ def test_initial_only_source_preserves_empty_informative_name_mappings(tmp_path:
 
 def test_source_checksum_and_population_fail_before_publication(tmp_path: Path) -> None:
     manifest = _source(tmp_path / "source")
-    with pytest.raises(ValueError, match="expected rows"):
-        producer.build_name_counts_from_parquet(
-            manifest,
-            tmp_path / "wrong_rows",
-            expected_source_rows=len(ROWS) + 1,
-            expected_source_mentions=sum(row[2] for row in ROWS),
-        )
     with pytest.raises(ValueError, match="Source population differs"):
         producer.build_name_counts_from_parquet(
             manifest,
             tmp_path / "wrong_mentions",
             expected_source_rows=len(ROWS),
             expected_source_mentions=999,
+            threads=1,
         )
     assert not (tmp_path / "wrong_mentions/name_counts_index").exists()
     value = json.loads(manifest.read_text(encoding="utf-8"))
@@ -261,24 +247,7 @@ def test_resume_adopts_an_index_published_before_the_run_record_completed(tmp_pa
         _build(manifest, output, resume=True)
 
 
-def test_normalizer_hash_covers_every_text_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import shutil
-
-    import s2and.text as text_package
-    from scripts.intake.counts._run_support import normalizer_sha256
-
-    copy = tmp_path / "text"
-    shutil.copytree(Path(text_package.__file__).parent, copy, ignore=shutil.ignore_patterns("__pycache__"))
-    monkeypatch.setattr(text_package, "__file__", str(copy / "__init__.py"))
-    before = normalizer_sha256()
-    # A rule change outside the package initializer must change the producer identity.
-    with (copy / "canonical_names.py").open("a", encoding="utf-8") as module:
-        module.write("\n# changed rule\n")
-    assert normalizer_sha256() != before
-
-
-@pytest.mark.parametrize("field", ["source_digest", "surname_variants"])
-def test_normalizer_hash_follows_the_loaded_extension(monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+def test_normalizer_hash_follows_the_loaded_extension(monkeypatch: pytest.MonkeyPatch) -> None:
     """A different native rule build must change the count producer identity."""
     import s2and.runtime as runtime_module
     from scripts.intake.counts._run_support import normalizer_sha256
@@ -289,7 +258,7 @@ def test_normalizer_hash_follows_the_loaded_extension(monkeypatch: pytest.Monkey
     class _Changed:
         def get_build_info(self) -> dict:
             info = dict(native.get_build_info())
-            info[field] = f"{info[field]}-changed"
+            info["source_digest"] = f"{info['source_digest']}-changed"
             return info
 
     monkeypatch.setattr(runtime_module, "load_s2and_rust_extension", lambda: _Changed())

@@ -200,22 +200,7 @@ pub(crate) fn preprocess_stage_papers(
     paper_inputs
         .par_iter()
         .map(|paper_input| {
-            let title = normalize_title_compat_native(&paper_input.raw_title);
-            let venue = if preprocess {
-                normalize_text_compat_native(&paper_input.raw_venue)
-            } else {
-                paper_input.raw_venue.clone()
-            };
-            let journal_name = if preprocess {
-                normalize_text_compat_native(&paper_input.raw_journal)
-            } else {
-                paper_input.raw_journal.clone()
-            };
-            let authors = paper_input
-                .raw_authors
-                .iter()
-                .map(|(position, raw_name)| (*position, normalize_text_compat_native(raw_name)))
-                .collect::<Vec<_>>();
+            let title = normalize_title_compat_native(paper_input.raw_title);
             let title_words = title_word_counter_data(&title, stop_words, false);
             let title_chars = if preprocess {
                 char_ngram_counter_data(&title, false, true, Some(stop_words), true)
@@ -223,22 +208,32 @@ pub(crate) fn preprocess_stage_papers(
                 None
             };
             let venue_ngrams = if preprocess {
-                char_ngram_counter_data(&venue, false, true, Some(venue_stop_words), true)
+                char_ngram_counter_data(
+                    &normalize_text_compat_native(paper_input.raw_venue),
+                    false,
+                    true,
+                    Some(venue_stop_words),
+                    true,
+                )
             } else {
                 None
             };
             let journal_ngrams = if preprocess {
-                char_ngram_counter_data(&journal_name, false, true, Some(venue_stop_words), true)
+                char_ngram_counter_data(
+                    &normalize_text_compat_native(paper_input.raw_journal),
+                    false,
+                    true,
+                    Some(venue_stop_words),
+                    true,
+                )
             } else {
                 None
             };
             (
-                paper_input.paper_id.clone(),
+                paper_input.paper_id.to_owned(),
                 StagePaperPreprocessed {
-                    authors,
                     year: paper_input.year,
                     has_abstract: paper_input.has_abstract,
-                    predicted_language: paper_input.predicted_language.clone(),
                     language_reliability: paper_input.language_reliability,
                     title_words,
                     title_chars,
@@ -266,61 +261,46 @@ pub(crate) fn preprocess_stage_signatures(
             // normalize_text_compat pipeline.
             let (canonical_first, canonical_middle, canonical_last) =
                 canonicalize_name_parts_compat(
-                    &entry.raw_first,
-                    &entry.raw_middle,
-                    &entry.raw_last,
+                    entry.raw_first,
+                    entry.raw_middle,
+                    entry.raw_last,
                     name_prefixes,
                 );
-            let coauthors = coauthor_tables.signature(&entry.paper_id, entry.position);
-            let normalized_affiliations: Vec<String> = if preprocess {
-                entry
+            let coauthors = coauthor_tables.signature(entry.paper_id, entry.position);
+            let affiliations = if preprocess {
+                let normalized_affiliations: Vec<String> = entry
                     .affiliation_values
                     .iter()
-                    .filter_map(|affiliation| {
-                        let normalized = normalize_text_compat_native(affiliation);
-                        if normalized.is_empty() {
-                            None
-                        } else {
-                            Some(normalized)
-                        }
-                    })
-                    .collect()
-            } else {
-                entry.affiliation_values.clone()
-            };
-            let affiliation_text = if preprocess {
-                prefilter_affiliation_text(&normalized_affiliations, affiliation_stopwords)
-            } else {
-                String::new()
-            };
-            let affiliations = if preprocess && !affiliation_text.is_empty() {
-                word_counter_data(&affiliation_text)
+                    .map(|affiliation| normalize_text_compat_native(affiliation))
+                    .filter(|normalized| !normalized.is_empty())
+                    .collect();
+                word_counter_data(&prefilter_affiliation_text(
+                    &normalized_affiliations,
+                    affiliation_stopwords,
+                ))
             } else {
                 None
             };
-            let normalized_orcid = entry
-                .orcid
-                .as_ref()
-                .and_then(|value| normalize_orcid_compact_owned(value));
+            let normalized_orcid = entry.orcid.and_then(normalize_orcid_compact_owned);
             let name_counts = build_name_counts_data_from_artifact(
                 raw_name_counts,
                 &canonical_first,
                 &canonical_last,
             );
             let middle_initial_counts = middle_initial_counts(&canonical_middle);
-            let cjk_given_name = given_name_for_constraint(&entry.raw_first, &entry.raw_middle);
+            let cjk_given_name = given_name_for_constraint(entry.raw_first, entry.raw_middle);
             (
-                entry.sig_id.clone(),
+                entry.sig_id.to_owned(),
                 SignatureData {
                     first: Some(canonical_first.clone()),
                     middle: Some(canonical_middle),
                     last_normalized: Some(canonical_last),
                     orcid: normalized_orcid,
-                    email: entry.email.clone(),
+                    email: entry.email.map(str::to_owned),
                     affiliations,
                     coauthors,
                     position: entry.position,
-                    paper_id: entry.paper_id.clone(),
+                    paper_id: entry.paper_id.to_owned(),
                     name_counts,
                     middle_initial_counts,
                     adv_name: Some(canonical_first),

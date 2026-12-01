@@ -819,15 +819,6 @@ const MODEL_ONLY_FEATURE_COLUMNS: [usize; 2] =
 /// follows them cost more than the frees they spread.
 const PARALLEL_FREE_MIN_PAPERS: usize = 20_000;
 
-/// Drop `rows` on the current pool when `parallel`, else on this thread.
-fn drop_rows<T: Send>(rows: Vec<T>, parallel: bool) {
-    if parallel {
-        rows.into_par_iter().for_each(drop);
-    } else {
-        drop(rows);
-    }
-}
-
 /// A raw output pointer shared by pool tasks that write disjoint offsets.
 struct SharedOutput(*mut f64);
 
@@ -2269,38 +2260,38 @@ pub(crate) enum RawFeaturizerRows<'a> {
     },
 }
 
-fn stage_raw_signature(
-    id: &str,
-    signature: &RawArrowSignature,
+fn stage_raw_signature<'a>(
+    id: &'a str,
+    signature: &'a RawArrowSignature,
     use_orcid_id: bool,
-) -> PyResult<StageSignatureInput> {
+) -> PyResult<StageSignatureInput<'a>> {
     let position = signature.position.ok_or_else(|| {
         pyo3::exceptions::PyValueError::new_err(format!(
             "signatures Arrow author_position is null for signature_id '{id}'"
         ))
     })?;
     Ok(StageSignatureInput {
-        sig_id: id.to_owned(),
-        paper_id: signature.paper_id.clone(),
-        raw_first: signature.author_first.clone(),
-        raw_middle: signature.author_middle.clone(),
-        raw_last: signature.author_last.clone(),
-        email: signature.email.clone(),
+        sig_id: id,
+        paper_id: &signature.paper_id,
+        raw_first: &signature.author_first,
+        raw_middle: &signature.author_middle,
+        raw_last: &signature.author_last,
+        email: signature.email.as_deref(),
         position,
-        affiliation_values: signature.affiliations.clone(),
+        affiliation_values: &signature.affiliations,
         orcid: if use_orcid_id {
-            signature.orcid.clone()
+            signature.orcid.as_deref()
         } else {
             None
         },
     })
 }
 
-fn stage_raw_paper(
-    id: &str,
-    paper: &RawArrowPaper,
-    authors: Vec<(i64, String)>,
-) -> PyResult<StagePaperInput> {
+fn stage_raw_paper<'a>(
+    id: &'a str,
+    paper: &'a RawArrowPaper,
+    authors: &'a [(i64, String)],
+) -> PyResult<StagePaperInput<'a>> {
     let (predicted_language, language_reliability) = if paper.predicted_language.is_some() {
         paper.is_reliable.ok_or_else(|| {
             pyo3::exceptions::PyValueError::new_err(format!(
@@ -2312,16 +2303,25 @@ fn stage_raw_paper(
                 "papers Arrow predicted_language requires language_reliability for paper_id {id:?}"
             ))
         })?;
-        (paper.predicted_language.clone(), reliability)
+        (
+            paper
+                .predicted_language
+                .as_deref()
+                .map(std::borrow::Cow::Borrowed),
+            reliability,
+        )
     } else {
         let audit = detect_language_compat(&paper.title);
-        (Some(audit.predicted_language), audit.language_reliability)
+        (
+            Some(std::borrow::Cow::Owned(audit.predicted_language)),
+            audit.language_reliability,
+        )
     };
     Ok(StagePaperInput {
-        paper_id: id.to_owned(),
-        raw_title: paper.title.clone(),
-        raw_venue: paper.venue.clone(),
-        raw_journal: paper.journal_name.clone(),
+        paper_id: id,
+        raw_title: &paper.title,
+        raw_venue: &paper.venue,
+        raw_journal: &paper.journal_name,
         raw_authors: authors,
         // Preserve source stamps for the historical year-gap placement rule.
         year: paper.year,
@@ -2382,7 +2382,7 @@ impl RustFeaturizer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_raw_rows(
         py: Python<'_>,
-        mut rows: RawFeaturizerRows<'_>,
+        rows: RawFeaturizerRows<'_>,
         signature_ids: Vec<String>,
         cluster_seeds_require: HashMap<String, ClusterId>,
         cluster_seeds_disallow: HashSet<(String, String)>,
@@ -2398,7 +2398,7 @@ impl RustFeaturizer {
         let stop_words = extract_required_string_set(&text_module.getattr("STOPWORDS")?)?;
         let venue_stop_words =
             extract_required_string_set(&text_module.getattr("VENUE_STOP_WORDS")?)?;
-        let name_prefixes = crate::name_normalization::name_prefixes().clone();
+        let name_prefixes = crate::name_normalization::name_prefixes();
         let affiliation_stopwords = extract_affiliation_stopwords(py)?;
         let parallel_free = match &rows {
             RawFeaturizerRows::Arrow { papers, .. } => papers.len(),
@@ -2407,7 +2407,7 @@ impl RustFeaturizer {
         // Staging, language detection and assembly share the request's pool.
         let (signatures, papers, name_grams) = py.allow_threads(|| {
             install_with_optional_rayon_pool(num_threads, || -> PyResult<_> {
-                let (signature_inputs, paper_inputs, specter) = match &mut rows {
+                let (signature_inputs, paper_inputs, specter) = match &rows {
                     RawFeaturizerRows::Arrow {
                         signatures,
                         papers,
@@ -2416,10 +2416,6 @@ impl RustFeaturizer {
                         needed_paper_ids,
                     } => {
                         let needed_paper_ids: Vec<&String> = needed_paper_ids.iter().collect();
-                        let paper_authors: Vec<_> = needed_paper_ids
-                            .iter()
-                            .map(|id| authors_by_paper.remove(*id).unwrap_or_default())
-                            .collect();
                         let (signature_inputs, paper_inputs) = rayon::join(
                             || {
                                 signature_ids
@@ -2437,8 +2433,8 @@ impl RustFeaturizer {
                             || {
                                 needed_paper_ids
                                     .par_iter()
-                                    .zip(paper_authors.into_par_iter())
-                                    .map(|(&id, authors)| {
+                                    .map(|&id| {
+                                        let authors = authors_by_paper.get(id).map_or(&[][..], Vec::as_slice);
                                         let paper = papers.get(id).ok_or_else(|| {
                                             pyo3::exceptions::PyValueError::new_err(format!(
                                                 "Arrow signatures reference missing paper_id '{id}'"
@@ -2470,7 +2466,7 @@ impl RustFeaturizer {
                             || {
                                 papers
                                     .par_iter()
-                                    .map(|row| stage_raw_paper(row.id, row.paper, row.authors.cloned().unwrap_or_default()))
+                                    .map(|row| stage_raw_paper(row.id, row.paper, row.authors.map_or(&[][..], Vec::as_slice)))
                                     .collect::<PyResult<Vec<_>>>()
                             },
                         );
@@ -2487,26 +2483,20 @@ impl RustFeaturizer {
                     &stop_words,
                     &venue_stop_words,
                 );
-                // Hundreds of thousands of rows hold many small allocations;
-                // freeing them on the pool keeps the build from waiting on one thread.
-                drop_rows(paper_inputs, parallel_free);
-                // Paper order does not change the tables: this used to iterate a
-                // HashMap, whose order differs between runs.
-                let coauthor_tables = CoauthorTables::build(
-                    computed_papers
-                        .iter()
-                        .map(|(paper_id, paper)| (paper_id, paper.authors.as_slice())),
+                let coauthor_tables = CoauthorTables::build_raw(
+                    computed_papers.iter().zip(&paper_inputs)
+                        .map(|((paper_id, _), input)| (paper_id, input.raw_authors)),
                     preprocess,
                 )?;
                 let computed_signatures = preprocess_stage_signatures(
                     &signature_inputs,
                     &coauthor_tables,
                     &raw_name_counts,
-                    &name_prefixes,
+                    name_prefixes,
                     &affiliation_stopwords,
                     preprocess,
                 );
-                drop_rows(signature_inputs, parallel_free);
+                drop(signature_inputs);
                 let (paper_coauthors, name_grams) = coauthor_tables.into_paper_list();
                 assert_eq!(
                     computed_papers.len(),
@@ -2521,24 +2511,27 @@ impl RustFeaturizer {
                 // Dense ids keep each field's hash order and equality, so pair
                 // features keep their bits; the id tables drop after this build.
                 let field_ids = |field: fn(&StagePaperPreprocessed) -> &Option<CounterData>| {
-                    DenseIds::build(
-                        computed_papers
-                            .par_iter()
-                            .filter_map(move |(_, paper)| field(paper).as_ref()),
-                    )
-                    .map_err(pyo3::exceptions::PyValueError::new_err)
+                    let id_map = if computed_papers.len() < 1024 {
+                        DenseIds::build_serial(computed_papers.iter().filter_map(|(_, paper)| field(paper).as_ref()))
+                    } else {
+                        DenseIds::build(computed_papers.par_iter().filter_map(|(_, paper)| field(paper).as_ref()))
+                    };
+                    id_map.map_err(pyo3::exceptions::PyValueError::new_err)
                 };
-                let venue_ids = field_ids(|paper| &paper.venue_ngrams)?;
-                let title_word_ids = field_ids(|paper| &paper.title_words)?;
-                let title_char_ids = field_ids(|paper| &paper.title_chars)?;
-                let journal_ids = field_ids(|paper| &paper.journal_ngrams)?;
+                let ((venue_ids, title_word_ids), (title_char_ids, journal_ids)) = rayon::join(
+                    || rayon::join(|| field_ids(|paper| &paper.venue_ngrams), || field_ids(|paper| &paper.title_words)),
+                    || rayon::join(|| field_ids(|paper| &paper.title_chars), || field_ids(|paper| &paper.journal_ngrams)),
+                );
+                let (venue_ids, title_word_ids, title_char_ids, journal_ids) =
+                    (venue_ids?, title_word_ids?, title_char_ids?, journal_ids?);
                 // Coauthor aggregates come in `computed_papers` order, and SPECTER
                 // rows are shared buffers, so nothing is removed from a map.
                 let paper_rows: Vec<(PaperId, PaperData)> = computed_papers
                     .into_par_iter()
                     .zip(paper_coauthors.into_par_iter())
                     .zip(specter.into_par_iter())
-                    .map(|(((paper_id, paper), coauthors), specter)| {
+                    .zip(paper_inputs.into_par_iter())
+                    .map(|((((paper_id, paper), coauthors), specter), input)| {
                         let specter = specter.cloned();
                         let specter_norm = specter.as_ref().map(|values| vector_norm_f32(values));
                         (
@@ -2549,7 +2542,7 @@ impl RustFeaturizer {
                                 title_chars: paper.title_chars.map(|counter| title_char_ids.dense(counter)),
                                 year: paper.year,
                                 has_abstract: paper.has_abstract,
-                                predicted_language: paper.predicted_language,
+                                predicted_language: input.predicted_language.map(std::borrow::Cow::into_owned),
                                 language_reliability: paper.language_reliability,
                                 journal_ngrams: paper.journal_ngrams.map(|counter| journal_ids.dense(counter)),
                                 coauthors,
@@ -2569,6 +2562,7 @@ impl RustFeaturizer {
             signatures,
             papers,
             specter_by_paper,
+            authors_by_paper,
             ..
         } = rows
         {
@@ -2577,7 +2571,12 @@ impl RustFeaturizer {
                 py.allow_threads(|| {
                     install_with_optional_rayon_pool(num_threads, || {
                         rayon::join(
-                            || signatures.into_par_iter().for_each(drop),
+                            || {
+                                rayon::join(
+                                    || signatures.into_par_iter().for_each(drop),
+                                    || authors_by_paper.into_par_iter().for_each(drop),
+                                )
+                            },
                             || {
                                 rayon::join(
                                     || papers.into_par_iter().for_each(drop),
@@ -2676,7 +2675,6 @@ impl RustFeaturizer {
                 "Arrow signatures input is missing requested signature ids: {missing_signature_ids:?}"
             )));
         }
-        let selected_signature_id_set = signature_ids.iter().cloned().collect::<HashSet<_>>();
         let needed_paper_ids = signature_ids
             .iter()
             .filter_map(|signature_id| raw_signatures.get(signature_id))
@@ -2710,9 +2708,10 @@ impl RustFeaturizer {
         let (cluster_seeds_require, cluster_seeds_disallow) = Self::read_seed_constraints(
             cluster_seeds_path.as_deref(),
             cluster_seed_disallows_path.as_deref(),
-            &selected_signature_id_set,
+            &seen_signature_ids,
             num_threads,
         )?;
+        drop(seen_signature_ids);
         Self::from_raw_rows(
             py,
             RawFeaturizerRows::Arrow {

@@ -6,7 +6,8 @@ use crate::name_counts::NameCountsData;
 use crate::text_compat::is_python_whitespace_compat;
 use crate::{fnv64_update, py_len, py_len_above_one, py_len_is_one, CounterData, FNV_OFFSET};
 
-pub(crate) fn filter_text_for_char_ngrams(
+#[cfg(test)]
+fn filter_text_for_char_ngrams(
     text: &str,
     stopwords: Option<&HashSet<String>>,
     drop_short_tokens: bool,
@@ -105,44 +106,76 @@ pub(crate) fn char_ngram_counter_data(
     stopwords: Option<&HashSet<String>>,
     drop_short_tokens: bool,
 ) -> Option<CounterData> {
-    if text.is_empty() {
-        return None;
-    }
-    let filtered_text = filter_text_for_char_ngrams(text, stopwords, drop_short_tokens);
-    let chars: Vec<char> = filtered_text.chars().collect();
-    // (hash, length, characters); unused character slots hold '\0'.
-    let mut grams: Vec<(u64, u8, [char; 4])> = Vec::new();
-    let mut push = |gram: &[char]| {
-        let mut hash = FNV_OFFSET;
-        let mut buffer = [0u8; 4];
-        for ch in gram {
-            hash = fnv64_update(hash, ch.encode_utf8(&mut buffer).as_bytes());
-        }
-        let mut key = ['\0'; 4];
-        key[..gram.len()].copy_from_slice(gram);
-        grams.push((hash, gram.len() as u8, key));
-    };
-    if use_unigrams {
-        for ch in chars.iter().filter(|ch| **ch != ' ') {
-            push(std::slice::from_ref(ch));
-        }
-    }
-    for (enabled, width) in [(use_bigrams, 2), (true, 3), (true, 4)] {
-        if enabled {
-            for window in chars.windows(width).filter(|window| !window.contains(&' ')) {
-                push(window);
+    let enabled = [use_unigrams, use_bigrams, true, true];
+    let ascii = text.is_ascii() && !text.as_bytes().contains(&0);
+    let tokens = text.split(' ').filter(|word| {
+        !word.is_empty()
+            && (!drop_short_tokens
+                || if ascii {
+                    word.len() >= 3
+                } else {
+                    word.chars().nth(2).is_some()
+                })
+            && stopwords.map_or(true, |words| !words.contains(*word))
+    });
+    let width_count = enabled.iter().filter(|&&width| width).count();
+    if ascii {
+        let mut grams = Vec::new();
+        for token in tokens {
+            let bytes = token.as_bytes();
+            grams.reserve(bytes.len() * width_count);
+            for start in 0..bytes.len() {
+                let mut hash = FNV_OFFSET;
+                let mut key = 0u32;
+                for (offset, &byte) in bytes[start..].iter().take(4).enumerate() {
+                    hash = fnv64_update(hash, &[byte]);
+                    key = (key << 8) | u32::from(byte);
+                    if enabled[offset] {
+                        grams.push((hash, key));
+                    }
+                }
             }
         }
+        sorted_gram_counter(grams)
+    } else {
+        let mut grams = Vec::new();
+        let mut chars = Vec::new();
+        for token in tokens {
+            chars.clear();
+            chars.extend(token.char_indices());
+            grams.reserve(chars.len() * width_count);
+            for start in 0..chars.len() {
+                let mut hash = FNV_OFFSET;
+                let mut key = ['\0'; 4];
+                for (offset, enabled) in enabled.into_iter().enumerate() {
+                    let index = start + offset;
+                    let Some(&(begin, ch)) = chars.get(index) else {
+                        break;
+                    };
+                    let end = chars.get(index + 1).map_or(token.len(), |&(end, _)| end);
+                    // Hash the existing UTF-8 bytes and preserve length for NUL grams.
+                    hash = fnv64_update(hash, &token.as_bytes()[begin..end]);
+                    key[offset] = ch;
+                    if enabled {
+                        grams.push((hash, (offset as u8 + 1, key)));
+                    }
+                }
+            }
+        }
+        sorted_gram_counter(grams)
     }
+}
+
+fn sorted_gram_counter<T: Ord>(mut grams: Vec<(u64, T)>) -> Option<CounterData> {
     if grams.is_empty() {
         return None;
     }
     grams.sort_unstable();
-    let mut entries: Vec<(u64, f32)> = Vec::new();
-    for run in grams.chunk_by(|left, right| left == right) {
-        entries.push((run[0].0, run.len() as f32));
-    }
-    let sum: f32 = entries.iter().map(|entry| entry.1).sum();
+    let entries: Vec<_> = grams
+        .chunk_by(|left, right| left == right)
+        .map(|run| (run[0].0, run.len() as f32))
+        .collect();
+    let sum = entries.iter().map(|entry| entry.1).sum();
     Some(CounterData::new(entries, sum))
 }
 
@@ -165,28 +198,20 @@ fn filtered_words<'a>(
 /// on hash, then length and words, avoids a String and a map entry per gram and
 /// keeps distinct grams with colliding hashes as separate entries.
 fn word_gram_counter_data(words: &[&str]) -> Option<CounterData> {
-    let mut grams: Vec<(u64, u8, [&str; 3])> = Vec::with_capacity(3 * words.len());
-    for width in 1..=3 {
-        for window in words.windows(width) {
-            let mut hash = fnv64_update(FNV_OFFSET, window[0].as_bytes());
-            for word in &window[1..] {
-                hash = fnv64_update(fnv64_update(hash, b" "), word.as_bytes());
+    let mut grams = Vec::with_capacity(3 * words.len());
+    for start in 0..words.len() {
+        let mut hash = FNV_OFFSET;
+        let mut key = [""; 3];
+        for (offset, &word) in words[start..].iter().take(3).enumerate() {
+            if offset != 0 {
+                hash = fnv64_update(hash, b" ");
             }
-            let mut key = [""; 3];
-            key[..width].copy_from_slice(window);
-            grams.push((hash, width as u8, key));
+            hash = fnv64_update(hash, word.as_bytes());
+            key[offset] = word;
+            grams.push((hash, (offset as u8 + 1, key)));
         }
     }
-    if grams.is_empty() {
-        return None;
-    }
-    grams.sort_unstable();
-    let mut entries: Vec<(u64, f32)> = Vec::new();
-    for run in grams.chunk_by(|left, right| left == right) {
-        entries.push((run[0].0, run.len() as f32));
-    }
-    let sum: f32 = entries.iter().map(|entry| entry.1).sum();
-    Some(CounterData::new(entries, sum))
+    sorted_gram_counter(grams)
 }
 
 /// `counter_data_from_usize_map(word_ngrams_counter_python_compat(..))`.
@@ -270,6 +295,14 @@ mod char_ngram_tests {
     use super::intersection_min_sum_avx2;
 
     #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn char_ngram_counter_discards_large_short_token_input() {
+        assert!(
+            super::char_ngram_counter_data(&"of ".repeat(300_000), true, true, None, true)
+                .is_none()
+        );
+    }
+
     #[test]
     fn avx2_intersection_matches_the_scalar_merge() {
         if !std::arch::is_x86_feature_detected!("avx2") {
@@ -357,14 +390,28 @@ mod char_ngram_tests {
             state ^= state << 17;
             (state % bound as u64) as usize
         };
-        let mut texts: Vec<String> = vec![String::new(), " ".into(), "a".into(), "the ab c".into()];
-        for _ in 0..3000 {
-            let length = next(40);
-            texts.push(
-                (0..length)
-                    .map(|_| alphabet[next(alphabet.len())])
-                    .collect(),
-            );
+        let mut texts: Vec<String> = [
+            "",
+            " ",
+            "a",
+            "the ab c",
+            "  abcd  abcd the xy  ",
+            "a\0bc \0abc \0",
+            "  \u{e9}\u{6587}\u{1f600}  abcd \tdef  ",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let ascii: Vec<_> = "ab c  dthexyz".chars().collect();
+        for alphabet in [&alphabet, &ascii] {
+            for _ in 0..1500 {
+                let length = next(40);
+                texts.push(
+                    (0..length)
+                        .map(|_| alphabet[next(alphabet.len())])
+                        .collect(),
+                );
+            }
         }
         for text in &texts {
             for flags in 0..8 {

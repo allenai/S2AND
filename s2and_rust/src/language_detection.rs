@@ -9,11 +9,10 @@ use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 /// property (L* plus Nl plus `Other_Alphabetic`, e.g. Indic combining vowel
 /// signs). Keep this precheck aligned with Python `s2and.text.detect_language`.
 pub(crate) fn is_python_alpha(ch: char) -> bool {
+    if ch.is_ascii() {
+        return ch.is_ascii_alphabetic();
+    }
     ch.general_category_group() == GeneralCategoryGroup::Letter
-}
-
-pub(crate) fn python_alpha_count(text: &str) -> usize {
-    text.chars().filter(|ch| is_python_alpha(*ch)).count()
 }
 
 /// Characters pycld2 rejected before scoring: these C0/C1 controls and every Unicode
@@ -29,6 +28,10 @@ fn is_pycld2_rejected_control(ch: char) -> bool {
     ) || (ch as u32) & 0xFFFE == 0xFFFE
 }
 
+fn is_pycld2_rejected_ascii(byte: u8) -> bool {
+    matches!(byte, 0..=8 | 11 | 14..=31 | 127)
+}
+
 pub(crate) struct LanguageDetectionAudit {
     pub(crate) predicted_language: String,
     /// CLD2's own reliable flag for a known language; false for unknown text.
@@ -40,11 +43,16 @@ pub(crate) fn detect_language_compat(text: &str) -> LanguageDetectionAudit {
     // pycld2 rejects these controls and noncharacters while Rust cld2 accepts them.
     // Python catches that binding error and returns "un"/0.0, so reject the
     // same inputs before applying Rust's word and alphabetic gates.
-    if text.chars().any(is_pycld2_rejected_control) {
+    let rejected = if text.is_ascii() {
+        text.bytes().any(is_pycld2_rejected_ascii)
+    } else {
+        text.chars().any(is_pycld2_rejected_control)
+    };
+    if rejected {
         return unknown_language_detection();
     }
 
-    if text.split_whitespace().count() <= 1 || python_alpha_count(text) == 0 {
+    if text.split_whitespace().nth(1).is_none() || !text.chars().any(is_python_alpha) {
         return unknown_language_detection();
     }
 
@@ -78,9 +86,24 @@ fn unknown_language_detection() -> LanguageDetectionAudit {
 
 #[cfg(test)]
 mod alpha_gate_tests {
-    use super::{
-        detect_language_compat, is_pycld2_rejected_control, is_python_alpha, python_alpha_count,
-    };
+    use super::{detect_language_compat, is_pycld2_rejected_control, is_python_alpha};
+
+    #[test]
+    fn ascii_prechecks_match_unicode_prechecks() {
+        use super::{is_pycld2_rejected_ascii, GeneralCategoryGroup, UnicodeGeneralCategory};
+
+        for byte in 0..=127 {
+            let ch = char::from(byte);
+            assert_eq!(
+                is_python_alpha(ch),
+                ch.general_category_group() == GeneralCategoryGroup::Letter
+            );
+            assert_eq!(
+                is_pycld2_rejected_ascii(byte),
+                is_pycld2_rejected_control(ch)
+            );
+        }
+    }
 
     #[test]
     fn parallel_detection_matches_serial_results() {
@@ -143,7 +166,7 @@ mod alpha_gate_tests {
 
     #[test]
     fn text_of_only_combining_marks_counts_zero_alpha() {
-        assert_eq!(python_alpha_count("\u{093F}\u{0941} \u{093F}"), 0);
+        assert!(!"\u{093F}\u{0941} \u{093F}".chars().any(is_python_alpha));
     }
 
     #[test]

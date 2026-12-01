@@ -278,37 +278,33 @@ struct PaperData {
 }
 
 #[derive(Clone)]
-struct StageSignatureInput {
-    sig_id: String,
-    paper_id: PaperId,
-    raw_first: String,
-    raw_middle: String,
-    raw_last: String,
-    email: Option<String>,
+struct StageSignatureInput<'a> {
+    sig_id: &'a str,
+    paper_id: &'a str,
+    raw_first: &'a str,
+    raw_middle: &'a str,
+    raw_last: &'a str,
+    email: Option<&'a str>,
     position: i64,
-    affiliation_values: Vec<String>,
-    orcid: Option<String>,
+    affiliation_values: &'a [String],
+    orcid: Option<&'a str>,
 }
 
-#[derive(Clone)]
-struct StagePaperInput {
-    paper_id: PaperId,
-    raw_title: String,
-    raw_venue: String,
-    raw_journal: String,
-    raw_authors: Vec<(i64, String)>,
+struct StagePaperInput<'a> {
+    paper_id: &'a str,
+    raw_title: &'a str,
+    raw_venue: &'a str,
+    raw_journal: &'a str,
+    raw_authors: &'a [(i64, String)],
     year: Option<i64>,
     has_abstract: bool,
-    predicted_language: Option<String>,
+    predicted_language: Option<std::borrow::Cow<'a, str>>,
     language_reliability: f64,
 }
 
-#[derive(Clone)]
 struct StagePaperPreprocessed {
-    authors: Vec<(i64, String)>,
     year: Option<i64>,
     has_abstract: bool,
-    predicted_language: Option<String>,
     language_reliability: f64,
     title_words: Option<CounterData>,
     title_chars: Option<CounterData>,
@@ -764,13 +760,13 @@ mod tests {
     }
 
     #[test]
-    fn stage_papers_normalize_title_and_authors_without_full_preprocess() {
+    fn stage_papers_normalize_title_without_full_preprocess() {
         let input = StagePaperInput {
-            paper_id: "p1".to_string(),
-            raw_title: "Part 1: Co3O4".to_string(),
-            raw_venue: "My Venue".to_string(),
-            raw_journal: "My Journal".to_string(),
-            raw_authors: vec![(0, "ALICE-1".to_string()), (1, "Bob O'Neil".to_string())],
+            paper_id: "p1",
+            raw_title: "Part 1: Co3O4",
+            raw_venue: "My Venue",
+            raw_journal: "My Journal",
+            raw_authors: &[],
             year: Some(2024),
             has_abstract: false,
             predicted_language: None,
@@ -781,10 +777,6 @@ mod tests {
             preprocess_stage_papers(&[input], false, &HashSet::default(), &HashSet::default());
 
         let paper = &papers[0].1;
-        assert_eq!(
-            paper.authors,
-            vec![(0, "alice".to_string()), (1, "bob o neil".to_string())]
-        );
         assert!(paper.title_words.is_some());
         assert!(paper
             .title_words

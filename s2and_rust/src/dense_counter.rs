@@ -18,10 +18,8 @@ use crate::CounterData;
 /// `min(0, count) = 0` wherever it matches, so blocks need no partial tail.
 #[derive(Clone, Debug)]
 pub(crate) struct DenseCounter {
-    ids: Box<[u32]>,
-    /// The counter's values; each is an integer count, so `count as f32`
-    /// equals the value it replaces.
-    counts: Box<[u32]>,
+    /// Padded ids, followed by the same number of padded counts.
+    entries: Box<[u32]>,
     /// Entries before the padding.
     len: usize,
     sum: f32,
@@ -40,11 +38,19 @@ impl DenseCounter {
     }
 
     fn ids(&self) -> &[u32] {
-        &self.ids[..self.len]
+        &self.padded_ids()[..self.len]
     }
 
     fn counts(&self) -> &[u32] {
-        &self.counts[..self.len]
+        &self.padded_counts()[..self.len]
+    }
+
+    fn padded_ids(&self) -> &[u32] {
+        &self.entries[..self.entries.len() / 2]
+    }
+
+    fn padded_counts(&self) -> &[u32] {
+        &self.entries[self.entries.len() / 2..]
     }
 }
 
@@ -113,6 +119,21 @@ impl DenseIds {
                 hashes
             })
             .reduce(Vec::new, merge_distinct);
+        Self::from_sorted_hashes(hashes)
+    }
+
+    pub(crate) fn build_serial<'a>(
+        counters: impl Iterator<Item = &'a CounterData>,
+    ) -> Result<Self, String> {
+        let mut hashes = Vec::new();
+        for counter in counters {
+            hashes.extend_from_slice(&counter.keys);
+        }
+        compact(&mut hashes);
+        Self::from_sorted_hashes(hashes)
+    }
+
+    fn from_sorted_hashes(hashes: Vec<u64>) -> Result<Self, String> {
         let count = u32::try_from(hashes.len())
             .ok()
             .filter(|count| *count < PAD_ID)
@@ -141,6 +162,9 @@ impl DenseIds {
             self.directory[bucket] as usize,
             self.directory[bucket + 1] as usize,
         );
+        if start < end && self.hashes[start] == hash {
+            return start as u32;
+        }
         let offset = self.hashes[start..end]
             .binary_search(&hash)
             .expect("every hash of a counter the ids were built from has an id");
@@ -156,15 +180,13 @@ impl DenseIds {
             .all(|value| (*value as u32) as f32 == *value));
         let len = counter.len();
         let padded = len.next_multiple_of(DENSE_BLOCK);
-        let mut ids = Vec::with_capacity(padded);
-        ids.extend(counter.keys.iter().map(|hash| self.id(*hash)));
-        ids.resize(padded, PAD_ID);
-        let mut counts = Vec::with_capacity(padded);
-        counts.extend(counter.values.iter().map(|value| *value as u32));
-        counts.resize(padded, 0);
+        let mut entries = Vec::with_capacity(2 * padded);
+        entries.extend(counter.keys.iter().map(|hash| self.id(*hash)));
+        entries.resize(padded, PAD_ID);
+        entries.extend(counter.values.iter().map(|value| *value as u32));
+        entries.resize(2 * padded, 0);
         DenseCounter {
-            ids: ids.into_boxed_slice(),
-            counts: counts.into_boxed_slice(),
+            entries: entries.into_boxed_slice(),
             len,
             sum: counter.sum,
             simd: counter.simd,
@@ -184,26 +206,28 @@ impl DenseIds {
 #[target_feature(enable = "avx2")]
 unsafe fn dense_min_sum_avx2(a: &DenseCounter, b: &DenseCounter) -> u64 {
     use std::arch::x86_64::*;
-    let (na, nb) = (a.ids.len(), b.ids.len());
+    let (a_ids, a_counts) = (a.padded_ids(), a.padded_counts());
+    let (b_ids, b_counts) = (b.padded_ids(), b.padded_counts());
+    let (na, nb) = (a_ids.len(), b_ids.len());
     let (mut i, mut j) = (0usize, 0usize);
     let mut sums = _mm256_setzero_si256();
     // Checks that skip non-overlapping blocks mispredicted on similar
     // counters and cost more than the compares they saved.
     while i < na && j < nb {
-        let ids = _mm256_loadu_si256(a.ids.as_ptr().add(i) as *const __m256i);
-        let counts = _mm256_loadu_si256(a.counts.as_ptr().add(i) as *const __m256i);
+        let ids = _mm256_loadu_si256(a_ids.as_ptr().add(i) as *const __m256i);
+        let counts = _mm256_loadu_si256(a_counts.as_ptr().add(i) as *const __m256i);
         // Broadcast each of the other side's entries from memory: a load, no shuffle.
         for offset in j..j + DENSE_BLOCK {
             let equal =
-                _mm256_cmpeq_epi32(ids, _mm256_set1_epi32(*b.ids.get_unchecked(offset) as i32));
+                _mm256_cmpeq_epi32(ids, _mm256_set1_epi32(*b_ids.get_unchecked(offset) as i32));
             let smaller = _mm256_min_epu32(
                 counts,
-                _mm256_set1_epi32(*b.counts.get_unchecked(offset) as i32),
+                _mm256_set1_epi32(*b_counts.get_unchecked(offset) as i32),
             );
             sums = _mm256_add_epi32(sums, _mm256_and_si256(equal, smaller));
         }
-        let a_last = *a.ids.get_unchecked(i + DENSE_BLOCK - 1);
-        let b_last = *b.ids.get_unchecked(j + DENSE_BLOCK - 1);
+        let a_last = *a_ids.get_unchecked(i + DENSE_BLOCK - 1);
+        let b_last = *b_ids.get_unchecked(j + DENSE_BLOCK - 1);
         i += DENSE_BLOCK * usize::from(a_last <= b_last);
         j += DENSE_BLOCK * usize::from(b_last <= a_last);
     }
@@ -248,7 +272,7 @@ pub(crate) fn dense_counter_jaccard(
             let (small_id, large_id) = (small.ids()[small_idx], large.ids()[large_idx]);
             if small_id == large_id {
                 intersection +=
-                    (small.counts[small_idx] as f32).min(large.counts[large_idx] as f32) as f64;
+                    (small.counts()[small_idx] as f32).min(large.counts()[large_idx] as f32) as f64;
             }
             // Advance without an id-dependent branch; equal ids move both,
             // so the sum keeps its order.
@@ -258,7 +282,7 @@ pub(crate) fn dense_counter_jaccard(
     } else {
         for (id, count) in small.ids().iter().zip(small.counts()) {
             if let Ok(idx) = large.ids().binary_search(id) {
-                intersection += (*count as f32).min(large.counts[idx] as f32) as f64;
+                intersection += (*count as f32).min(large.counts()[idx] as f32) as f64;
             }
         }
     }
@@ -366,9 +390,37 @@ mod tests {
         assert_eq!(dense[0].ids(), &[1, 3]);
         assert_eq!(dense[1].ids(), &[0, 1, 2]);
         assert_eq!(dense[0].counts(), &[1, 2]);
-        assert_eq!(dense[0].ids.len(), 8);
-        assert_eq!(&dense[0].ids[2..], &[PAD_ID; 6]);
-        assert_eq!(&dense[0].counts[2..], &[0; 6]);
+        assert_eq!(dense[0].padded_ids().len(), 8);
+        assert_eq!(&dense[0].padded_ids()[2..], &[PAD_ID; 6]);
+        assert_eq!(&dense[0].padded_counts()[2..], &[0; 6]);
+    }
+
+    #[test]
+    fn dense_ids_serial_matches_parallel() {
+        let paper = CounterData::new(vec![(7, 2.0)], 2.0);
+        let counters = [
+            paper.clone(),
+            paper,
+            CounterData::new(vec![(2, 1.0), (7, 3.0), (u64::MAX, 2.0)], 6.0),
+        ];
+        for papers in [
+            &counters[..0],
+            &counters[..1],
+            &counters[..2],
+            &counters[..],
+        ] {
+            let serial = DenseIds::build_serial(papers.iter()).unwrap();
+            let parallel = DenseIds::build(papers.par_iter()).unwrap();
+            assert_eq!(serial.hashes, parallel.hashes);
+            for counter in papers {
+                let left = serial.dense(counter.clone());
+                let right = parallel.dense(counter.clone());
+                assert_eq!(left.ids(), right.ids());
+                assert_eq!(left.counts(), right.counts());
+                assert_eq!(left.padded_ids(), right.padded_ids());
+                assert_eq!(left.padded_counts(), right.padded_counts());
+            }
+        }
     }
 
     /// Times title and venue jaccards over neighboring papers of an export
@@ -393,19 +445,23 @@ mod tests {
                 .collect()
         };
         let (stop, venue_stop) = (words("stop"), words("venue"));
-        let inputs: Vec<StagePaperInput> = std::fs::read_to_string(papers_path)
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(papers_path)
             .unwrap()
             .lines()
-            .enumerate()
-            .map(|(index, line)| {
-                let row: serde_json::Value = serde_json::from_str(line).unwrap();
-                let text = |key: &str| row[key].as_str().unwrap_or("").to_string();
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let ids: Vec<_> = (0..rows.len()).map(|index| index.to_string()).collect();
+        let inputs: Vec<_> = rows
+            .iter()
+            .zip(&ids)
+            .map(|(row, id)| {
+                let text = |key: &str| row[key].as_str().unwrap_or("");
                 StagePaperInput {
-                    paper_id: index.to_string(),
+                    paper_id: id,
                     raw_title: text("t"),
                     raw_venue: text("v"),
                     raw_journal: text("j"),
-                    raw_authors: Vec::new(),
+                    raw_authors: &[],
                     year: None,
                     has_abstract: false,
                     predicted_language: None,

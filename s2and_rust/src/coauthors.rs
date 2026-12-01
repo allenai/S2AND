@@ -20,7 +20,7 @@ use crate::HashMap;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
-use crate::text_compat::compute_block_compat;
+use crate::text_compat::{compute_block_compat, normalize_text_compat_native};
 use crate::PaperId;
 
 /// Denominator cap of the coauthor-similarity Jaccard (Python `counter_jaccard(..., denominator_max=5000)`).
@@ -83,7 +83,11 @@ impl NameGrams {
     }
 
     /// `papers` holds each paper's interned author names.
-    fn build(names: &[&str], papers: &[(&PaperId, Vec<(i64, u32)>)]) -> PyResult<Self> {
+    fn build(
+        names: &[&str],
+        papers: &[(&PaperId, Vec<(i64, u32)>)],
+        parallel: bool,
+    ) -> PyResult<Self> {
         let mut per_name = names
             .par_iter()
             .with_min_len(MIN_ITEMS_PER_TASK)
@@ -92,17 +96,23 @@ impl NameGrams {
         // Frequency ranks shorten only the merges of papers big enough to reach
         // the similarity cap. Ranking costs about as much as a build's other
         // coauthor work, so builds with few such papers skip it.
-        let big_papers = papers
-            .par_iter()
-            .with_min_len(MIN_ITEMS_PER_TASK)
-            .filter(|(_, authors)| {
-                authors
-                    .iter()
-                    .map(|(_, name)| per_name[*name as usize].len())
-                    .sum::<usize>()
-                    >= DENSE_GRAM_SUM_MIN_OCCURRENCES
-            })
-            .count();
+        let is_big = |(_, authors): &(&PaperId, Vec<(i64, u32)>)| {
+            authors
+                .iter()
+                .map(|(_, name)| per_name[*name as usize].len())
+                .sum::<usize>()
+                >= DENSE_GRAM_SUM_MIN_OCCURRENCES
+        };
+        let big_papers = if parallel {
+            papers
+                .par_iter()
+                .with_min_len(4)
+                .map(is_big)
+                .filter(|big| *big)
+                .count()
+        } else {
+            papers.iter().map(is_big).filter(|big| *big).count()
+        };
         let ranked = if big_papers >= RANKED_GRAMS_MIN_BIG_PAPERS {
             let (ranks, ranked) = gram_ranks(&per_name);
             per_name
@@ -279,7 +289,7 @@ fn name_grams(name: &str) -> PyResult<Vec<(u32, u32)>> {
             "normalized author name {name:?} has characters outside [a-z ]"
         )));
     }
-    let mut keys = Vec::new();
+    let mut keys = Vec::with_capacity(3 * bytes.len());
     for width in 2..=4 {
         keys.extend(
             bytes
@@ -302,17 +312,21 @@ fn name_grams(name: &str) -> PyResult<Vec<(u32, u32)>> {
 /// Sorted distinct ids and their multiplicities.
 fn counted_ids(mut ids: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
     ids.sort_unstable();
-    let mut distinct: Vec<u32> = Vec::new();
-    let mut counts: Vec<u32> = Vec::new();
-    for id in ids {
-        if distinct.last() == Some(&id) {
-            *counts.last_mut().expect("counts track distinct ids") += 1;
-        } else {
-            distinct.push(id);
-            counts.push(1);
+    let mut counts = Vec::new();
+    let mut distinct = 0;
+    for read in 0..ids.len() {
+        let id = ids[read];
+        match counts.last_mut() {
+            Some(count) if ids[distinct - 1] == id => *count += 1,
+            _ => {
+                ids[distinct] = id;
+                distinct += 1;
+                counts.push(1);
+            }
         }
     }
-    (distinct, counts)
+    ids.truncate(distinct);
+    (ids, counts)
 }
 
 struct PaperEntry {
@@ -369,18 +383,25 @@ impl PaperEntry {
                 (grams, gram_total, dense_prefix)
             }
             _ => {
-                let mut all_grams: Vec<(u32, u32)> = authors
-                    .iter()
-                    .flat_map(|(_, name)| name_grams.of(Some(*name)).iter().copied())
-                    .collect();
-                all_grams.sort_unstable_by_key(|(key, _)| *key);
-                let mut grams: Vec<(u32, u32)> = Vec::new();
-                let mut gram_total = 0u64;
-                for (key, count) in all_grams {
-                    gram_total += u64::from(count);
-                    match grams.last_mut() {
-                        Some((last, total)) if *last == key => *total += count,
-                        _ => grams.push((key, count)),
+                let mut grams = Vec::with_capacity(occurrences);
+                grams.extend(
+                    authors
+                        .iter()
+                        .flat_map(|(_, name)| name_grams.of(Some(*name)).iter().copied()),
+                );
+                grams.sort_unstable_by_key(|(key, _)| *key);
+                let gram_total = grams.iter().map(|&(_, count)| u64::from(count)).sum();
+                if gram_total <= MAX_PAPER_GRAM_TOTAL {
+                    grams.dedup_by(|next, total| {
+                        if next.0 == total.0 {
+                            total.1 += next.1;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if grams.capacity() / 2 > grams.len() {
+                        grams.shrink_to_fit();
                     }
                 }
                 (grams, gram_total, None)
@@ -487,114 +508,176 @@ pub(crate) struct CoauthorTables {
     name_grams: NameGrams,
 }
 
+fn sorted_distinct<T: AsRef<str> + Sync>(names: &[T], parallel: bool) -> Vec<(u64, &str)> {
+    fn hash(name: &impl AsRef<str>) -> (u64, &str) {
+        let name = name.as_ref();
+        (crate::fnv64(name.as_bytes()), name)
+    }
+    let mut hashed: Vec<_> = if parallel {
+        names.par_iter().map(hash).collect()
+    } else {
+        names.iter().map(hash).collect()
+    };
+    if parallel {
+        hashed.par_sort_unstable();
+    } else {
+        hashed.sort_unstable();
+    }
+    hashed.dedup();
+    hashed
+}
+
+fn lookup_hashed(hashed: &[(u64, &str)], name: &str) -> usize {
+    let hash = crate::fnv64(name.as_bytes());
+    let mut index = hashed.partition_point(|(entry, _)| *entry < hash);
+    // Distinct names sharing a hash sit together, sorted by name.
+    while hashed[index].1 != name {
+        index += 1;
+    }
+    index
+}
+
 impl CoauthorTables {
-    /// Aggregate each paper's normalized `(position, name)` author list.
-    ///
-    /// Gram counts are built only when `with_grams`; otherwise the
-    /// coauthor-similarity feature is missing, as without preprocessing.
-    pub(crate) fn build<'a>(
+    #[cfg(test)]
+    fn build<'a>(
         papers: impl IntoIterator<Item = (&'a PaperId, &'a [(i64, String)])>,
         with_grams: bool,
     ) -> PyResult<Self> {
-        // Intern names by sorting the distinct ones by hash: ids are positions
-        // in that list. Features compare ids only for equality and use them as
-        // sort keys of id sets, so any consistent interning gives the same
-        // values; hashing and sorting run on the pool, unlike a serial map.
-        let papers: Vec<(&'a PaperId, &'a [(i64, String)])> = papers.into_iter().collect();
-        // Chunks drop their repeated names before the global sort: a big block
-        // repeats each collaboration member's name across many papers, and one
-        // entry per author occurrence took hundreds of megabytes.
-        let chunk = papers
-            .len()
-            .div_ceil(4 * rayon::current_num_threads())
-            .max(MIN_ITEMS_PER_TASK);
-        let mut hashed: Vec<(u64, &str)> = papers
-            .par_chunks(chunk)
-            .flat_map_iter(|chunk| {
-                let mut names: Vec<(u64, &str)> = chunk
-                    .iter()
-                    .flat_map(|(_, authors)| authors.iter())
-                    .map(|(_, name)| (crate::fnv64(name.as_bytes()), name.as_str()))
-                    .collect();
-                names.sort_unstable();
-                names.dedup();
-                names
-            })
-            .collect();
-        hashed.par_sort_unstable();
-        hashed.dedup();
-        if u32::try_from(hashed.len()).is_err() {
+        Self::build_with_normalizer(papers, with_grams, std::borrow::Cow::Borrowed)
+    }
+
+    /// Aggregate raw authors, normalizing each distinct spelling once.
+    pub(crate) fn build_raw<'a>(
+        papers: impl IntoIterator<Item = (&'a PaperId, &'a [(i64, String)])>,
+        with_grams: bool,
+    ) -> PyResult<Self> {
+        Self::build_with_normalizer(papers, with_grams, |name| {
+            std::borrow::Cow::Owned(normalize_text_compat_native(name))
+        })
+    }
+
+    fn build_with_normalizer<'a>(
+        papers: impl IntoIterator<Item = (&'a PaperId, &'a [(i64, String)])>,
+        with_grams: bool,
+        normalize: impl Fn(&'a str) -> std::borrow::Cow<'a, str> + Sync,
+    ) -> PyResult<Self> {
+        let papers: Vec<_> = papers.into_iter().collect();
+        let author_count: usize = papers.iter().map(|(_, authors)| authors.len()).sum();
+        let parallel = author_count >= 4096 && rayon::current_num_threads() > 1;
+        // Deduplicate each chunk before sorting across the whole collaboration.
+        let chunk_names = |chunk: &[(&PaperId, &'a [(i64, String)])]| {
+            let mut names: Vec<_> = chunk
+                .iter()
+                .flat_map(|(_, authors)| authors.iter())
+                .map(|(_, name)| (crate::fnv64(name.as_bytes()), name.as_str()))
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            names
+        };
+        let raw_hashed = if parallel {
+            let chunk = papers
+                .len()
+                .div_ceil(4 * rayon::current_num_threads())
+                .max(4);
+            let mut names: Vec<_> = papers
+                .par_chunks(chunk)
+                .flat_map_iter(chunk_names)
+                .collect();
+            names.par_sort_unstable();
+            names.dedup();
+            names
+        } else {
+            chunk_names(&papers)
+        };
+        let normalized: Vec<_> = if parallel {
+            raw_hashed
+                .par_iter()
+                .with_min_len(64)
+                .map(|&(_, name)| normalize(name))
+                .collect()
+        } else {
+            raw_hashed
+                .iter()
+                .map(|&(_, name)| normalize(name))
+                .collect()
+        };
+        let names_hashed = sorted_distinct(&normalized, parallel);
+        if u32::try_from(names_hashed.len()).is_err() {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "more than u32::MAX distinct coauthor names",
             ));
         }
-        let name_id = |name: &str| -> u32 {
-            let hash = crate::fnv64(name.as_bytes());
-            let mut index = hashed.partition_point(|(entry, _)| *entry < hash);
-            // Distinct names may share a hash; they sit together, sorted by name.
-            while hashed[index].1 != name {
-                index += 1;
-            }
-            index as u32
+        let norm_id = |name: &std::borrow::Cow<'_, str>| lookup_hashed(&names_hashed, name) as u32;
+        let raw_norm_ids: Vec<_> = if parallel {
+            normalized.par_iter().map(norm_id).collect()
+        } else {
+            normalized.iter().map(norm_id).collect()
         };
-        let paper_authors: Vec<(&PaperId, Vec<(i64, u32)>)> = papers
-            .par_iter()
-            .with_min_len(MIN_ITEMS_PER_TASK)
-            .map(|(paper_id, authors)| {
-                let interned = authors
-                    .iter()
-                    .map(|(position, name)| (*position, name_id(name)))
-                    .collect();
-                (*paper_id, interned)
-            })
-            .collect();
-        let names: Vec<&str> = hashed.iter().map(|(_, name)| *name).collect();
-        drop(hashed);
+        let intern = |(paper_id, authors): (&'a PaperId, &'a [(i64, String)])| {
+            let interned = authors
+                .iter()
+                .map(|(position, name)| (*position, raw_norm_ids[lookup_hashed(&raw_hashed, name)]))
+                .collect();
+            (paper_id, interned)
+        };
+        let paper_authors: Vec<_> = if parallel {
+            papers.into_par_iter().with_min_len(4).map(intern).collect()
+        } else {
+            papers.into_iter().map(intern).collect()
+        };
+        drop(raw_norm_ids);
+        drop(raw_hashed);
+        let names: Vec<_> = names_hashed.into_iter().map(|(_, name)| name).collect();
 
-        let block_names: Vec<String> = names
-            .par_iter()
-            .with_min_len(MIN_ITEMS_PER_TASK)
-            .map(|name| compute_block_compat(name))
-            .collect();
-        let mut distinct_blocks: Vec<(u64, &str)> = block_names
-            .par_iter()
-            .with_min_len(MIN_ITEMS_PER_TASK)
-            .map(|block| (crate::fnv64(block.as_bytes()), block.as_str()))
-            .collect();
-        distinct_blocks.par_sort_unstable();
-        distinct_blocks.dedup();
-        let name_blocks: Vec<u32> = block_names
-            .par_iter()
-            .with_min_len(MIN_ITEMS_PER_TASK)
-            .map(|block| {
-                let hash = crate::fnv64(block.as_bytes());
-                let mut index = distinct_blocks.partition_point(|(entry, _)| *entry < hash);
-                while distinct_blocks[index].1 != block.as_str() {
-                    index += 1;
-                }
-                index as u32
-            })
-            .collect();
+        let block_names: Vec<String> = if parallel {
+            names
+                .par_iter()
+                .with_min_len(64)
+                .map(|name| compute_block_compat(name))
+                .collect()
+        } else {
+            names
+                .iter()
+                .map(|name| compute_block_compat(name))
+                .collect()
+        };
+        let distinct_blocks = sorted_distinct(&block_names, parallel);
+        let block_id = |block: &String| lookup_hashed(&distinct_blocks, block) as u32;
+        let name_blocks: Vec<_> = if parallel {
+            block_names.par_iter().map(block_id).collect()
+        } else {
+            block_names.iter().map(block_id).collect()
+        };
         drop(distinct_blocks);
         drop(block_names);
 
         let name_grams = if with_grams {
-            NameGrams::build(&names, &paper_authors)?
+            NameGrams::build(&names, &paper_authors, parallel)?
         } else {
             NameGrams::empty(names.len())
         };
-        let paper_ids: Vec<PaperId> = paper_authors
-            .par_iter()
-            .with_min_len(MIN_ITEMS_PER_TASK)
-            .map(|(paper_id, _)| (*paper_id).clone())
-            .collect();
-        let papers = paper_authors
-            .into_par_iter()
-            .with_min_len(MIN_ITEMS_PER_TASK)
-            .map(|(paper_id, authors)| {
-                PaperEntry::build(paper_id, authors, &name_blocks, &name_grams)
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let clone_id = |(paper_id, _): &(&PaperId, Vec<(i64, u32)>)| (*paper_id).clone();
+        let paper_ids: Vec<_> = if parallel {
+            paper_authors.par_iter().map(clone_id).collect()
+        } else {
+            paper_authors.iter().map(clone_id).collect()
+        };
+        let build_paper = |(paper_id, authors): (&PaperId, Vec<(i64, u32)>)| {
+            PaperEntry::build(paper_id, authors, &name_blocks, &name_grams)
+        };
+        let papers = if parallel {
+            paper_authors
+                .into_par_iter()
+                .with_min_len(4)
+                .map(build_paper)
+                .collect::<PyResult<Vec<_>>>()?
+        } else {
+            paper_authors
+                .into_iter()
+                .map(build_paper)
+                .collect::<PyResult<Vec<_>>>()?
+        };
         let mut index: HashMap<PaperId, usize> =
             HashMap::with_capacity_and_hasher(paper_ids.len(), Default::default());
         index.extend(
@@ -2151,6 +2234,28 @@ mod tests {
         for (key, _) in per_name.iter().flatten() {
             assert!((sparse[gram_index(*key)] as usize) < sparse_ranked);
             assert_eq!(sparse[gram_index(*key)], dense[gram_index(*key)]);
+        }
+    }
+
+    #[test]
+    fn raw_names_that_normalize_identically_share_an_id() {
+        let paper = "p".to_owned();
+        let authors = [
+            (0, "ALICE-1".to_owned()),
+            (1, "alice".to_owned()),
+            (2, "Bob O'Neil".to_owned()),
+        ];
+        for with_grams in [false, true] {
+            let tables =
+                CoauthorTables::build_raw([(&paper, authors.as_slice())], with_grams).unwrap();
+            let alice_upper = tables.signature(&paper, 0);
+            let alice_lower = tables.signature(&paper, 1);
+            assert_eq!(alice_upper.own_name, alice_lower.own_name);
+            assert_eq!(alice_upper.removed_name, None);
+            assert_eq!(alice_upper.removed_block, None);
+            let bob = tables.signature(&paper, 2);
+            assert_ne!(bob.own_name, alice_upper.own_name);
+            assert_eq!(bob.removed_name, bob.own_name);
         }
     }
 

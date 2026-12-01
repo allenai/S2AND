@@ -43,7 +43,11 @@ from scripts.common.email_redaction import (  # noqa: E402
     redact_source_tree,
     scan_tree_for_plaintext_emails,
 )
-from scripts.common.plan_datasets import require_arrow_plan  # noqa: E402
+from scripts.common.plan_datasets import (  # noqa: E402
+    POPULATION_CORRECTIONS_NAME,
+    load_population_corrections,
+    require_arrow_plan,
+)
 from scripts.common.release_fit_artifacts import (  # noqa: E402
     FIT_DIRECTORY,
     check_digest,
@@ -355,7 +359,9 @@ def _assemble_release(
     scrub_free_text_emails: bool,
     verify_no_plaintext_emails: bool,
 ) -> dict[str, Any]:
-    old_plan = _read_json(snapshot / "pairwise" / "model_plan.json")
+    snapshot_pairwise = snapshot / "pairwise"
+    old_plan = _read_json(snapshot_pairwise / "model_plan.json")
+    corrections = load_population_corrections(snapshot_pairwise)
     version = old_plan["release_version"]
     if model is not None and fit_root is None and requires_fit(version):
         raise ValueError("Publishing a complete 1.5 or later model requires --fit-root")
@@ -433,6 +439,8 @@ def _assemble_release(
     }
     plan_path = pairwise / "model_plan.json"
     write_fresh_json(plan_path, plan, sort_keys=False)
+    if corrections:
+        _place(snapshot_pairwise / POPULATION_CORRECTIONS_NAME, pairwise / POPULATION_CORRECTIONS_NAME)
     published_plan = load_model_plan(plan_path)
     require_arrow_plan(published_plan.datasets)
     for record in sorted(dataset.rglob(PROVENANCE_FILENAME)):

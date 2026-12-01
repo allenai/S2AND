@@ -37,6 +37,7 @@ from scripts.common.arrow_roots import (  # noqa: E402
     validate_root_name_counts_binding,
     write_root_manifest,  # noqa: E402
 )
+from scripts.common.plan_datasets import POPULATION_CORRECTIONS_NAME, load_population_corrections  # noqa: E402
 from scripts.common.release_root_checks import validate_arrow_layout  # noqa: E402
 from scripts.common.unknown_signatures import load_unknown_signatures, resolve_unknown_signature_sidecar  # noqa: E402
 from scripts.linker.linker_source_bundle import (  # noqa: E402
@@ -156,6 +157,7 @@ def validate_corrected_datasets(root: Path) -> dict[str, Any]:
     public = validate_arrow_layout(root)
     incremental = validate_portable_source_bundle(root)
     pairwise = root / "pairwise"
+    load_population_corrections(pairwise)
     inputs = read_json_object(pairwise / "inputs.json")
     if _local_path(pairwise, inputs["name_counts_index"], boundary=root) != index:
         raise ValueError("Pairwise inputs must use the shared name_counts_index")
@@ -269,6 +271,7 @@ def package_corrected_datasets(
     require_name_counts_index_artifact(
         index, context="corrected dataset package", producer_hint="pass the common index", verify=True
     )
+    corrections = load_population_corrections(pairwise)
     inputs = read_json_object(pairwise / "inputs.json")
     if release_version is not None and (
         not isinstance(release_version, str) or not release_version or release_version.strip() != release_version
@@ -315,6 +318,8 @@ def package_corrected_datasets(
     )
     destination_pairwise = output / "pairwise"
     destination_pairwise.mkdir()
+    if corrections:
+        _copy_file(pairwise / POPULATION_CORRECTIONS_NAME, destination_pairwise / POPULATION_CORRECTIONS_NAME)
     for sources in inputs["sources"].values():
         for files in sources.values():
             for role, spec in files.items():

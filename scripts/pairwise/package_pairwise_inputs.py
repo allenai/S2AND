@@ -21,6 +21,7 @@ from scripts.common.arrow_roots import (  # noqa: E402
     generic_dataset_manifests,
     rebind_dataset_manifests,
 )
+from scripts.common.plan_datasets import POPULATION_CORRECTIONS_NAME, load_population_corrections  # noqa: E402
 from scripts.common.unknown_signatures import (  # noqa: E402
     load_unknown_signatures,
     resolve_unknown_signature_sidecar,
@@ -43,6 +44,7 @@ def package_pairwise_inputs(
     output = output_root.resolve()
     if output.exists():
         raise FileExistsError(output)
+    corrections = load_population_corrections(prepared)
     if not datasets or len(set(datasets)) != len(datasets) or "augmented" in datasets:
         raise ValueError("Require unique benchmark dataset names without augmented")
     for name in datasets:
@@ -143,6 +145,8 @@ def package_pairwise_inputs(
         "scope": "Pairwise data inputs; final production plans require reviewed evaluation gates",
     }
     (output / "inputs.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8", newline="\n")
+    if corrections:
+        copy_file(prepared / POPULATION_CORRECTIONS_NAME, output / POPULATION_CORRECTIONS_NAME)
     return result
 
 

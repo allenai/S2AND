@@ -206,8 +206,11 @@ def test_bundles_rebuild_the_prepared_training_population(snapshot: Path, tmp_pa
     with pa.memory_map(str(giant / "signatures.arrow"), "r") as stream:
         original_emails = pa.ipc.open_file(stream).read_all()["author_email"].to_pylist()
 
+    correction = {"qian": {"original_block_membership_sha256": "a" * 64, "corrected_block_membership_sha256": "b" * 64}}
+    corrections_path = _write(snapshot / "pairwise/population_corrections.json", correction)
     output = tmp_path / "bundles"
     summary = write_release_bundles(snapshot, output)
+    assert (output / "dataset/pairwise" / corrections_path.name).read_bytes() == corrections_path.read_bytes()
 
     for written in ("pairwise/model_plan.json", "pairwise/augmented/manifest.json"):
         assert b"\r\n" not in (output / "dataset" / written).read_bytes()

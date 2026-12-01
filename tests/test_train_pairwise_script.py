@@ -30,7 +30,7 @@ from tests.helpers import pairwise_training_args as _args
 pytestmark = pytest.mark.tooling
 
 
-@pytest.mark.parametrize("document", ["docs/v15_training_design.md", "scripts/release/README.md"])
+@pytest.mark.parametrize("document", ["docs/release.md", "docs/reproduce.md"])
 def test_documented_pairwise_refit_uses_the_released_recipe(document: str) -> None:
     text = (Path(__file__).resolve().parents[1] / document).read_text(encoding="utf-8")
     text = text.replace("\\\n", " ").replace("`\n", " ")
@@ -39,7 +39,8 @@ def test_documented_pairwise_refit_uses_the_released_recipe(document: str) -> No
     )
     assert commands
     for command in commands:
-        args = train_pairwise.build_parser().parse_args(["1" if part == "N" else part for part in shlex.split(command)])
+        flags = ["1" if part == "$N" else part for part in shlex.split(command)]
+        args = train_pairwise.build_parser().parse_args(flags)
         assert args.block_inputs is None
         assert args.incumbent_parameters == Path("incumbents.json")
         assert (args.random_seed, args.n_iter, args.train_pairs_size, args.validation_pairs_size) == (

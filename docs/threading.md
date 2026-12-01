@@ -68,7 +68,7 @@ Pair featurization (`many_pairs_featurize`, `featurize`) runs in the Rust featur
 Rayon threads, using `n_jobs`.
 
 `build_training_anddata_from_arrow` skips Python paper preprocessing and uses
-Rust Rayon. See [Build a Rust-backed training dataset](training.md#build-a-rust-backed-training-dataset).
+Rust Rayon. See [Build a Rust-backed evaluation dataset](training.md#build-a-rust-backed-evaluation-dataset).
 
 ## Recommended run setup
 
@@ -94,7 +94,7 @@ Rust Rayon. See [Build a Rust-backed training dataset](training.md#build-a-rust-
    [Linker trainer](../scripts/linker/train_linker_and_finalize.py) ·
    [Profiler](../scripts/release/verification/profile_promoted_incremental_arrow.py)
 
-   For release jobs, follow the [operating rules](release.md#operating-rules).
+   For release jobs, follow the [release runbook](release.md).
 
 3. **Choose one parallelism layer per phase.** Let Rayon handle Rust batch
    featurization and production scoring. Avoid additional pools around

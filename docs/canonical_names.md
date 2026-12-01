@@ -5,16 +5,7 @@ author names, builds name-count keys, and compares canonical names.
 
 ## Access the current rules and artifacts
 
-> **Update at v1.3 release:** Runtime `1.0.0` remains unpublished.
-> Use PR 80's `canonical-v2-migration` branch and its local Rust build for the current rules.
-
-Clone the branch and build the environment:
-
-```bash
-git clone --branch canonical-v2-migration https://github.com/allenai/S2AND.git
-cd S2AND
-uv sync
-```
+Build the native extension from the checkout that accompanies the model you use. [Source installation](install.md#repo-checkout)
 
 Name tuples and ORCID prefix counts are ordinary Git files and wheel assets.
 The large count index downloads separately, as shown below.

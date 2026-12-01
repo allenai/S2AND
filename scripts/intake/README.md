@@ -1,6 +1,6 @@
-# Corrected research snapshot
+# Release intake
 
-This page covers the release snapshot (`scripts/release/`) and pairwise input commands (`scripts/pairwise/`).
+Use these benchmark intake commands in [Stage 1](../../docs/release.md#stage-1-prepare).
 The intake scripts are listed in the [script catalog](../README.md).
 
 Use the final output of all accepted additions and corrections as the master dataset.
@@ -9,15 +9,9 @@ Old review archives and pre-correction records are not required inputs.
 Keep full paper text, current labels, uncertainty masks, vectors, and exact identities in the master.
 Keep model outputs outside the immutable dataset root.
 
-## Package the current inputs
-
-Write the pairwise model plan directly in the work root after gating and converting the benchmark records.
-The plan uses relative paths to the Arrow data and split sidecars. Every Arrow dataset references
-the shared `name_counts_index/` in the work root. See [the preparation commands](#prepare-the-next-data-update).
-
 ## Prepare the next data update
 
-Copy the previous `corrected_sources` into a fresh work directory.
+Start with the private corrected benchmark masters in a fresh source directory.
 Apply new record and label corrections there.
 Preserve raw name parts; the runtime owns canonical normalization.
 A second normalization pass can change compound first names.
@@ -88,6 +82,7 @@ uv run --no-sync python -m scripts.pairwise.prepare_pairwise_inputs plan `
 ```
 
 The `plan` command writes `pairwise/model_plan.json` and copies permission and population metadata beside it.
+Augmentation conversion validates its source CSV pairs. The plan uses the gated `test_pairs.json` for its held-out pairs.
 By default the clustering threshold (`EPS`) grid spans `0.00` to `1.00` in steps of `0.01`.
 Both minimum F1 floors default to zero. The precision F1 tolerance defaults to `0.001`.
 Set `--eps-grid`, `--minimum-dataset-f1`, `--minimum-signature-weighted-f1`, or `--precision-f1-tolerance`
@@ -143,7 +138,7 @@ A new abstract-based encoding for those giants requires another source of full a
 
 Create initial-only rows from query and paper copies. Keep full names in original master records and profiles.
 Follow the [incremental task guide](../../docs/data.md#incremental-tasks) for labels and the [data update rules](../../docs/data.md#update-rules) for rebuilds.
-Follow [Stage 5](../../docs/release.md#stage-5-fit-evaluate-and-approve) for linker splits and evaluation.
+Follow the [fitting and review stage](../../docs/release.md#stage-2-train-review-and-stamp) for linker splits and evaluation.
 
 ## Arrow projections and publication
 
@@ -155,12 +150,10 @@ Carry current cluster labels and uncertainty masks into the prepared projections
 Use `build_linker_inputs.py` and `build_linker_task_tables.py` to freeze seed memberships and
 candidate windows against the calibrated pairwise model and block-role assignments.
 
-The snapshot uses Arrow IPC, Parquet, JSON, and CSV according to the current contracts.
-It is not an all-IPC dataset.
+The work root uses Arrow IPC, Parquet, JSON, and CSV according to the current contracts.
 Precomputed features are derived caches and do not replace the corrected master.
 
-Publish the `inference` and `dataset` bundles from `write_release_bundles.py`.
-Verify one local root that combines `inference` and `dataset`.
+Publish and verify the two bundles in [Stage 3](../../docs/release.md#stage-3-publish-and-smoke).
 
 See [the production commands](../release/README.md) for the model fit and EPS calibration.
 See [the release process](../../docs/release.md) for acceptance and publication.

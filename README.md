@@ -3,11 +3,8 @@
 S2AND provides author-name-disambiguation datasets and the reference model from [S2AND: A Benchmark and Evaluation System for Author Name Disambiguation](https://api.semanticscholar.org/CorpusID:232233421).
 The model predicts author clusters from paper and author records.
 
-This branch prepares Python/Rust runtime `1.0.0`, model release `1.4`, and data release `1.4`.
-
-> **Update at v1.3 release:** Runtime `1.0.0` is not on PyPI yet, and the release tag does not exist yet.
-> Use the `canonical-v2-migration` branch or the `1.0.0b14` beta. The `1.4` model and the `1.4` data are published on S3.
-> Run the `1.4` model with the `1.0.0b14` wheel. This branch reads only feature contract 4 and targets `1.5`.
+This checkout prepares model and data release `1.5` using feature contract 4.
+The published `1.4` model and data use the `1.0.0b14` wheel. See [data and models](docs/data.md).
 
 Use [the release process](docs/release.md) for current preparation, fit, evaluation, and publication steps.
 
@@ -17,8 +14,8 @@ Use [the release process](docs/release.md) for current preparation, fit, evaluat
 | --- | --- | --- |
 | Run the production model | Your records and vectors, plus the inference bundle | [Production inference](docs/production_inference.md) |
 | Use corrected research data | The inference bundle and the `dataset` bundle | [Data and models](docs/data.md) |
-| Reproduce the production training process | The `1.3.1` inference bundle and `dataset` bundle | [Reproduce the 1.3.1 model](docs/reproduce.md) |
-| Correct data or release another model | All three S3 bundles and maintained scripts | [Release process](docs/release.md) |
+| Refit the 1.5 model | The `1.5` inference and dataset bundles | [Public refit](docs/reproduce.md) |
+| Correct data or release another model | Private corrected masters and request exports | [Release runbook](docs/release.md) |
 | Evaluate with the Python API | Manifest-backed dataset and labels | [Training and evaluation](docs/training.md) |
 | Use current name normalization and small alias artifacts | Source checkout; optional count-index download | [Canonical names](docs/canonical_names.md#access-the-current-rules-and-artifacts) |
 | Work on the repository | Source checkout and development environment | [Development](docs/development.md) |
@@ -31,11 +28,10 @@ Release `1.3` also published a `source` bundle with the full corrected records; 
 ## Install
 
 S2AND supports Python 3.11, 3.12, and 3.13.
-The `1.0.0` package includes its native extension in the same wheel.
-Until publication, use a source checkout:
+The unified runtime package includes its native extension. Build the source revision for the model you plan to use.
 
 ```bash
-git clone --branch canonical-v2-migration https://github.com/allenai/S2AND.git
+git clone https://github.com/allenai/S2AND.git
 cd S2AND
 uv sync
 ```
@@ -63,9 +59,8 @@ Git ignores the downloaded files.
 
 ## Quick start
 
-> **Update at v1.5 release:** These examples run this branch, which reads feature contract 4 only and
-> targets the unpublished `1.5` model. The published `1.4` model (contract 1) runs on the `1.0.0b14`
-> wheel from PyPI.
+These examples use the published `1.4` model. Run them from a 1.4-compatible source revision with
+the `1.0.0b14` runtime. [Model and runtime compatibility](docs/data.md#choose-the-required-data)
 
 After you [download](#download-data) the inference bundle and the `dataset` bundle, cluster every block of a released benchmark.
 For `qian` the model puts 6,379 signatures into 1,283 clusters:
@@ -113,7 +108,7 @@ The [inference guide](docs/production_inference.md) describes raw inputs, embedd
 
 ## Training and evaluation
 
-- Reproduce the production model on published data with the [reproduction guide](docs/reproduce.md) and [production commands](scripts/release/README.md#pairwise-model).
+- Refit the production model on published data with the [public refit guide](docs/reproduce.md).
 - Evaluate trained models through the Python API with the [training and evaluation guide](docs/training.md).
 
 ## Runtime and scaling

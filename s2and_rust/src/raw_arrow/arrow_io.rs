@@ -339,7 +339,7 @@ mod vector_tests {
         assert!(arrow_optional_f32_vector(&sliced, 1, "embedding")
             .unwrap()
             .is_none());
-        pyo3::prepare_freethreaded_python();
+        crate::prepare_python_for_test();
         let error = arrow_optional_f32_vector(&sliced, 2, "embedding").unwrap_err();
         assert!(error.to_string().contains("row 2, offset 1"));
     }

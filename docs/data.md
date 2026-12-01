@@ -1,11 +1,7 @@
-# Data and Models
+# Data and models
 
-S2AND publishes inference and dataset bundles. Release `1.3` also published a source bundle.
-Each bundle is one S3 folder.
-Sync the bundles that you need into one local folder; each bundle adds files beside the others.
-The `source` bundle contains the final output of all accepted additions and corrections.
-Use it as the input to the next correction cycle.
-Historical correction archives are not required.
+S2AND publishes separate `inference/` and `dataset/` bundles. Sync both into the same local
+directory for refitting or evaluation. Each bundle adds files beside the other.
 
 ## Choose the required data
 
@@ -25,7 +21,7 @@ Release preparation uses the internal intake and correction sources.
 | `1.3.1` | `s2and/1.3.1/inference/` | `s2and/1.3.1/dataset/` | `s2and/1.3/source/` | Changes only the model's linkage settings. The dataset changes only `pairwise/model_plan.json`. |
 | `1.3.2` | `s2and/1.3.2/inference/` | `s2and/1.3.1/dataset/` | `s2and/1.3/source/` | Binds the `1.3.1` model to an index rebuilt with the `1.0.0b11` Georgian and Armenian name rules. Requires `s2and` `1.0.0b11` or later. |
 | `1.4` | `s2and/1.4/inference/` | `s2and/1.4/dataset/` | none | Retrained model (EPS `0.38`) on corrected labels and November giant-block ORCID data, a refreshed name-count index and ORCID counts. Every published paper is in the 2026-11-17 Semantic Scholar Academic Graph (S2AG) snapshot; abstracts appear only where sharing is permitted, and emails are hashed. Use `s2and` `1.0.0b14`; earlier wheels lack the `1.4` ORCID counts. |
-| `1.5` (planned) | `s2and/1.5/inference/` | `s2and/1.5/dataset/` | none | Adds the permission-gated request Arrow and frozen inputs for refitting the two stages. |
+| `1.5` (planned) | `s2and/1.5/inference/` | `s2and/1.5/dataset/` | none | Publishes the complete model and Minimal dataset with permission-gated fitting inputs. |
 
 Models `1.4` and earlier use feature contract 1. Load `1.4` with the `1.0.0b14` wheel.
 Unreleased builds wrote contracts 2 and 3. The current checkout reads only contract 4.
@@ -41,17 +37,13 @@ See [the inference contract](production_inference.md#complete-model-bundles).
 
 ## Download
 
-> **Update at v1.3 release:** Add the release Git ref.
+Use the commands in the [public refit guide](reproduce.md#download-and-verify) when 1.5 is
+published. For the currently published 1.4 release, use the matching runtime and these prefixes.
 
-Sync the bundles into `s2and/data/`, the default data folder of a source checkout.
-The commands use the AWS CLI and need no AWS account.
-
-```bash
+~~~bash
 aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.4/inference/ s2and/data/
 aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.4/dataset/ s2and/data/
-# Release preparation only (published for 1.3):
-aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.3/source/ s2and/data/
-```
+~~~
 
 Git ignores everything in `s2and/data/` except its small tracked files.
 Code that reads the name-count index from the default location finds it there without configuration.
@@ -78,14 +70,6 @@ The model and the index bind their files through these manifests:
 | `production_model_v1.4/manifest.json` | `7b8fc77341a0061eac3b4b24805d55e84a47b1f47cb0e7bef0738bcc9461db2b` |
 | `name_counts_index/manifest.json` | `d3ff6450a6b58a10a9c403871564f87cf1cb785aaced6118159b2551b802704c` |
 
-The [1.5 refit guide](v15_training_design.md#refit-from-the-published-bundles) runs the frozen fit on the synced folder.
-Use the [reproduction guide](reproduce.md) for earlier releases.
-Release `1.3` excludes patent data.
-Its pairwise data contains eight sources: seven non-patent benchmarks and the existing non-patent augmented dataset.
-Its incremental data contains the 13 inherited non-patent datasets.
-Do not use an older public Arrow prefix with this runtime.
-Older manifests lack the required public format `1` contract.
-
 The production count authority is A: one contribution per source author-table row.
 The Athena export preserves all raw first/last groups, including null names.
 The current repository normalizer creates the lookup keys after export.
@@ -96,7 +80,7 @@ Each future refresh of the index is a staff step.
 
 ## Folder layout
 
-For `1.5`, sync the bundles into one fresh directory:
+The merged 1.5 root contains the inference files and the Minimal dataset:
 
 ```text
 release-root/
@@ -109,7 +93,7 @@ release-root/
   pairwise/
     model_plan.json           # dataset: training populations, held-out tests, EPS policy
     permissions.json          # dataset: paper and abstract permission digests
-    population_corrections.json   # dataset: original and published population of each benchmark
+    population_corrections.json  # dataset: optional fingerprints when the gate changes development membership
     heldout/<source>/         # dataset: test_blocks.json and test_pairs.json
     dev_splits/<source>.json  # dataset: frozen development folds
     excluded/<source>.json    # dataset: optional reserved signatures
@@ -125,118 +109,54 @@ release-root/
 
 The model plan names one complete benchmark Arrow dataset per source.
 It also names that source's clusters, held-out blocks, frozen held-out pairs, and unknown-signature list.
-The development population is the benchmark minus its held-out blocks.
+The development population excludes held-out blocks and reserved signatures.
+The plan preserves the post-gate training, validation, and unused test folds.
 The trainer selects pairs and computes features from the same Arrow data.
-The original `1.3` data reproduced the `1.3` training and validation matrices exactly.
-The distribution correction removes papers absent from production S2AG and their dependent records.
-The corrected populations do not reproduce the original model fit.
-A released model records the population it was fit on, and `evaluate-heldout` refuses other data.
-`pairwise/population_corrections.json` pairs each benchmark's original population fingerprint with its corrected one, so the command scores a released model on the corrected held-out blocks.
-Every corrected block is a subset of the same original block.
-
-The release owner writes the bundles from the merged work root with
-[`write_release_bundles.py`](../scripts/release/README.md#release-bundles).
-[Stage 0 of the release process](release.md#stage-0-choose-the-input-snapshot) records the selected snapshot.
-Patent records and research task packets remain outside the release inputs.
-
-## Corrected source records
-
-`corrected_sources` contains the final records after additions and corrections.
-Some records retain changed-field history.
-It preserves retained signature identities, record order, current labels, uncertainty masks, embeddings, and required producer sidecars.
-Published paper records must appear in production S2AG papers.
-Remove excluded papers and their signatures from source records, Arrow tables, embeddings, labels, pairs, and tasks.
-Publish full abstract text only when the S2AG abstract-sharing gate permits it.
-Use the nonempty `Has Abstract` marker for a present abstract whose text cannot be shared.
-Preserve empty or missing abstracts and the existing SPECTER2 vectors.
-Apply this rule to abstract correction-history fields too.
-Benchmark and replay runtime Arrow paper tables retain abstract presence.
-Request Arrow uses the same publication permissions and may retain shareable abstract text.
-Pairwise and incremental features need abstract presence and the vectors, not abstract text.
-Regenerating vectors for restricted abstracts requires authorized internal text sources.
-
-Internal benchmark masters preserve full text where it exists.
-The seven current giant replay sources supply abstract presence, not full abstract text.
-The snapshot preserves their available current records and vectors.
-New abstract-based vectors for those giants require another source of full abstracts.
-
-Benchmark cluster gold remains in `<source>_clusters.json` files.
-Pair-labeled datasets use explicit pair files.
-Unknown signatures remain available for inference but do not supply supervised labels.
-Held-out blocks, fixed pair lists, and the recorded seed preserve the experiment population.
-
-The bundles also contain augmented records and their explicit pair labels.
-Augmented source identities link each derived record to its corrected source signature.
-Maintain those identities when the source dataset changes.
+Permission gating may remove whole blocks or individual signatures. The optional
+`population_corrections.json` records the pre-gate and post-gate development fingerprints.
+The 1.5 fit uses the post-gate population directly.
 
 ## Incremental tasks
 
-The incremental dataset includes query identities, query views, seed-profile memberships, candidate memberships, labels, and exact split assignments.
-It distinguishes full-name queries from initial-only queries.
-Its binary target describes a safe attachment action.
-An abstention label can indicate insufficient evidence; it does not necessarily indicate different authors.
+The public linker table contains ordered `fit_pool` candidate rows and their labels.
+It records the original request view, retrieval order, and candidate component key. Seed Parquet
+files preserve each component's membership and row order. The projected role assignments retain
+only the fitting blocks and their pairwise validation membership. The full role assignments,
+identity evidence, private gate requests and tasks, mining artifacts, and training report stay
+in the private release work. The pairwise heads live inside the complete inference model.
 
-Use the declared fit, calibration, and test assignments.
-Keep inherited regression tests distinct from independent release evaluation.
-Exposure annotations describe known pairwise, EPS, and paper overlap.
-They do not prove independence from every past model or dataset.
+The linker fits a safe attachment target. An abstention can reflect insufficient evidence.
+Use the [public linker refit](reproduce.md#refit-the-linker-against-the-published-model) to recompute
+features with the published heads and index.
 
-## File formats and compatibility
+## Permission gating and formats
 
-The `dataset` bundle supports giant-block EPS review on its seven giant Arrow datasets.
-Their profile memberships, dev labels, and initial-query source map need no second S3 copy.
-Calibration reference files and review outputs are derived sidecars.
-Keep them distinct from untouched final test data.
-See [giant-block EPS review](eps_calibration.md) for the commands and the `1.3` and `1.3.1` EPS decisions.
+Use the release's Semantic Scholar Academic Graph (S2AG) list to remove unavailable papers and
+their dependent records before conversion. Share full abstract text only where the allowlist
+permits it. Keep abstract presence as `Has Abstract` for a restricted, nonempty abstract and
+retain the existing SPECTER2 vector. Benchmark Arrow stores abstract presence. Request Arrow
+can retain shareable text. Refreshed vectors for restricted text require authorized source access.
 
-Runtime records and vectors use Arrow IPC.
-Public email fields contain plain SHA-256 hashes of the normalized local part and domain, joined by `@`,
-as in `1.4`. A malformed value becomes `sha256:<hash of the whole value>`.
-Equal addresses keep equal hashes, so pairwise email equality and incremental email features survive.
-Malformed emails remain missing feature evidence after hashing.
-From `1.5`, email addresses in free text (titles, abstracts, venues, author names, and affiliations)
-are replaced with the letterless marker `[***]`. Text normalization removes the marker, so it adds no text features.
-The signature tables keep the source's `author_orcid` values. The frozen ledger and role assignments
-retain their ORCID evidence as well.
-Releases up to `1.4` left contact strings in metadata other than email fields unchanged.
-Incremental support uses Parquet, JSON, and CSV where those formats form the current contract.
-Cluster labels remain JSON; fixed pairs and some split assignments remain CSV.
-The snapshot is not an all-IPC dataset.
-Precomputed features are optional derived caches, not the corrected source of truth.
+Arrow IPC stores runtime records and vectors. Parquet stores linker tasks and seeds. Benchmark
+labels and split sidecars use JSON. Augmentation uses CSV for fitting pairs and JSON for held-out pairs.
 
-Dataset manifests reference `name_counts_index` by path. The model's feature contract
-pins `name_counts_manifest_sha256`, so the same dataset bundle can serve compatible models
-with different indexes. See [complete model bundles](production_inference.md#complete-model-bundles)
-for compatibility and the [Arrow dataset specification](rust/arrow_dataset_spec.md) for formats.
+The 1.5 intake stores raw titles, venues, journal names, paper-author names, and affiliations.
+The extension normalizes them while building the featurizer. Intake detects language on the raw
+title and preserves any language a request already has. Public email fields store SHA-256 hashes
+of the normalized local part and domain joined by `@`. A malformed value becomes
+`sha256:<hash of the whole value>`. Intake replaces email addresses in free text with `[***]`,
+which text normalization removes. The strict scan checks the result before publication.
+Request signature tables retain their source `author_orcid` fields.
 
-Do not edit an open Arrow root.
-Publish changed records at a new path.
-Build Arrow tables and their batch indexes together.
-
-From the `1.5` data release, intake stores source text as is.
-JSON intake (`scripts/intake/convert_to_arrow.py`) and request intake (`requests_to_datasets.py`)
-keep raw paper titles, venues, journal names, paper-author names, and affiliations.
-The extension normalizes these fields when it builds a featurizer, as it does for production requests.
-Both converters also store the title language (`predicted_language`, `is_reliable`,
-`language_reliability`), detected on the raw title with the extension's detector.
-Request intake keeps languages a request already carries and fills only missing ones.
-Stored languages keep featurizer builds in training and EPS sweeps from detecting them again.
-The only change to source text is email obfuscation:
-free-text addresses become `[***]`, and dedicated email fields become SHA-256 hashes of the local part and domain.
-The detector catches plain addresses, spaces around the at-sign, dots lost before a known
-top-level domain, the fullwidth at-sign, and bracketed spellings such as `[at]`, `(at)`, `{dot}`.
-It leaves plain words "at" and "dot" alone.
-Intake writes into a private staging folder, copies in retained files from an earlier output,
-redacts, and scans with two independent detectors. The scrubber removes everything either detector flags.
-Only then does it build indexes and manifests and swap the folder into place.
-A remaining address fails the conversion and leaves the earlier output, or nothing, at the output path.
-Datasets built before `1.5` store normalized text; their stored title languages were also detected on the raw title.
+Dataset manifests point to the shared index by relative path. The model's feature contract
+pins the index manifest SHA-256. Keep Arrow tables and their batch indexes together and publish
+changed records at a fresh path. [Arrow dataset specification](rust/arrow_dataset_spec.md)
 
 ## Update rules
 
 | Change | Required update |
 | --- | --- |
-| Correct records or labels; add or remove a dataset | Publish a new corrected snapshot and rebuild affected projections and derived inputs |
+| Correct records or labels; add or remove a dataset | Update the private masters and rebuild affected projections and derived inputs |
 | Change paper text | Refresh affected embeddings with the declared encoder recipe |
 | Change feature calculations | Recompute affected feature tables and retrain affected models |
 | Change a pairwise booster | Recompute incremental features and retrain the incremental model |
@@ -246,7 +166,7 @@ Datasets built before `1.5` store normalized text; their stored title languages 
 
 Added components can change retrieval statistics for other queries within the same block.
 A feature change alone does not require manual relabels if the label evidence and task scope remain valid.
-Each release identifies its exact snapshot, feature contract, model, and common assets.
+Each release identifies its exact source snapshot, feature contract, model, and common assets.
 
 ## Configuring `s2and/data/path_config.json`
 
@@ -264,4 +184,4 @@ Set `main_data_dir` to the directory that contains the common index.
 The checked-in placeholder falls back to the package data directory with a warning.
 Other values must name an existing directory.
 
-See [the production commands](../scripts/release/README.md) for snapshot preparation and model fits.
+Follow the [release runbook](release.md) for preparation, fitting, and publication.

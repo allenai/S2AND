@@ -1,165 +1,26 @@
-# Production commands
+# Release tooling
 
-The release owner fits against one merged work root, then publishes its frozen inputs and complete model.
-Public users can refit from the published `inference` and `dataset` bundles.
-The [release process](../../docs/release.md) separates data preparation, fit, acceptance, and publication.
-The [data guide](../../docs/data.md) defines the bundles.
-The [reproduction guide](../../docs/reproduce.md) lists the public commands in order.
-
-The [data guide](../../docs/data.md#download) lists the release `1.3` populations.
-The production count authority is fresh author-table counts, A.
-See the [A mainline record](../../docs/release_evidence/author_counts_mainline_20261017.md) for the rebuild evidence.
-[Stage 0 of the release process](../../docs/release.md#stage-0-choose-the-input-snapshot) records the selected local snapshot.
-
-## Corrected snapshot
-
-Package corrected records, pairwise populations, and incremental inputs with `package_corrected_datasets.py`.
-The dataset manifests store only the relative `name_counts_index` path. The model binds the index manifest hash.
-See [snapshot packaging](../intake/README.md#package-the-current-inputs) for the command, replay options, and clustering threshold (`EPS`) defaults.
+Follow the [1.5 release runbook](../../docs/release.md) for the order and commands.
+Use the [public refit guide](../../docs/reproduce.md) after merging the bundles.
+For the examples below, set `$Root` to the merged root and `$RunRoot` to a separate directory for release outputs.
 
 ## Release bundles
 
-Write the 1.5 inference and dataset bundles from the merged work root:
+Run `write_release_bundles.py` once with the gated work root, reviewed complete model,
+private task manifest, full role assignments, and original linker training report.
+Place `benchmarks/`, `pairwise/`, and the shared `name_counts_index/` under the work root.
+The writer finds the matching requests from the frozen task manifest. Pass
+`--requests-root` to check their collection root explicitly.
 
-```powershell
-uv run --no-sync python scripts/release/write_release_bundles.py `
-  --data-root <work-root> `
-  --output-root <new-bundle-root> `
-  --model <complete-model-dir> `
-  --linker-tasks <work-root>/linker/linker-tasks/linker_tasks.json `
-  --block-role-assignments <work-root>/linker/freeze/assignments.json `
-  --linker-training-report <fit-output>/linker_training_report.json
-```
+The writer projects the matching `fit_pool` requests, roles, table, and ordered seeds.
+It preserves the model plan and Arrow manifests, removes source paths from conversion
+provenance, and writes `dataset/checksums.json`. The training report stays private.
+It checks file and column allowlists, permission digests, plaintext email, and machine-local paths.
+It rejects diagnostic models and models trained with mined pairs.
 
-Place `benchmarks/`, `pairwise/`, and `name_counts_index/` at their final relative locations under the work root.
-Use the same paper and abstract permission lists for benchmark and request intake.
-The writer locates the requests from the frozen task manifest. Pass `--requests-root` to check their collection root explicitly.
-The public linker files contain the `fit_pool` requests, projected roles, table, and seeds.
-The training report binds those tasks to the shipped ranker. The report stays in the internal fit output.
-Supply only `--data-root` and `--output-root` to stage data for a fit.
-
-The writer preserves the model plan, Arrow manifests, and seed files byte for byte. It removes source paths
-from conversion provenance and writes `dataset/checksums.json` alongside the format-1 dataset manifest.
-It checks file and column allowlists, permission digests, redaction, and machine-local paths.
-The strict plaintext-email scan is mandatory when publishing a model. The writer rejects diagnostic
-models marked `SMOKE_MODE_DO_NOT_SHIP` and models trained with mined pairs.
-It opens the merged bundles in a sibling staging directory and renames the output into place after verification.
-Files are hardlinked on the work root's volume and copied across volumes. The data license defaults to `LICENSE-DATA`.
-
-Sync `inference` and `dataset` into one folder to train or evaluate.
-The examples below call that folder `$Root`.
-Use the [1.5 refit commands](../../docs/v15_training_design.md#refit-from-the-published-bundles) for the frozen fit.
-
-## Pairwise model
-
-Save the released `incumbent_parameters` object from the model's
-`reproducibility/pairwise_training_config.json` as `incumbents.json`.
-Set the release root and separate output paths before the fit:
-
-```powershell
-$Root = '<synced-inference-and-dataset>'
-$RunRoot = '<fresh-fit-output>'
-$PairwiseModel = "$RunRoot/pending-pairwise"
-New-Item -ItemType Directory -Path "$RunRoot/matrix-work" -Force | Out-Null
-
-uv run --no-sync python scripts/pairwise/train_pairwise.py `
-  --model-plan "$Root/pairwise/model_plan.json" `
-  --name-counts-index-root "$Root/name_counts_index" `
-  --incumbent-parameters incumbents.json `
-  --output-dir $PairwiseModel `
-  --matrix-work-dir "$RunRoot/matrix-work" `
-  --random-seed 1111 --n-iter 50 --train-pairs-size 100000 --validation-pairs-size 10000 `
-  --total-ram-bytes 137438953472 `
-  --n-jobs 12 `
-  --run-full
-```
-
-The example uses 12 jobs and 128 GiB of RAM.
-Use the approved limits for the actual run.
-The output directory must be new.
-The matrix workspace must be empty and local.
-The trainer reads only model-development inputs; it does not require a historical baseline or an evaluation plan.
-
-The model plan declares dataset names instead of a fixed seven-source set.
-The current release plan excludes `inventors_s2and`.
-Existing augmented records derive from non-patent sources and remain part of release `1.3`.
-
-Use `--help` for pair-count, search, and seed options.
-`--n-jobs` also sets `OMP_NUM_THREADS` for the run.
-The plan binds each Arrow manifest by digest, and the Arrow row order fixes pair selection.
-The trainer rejects invalid augmented source membership before artifact loading and feature allocation.
-Unknown signatures remain in inference context but do not supply supervised labels.
-
-Each head runs a 50-trial tree-structured Parzen estimator (TPE) search by default.
-`--incumbent-parameters` adds one known LightGBM configuration per head.
-The incumbent and the search candidates fit on the same training rows.
-The unweighted mean of per-dataset validation area under the receiver operating characteristic curve (ROC AUC) ranks trials and compares the winner with the incumbent, which wins ties.
-`--fixed-parameters` takes the same JSON shape for both heads and fits them directly, with no search.
-Use it to refit a chosen configuration after a data correction. Pass only one parameter option.
-The search and both parameter options limit `num_leaves` to 256 (`MAX_FAST_PLAN_LEAVES`).
-The training summary records the selected source, candidate dataset means, and the selected model’s pooled, mean, and per-dataset validation ROC AUCs.
-
-The output is an immutable pairwise-only model with `eps_calibration: "pending"` and placeholder EPS `0.5`.
-It contains both boosters and both required prediction fixtures.
-The model manifest declares format and feature-contract versions and ordered main/nameless features.
-Unversioned stages require an explicit rebuild or export.
-
-## EPS calibration
-
-Select EPS from validation data with the same model plan:
-
-```powershell
-$CalibratedModel = "$RunRoot/calibrated/production_model_v1.3.1"
-uv run --no-sync python scripts/pairwise/release_pairwise.py calibrate-eps `
-  --source-bundle $PairwiseModel `
-  --model-plan "$Root/pairwise/model_plan.json" `
-  --output-bundle $CalibratedModel `
-  --output-report "$RunRoot/eps_calibration_report.json" `
-  --name-counts-index-root "$Root/name_counts_index" `
-  --total-ram-bytes 137438953472 `
-  --n-jobs 12
-```
-
-The EPS grid and minimum floors come from the model plan used for training.
-Calibration uses validation B-cubed (B3) partitions and the fixed aggregation and tie-break policy.
-It requires the development blocks that the model recorded at training time.
-It writes a fresh calibrated sibling and preserves the boosters.
-This benchmark calibration supplies the initial EPS.
-Complete [giant-block EPS review](../../docs/eps_calibration.md) after the complete candidate exists and before final release evaluation.
-Apply the manual EPS choice with `scripts/eps/apply_reviewed_eps.py`.
-An EPS-only change does not invalidate incremental features.
-A booster or feature-contract change requires new incremental features and a fresh linker fit.
-
-## Complete model and linker training
-
-Use the frozen task manifest, block-role assignments, target JSON, and name-counts index.
-Supply a calibrated pairwise-only bundle or a complete bundle with the matching pairwise binding.
-
-~~~powershell
-uv run --offline --no-sync python scripts/linker/train_linker_and_finalize.py `
-  --linker-task-manifest $LinkerTaskManifest `
-  --block-role-assignments $BlockRoleAssignments `
-  --target-json $LinkerTarget `
-  --pairwise-model-path $CalibratedModel `
-  --name-counts-index-root "$Root/name_counts_index" `
-  --output-dir "$RunRoot/complete" `
-  --gate-cutoffs $TFull $TInit `
-  --n-jobs 12
-~~~
-
-The trainer preserves frozen candidate windows, fits the ranker, and reloads the complete model.
-The output directory contains `linker_training_report.json` with the task manifest and booster
-digests. The complete bundle uses the source model's basename. A run with
-`--max-query-groups-per-table` writes `smoke_model_DO_NOT_SHIP`.
-Use the [1.5 runbook](../../docs/v15_training_design.md) for gate review and final evaluation.
-
-Unknown-signature sidecars require one plain basename that matches `restored_unknown_signature_ids_*.json`.
-Preparation rejects an invalid basename before it creates output.
-Preparation, augmentation, packaging, and model readers use the same resolver.
-Legacy model inputs without a sidecar retain an empty exclusion set.
-
-Follow [Stage 5](../../docs/release.md#stage-5-fit-evaluate-and-approve) for linker splits and evaluation.
-Use the [incremental task guide](../../docs/data.md#incremental-tasks) for safe-action labels.
+The writer checks the merged layout in a staging directory before renaming the result.
+Files are hardlinked on the same volume and copied across volumes. The data license defaults to
+`LICENSE-DATA`. See the [dataset inventory](../../docs/data.md#folder-layout).
 
 ## Count artifacts
 
@@ -214,30 +75,10 @@ scan is required.
 
 ## Exact held-out metrics
 
-Evaluate the complete model on the model plan's held-out blocks and fixed held-out pairs:
-
-```powershell
-uv run --no-sync python scripts/pairwise/release_pairwise.py evaluate-heldout `
-  --model-plan "$Root/pairwise/model_plan.json" `
-  --model "$RunRoot/complete/production_model_v1.3.1" `
-  --name-counts-index-root "$Root/name_counts_index" `
-  --output-report "$RunRoot/reports/heldout_metrics.json" `
-  --n-jobs 12 `
-  --total-ram-bytes 137438953472
-```
-
-The command verifies plan file digests, Arrow manifests, and common artifacts.
-It binds the model to the plan by the development blocks that the model recorded at training time.
-That binding does not depend on the plan layout.
-The published data lost records after the released models were fit, so its development blocks differ.
-`pairwise/population_corrections.json`, beside the model plan, pairs each benchmark's original population fingerprint with the published one; the command then accepts the released model and prints `population_correction_applied`.
-Held-out pairs must stay inside the held-out blocks.
-The command rejects augmented train and validation copies of held-out signatures.
-It also rejects augmented held-out copies of development signatures.
-It uses saved production constraints for B3 prediction.
-Unknown signatures remain in prediction context but do not supply supervised scores.
-The report contains pairwise metrics, B3 metrics, counts, and input identities.
-It requires no baseline and makes no comparison claim.
+Use the [public held-out command](../../docs/reproduce.md#evaluate-held-out-benchmarks).
+The evaluator checks the plan digests, Arrow manifests, shared index, and recorded
+development population. It verifies the held-out pair boundary and augmentation leakage.
+Unknown signatures remain in prediction context and are excluded from supervised scores.
 
 ## Acceptance checks
 
@@ -275,7 +116,7 @@ Run a bounded profile first:
 
 ```powershell
 uv run --with psutil python scripts/release/verification/profile_promoted_incremental_arrow.py `
-  --model-path "$RunRoot/complete/production_model_v1.3.1" `
+  --model-path "$Root/production_model_v1.5" `
   --arrow-root path/to/reviewed_arrow_collection_root `
   --dataset REVIEWED_DATASET `
   --query-limit 400 `
@@ -321,7 +162,7 @@ Push-Location $RunRoot
 uv run --no-project --python $SmokePython python `
   "$Repo\scripts\release\verification\smoke_installed_incremental_arrow.py" `
   release-candidate `
-  --model-dir "$RunRoot/complete/production_model_v1.3.1" `
+  --model-dir "$Root/production_model_v1.5" `
   --data-root $PublicDataRoot `
   --dataset REVIEWED_DATASET `
   --signature-ids REVIEWED_SEED_1 REVIEWED_SEED_2 REVIEWED_QUERY

@@ -969,7 +969,7 @@ mod tests {
             let err = open_in_memory(&path, 1)
                 .err()
                 .expect("invalid index source");
-            pyo3::prepare_freethreaded_python();
+            crate::prepare_python_for_test();
             Python::with_gil(|py| {
                 if column == "missing" {
                     assert!(err.is_instance_of::<PyKeyError>(py));

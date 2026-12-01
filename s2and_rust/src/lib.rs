@@ -342,6 +342,19 @@ fn get_build_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
 }
 
 #[cfg(test)]
+fn prepare_python_for_test() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // Point embedded Python at its standard library before any test acquires the GIL.
+        #[cfg(windows)]
+        if let Some(python_home) = option_env!("S2AND_RUST_PYTHONHOME") {
+            std::env::set_var("PYTHONHOME", python_home);
+        }
+        pyo3::prepare_freethreaded_python();
+    });
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -366,14 +379,6 @@ mod tests {
             paper_author_count: 0,
             query_author: first.to_string(),
         }
-    }
-
-    fn prepare_python_for_test() {
-        #[cfg(windows)]
-        if let Some(python_home) = option_env!("S2AND_RUST_PYTHONHOME") {
-            std::env::set_var("PYTHONHOME", python_home);
-        }
-        pyo3::prepare_freethreaded_python();
     }
 
     fn py_err_message(err: PyErr) -> String {
@@ -625,6 +630,7 @@ mod tests {
         let error = apply_orcid_subblocking(&mut output, &rows, 3, &mut telemetry)
             .expect_err("duplicate signature_id across subblocks must fail loudly");
 
+        prepare_python_for_test();
         pyo3::Python::with_gil(|py| {
             let message = error.value(py).to_string();
             assert!(message.contains("duplicate signature_id"), "{message}");

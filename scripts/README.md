@@ -10,9 +10,7 @@ Follow the [release process](../docs/release.md) for production runs.
 | Script | What it does |
 |---|---|
 | `pairwise/train_pairwise.py` | Release-only training of the pairwise half of a native `production_model_vX.Y/` bundle |
-| `pairwise/prepare_pairwise_inputs.py` | Prepare corrected benchmark splits (`benchmarks`), generate omission variants (`augmentation`), and attach vectors and verify populations (`finalize`) |
-| `pairwise/package_pairwise_inputs.py` | Copy prepared pairwise sources and Arrow data into one portable directory |
-| `release/package_corrected_datasets.py` | Package the final corrected records, pairwise populations, and complete incremental tasks with one common index |
+| `pairwise/prepare_pairwise_inputs.py` | Prepare corrected benchmark splits (`benchmarks`), generate omission variants (`augmentation`), attach vectors and verify populations (`finalize`), and bind gated Arrow inputs and splits (`plan`) |
 | `release/write_release_bundles.py` | Verify and publish `inference` and `dataset` from the work root, including the model-bound linker fit pool |
 | `linker/train_linker_and_finalize.py` | Fit the ranker from frozen tasks, finalize a complete bundle, and record its provenance |
 | `pairwise/release_pairwise.py` | Validation-only EPS calibration (`calibrate-eps`) and outer-test evaluation (`evaluate-heldout`) |
@@ -29,19 +27,19 @@ Follow the [release process](../docs/release.md) for production runs.
 | `intake/counts/generate_name_counts_from_parquet.py` | Build a canonical binary `name_counts_index/` from reviewed weighted raw-name Parquet files. Invoke with `python -m`. |
 | `intake/counts/generate_orcid_name_prefix_counts.py` | Convert one reviewed, guardrailed CSV export into canonical ORCID prefix-count JSON bound to the packaged tuple artifact; invoke with `python -m` |
 
-### 1.5 training data (stage 0 to linker)
+### 1.5 training data
 
-The [1.5 runbook](../docs/v15_training_design.md) gives the order and commands.
+The [release runbook](../docs/release.md) gives the order and commands.
 
 | Script | What it does |
 |---|---|
 | `intake/requests_to_datasets.py` | Convert production Arrow request bundles into a training snapshot |
 | `intake/build_freeze_input.py` | Build the role allocator input from exported signature evidence and source strata |
-| `intake/attach_manual_labels.py` | Re-attach corpus-keyed manual labels to a verified stage-0 snapshot |
+| `intake/attach_manual_labels.py` | Re-attach corpus-keyed manual labels to a verified request snapshot |
 | `intake/build_v14_training_inventory.py` | Build the 1.4 training inventory from private, corpus-keyed ORCID labels |
 | `intake/check_v14_training_overlap.py` | Check the sealed test role against the 1.4 training signature inventory |
-| `pairwise/mine_pairwise_pairs.py` | Mine 1.4 errors and random controls from frozen `fit_pool` blocks |
-| `linker/build_linker_inputs.py` | Build held-out request lists and ORCID-hidden 1.4 assignments |
+| `pairwise/mine_pairwise_pairs.py` | Mine errors and random controls from frozen `fit_pool` blocks for experiments |
+| `linker/build_linker_inputs.py` | Build fitting query lists and seed memberships plus production seed assignments for gate requests |
 | `linker/build_linker_task_tables.py` | Freeze top-25 linker fitting windows and blind-review gate windows |
 | `eps/orcid_b3.py` | Keep giant-block ORCID references outside prediction and score known identities |
 
@@ -146,8 +144,6 @@ Look up a former path to find its current location.
 | `scripts/production/data/check_v14_training_overlap.py` | [intake/check_v14_training_overlap.py](intake/check_v14_training_overlap.py) |
 | `scripts/production/data/gate_public_snapshot.py` | [intake/gate_public_snapshot.py](intake/gate_public_snapshot.py) |
 | `scripts/production/data/mine_pairwise_pairs.py` | [pairwise/mine_pairwise_pairs.py](pairwise/mine_pairwise_pairs.py) |
-| `scripts/production/data/package_corrected_datasets.py` | [release/package_corrected_datasets.py](release/package_corrected_datasets.py) |
-| `scripts/production/data/package_pairwise_inputs.py` | [pairwise/package_pairwise_inputs.py](pairwise/package_pairwise_inputs.py) |
 | `scripts/production/data/prepare_pairwise_inputs.py` | [pairwise/prepare_pairwise_inputs.py](pairwise/prepare_pairwise_inputs.py) |
 | `scripts/production/data/review_packets.py` | [judging/review_packets.py](judging/review_packets.py) |
 | `scripts/production/data/write_release_bundles.py` | [release/write_release_bundles.py](release/write_release_bundles.py) |

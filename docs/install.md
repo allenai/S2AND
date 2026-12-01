@@ -35,16 +35,13 @@ cargo --version
 
 ## Package install
 
-> **Update at v1.3 release:** Runtime `1.0.0` is not on PyPI yet.
-> Install the latest `1.0.0` beta with `uv pip install --pre s2and`, or use the checkout flow below.
+Install the runtime that accompanies your model. The published 1.4 model uses this beta.
 
-Runtime install:
+~~~bash
+uv pip install "s2and==1.0.0b14"
+~~~
 
-```bash
-uv pip install "s2and==1.0.0"
-```
-
-The `s2and==1.0.0` distribution supports model/public-data version `1.3`.
+Build the matching checkout for 1.5 development. [Model and runtime compatibility](data.md#choose-the-required-data)
 
 ## Repo checkout
 

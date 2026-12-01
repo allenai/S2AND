@@ -6,10 +6,10 @@ nameless pairwise heads, then run
 [`release_pairwise.py calibrate-eps`](../scripts/pairwise/release_pairwise.py) to
 choose the clustering distance threshold (EPS) and close-pair settings on the
 corrected fixed grid of validation blocks. The incremental linker has its own
-[training stage](../scripts/release/README.md#complete-model-and-linker-evaluation).
+[training stage](release.md#stage-2-train-review-and-stamp).
 Follow the [reproduction guide](reproduce.md) for commands and published inputs
 and the [release process](release.md) for model acceptance and publication.
-To refit 1.5, use the [frozen inputs and commands](v15_training_design.md#refit-from-the-published-bundles).
+To refit 1.5, use the [frozen inputs and commands](reproduce.md).
 Install the `train` extra for pairwise hyperparameter search and the `plots`
 extra for evaluation plots (`uv sync --extra train --extra plots`).
 
@@ -169,7 +169,7 @@ files, feature provenance, checksums, and staged publication. Follow the
 [release process](release.md) for pairwise training, validation-only EPS
 selection, linker finalization, and evaluation through the reloaded bundle.
 
-See [production linker training and evaluation](../scripts/release/README.md#complete-model-and-linker-evaluation) for the training splits and reports.
+See [the linker fit design](v15_training_design.md#freeze-linker-tasks) for the training splits and reports.
 After a complete bundle passes the acceptance checks, [load the model and run inference](production_inference.md#load-a-production-model).
 
 ## Reference scripts

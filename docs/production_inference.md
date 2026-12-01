@@ -127,7 +127,7 @@ columns retain their normal validation.
 ### Rust training constructor
 
 For `build_training_anddata_from_arrow` and its input requirements, see
-[Build a Rust-backed training dataset](training.md#build-a-rust-backed-training-dataset).
+[Build a Rust-backed evaluation dataset](training.md#build-a-rust-backed-evaluation-dataset).
 
 ### Rust inference
 

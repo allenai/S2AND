@@ -1,291 +1,128 @@
-# S2AND release process
+# S2AND 1.5 release runbook
 
-Read [`VERSION`](../VERSION) for the package version, currently `1.0.0b14`.
-The target final package version is `1.0.0`.
-The current model version is `1.4`, on research snapshot `1.4`.
-Public Arrow and name-count data use format `1`.
+Use this runbook to prepare the private work root, train and review the complete model, and publish the two bundles.
+Use one Git revision and record the runtime version, input digests, and resource allocations with the run.
+Start large jobs with a bounded sample and retain the command, logs, and process ID.
+The [data guide](data.md) defines the published layout. The [public refit guide](reproduce.md) starts from the two bundles.
 
-The `1.3`, `1.3.1`, `1.3.2`, and `1.4` prefixes are published on Amazon S3.
-See the [data guide](data.md#download) for download locations.
-Keep each new release's S3 prefix empty until acceptance and publication.
-Fresh author-table counts, A, define the production count authority.
-See the [A mainline record](release_evidence/author_counts_mainline_20261017.md) for the rebuild evidence.
+The commands use Bash and start at the repository root with the [development environment](install.md#repo-checkout) installed.
+Set `N` to the approved thread budget. Use fresh output paths. In the examples, `WORK` starts as a path
+that does not exist, and `RUN` is a separate directory for the training and review outputs.
 
-## Release inputs
+## Stage 1 Prepare
 
-Use one final corrected snapshot as the input to each release.
-It contains the output of all accepted additions and corrections.
-It preserves full paper text, current labels, uncertainty masks, embeddings, producer sidecars, and exact split identities.
-It also contains augmented records and complete incremental task definitions.
-Do not reconstruct accepted corrections from historical review archives.
+Start with the corrected benchmark masters, their label and uncertainty sidecars, and the accepted
+augmentation. Keep raw names and full paper text in the private masters. Review any new records,
+label corrections, or reserved incremental scope before drawing splits.
 
-The current benchmark masters retain full text where available.
-The seven giant replay sources lack full abstract text.
-Preserve their available current records and vectors; a new abstract-based encoding needs another source of full abstracts.
+1. Run `prepare_pairwise_inputs.py benchmarks` on the ungated records to freeze the outer test and
+   development folds. Place the accepted augmentation at `PREPARED/augmented`. Regenerate variants
+   and vectors when their source or recipe changes. [Benchmark and augmentation commands](../scripts/intake/README.md)
+2. Run `gate_prepared_benchmarks.py` with the release's paper and abstract allowlists and `WORK` as
+   its output. Retain each surviving signature's fold. Place the selected binary name-count index
+   at `WORK/name_counts_index`. [Count index producers](../scripts/intake/counts/README.md)
+3. Convert the gated benchmarks once into `WORK/benchmarks/` and augmentation once into
+   `WORK/pairwise/augmented/`. Run `prepare_pairwise_inputs.py plan --work-root "$WORK" --release-version 1.5`
+   to bind the Arrow datasets, split sidecars, permissions, and benchmark EPS policy.
+4. Export full Arrow requests for the selected blocks. Prepare the private `gate_thresh` incremental
+   requests with production seeds and the timestamped arrivals Parquet from the same snapshot.
+   Ingest full requests into `WORK/linker/requests` using the same two allowlists and shared index.
+   Build the identity ledger in `WORK/linker/evidence` and freeze the full assignments in
+   `WORK/linker/freeze/assignments.json`. [Request intake and freeze commands](v15_training_design.md#freeze-block-roles)
 
-See the [data guide](data.md) for artifact layout and required bundles.
-The [production command reference](../scripts/release/README.md) contains executable commands.
-Keep source snapshots and fit outputs in separate directories.
+Check preparation counts, retained folds, permission digests, identity joins, and freeze shortfalls.
+Keep the private ledger, gate requests, and full role assignments available through review and publication.
+Keep the benchmarks, augmentation, model plan, and common index at the same paths through the fit.
 
-## Fixed decisions
+## Stage 2 Train, review, and stamp
 
-- Publish the binary name-count index and complete model only in the `inference` bundle.
-- Track name tuples and Open Researcher and Contributor ID (ORCID) prefix counts in Git.
-- Keep the ORCID prefix counts required by supported models.
-- Use the newest packaged ORCID counts in new training contracts.
-- Preserve abstract presence and existing SPECTER2 vectors when removing restricted text.
-- Use supported formats and schemas for dataset compatibility.
-- Bind models to feature-contract versions, ordered feature names, and exact required artifact hashes.
-- Record the model's generating runtime version as provenance.
-- Rebuild unversioned model stages or export them explicitly under the current contract.
-- Train every release model from the published `inference` and `dataset` bundles.
-- Select hyperparameters and review operating points on development data. Keep test metrics out of model selection.
-- Rebuild distributions and rerun installed checks after a package change.
-- Rerun affected evaluations after a runtime change, even when the contract stays compatible.
+Fit both pairwise heads from the gated plan and select a benchmark EPS using only its validation population.
+Use the shipped 1.4 parameters as incumbents and retain the selected recipes and selection report.
 
-## Operating rules
+~~~bash
+cp scripts/pairwise/pairwise_incumbent_v14.json incumbents.json
+mkdir -p "$RUN/matrix-work"
+uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
+  --model-plan "$WORK/pairwise/model_plan.json" --name-counts-index-root "$WORK/name_counts_index" \
+  --incumbent-parameters incumbents.json --matrix-work-dir "$RUN/matrix-work" \
+  --random-seed 1111 --n-iter 50 --train-pairs-size 100000 --validation-pairs-size 10000 \
+  --output-dir "$RUN/pending-pairwise" --n-jobs "$N" --run-full
+uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate-eps \
+  --source-bundle "$RUN/pending-pairwise" --model-plan "$WORK/pairwise/model_plan.json" \
+  --output-bundle "$RUN/calibrated/production_model_v1.5" --output-report "$RUN/benchmark-eps.json" \
+  --name-counts-index-root "$WORK/name_counts_index" --n-jobs "$N"
+~~~
 
-Start expensive stages with a tiny real sample.
-Use an explicit workload bound and the approved CPU and memory limits.
-Keep logs, a process ID, and a reproducible command for long jobs.
-Preserve source files and failed output evidence.
-Use a fresh output path for each changed dataset or model stage.
-Follow the active repository instructions for long jobs.
+Use the calibrated heads to cluster the fitting seeds. Reuse production seeds for `gate_thresh`.
+Freeze the fitting and gate candidate windows, then materialize the fitting features and train the linker.
+Set `T_FULL` and `T_INIT` to provisional values for this fit. The complete candidate inherits the calibrated
+pairwise directory's basename. Bind publication to the original `linker_training_report.json`.
 
-Count changes can require a warehouse export.
-Dataset refreshes can require local SPECTER2 encoder files.
-These inputs are required only when their current artifacts change.
-A historical baseline is not a prerequisite for snapshot preparation or a pairwise fit.
+~~~bash
+LINKER="$WORK/linker"
+CALIBRATED="$RUN/calibrated/production_model_v1.5"
+TASKS="$RUN/linker-tasks/linker_tasks.json"
+ROLES="$LINKER/freeze/assignments.json"
+EVIDENCE="$LINKER/evidence/manifest.json"
 
-## Stage 0: choose the input snapshot
+uv run --offline --no-sync python -m scripts.linker.build_linker_inputs \
+  --identity-evidence "$EVIDENCE" --block-role-assignments "$ROLES" --model-path "$CALIBRATED" \
+  --incremental-requests "$GATE_REQUESTS" --arrivals "$ARRIVALS" --since "$ARRIVAL_CUTOFF" \
+  --requests-per-block 300 --output-dir "$RUN/linker-inputs" --n-jobs "$N"
+uv run --offline --no-sync python -m scripts.linker.build_linker_task_tables \
+  --identity-evidence "$EVIDENCE" --block-role-assignments "$ROLES" \
+  --block-inputs "$RUN/linker-inputs/inputs.json" --output-dir "$RUN/linker-tasks" --n-jobs "$N"
+uv run --offline --no-sync python -m scripts.linker.train_linker_and_finalize \
+  --linker-task-manifest "$TASKS" --block-role-assignments "$ROLES" \
+  --target-json "$LINKER_TARGET" --pairwise-model-path "$CALIBRATED" \
+  --name-counts-index-root "$WORK/name_counts_index" --output-dir "$RUN/finalized" \
+  --gate-cutoffs "$T_FULL" "$T_INIT" --n-jobs "$N"
+~~~
 
-1. Select the final corrected master records and accepted incremental dataset.
-2. Select the exact common name-count index and packaged tuple/ORCID assets.
-3. Declare fit datasets, split identities, pair lists, and the clustering threshold (`EPS`) policy.
-4. Verify the declared workload and resource bounds.
-5. Keep the selected snapshot immutable for the run.
+Set `GATE_REQUESTS` to a directory containing only selected gate archives. Set `ARRIVALS` to
+the arrivals Parquet, `ARRIVAL_CUTOFF` to the inclusive UTC start, and `LINKER_TARGET` to the
+reviewed training target JSON. Inspect seed coverage, request shortfalls, and the fit report.
+[Linker fit design](v15_training_design.md#freeze-linker-tasks)
 
-Before publication, check each paper corpus ID against the production Semantic Scholar Academic Graph (S2AG).
-Use the same production snapshot's abstract-sharing gate for source text.
-Check augmented paper origins and initial-query source mappings too.
-For JSON benchmarks and augmentation, follow the [prepared benchmark gate](../scripts/intake/README.md#prepare-the-next-data-update)
-before converting the release Arrow projections.
-Remove excluded papers, signatures, vectors, cluster memberships, pairs, and task references.
-Refresh batch indexes, manifests, provenance, and split counts after filtering.
-Keep incremental tasks when their queries and usable profile members survive.
-Remove candidate rows with no usable non-query members.
-Remove query groups whose query disappears or whose positive support disappears entirely.
-Record the removed rows and query groups.
-Do not claim that filtered training populations reproduce an earlier model fit.
-When a filter removes records from data that a released model was fit on, publish `pairwise/population_corrections.json` beside the model plan.
-It pairs each benchmark's original development-population fingerprint with the filtered one.
-Check first that every filtered block is a subset of the same original block.
-Verify the original fingerprints against `cluster_test_splits` in the model's `reproducibility/pairwise_training_summary.json`.
+Review production EPS with the standalone giant-block sweep and review the two gate cutoffs on
+frozen requests. Use `REVIEWED_EPS`, `REVIEWED_FULL`, and `REVIEWED_INIT` for the approved values.
+[EPS sweep](eps_calibration.md) · [Cutoff review](v15_training_design.md#judge-and-set-the-gate-cutoffs)
 
-Release 1.3 used the maintainers' `s2and_ca_mainline_20261017` snapshot.
-The snapshot passes relocation checks.
-It excludes `inventors_s2and` from corrected records, Arrow data, pairwise plans, and incremental inputs.
+~~~bash
+REVIEWED="$RUN/reviewed/production_model_v1.5"
+uv run --offline --no-sync python -m scripts.eps.apply_reviewed_eps \
+  --source-model "$RUN/finalized/production_model_v1.5" --output-model "$REVIEWED" \
+  --eps "$REVIEWED_EPS" --gate-cutoffs "$REVIEWED_FULL" "$REVIEWED_INIT" \
+  --review-note "$REVIEW_NOTE" --output-report "$RUN/eps-review.json"
+~~~
 
-## Stage 1: generate runtime data
+Use `REVIEW_NOTE` to identify the judged evidence and decision. Run the sealed acceptance checks
+on the reviewed model and record the decision before publication.
+[Fresh-block release bars](v15_training_design.md#validate-on-fresh-blocks) · [Release checks](../scripts/release/README.md#acceptance-checks)
 
-Reuse unchanged common assets.
-Regenerate a common asset only when its source data or semantics change.
-Regenerate A after a canonical name-rule change, even when the raw Athena export stays unchanged.
-Only AI2 staff can run the Athena export and rebuild A. Expect this for every future refresh.
-Recompute pairwise and linker features after a count-authority change.
-Exclude the 19 mixed-identity ORCID groups listed in `EXCLUDED_ORCID_GROUPS` (`scripts/common/orcid_references.py`).
-Keep the rule requiring matching, nonempty canonical surnames.
-Run the focused producer checks before a bounded rebuild.
-See [the count commands](../scripts/release/README.md#count-artifacts).
+## Stage 3 Publish and smoke
 
-Verify that the wheel contains the canonical tuple file and `s2and_surname_variants_canonical.txt`.
-Check for the ORCID counts and their tuple-dependency manifest in both `s2and/data/` and `s2and/data/orcid_prefix_counts_v1_4/`.
-See [distribution checks](../scripts/release/README.md#distribution-and-arrow-checks).
+Run the project checks from the release commit with `uv run --offline --no-sync python scripts/dev/run_ci_locally.py`.
+Build distributions from that commit. Write the release bundles once using the reviewed model and
+the private training receipt.
 
-## Stage 2: build training and evaluation data
+~~~bash
+uv run --offline --no-sync python -m scripts.release.write_release_bundles \
+  --data-root "$WORK" --output-root "$RUN/bundles" --model "$REVIEWED" \
+  --linker-tasks "$TASKS" --block-role-assignments "$ROLES" \
+  --linker-training-report "$RUN/finalized/linker_training_report.json"
+~~~
 
-Apply new corrections directly to a copy of the previous corrected snapshot.
-Preserve useful record fields and current labels.
-Regenerate augmentation from the accepted records and declared source identities.
-Reuse SPECTER2 vectors only when their input text remains unchanged.
-Encode changed informative text and informative text without a source vector.
-Retain the declared encoder model, adapter, tokenizer, pooling, and truncation recipe.
+Merge `inference/` and `dataset/` into a fresh directory to simulate a download. Validate the
+merged root, evaluate the held-out pairs with the complete model, and verify the installed wheel
+on bulk and incremental prediction. The public linker refit uses this same merged root.
+[Public validation and refit commands](reproduce.md) · [Installed release smoke](../scripts/release/README.md#installed-release-smoke)
 
-Package the corrected records, pairwise inputs, benchmark projections, and complete incremental inputs with `package_corrected_datasets.py`.
-The producer writes an internal snapshot with portable paths to one shared count index.
-It copies the corrected unknown-signature lists beside the benchmark labels without changing their bytes.
-Validate the assembled snapshot after relocation.
-Check record counts, gold coverage, masks, pair endpoints, split assignments, and native Arrow opens.
-See [the preparation commands](../scripts/intake/README.md).
+After acceptance, publish each bundle under its own immutable prefix at
+`s3://ai2-s2-research-public/s2and/1.5/`. Sync both prefixes into a new directory and repeat
+validation and installed smoke checks. Publish the reviewed package through
+[`release-rust.yml`](../.github/workflows/release-rust.yml). Verify the workflow commit and
+approve its protected PyPI environment after model and data acceptance.
 
-Freeze identity-gold cases against the final snapshot with `evaluate_incremental_gold.py prepare`.
-Pass `--eligible-mask` with the frozen eligible population and give positive limits with
-`--max-blocks` and `--max-cases`.
-The cases bind the published benchmark files, so evaluation needs only the `dataset` bundle.
-Freeze them again after any change to the benchmark Arrow data or the count index.
-
-For 1.5, prepare the Arrow-backed plan in the merged work root and use it for training.
-Use the same S2AG paper and abstract permission lists for benchmark and request intake.
-If permissions change, rebuild the gated inputs and record the changed cohort before fitting.
-After fitting, run `write_release_bundles.py` with the complete model, frozen tasks and roles, and linker training report.
-It projects the fitting requests, roles, and task table and checks that their content matches the shipped ranker.
-The writer verifies intake redaction, scans staged files for plaintext emails and local paths, and checks the model and data bindings.
-The format-1 dataset manifest identifies the benchmarks, and `checksums.json` covers the dataset payload.
-The command verifies a merged view and atomically publishes the two bundles from a sibling staging directory.
-
-Email fields hold plain SHA-256 hashes of the normalized local part and of the domain, as in `1.4`,
-and free-text emails become `[***]`. Addresses in publications are public, so this is privacy hygiene, not secrecy.
-Hashes from `1.4` pass through unchanged. Private conversions, such as the tutorial `--json-dir` route, never redact.
-
-See [release bundles](../scripts/release/README.md#release-bundles).
-
-The model plan declares the fit population rather than a fixed seven-source list.
-The current release declares seven non-patent benchmarks and non-patent augmentation.
-Unknown signatures remain in inference context but do not supply supervised labels.
-Training and external evaluation must satisfy the declared identity overlap rules.
-
-## Stage 3: train the pairwise model
-
-Run `train_pairwise.py` with the work root's model plan and common index.
-To refit a published model, use the [bundle refit commands](v15_training_design.md#refit-from-the-published-bundles).
-Use a separate run output and matrix workspace.
-For both heads, rank search trials by the unweighted mean of per-dataset validation ROC AUCs, with any mined validation pairs scored as one group.
-Pass `--incumbent-parameters` to compete on the same mean. The incumbent wins ties.
-A new release fit passes `scripts/pairwise/pairwise_incumbent_v14.json`, the shipped 1.4 recipes.
-The training summary records the LightGBM parameters used to fit each winning incumbent.
-Use `--fixed-parameters` instead to refit both heads directly.
-The trainer writes an immutable pairwise-only stage with EPS marked `pending`.
-
-Review finite validation metrics, source counts, pair counts, and resource use.
-Verify both boosters after serialization.
-Check the actual trained boosters' native scoring plans:
-
-```powershell
-$env:S2AND_PAIRWISE_MODEL_DIR = '<pairwise-stage>/pairwise'
-uv run cargo test --manifest-path s2and_rust/Cargo.toml --lib --no-default-features `
-  release_bundle_uses_native_fast_plans -- --ignored --nocapture
-Remove-Item Env:S2AND_PAIRWISE_MODEL_DIR
-```
-
-Cap `num_leaves` at 256 (`MAX_FAST_PLAN_LEAVES`) in the search, incumbent parameters, and fixed parameters.
-Larger trees fall back to slower native scoring.
-A failed native fast-plan check still requires representative latency measurements and a candidate review.
-
-## Stage 4: select EPS and freeze linker inputs
-
-Calibrate EPS from validation data with `release_pairwise.py calibrate-eps`.
-Calibration also decides whether the bundle uses the close-pair bonus.
-It scores every EPS for each entry of `CLOSE_PAIR_CANDIDATES` and keeps the best pair; ties go to plain linkage.
-Calibration and held-out B-cubed (B3) scores retain full precision.
-By default the best signature-weighted F1 wins.
-
-Set `precision_f1_tolerance` in the model plan's `eps` section to lean toward precision.
-Calibration then selects the most precise setting whose F1 is within that tolerance of the best.
-With the close-pair bonus, F1 is nearly flat over a wide range of EPS, so a small tolerance buys a clear gain in precision.
-`prepare_pairwise_inputs.py plan` records `--precision-f1-tolerance`, which defaults to `0.001`.
-Calibration treats an omitted tolerance as zero and applies both F1 floors before selecting the winning settings.
-The rule needs no earlier model, so a dataset update or a new pairwise fit does not change how it works.
-Calibration writes a fresh calibrated sibling and preserves both boosters.
-Verify that only clusterer configuration and bundle metadata change.
-This benchmark selection supplies the pairwise bundle for linker fitting.
-For 1.5 production EPS, follow the [pinned EPS review](v15_training_design.md#3-review-production-eps).
-
-Freeze the calibrated pairwise model, corrected incremental source, common assets, linker target, and fit resources.
-Recheck safe-action labels if query evidence or profile memberships change.
-See the [data update rules](data.md#update-rules) for changes that require new artifacts, fits, or evaluations.
-
-## Stage 5: fit, evaluate, and approve
-
-Freeze evaluation populations, metrics, thresholds, and representative performance workloads before candidate scores are available.
-Distinguish independent release tests from inherited regression tests.
-Compare old and new models on the same population when a matched comparison is required.
-Do not compare historical rates from different data or split populations as a matched baseline.
-Use the saved signature mask for a historical overlap comparison. Verify the same known signature counts per dataset.
-
-Run `train_linker_and_finalize.py` with the calibrated model, frozen tasks, and initial ranker cutoffs.
-It computes fresh features, fits the ranker, writes a complete bundle, and reloads it. The training
-report binds the ranker to the exact task manifest. Follow the [1.5 runbook](v15_training_design.md#2-reseed-freeze-tasks-and-fit-the-linker)
-for the fit and its subsequent evaluation.
-
-On the legacy path, the fixed classic booster uses 53 features and 675 trees and fits training rows.
-Before computing features, the trainer reads complete holdout query and base identities from the source tables.
-It needs only the identity columns, even when it computes features for calibration rows only.
-An overlap excludes the whole training query and preserves each retained query's candidate context.
-The trainer checks the same identities again before fitting and records the early exclusion counts.
-It uses origin maps to remove original queries from candidate profiles.
-
-For 1.5, [judge the release ranker's cutoffs](v15_training_design.md#4-judge-and-set-the-gate-cutoffs) and stamp them with the reviewed EPS on the complete model.
-Freeze that bundle for the [fresh-block release bars](v15_training_design.md#5-validate-on-fresh-blocks).
-See the [giant-block EPS guide](eps_calibration.md) for earlier release decisions.
-
-Read the legacy `evaluation_summary.stratified_eval_test_split.overall.test` as regression evidence because earlier development used that population.
-Score frozen identity-gold cases through the complete model with [evaluate_incremental_gold.py](../scripts/release/verification/evaluate_incremental_gold.py).
-Report those scores separately from the [manual safe-action label](data.md#incremental-tasks) scores.
-
-The public loader requires the two pairwise prediction fixtures and complete incremental artifact.
-Evaluate the outer test, the identity-gold cases, subblocking quality, and representative performance.
-Model-dependent release metrics must use the serialized complete model without a second fit.
-The [acceptance checks](../scripts/release/README.md#acceptance-checks) list the commands.
-
-The release owner compares the reports with the declared thresholds before publication.
-Retain the reports, including those of a failed check.
-A metric, population, threshold, or workload change after test inspection requires a new evaluation decision.
-A changed selection policy requires untouched test data for confirmation.
-
-## Stage 6: publish packages
-
-Run required project checks from the final source commit.
-Build the unified source archive and platform wheels from that commit.
-Verify wheel and source archive contents.
-Install the candidate distributions in an empty environment outside the checkout.
-Run `smoke_installed_incremental_arrow.py release-candidate` for bulk and incremental
-prediction with the real complete model and combined data root.
-The workflow's synthetic smoke does not replace this check.
-See [installed release smoke](../scripts/release/README.md#installed-release-smoke).
-
-Publish through `.github/workflows/release-rust.yml`.
-A push to `main` that changes `VERSION` starts it; a manual dispatch from the reviewed `main` commit does too.
-Its validate job runs `scripts/dev/run_ci_locally.py`, the same checks as pull-request CI.
-A push whose version PyPI already has releases nothing; a manual run fails on that version.
-Verify the workflow commit before approval of its protected PyPI environment.
-The workflow publishes one source archive and 15 platform/interpreter wheels.
-Hold that approval until model and data acceptance are complete.
-
-### Beta pre-releases
-
-A beta lets integrators test before acceptance. It never replaces Stage 6.
-
-1. Set `VERSION` to a PEP 440 pre-release such as `1.0.0b1`.
-   Run `uv run python scripts/dev/sync_version.py`; Cargo files receive `1.0.0-beta.1`.
-2. Push the branch and dispatch `release-rust.yml` on it.
-   A pre-release builds and smoke-tests on any branch; the publish jobs run only on `main`.
-   The validate job fails when PyPI already has the version.
-3. Download the run's `release-distributions` artifact.
-   Confirm every file carries the beta version.
-4. Confirm that `https://pypi.org/pypi/s2and/<beta version>/json` still returns 404.
-   PyPI adds new files to an existing release, so a reused version would mix two builds.
-   Upload the unified `s2and` distributions with `uv publish` and an API token.
-5. Install `s2and==<beta version>` in an empty environment and run one real prediction.
-
-Installers skip pre-releases unless the requirement names one, so `pip install s2and` stays on the last final release.
-Set `VERSION` back to the final version before Stage 6.
-
-## Stage 7: finish
-
-Write the bundles again with the accepted model, then publish each bundle to its immutable S3 prefix.
-Release `1.3` uses `s3://ai2-s2-research-public/s2and/1.3/` with `inference/`, `dataset/`, and `source/`.
-Model release `1.3.1` changes only linkage settings, so it publishes `inference/` and `dataset/` under `s2and/1.3.1/` and reuses the `1.3` `source/` bundle.
-Its `dataset/` is the `1.3` bundle with the `1.3.1` model plan.
-Model release `1.3.2` rebinds the `1.3.1` model to a rebuilt name-count index with
-`scripts/release/rebind_name_counts_index.py`, so it publishes only `inference/` under `s2and/1.3.2/`.
-Release `1.4` publishes `inference/` and `dataset/` under `s2and/1.4/` and no `source/` bundle.
-Reuse the dataset bundle for model-only updates with unchanged data.
-Sync `inference` and `dataset` into one fresh local root.
-Verify hashes and repeat installed bulk and incremental smoke checks.
-Run one public step from the [reproduction guide](reproduce.md) on that root.
-
-Record the package, model, research snapshot, and format versions in the release notes.
-Record the common Git ref, asset paths, S3 prefix, manifest hashes, and evaluation decision.
-Replace unpublished placeholders only with verified download locations.
-Resolve every `Update at v1.3 release` note (`git grep -n "Update at v1.3 release"`).
-Tag the exact reviewed source commit.
+Record the package, model, and data versions, exact Git ref, verified download paths, manifest
+hashes, and acceptance decision in the [release notes](release_notes.md). Tag the reviewed source commit.

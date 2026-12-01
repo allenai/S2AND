@@ -1115,11 +1115,7 @@ mod production_schema_contract_tests {
     use std::sync::Arc;
 
     fn py_err_message(err: PyErr) -> String {
-        #[cfg(windows)]
-        if let Some(python_home) = option_env!("S2AND_RUST_PYTHONHOME") {
-            std::env::set_var("PYTHONHOME", python_home);
-        }
-        pyo3::prepare_freethreaded_python();
+        crate::prepare_python_for_test();
         Python::with_gil(|py| {
             err.value(py)
                 .str()
@@ -1402,11 +1398,7 @@ mod language_reliability_tests {
     use std::sync::Arc;
 
     fn py_err_message(err: PyErr) -> String {
-        #[cfg(windows)]
-        if let Some(python_home) = option_env!("S2AND_RUST_PYTHONHOME") {
-            std::env::set_var("PYTHONHOME", python_home);
-        }
-        pyo3::prepare_freethreaded_python();
+        crate::prepare_python_for_test();
         Python::with_gil(|py| {
             err.value(py)
                 .str()
@@ -1619,11 +1611,7 @@ mod filtered_duplicate_detection_tests {
     use std::sync::Arc;
 
     fn py_err_message(err: PyErr) -> String {
-        #[cfg(windows)]
-        if let Some(python_home) = option_env!("S2AND_RUST_PYTHONHOME") {
-            std::env::set_var("PYTHONHOME", python_home);
-        }
-        pyo3::prepare_freethreaded_python();
+        crate::prepare_python_for_test();
         Python::with_gil(|py| {
             err.value(py)
                 .str()

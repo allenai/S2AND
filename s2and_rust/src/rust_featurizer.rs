@@ -305,7 +305,7 @@ mod constraint_key_tests {
     fn views_keep_a_subset_of_the_shared_signature_map() {
         let mut rng = XorShift(0x5eed_0000_0000_0007);
         let full = featurizer(&mut rng, 2);
-        pyo3::prepare_freethreaded_python();
+        crate::prepare_python_for_test();
         let view = Python::with_gil(|py| {
             full.view_with_cluster_seed_sidecars(py, vec!["s1".to_string()], None, None, Some(1))
         })

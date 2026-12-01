@@ -306,7 +306,7 @@ Both full Rust featurization and raw candidate planning reject null
 `author_position`: correct coauthor exclusion and local-window evidence cannot
 be reconstructed without the focal position. Release datasets must satisfy
 this required/non-null contract before training or evaluation; see the
-[v1.3 training and evaluation data stage](../release.md#stage-2-build-training-and-evaluation-data).
+[release data layout](../data.md#folder-layout).
 
 ### `papers.arrow`
 

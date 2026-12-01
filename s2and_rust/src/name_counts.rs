@@ -1286,11 +1286,7 @@ mod name_counts_tests {
     }
 
     fn py_err_message(err: pyo3::PyErr) -> String {
-        #[cfg(windows)]
-        if let Some(python_home) = option_env!("S2AND_RUST_PYTHONHOME") {
-            std::env::set_var("PYTHONHOME", python_home);
-        }
-        pyo3::prepare_freethreaded_python();
+        crate::prepare_python_for_test();
         pyo3::Python::with_gil(|py| err.value(py).to_string())
     }
 

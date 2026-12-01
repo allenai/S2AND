@@ -882,6 +882,9 @@ def convert_runtime_dataset_to_arrow(
     source_hashes = {role: _file_sha256(path) for role, path in provenance_sources.items()}
     signatures = _load_json(sources.signatures_path)
     pair_rows = _validated_fixed_pair_labels(sources, set(signatures))
+    if dataset_name == "augmented":
+        # The model plan publishes augmentation's held-out pairs as test_pairs.json.
+        pair_rows.pop("test_pairs", None)
     raw_papers = {str(paper_id): record for paper_id, record in _load_json(sources.papers_path).items()}
 
     start = time.perf_counter()

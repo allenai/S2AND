@@ -1,8 +1,8 @@
 # Giant-block EPS review
 
-Use the [1.5 runbook](v15_training_design.md#3-review-production-eps) to select the production
-clustering threshold (EPS). Use the B-cubed (B3) sweeps below to diagnose that choice before
-final release evaluation.
+For 1.5, run the standalone `sweep_eps_on_linking_gold.py` on the frozen calibration blocks.
+Review the clustering threshold (EPS), then use `apply_reviewed_eps.py` to stamp the complete model.
+[Production EPS review](v15_training_design.md#review-production-eps) · [Release runbook](release.md#stage-2-train-review-and-stamp)
 
 ## Freeze the inputs
 
@@ -48,6 +48,7 @@ Record the selected EPS, the evidence location, and the tradeoff in the review n
 ~~~powershell
 uv run --offline --no-sync python scripts/eps/apply_reviewed_eps.py `
   --source-model $Candidate --output-model $ReviewedModel --eps $ReviewedEps `
+  --gate-cutoffs $ReviewedFull $ReviewedInit `
   --review-note '<decision, tradeoff, and evidence location>' --output-report "$EpsRun/eps_review.json"
 ~~~
 
@@ -58,6 +59,8 @@ and writes the source and output manifest hashes to the report. Repeat the affec
 with the reviewed model before release.
 
 ## Recorded release decisions
+
+These historical decisions used the 1.3–1.4 models, populations, and review rules.
 
 | Release | Linkage | Reviewed EPS | Key metrics | Review population and caveats |
 | --- | --- | --- | --- | --- |

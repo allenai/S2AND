@@ -2,6 +2,10 @@
 
 ## Unreleased (data release 1.5)
 
+- The 1.5 release prepares gated Arrow and frozen roles, trains and stamps the
+  reviewed model, then writes and verifies the bundles in one pass. The Minimal
+  dataset contains the benchmark plan and frozen linker fit pool for a public
+  refit against the complete inference model. [Release runbook](release.md) · [Public refit](reproduce.md)
 - `Clusterer.predict` with generated distances emits singleton clusters in input block
   order. Its small-block year-gap rule counts the mentions in each requested block, so
   predicting on part of a surname block can change the clusters. Required seed group
@@ -48,18 +52,10 @@
   exact names a conversion writes, and never copies `.<name>.staging-*` or `.<name>.previous-*`
   leftovers.
 - The scrubber removes everything either detector flags, so scrubbed text passes the scan.
-- `write_release_bundles.py` now scrubs free text by default: `--scrub-free-text-emails` became
-  `--no-scrub-free-text-emails`. Verification is on by default and mandatory when publishing a model or fit inputs.
-- `write_release_bundles.py` assembles the release in a sibling staging folder and renames it only
-  after every check passes; any failure, including a corrupt gzip, leaves nothing at the output path.
-  It redacts the source tree, and only verifies the replay, benchmark and pairwise trees: those
-  were redacted at intake and are pinned by manifests, so an unredacted value there fails with a
-  request to re-run intake. It refuses leftover conversion folders. Its strict scan reads gzip members, UTF-8, UTF-16 and
-  UTF-32 text, Arrow and Parquet text and binary columns, schema and nested field names and metadata,
-  pickles, and file names. It fails on undecodable text, other file types, and Arrow column types it
-  cannot read, and never prints a matched address.
-  Before the rename it opens the dataset bundle, merged with the count index as users sync it, with
-  the normal release-root reader, and checks every conversion provenance record.
+- `write_release_bundles.py` assembles the bundles in a staging directory and
+  publishes after verifying the merged root, conversion provenance, and strict
+  plaintext-email scan. The scan checks data, text, schemas, metadata, and paths
+  without printing any matched address.
 - LightGBM inputs keep missing values as NaN; nothing fills them. The pairwise and linker feature
   contracts move to version 4. Retrain both heads and the linker because the linker aggregates the
   pairwise SPECTER feature. Use `1.0.0b14` for 1.4 and earlier models. The contract-1 raw paper-year rule is
@@ -117,7 +113,7 @@
 - `Clusterer` scores pairs only inside the Rust extension. Its `classifier` and
   `nameless_classifier` must be `NativeLightGBMBinaryClassifier` objects; scoring a pair with
   any other classifier raises `TypeError`. To cluster with a fitted `PairwiseModeler`, save its
-  booster and load the file, as [the training guide](training.md#fit-the-clusterer) shows.
+  booster and load the file. See the [training guide](training.md#publish-and-reload-a-trained-model).
   Loaded production models are unchanged, and so are their outputs. Precomputed distances
   still need no classifier. A request with at least one pair needs one, even when constraints
   or supervision decide every pair.
@@ -653,7 +649,7 @@ See the [canonical name contract](canonical_names.md#canonical-name-contract).
   and optional clusters by SHA-256. Model plans bind fixed-pair inputs
   independently. The converter verifies source content before publishing the
   root manifest and removes stale optional pair files on overwrite.
-- `package_corrected_datasets.py` builds a portable corrected snapshot with
+- The 1.3 snapshot packager built a portable corrected snapshot with
   complete incremental inputs and one common count index. Corrected source
   records preserve full paper text where available. Existing giant replay
   sources have no full abstracts.
@@ -683,7 +679,7 @@ See the [canonical name contract](canonical_names.md#canonical-name-contract).
   external model and data before publication.
 - `VERSION` accepts pre-releases such as `1.0.0b1`. `sync_version.py` writes
   the corresponding Cargo version, such as `1.0.0-beta.1`. The release workflow
-  can build a pre-release from any branch. See [beta pre-releases](release.md#beta-pre-releases).
+  can build a pre-release from any branch. See [the release workflow](../.github/workflows/release-rust.yml).
 - Code uses the MIT license and distributed data assets use CC BY 4.0. See
   [LICENSE](../LICENSE) and [LICENSE-DATA](../LICENSE-DATA). The distribution
   includes notices for bundled CLD2 and mimalloc.
@@ -833,13 +829,9 @@ both timings were recorded.
 | `s_gupta` | Within 2% | 3.7 → 3.3 |
 | `a_silva` | Within 2% | n/a |
 
-**Update at v1.3 release:** Release-grade v1.3 memory and throughput gates
-remain pending.
-
 ### Status
 
-- **Update at v1.3 release:** The `inference`, `dataset`, and `source` bundles
-  are on S3. The current production model is `1.3.2` at
+- The 1.3 `inference`, `dataset`, and `source` bundles are on S3. Model `1.3.2` is at
   `s3://ai2-s2-research-public/s2and/1.3.2/inference/`. Use the `1.3.1`
   dataset bundle to evaluate it. Model `1.3.1` remains available under
   `s2and/1.3.1/inference/`. See [data and models](data.md).

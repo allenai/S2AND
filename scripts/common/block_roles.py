@@ -76,6 +76,7 @@ class BlockRoles:
         """Reject roles built with a different policy or containing excluded ORCIDs."""
         from scripts.common.orcid_references import EXCLUDED_ORCID_GROUPS, excluded_orcid_groups_digest
 
+        self._require_full_roles()
         if (
             self.evidence_sha256 is not None and self.excluded_orcid_groups_sha256 != excluded_orcid_groups_digest()
         ) or any(not orcids.isdisjoint(EXCLUDED_ORCID_GROUPS) for orcids in self.block_orcids.values()):

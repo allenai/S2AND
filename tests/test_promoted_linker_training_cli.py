@@ -77,7 +77,6 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
     del tasks["linker_input_binding"]
     del tasks["block_role_assignments_sha256"]
     del tasks["block_bindings"]
-    tasks["s2and_version"] = "1.5.0b1"
     manifest_path = public / "manifest.json"
     manifest_path.write_text(json.dumps(tasks), encoding="utf-8")
     roles_path = public / "assignments.json"

@@ -17,6 +17,7 @@ import pandas as pd
 
 from s2and._sha256 import is_lowercase_sha256, sha256_file
 from s2and.arrow_inputs import ArrowDataset
+from s2and.arrow_provenance import PROVENANCE_FILENAME, verify_conversion_provenance
 from s2and.arrow_training import build_training_anddata_from_arrow
 from s2and.data import ANDData, _map_fixed_pair_labels
 from s2and.production_training_contract import (
@@ -26,14 +27,81 @@ from s2and.production_training_contract import (
     ModelDataset,
     load_development_splits,
 )
+from scripts.common.arrow_roots import read_json_object
 from scripts.common.unknown_signatures import UnknownSignatures, load_declared_unknown_signatures
 
 # ANDData defaults; pair counts matter only where pairs are sampled for training.
 _DEFAULT_TRAIN_PAIRS_SIZE = 30_000
 _DEFAULT_VAL_PAIRS_SIZE = 5_000
 POPULATION_CORRECTIONS_NAME = "population_corrections.json"
-BENCHMARK_PERMISSIONS_NAME = "permissions.json"
 _POPULATION_CORRECTION_FIELDS = {"original_block_membership_sha256", "corrected_block_membership_sha256"}
+_CONVERSION_SOURCE_ROLES = {"signatures", "papers", "specter_embeddings"}
+
+
+def benchmark_source_digests(source: Path, heldout_pairs: Path) -> dict[str, str]:
+    """Hash the gated Arrow inputs and fixed-pair sources for one dataset."""
+    paths = {
+        "signatures": source / f"{source.name}_signatures.json",
+        "papers": source / f"{source.name}_papers.json",
+        "specter_embeddings": source / f"{source.name}_specter2.pkl",
+        "heldout_pairs": heldout_pairs,
+    }
+    for role, path in (
+        ("clusters", source / f"{source.name}_clusters.json"),
+        *((role, source / f"{role}.csv") for role in ("train_pairs", "val_pairs", "test_pairs")),
+    ):
+        if path.is_file():
+            paths[role] = path
+    return {role: sha256_file(path) for role, path in paths.items()}
+
+
+def permission_digests(path: Path) -> dict[str, str]:
+    """Check the permissions shared by benchmark and request intake."""
+    digests = read_json_object(path).get("permission_sha256")
+    if (
+        not isinstance(digests, dict)
+        or digests.keys() != {"s2ag", "abstracts"}
+        or not all(map(is_lowercase_sha256, digests.values()))
+    ):
+        raise ValueError(f"Invalid permission digests: {path}")
+    return digests
+
+
+def benchmark_permission_sources(path: Path) -> dict[str, dict[str, str]]:
+    """Read the gated dataset source hashes declared in a permission receipt."""
+    payload = read_json_object(path)
+    sources = payload.get("dataset_source_sha256")
+    if (
+        payload.keys() != {"permission_sha256", "dataset_source_sha256"}
+        or not isinstance(sources, dict)
+        or any(
+            not isinstance(roles, dict) or not all(map(is_lowercase_sha256, roles.values()))
+            for roles in sources.values()
+        )
+    ):
+        raise ValueError(f"Invalid dataset source digests in {path}")
+    return sources
+
+
+def require_gated_conversion(
+    directory: Path, source_hashes: Mapping[str, str], *, fixed_pairs: bool, heldout_sha256: str
+) -> None:
+    """Verify the conversion and held-out pairs against the permission receipt."""
+    required = _CONVERSION_SOURCE_ROLES | {"heldout_pairs"}
+    optional: set[str] = set()
+    if fixed_pairs:
+        required |= {"train_pairs", "val_pairs"}
+        optional.add("test_pairs")
+    else:
+        required.add("clusters")
+    if not required <= source_hashes.keys() <= required | optional:
+        raise ValueError(f"Unexpected gated source roles for {directory.name!r}")
+    if source_hashes["heldout_pairs"] != heldout_sha256:
+        raise ValueError(f"Held-out pairs differ from the gated source for {directory.name!r}")
+    expected = {role: digest for role, digest in source_hashes.items() if role != "heldout_pairs"}
+    verify_conversion_provenance(directory, expected_source_sha256=expected)
+    if read_json_object(directory / PROVENANCE_FILENAME)["sources"].keys() != expected.keys():
+        raise ValueError(f"Unexpected conversion source roles for {directory.name!r}")
 
 
 def load_population_corrections(directory: Path) -> dict[str, dict[str, str]]:

@@ -11,9 +11,12 @@ import re
 import shutil
 import sys
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from packaging.version import Version
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +27,7 @@ from s2and._atomic_io import write_fresh_json  # noqa: E402
 from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.arrow_provenance import PROVENANCE_FILENAME  # noqa: E402
 from s2and.production_bundle_contract import COMPLETE_BUNDLE_KIND, infer_bundle_kind  # noqa: E402
+from s2and.production_training_contract import ModelPlan, load_model_plan  # noqa: E402
 from scripts.common.arrow_roots import read_json_object, write_root_manifest  # noqa: E402
 from scripts.common.block_roles import (  # noqa: E402
     BLOCK_BINDINGS_FIELD,
@@ -32,11 +36,11 @@ from scripts.common.block_roles import (  # noqa: E402
 )
 from scripts.common.email_redaction import redact_source_tree, scan_tree_for_plaintext_emails  # noqa: E402
 from scripts.common.identity_ledger import INTAKE_SOURCE_RECORD  # noqa: E402
+from scripts.common.plan_datasets import permission_digests  # noqa: E402
 from scripts.common.release_root_checks import (  # noqa: E402
     INDEX_FILES,
     arrow_release_files,
     pairwise_release_files,
-    permission_digests,
     release_name,
     require_directory_inventory,
     validate_release_root,
@@ -45,8 +49,10 @@ from scripts.common.stage0_invariants import require_fit_pool_coverage, require_
 
 _WINDOWS_NOT_SAME_DEVICE = 17
 _LOCAL_PATH = re.compile(
-    r"(?i)(?<![\w./:\\])(?:file:/|[a-z]:[\w./\\-]|~[\w.-]*[\\/]|"
-    r"[\\/]{2}(?=[\w?.])|[/\\](?=[\w.]))"
+    # Consume URLs whole so their scheme and absolute URL paths do not match.
+    r"(?i)(?<![\w./\\])(?:"
+    r"(?P<local>file:/|[a-z]:[\w./\\-]|~[\w.-]*[\\/]|[\\/]{2}(?=[\w?.])|[/\\](?=[\w.]))"
+    r"|[a-z][a-z0-9+.-]+://[^\s<>\"'`,;]+)"
 )
 _TEXT_SUFFIXES = {".csv", ".json", ".jsonl", ".lgb", ".log", ".md", ".toml", ".txt", ".tsv", ".yaml", ".yml"}
 
@@ -66,13 +72,34 @@ def _place(source: Path, target: Path) -> None:
 
 def _local_path_in(value: Any) -> bool:
     if isinstance(value, str):
-        return _LOCAL_PATH.search(value) is not None
+        return any(match["local"] is not None for match in _LOCAL_PATH.finditer(value))
     if isinstance(value, dict):
         return any(_local_path_in(key) or _local_path_in(item) for key, item in value.items())
     return isinstance(value, list) and any(map(_local_path_in, value))
 
 
-def _check_text(path: Path) -> None:
+def _metadata_has_local_path(metadata: Mapping[bytes, bytes] | None) -> bool:
+    return bool(metadata) and any(
+        _local_path_in(value.decode("utf-8", errors="replace")) for value in metadata.values()
+    )
+
+
+def _field_has_local_path(field: pa.Field) -> bool:
+    return _metadata_has_local_path(field.metadata) or any(
+        _field_has_local_path(field.type.field(index)) for index in range(field.type.num_fields)
+    )
+
+
+def _check_artifact_paths(path: Path) -> None:
+    if path.suffix in {".arrow", ".parquet"}:
+        if path.suffix == ".arrow":
+            with pa.memory_map(str(path), "r") as source:
+                schema = pa.ipc.open_file(source).schema
+        else:
+            schema = pq.read_schema(path)
+        if _metadata_has_local_path(schema.metadata) or any(map(_field_has_local_path, schema)):
+            raise ValueError(f"Machine-local path in {path.name} schema metadata")
+        return
     compressed = path.suffix.lower() == ".gz"
     suffix = (path.with_suffix("") if compressed else path).suffix.lower()
     if suffix not in _TEXT_SUFFIXES:
@@ -84,12 +111,12 @@ def _check_text(path: Path) -> None:
         elif suffix == ".jsonl":
             found = any(_local_path_in(json.loads(line)) for line in stream if line.strip())
         else:
-            found = any(_LOCAL_PATH.search(line) for line in stream)
+            found = any(map(_local_path_in, stream))
     if found:
         raise ValueError(f"Machine-local path in {path.name}")
 
 
-def _place_pairwise(data: Path, dataset: Path, plan: dict[str, Any]) -> None:
+def _place_pairwise(data: Path, dataset: Path, plan: ModelPlan) -> None:
     files = pairwise_release_files(data, plan)
     # Allow private working artifacts elsewhere in the work root.
     selected = {path.parent for path in files if path.name in {"test_blocks.json", PROVENANCE_FILENAME}}
@@ -208,7 +235,7 @@ def _verify_privacy(output: Path, *, verify_plaintext: bool) -> None:
                 raise ValueError(f"{directory}/ contains emails intake did not redact: {pending}")
     for path in output.rglob("*"):
         if path.is_file():
-            _check_text(path)
+            _check_artifact_paths(path)
     if verify_plaintext and (findings := scan_tree_for_plaintext_emails(output, strict=True)):
         sample = ", ".join(f"{item['path']} ({item['location']})" for item in findings[:5])
         raise ValueError(f"Plaintext email scan found {len(findings)} match(es) or unreadable files: {sample}")
@@ -261,9 +288,13 @@ def write_release_bundles(
         raise FileExistsError(output_root)
     final = output_root.resolve()
     final.parent.mkdir(parents=True, exist_ok=True)
-    plan = read_json_object(data / "pairwise/model_plan.json")
-    version = plan["release_version"]
-    Version(version)
+    plan = load_model_plan(data / "pairwise/model_plan.json")
+    version = plan.release_version
+    if model is not None and Version(version).release >= (1, 5) and linker_tasks is None:
+        raise ValueError(
+            "Publishing a complete 1.5+ model requires --linker-tasks, --block-role-assignments, "
+            "and --linker-training-report"
+        )
     with tempfile.TemporaryDirectory(dir=final.parent, prefix=f".{final.name}.staging-") as temporary:
         staging = Path(temporary) / "release"
         dataset, inference = staging / "dataset", staging / "inference"
@@ -291,7 +322,7 @@ def write_release_bundles(
         write_root_manifest(
             dataset,
             dataset_manifests={
-                name: f"benchmarks/{name}/manifest.json" for name in plan["datasets"] if name != "augmented"
+                name: f"benchmarks/{name}/manifest.json" for name in plan.datasets if name != "augmented"
             },
             release_version=version,
         )

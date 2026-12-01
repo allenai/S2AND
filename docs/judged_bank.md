@@ -7,7 +7,7 @@ Run `python -m scripts.judging.judged_bank` from the repository root through the
 Use an existing EPS replay with one explicit EPS. For example, reuse available distance caches:
 
 ```text
-uv run --offline --no-sync python -m scripts.eps.sweep_eps_on_linking_gold --dataset DATASET --arrow-root ARROW_ROOT --model-path MODEL --batching-threshold 15000 --distance-cache-dir DISTANCES --output-dir SWEEP_DIR --eps-values 0.38 --capture-dir CAPTURE_DIR
+uv run --offline --no-sync python -m scripts.eps.sweep_eps_on_linking_gold --dataset DATASET --arrow-root ARROW_ROOT --model-path MODEL --batching-threshold 15000 --distance-cache-dir DISTANCES --output-dir SWEEP_DIR --eps-values 0.38 --capture-dir CAPTURE_DIR --block-role-assignments freeze/assignments.json --identity-evidence evidence/manifest.json
 ```
 
 The replay writes one Parquet file per block. Each row is the last linker decision for one

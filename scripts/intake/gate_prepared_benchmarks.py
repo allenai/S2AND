@@ -10,10 +10,10 @@ from typing import Any
 import ijson
 
 from s2and.incremental_linking.contracts import canonical_json_digest
-from s2and.production_training_contract import block_membership_sha256
+from s2and.production_training_contract import BENCHMARK_PERMISSIONS_NAME, block_membership_sha256
 from scripts.common.plan_datasets import (
-    BENCHMARK_PERMISSIONS_NAME,
     POPULATION_CORRECTIONS_NAME,
+    benchmark_source_digests,
     load_population_corrections,
 )
 from scripts.common.unknown_signatures import resolve_unknown_signature_sidecar
@@ -138,10 +138,8 @@ def _gate_benchmark(
             )
         original_digest = _development_digest(original)
         corrected_digest = _development_digest(populations)
-        if prior_correction is not None:
-            if prior_correction["corrected_block_membership_sha256"] != original_digest:
-                raise ValueError(f"Prepared development identities differ from prior correction: {name}")
-            original_digest = prior_correction["original_block_membership_sha256"]
+        if prior_correction is not None and prior_correction["corrected_block_membership_sha256"] != original_digest:
+            raise ValueError(f"Prepared development identities differ from prior correction: {name}")
         if original_digest != corrected_digest:
             correction = {
                 "original_block_membership_sha256": original_digest,
@@ -188,14 +186,20 @@ def gate_prepared_benchmarks(
     abstract_allowed = load_paper_id_set(abstract_allowed_papers)
     prior_corrections = load_population_corrections(prepared)
     corrections = {}
+    sources = {}
     output.mkdir(parents=True, exist_ok=False)
     for name, report in datasets.items():
         if correction := _gate_benchmark(
             name, prepared, output, allowed, abstract_allowed, report, prior_corrections.get(name)
         ):
             corrections[name] = correction
+        sources[name] = benchmark_source_digests(
+            output / "benchmark_source" / name, output / "heldout" / name / "test_pairs.json"
+        )
     if (prepared / "augmented").is_dir():
-        _gate_augmentation(prepared / "augmented", output / "augmented", allowed, abstract_allowed)
+        augmented = output / "augmented"
+        _gate_augmentation(prepared / "augmented", augmented, allowed, abstract_allowed)
+        sources["augmented"] = benchmark_source_digests(augmented, augmented / "test_pairs.json")
     if corrections:
         write(output / POPULATION_CORRECTIONS_NAME, corrections)
     write(output / "population_summary.json", summary)
@@ -206,7 +210,8 @@ def gate_prepared_benchmarks(
             "permission_sha256": {
                 "s2ag": canonical_json_digest(sorted(allowed)),
                 "abstracts": canonical_json_digest(sorted(abstract_allowed)),
-            }
+            },
+            "dataset_source_sha256": sources,
         },
     )
 

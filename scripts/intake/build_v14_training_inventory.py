@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import re
 import tempfile
@@ -98,11 +99,13 @@ def _historical_table_plan(
     return plan
 
 
-def _historical_query_origins(root: Path, bundle: Mapping[str, Any]) -> dict[str, dict[str, str]]:
+def _historical_query_origins(
+    root: Path, bundle: Mapping[str, Any], manifests: Mapping[str, Path]
+) -> dict[str, dict[str, str]]:
     """Read the origin IDs of synthetic initial-only training queries."""
     path = root / "incremental_patent_tasks/initial_query_source_map.jsonl"
     expected = bundle.get("initial_query_sources_sha256")
-    origins: dict[str, dict[str, str]] = defaultdict(dict)
+    origins: dict[str, dict[str, dict[str, str]]] = defaultdict(dict)
     if expected is not None and (not path.is_file() or sha256_file(path) != expected):
         raise ValueError(f"Historical initial-query source-map SHA-256 mismatch: {path}")
     if path.is_file():
@@ -111,10 +114,47 @@ def _historical_query_origins(root: Path, bundle: Mapping[str, Any]) -> dict[str
                 row = json.loads(line)
                 clone, signature = row["initial_query_signature_id"], row["source_query_signature_id"]
                 entries = origins[row["dataset"]]
-                if clone in entries or not signature or signature == clone or signature.startswith("visibleq:"):
+                if (
+                    not isinstance(clone, str)
+                    or not clone.startswith("visibleq:")
+                    or clone in entries
+                    or not isinstance(signature, str)
+                    or not signature
+                    or signature.startswith("visibleq:")
+                ):
                     raise ValueError(f"Invalid historical query origin: {path}: {clone!r}")
-                entries[clone] = signature
-    return origins
+                entries[clone] = row
+    verified: dict[str, dict[str, str]] = {}
+    for name, manifest in manifests.items():
+        entries = origins.get(name, {})
+        needed = set(entries) | {row["source_query_signature_id"] for row in entries.values()}
+        papers: dict[str, str] = {}
+        signatures = manifest.parent / read_json_object(manifest)["paths"]["signatures"]
+        with pa.memory_map(str(signatures), "r") as source:
+            reader = pa.ipc.open_file(source)
+            for index in range(reader.num_record_batches):
+                batch = reader.get_batch(index).select(["signature_id", "paper_id"])
+                for sid, paper in zip(batch.column(0).to_pylist(), batch.column(1).to_pylist(), strict=True):
+                    if sid.startswith("visibleq:") and sid not in entries:
+                        raise ValueError(f"Derived query has no source-map origin: {name}/{sid}")
+                    if sid in needed:
+                        if sid in papers or not isinstance(paper, str) or not paper:
+                            raise ValueError(f"Source-map signature requires one nonempty paper ID: {name}/{sid}")
+                        papers[sid] = paper
+        if missing := needed - papers.keys():
+            raise ValueError(f"Source-map records are absent from dataset {name!r}: {sorted(missing)[:5]}")
+        verified[name] = {}
+        for clone, row in entries.items():
+            signature = row["source_query_signature_id"]
+            paper, clone_paper = papers[signature], papers[clone]
+            if row.get("source_paper_id", paper) != paper or row.get("initial_paper_id", clone_paper) != clone_paper:
+                raise ValueError(f"Source-map paper differs from the Arrow signature: {name}/{clone}")
+            payload = json.dumps(["initial-source-v1", signature, paper], ensure_ascii=False, separators=(",", ":"))
+            digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            if clone != f"visibleq:{digest}" or clone_paper != f"visiblep:{digest}":
+                raise ValueError(f"Derived query IDs differ from the source-map origin: {name}/{clone}")
+            verified[name][clone] = signature
+    return verified
 
 
 def _training_linker_mentions(root: Path) -> Iterator[tuple[pa.RecordBatch, int, int]]:
@@ -126,7 +166,7 @@ def _training_linker_mentions(root: Path) -> Iterator[tuple[pa.RecordBatch, int,
     member_paths = assets["candidate_members"]["datasets"]
     datasets = generic_dataset_manifests(root)
     corpus_datasets = {name for name in datasets if normalize_block_key(name) in V14_LINKER_GIANTS}
-    origins = _historical_query_origins(root, bundle)
+    origins = _historical_query_origins(root, bundle, {name: datasets[name] for name in sorted(corpus_datasets)})
     queries: dict[str, set[str]] = defaultdict(set)
     components: dict[str, set[str]] = defaultdict(set)
     fields = ["dataset", "query_signature_id", "candidate_component_key"]

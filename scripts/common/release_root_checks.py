@@ -13,7 +13,7 @@ from packaging.version import Version
 
 from s2and._sha256 import is_lowercase_sha256, sha256_file
 from s2and.arrow_inputs import RAW_PLANNER_ARROW_BATCH_INDEX_KEYS, ArrowDataset, read_arrow_collection_root
-from s2and.arrow_provenance import PROVENANCE_FILENAME, verify_conversion_provenance
+from s2and.arrow_provenance import PROVENANCE_FILENAME
 from s2and.arrow_schema import _contract_tables
 from s2and.incremental_linking.contracts import DEFAULT_RETRIEVAL_TOP_K
 from s2and.name_counts_index import NameCountsIndex
@@ -22,7 +22,13 @@ from s2and.production_model import load_production_model
 from s2and.production_training_contract import ModelPlan, load_model_plan, load_packaged_artifact_authority
 from scripts.common.arrow_roots import read_json_object, resolved_manifest_artifact_path
 from scripts.common.block_roles import load_block_roles
-from scripts.common.plan_datasets import load_population_corrections, require_arrow_plan
+from scripts.common.plan_datasets import (
+    benchmark_permission_sources,
+    load_population_corrections,
+    permission_digests,
+    require_arrow_plan,
+    require_gated_conversion,
+)
 from scripts.common.stage0_invariants import (
     fit_pool_task_content_digest,
     require_fit_pool_coverage,
@@ -49,19 +55,6 @@ def release_name(name: str) -> str:
     return name
 
 
-def permission_digests(path: Path) -> dict[str, str]:
-    """Check the permissions shared by benchmark and request intake."""
-    payload = read_json_object(path)
-    digests = payload.get("permission_sha256")
-    if (
-        not isinstance(digests, dict)
-        or digests.keys() != {"s2ag", "abstracts"}
-        or not all(map(is_lowercase_sha256, digests.values()))
-    ):
-        raise ValueError(f"Invalid permission digests: {path}")
-    return digests
-
-
 def check_name_counts_path(manifest: Path, paths: Mapping[str, Any], index: Path) -> None:
     """Check that the recorded relative path reaches the shared index."""
     actual = resolved_manifest_artifact_path(manifest, paths.get("name_counts_index"), key="name_counts_index")
@@ -82,8 +75,7 @@ def arrow_release_files(directory: Path, index: Path, *, sidecars: Collection[st
     # Converter manifests can also name the cluster labels and fixed pair files.
     for role, filename in (
         ("clusters", f"{directory.name}_clusters.json"),
-        ("train_pairs", "train_pairs.csv"),
-        ("val_pairs", "val_pairs.csv"),
+        *((role, f"{role}.csv") for role in ("train_pairs", "val_pairs", "test_pairs")),
     ):
         if role in paths and filename in sidecars:
             expected[role] = filename
@@ -92,44 +84,45 @@ def arrow_release_files(directory: Path, index: Path, *, sidecars: Collection[st
     return {"manifest.json", *sidecars, *(path for key, path in paths.items() if key != "name_counts_index")}
 
 
-def pairwise_release_files(root: Path, plan: Mapping[str, Any]) -> set[Path]:
+def pairwise_release_files(root: Path, plan: ModelPlan) -> set[Path]:
     """Resolve the public paths a frozen model plan may use without rebinding it."""
     files = {Path("pairwise/model_plan.json"), Path("pairwise/permissions.json")}
     corrections = Path("pairwise/population_corrections.json")
     if (root / corrections).exists():
         files.add(corrections)
-    for name, entries in plan["datasets"].items():
+    for name, dataset in plan.datasets.items():
         release_name(name)
         augmented = name == "augmented"
         directory = Path("pairwise/augmented") if augmented else Path("benchmarks") / name
-        sidecars = {"train_pairs.csv", "val_pairs.csv"} if augmented else {f"{name}_clusters.json"}
         roles = {"arrow": directory / "manifest.json"}
         heldout = Path("pairwise/heldout") / name
-        if augmented:
+        if dataset.split_mode == "fixed_pairs":
+            sidecars = {"train_pairs.csv", "val_pairs.csv"}
+            if "test_pairs" in read_json_object(root / roles["arrow"])["paths"]:
+                sidecars.add("test_pairs.csv")
             roles.update({key: directory / f"{key}.csv" for key in ("train_pairs", "val_pairs")})
             # Preserve the plan produced before test pairs moved alongside the augmented tables.
-            legacy = heldout / "test_pairs.json"
+            heldout_pairs = heldout / "test_pairs.json"
             roles["heldout_pairs"] = (
-                legacy
-                if entries["heldout_pairs"]["path"] == "heldout/augmented/test_pairs.json"
-                else directory / "test_pairs.json"
+                directory / "test_pairs.json"
+                if augmented and dataset.files["heldout_pairs"] != root / heldout_pairs
+                else heldout_pairs
             )
         else:
+            sidecars = {f"{name}_clusters.json"}
             roles.update(
                 clusters=directory / f"{name}_clusters.json",
                 heldout_blocks=heldout / "test_blocks.json",
                 heldout_pairs=heldout / "test_pairs.json",
                 dev_splits=Path("pairwise/dev_splits") / f"{name}.json",
             )
-            if "excluded_signatures" in entries:
+            if "excluded_signatures" in dataset.files:
                 roles["excluded_signatures"] = Path("pairwise/excluded") / f"{name}.json"
         unknown = resolve_unknown_signature_sidecar(root / directory)
         if unknown is not None:
             roles["unknown_signatures"] = directory / unknown.name
             sidecars.add(unknown.name)
-        if set(entries) != set(roles) or any(
-            (root / "pairwise" / entries[role]["path"]).resolve() != root / path for role, path in roles.items()
-        ):
+        if dataset.files != {role: root / path for role, path in roles.items()}:
             raise ValueError(f"Unexpected public model plan paths for {name!r}")
         files.update(roles.values())
         # Include the augmented test pairs beside its Arrow tables in every publication.
@@ -144,14 +137,20 @@ def pairwise_release_files(root: Path, plan: Mapping[str, Any]) -> set[Path]:
 
 
 def require_directory_inventory(directory: Path, files: Collection[str], *, source_only: Collection[str] = ()) -> None:
-    """Reject files or subdirectories outside a selected artifact directory's allowlist."""
-    children = {path.name: path for path in directory.iterdir()}
-    unexpected = children.keys() - set(files) - set(source_only)
+    """Require the declared regular files and their parent directories."""
+    required = {Path(name) for name in files}
+    allowed = required | {Path(name) for name in source_only}
+    directories = {parent for path in allowed for parent in path.parents} - {Path(".")}
+    children = {path.relative_to(directory): path for path in directory.rglob("*")}
+    unexpected = children.keys() - allowed - directories
     if directory.is_symlink() or unexpected:
-        raise ValueError(f"Unexpected release files in {directory}: {sorted(unexpected)}")
-    if missing := set(files) - children.keys():
-        raise ValueError(f"Missing release files in {directory}: {sorted(missing)}")
-    if any(path.is_symlink() or not path.is_file() for path in children.values()):
+        raise ValueError(f"Unexpected release files in {directory}: {sorted(path.as_posix() for path in unexpected)}")
+    if missing := required - children.keys():
+        raise ValueError(f"Missing release files in {directory}: {sorted(path.as_posix() for path in missing)}")
+    if any(
+        path.is_symlink() or not (path.is_dir() if name in directories else path.is_file())
+        for name, path in children.items()
+    ):
         raise ValueError(f"Expected regular release files in {directory}")
 
 
@@ -161,6 +160,17 @@ def _require_columns(path: Path, columns: list[str], allowed: set[str], *, exact
         raise ValueError(f"Unexpected columns in {path.name}: {sorted(extra)}")
     if exact and set(columns) != allowed:
         raise ValueError(f"Missing columns in {path.name}: {sorted(allowed - set(columns))}")
+
+
+def _require_arrow_columns(manifest: Path) -> None:
+    paths = read_json_object(manifest)["paths"]
+    contract = _contract_tables()
+    for table in RAW_PLANNER_ARROW_BATCH_INDEX_KEYS:
+        path = manifest.parent / paths[table]
+        with pa.memory_map(str(path), "r") as source:
+            _require_columns(
+                path, pa.ipc.open_file(source).schema.names, {column["name"] for column in contract[table]}
+            )
 
 
 def _open_arrow(directory: Path) -> str:
@@ -237,12 +247,7 @@ def _validate_linker(root: Path, index_digest: str) -> tuple[set[Path], dict[str
         request_files = arrow_release_files(request, root / "name_counts_index")
         files.update(request / filename for filename in request_files)
         files.add(seed)
-        for key in RAW_PLANNER_ARROW_BATCH_INDEX_KEYS:
-            path = request / f"{key}.arrow"
-            with pa.memory_map(str(path), "r") as source:
-                _require_columns(
-                    path, pa.ipc.open_file(source).schema.names, {col["name"] for col in _contract_tables()[key]}
-                )
+        _require_arrow_columns(request / "manifest.json")
         _require_columns(seed, pq.read_schema(seed).names, {"signature_id", "component_key"}, exact=True)
         if _open_arrow(request) != spec["arrow_generation_id"]:
             raise ValueError(f"Frozen linker Arrow generation changed for {block!r}")
@@ -299,6 +304,8 @@ def _validate_model(
         raise ValueError("Published linker task binding differs from the production model")
     if training_report is not None:
         report = read_json_object(training_report)
+        if report.get("smoke_mode") is not False or report.get("max_query_groups_per_table") is not None:
+            raise ValueError("Cannot publish a model with a smoke-mode or query-limited linker training report")
         for key, value in {
             **expected,
             "fit_pool_task_content_sha256": content_digest,
@@ -338,21 +345,34 @@ def validate_release_root(release_root: Path, *, linker_training_report: Path | 
     model = root / f"production_model_v{version}"
     plan_path = root / "pairwise/model_plan.json"
     checksums = root / "checksums.json"
-    if Version(version).release >= (1, 5) and not checksums.is_file():
+    require_v15 = Version(version).release >= (1, 5)
+    if require_v15 and not checksums.is_file():
         raise ValueError("Published release requires dataset/checksums.json")
+    index_path = root / "name_counts_index"
+    index_files = read_json_object(index_path / "manifest.json")["files"]
+    require_directory_inventory(index_path, {"manifest.json", *(f"{release_name(name)}.bin" for name in index_files)})
+    plan = load_model_plan(plan_path) if plan_path.is_file() else None
     files = {Path(name) for name in DATASET_ROOT_FILES}
     if checksums.is_file():
-        files.update(pairwise_release_files(root, read_json_object(plan_path)))
-        permissions = read_json_object(root / "pairwise/permissions.json")
-        if permissions.keys() != {"permission_sha256"}:
-            raise ValueError("Unexpected fields in pairwise/permissions.json")
-        permission_digests(root / "pairwise/permissions.json")
+        if plan is None or (require_v15 and plan.permissions_sha256 is None):
+            raise ValueError("Published release requires a model plan that binds pairwise/permissions.json")
+        files.update(pairwise_release_files(root, plan))
+        permissions_path = root / "pairwise/permissions.json"
+        permission_digests(permissions_path)
+        source_hashes = benchmark_permission_sources(permissions_path)
+        for name, dataset in plan.datasets.items():
+            if name not in source_hashes:
+                raise ValueError(f"{name}: missing dataset source digests in {permissions_path}")
+            require_gated_conversion(
+                dataset.files["arrow"].parent,
+                source_hashes[name],
+                fixed_pairs=dataset.split_mode == "fixed_pairs",
+                heldout_sha256=dataset.sha256["heldout_pairs"],
+            )
         load_population_corrections(root / "pairwise")
-        for relative in files:
-            if relative.name == PROVENANCE_FILENAME:
-                verify_conversion_provenance(root / relative.parent, expected_source_sha256={})
 
-    plan = load_model_plan(plan_path) if plan_path.is_file() else None
+    for manifest in benchmarks.values():
+        _require_arrow_columns(manifest)
     if plan is not None:
         require_arrow_plan(plan.datasets)
         if plan.release_version != version:
@@ -365,6 +385,7 @@ def validate_release_root(release_root: Path, *, linker_training_report: Path | 
             manifest = augmented.files["arrow"]
             check_name_counts_path(manifest, read_json_object(manifest)["paths"], root / "name_counts_index")
             _open_arrow(manifest.parent)
+            _require_arrow_columns(manifest)
             public_pairs = manifest.parent / "test_pairs.json"
             if checksums.is_file() and public_pairs != augmented.files["heldout_pairs"]:
                 if not public_pairs.is_file() or sha256_file(public_pairs) != augmented.sha256["heldout_pairs"]:
@@ -378,8 +399,12 @@ def validate_release_root(release_root: Path, *, linker_training_report: Path | 
         if not model.is_dir():
             raise ValueError("Published linker tasks require the complete production model")
     if model.exists():
+        if require_v15 and not (root / "linker").is_dir():
+            raise ValueError("A complete 1.5+ release model requires linker/ artifacts")
         if plan is None:
             raise ValueError("Complete production model requires a published model plan")
+        hashes = read_json_object(model / "manifest.json")["sha256"]
+        require_directory_inventory(model, {"manifest.json", *hashes})
         _validate_model(model, plan, index.manifest_sha256, binding, content_digest, linker_training_report)
     if checksums.is_file():
         _validate_checksums(root, files, model.name)

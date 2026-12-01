@@ -7,17 +7,19 @@ import shutil
 from collections.abc import Collection, Sequence
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import Any, cast
 
+import pandas as pd
 import pyarrow.ipc as ipc
 
 from s2and._atomic_io import write_fresh_json
-from s2and._sha256 import is_lowercase_sha256, sha256_file
+from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
-from s2and.arrow_provenance import verify_conversion_provenance
 from s2and.arrow_schema import validate_arrow_schema
+from s2and.data import ANDData, _map_fixed_pair_labels
 from s2and.feature_port import read_arrow_signature_ids
 from s2and.production_training_contract import (
+    BENCHMARK_PERMISSIONS_NAME,
     DEV_SPLITS_ROLE,
     EXCLUDED_SIGNATURES_ROLE,
     UNKNOWN_SIGNATURES_ROLE,
@@ -26,9 +28,12 @@ from s2and.production_training_contract import (
     parse_eps_policy,
 )
 from scripts.common.plan_datasets import (
-    BENCHMARK_PERMISSIONS_NAME,
     POPULATION_CORRECTIONS_NAME,
+    benchmark_permission_sources,
+    benchmark_source_digests,
     load_population_corrections,
+    permission_digests,
+    require_gated_conversion,
 )
 from scripts.common.unknown_signatures import load_unknown_signatures, resolve_unknown_signature_sidecar
 from scripts.pairwise.prepare_pairwise_inputs import DATASETS, Blocks, development_splits, members, read
@@ -72,7 +77,10 @@ def _random_block_sidecars(
     if populations.keys() - {"reserved_incremental"} != required_roles:
         raise ValueError(f"{name}: invalid prepared population roles")
     dev = gated / "dev_splits" / f"{name}.json"
-    if load_development_splits(dev) != tuple(development_splits(populations).values()):
+    folds = load_development_splits(dev)
+    if not all(folds[:2]):
+        raise ValueError(f"{name}: train and validation development folds must be nonempty")
+    if folds != tuple(development_splits(populations).values()):
         raise ValueError(f"{name}: development splits differ from the prepared identities")
     development = populations["train"] | populations["validation"] | populations["unused_internal_test"]
     heldout = gated / "heldout" / name / "test_blocks.json"
@@ -119,12 +127,40 @@ def _check_heldout_pairs(path: Path, eligible: Collection[str]) -> None:
         seen.add(identity)
 
 
+def _fixed_pair_rows(path: Path) -> list[tuple[str, str, int]]:
+    """Read pair IDs and labels using the trainer's CSV contract."""
+    frame = cast(pd.DataFrame, ANDData.maybe_load_dataframe(str(path)))
+    pairs = _map_fixed_pair_labels(frame, str(path))
+    return [(left, right, int(label)) for left, right, label in pairs.itertuples(index=False, name=None)]
+
+
+def _check_fixed_pairs(source: Path, roles: dict[str, Path], heldout: Path) -> None:
+    """Check the converted training labels and both representations of the held-out pairs."""
+    for role in ("train_pairs", "val_pairs"):
+        if _fixed_pair_rows(roles[role]) != _fixed_pair_rows(source / roles[role].name):
+            raise ValueError(f"{source.name}: converted {role}.csv differs from the gated source")
+    csv_path = source / "test_pairs.csv"
+    if csv_path.is_file():
+        csv_rows = sorted(
+            (min(left, right), max(left, right), label) for left, right, label in _fixed_pair_rows(csv_path)
+        )
+        json_rows = sorted(
+            (min(left, right), max(left, right), label)
+            for left, right, label in (
+                (row["signature_id_1"], row["signature_id_2"], row["label"]) for row in read(heldout)
+            )
+        )
+        if csv_rows != json_rows:
+            raise ValueError(f"{source.name}: gated test_pairs.csv differs from test_pairs.json")
+
+
 def _dataset_roles(
     name: str,
     *,
     gated: Path,
     work: Path,
     correction: dict[str, str] | None,
+    source_hashes: dict[str, str],
     copies: dict[Path, Path],
 ) -> tuple[dict[str, Path], int]:
     """Verify one conversion and collect its small sidecars and plan roles."""
@@ -135,21 +171,15 @@ def _dataset_roles(
     index_path = Path(os.path.relpath(work / "name_counts_index", directory)).as_posix()
     if read(manifest)["paths"].get("name_counts_index") != index_path:
         raise ValueError(f"{name}: Arrow manifest must reference the work root's name_counts_index")
-    source_hashes = {
-        role: sha256_file(source / f"{name}_{suffix}")
-        for role, suffix in (
-            ("signatures", "signatures.json"),
-            ("papers", "papers.json"),
-            ("specter_embeddings", "specter2.pkl"),
-        )
-    }
     cluster_name = f"{name}_clusters.json"
     random_blocks = (source / cluster_name).is_file()
-    if random_blocks:
-        source_hashes["clusters"] = sha256_file(source / cluster_name)
-    verify_conversion_provenance(directory, expected_source_sha256=source_hashes)
-
     heldout_path = (source if name == "augmented" else gated / "heldout" / name) / "test_pairs.json"
+    observed = benchmark_source_digests(source, heldout_path)
+    if source_hashes != observed:
+        raise ValueError(f"{name}: dataset source digests differ from the gated permission receipt")
+    require_gated_conversion(
+        directory, source_hashes, fixed_pairs=not random_blocks, heldout_sha256=observed["heldout_pairs"]
+    )
     sidecars = {"heldout_pairs": heldout_path}
     roles = {"arrow": manifest}
     with ArrowDataset.open(directory, require_specter=True, require_name_counts_index=True) as arrow:
@@ -166,6 +196,8 @@ def _dataset_roles(
             complete = pair_members = read_arrow_signature_ids(arrow)
             roles.update({role: directory / f"{role}.csv" for role in ("train_pairs", "val_pairs")})
     _check_heldout_pairs(heldout_path, pair_members)
+    if not random_blocks:
+        _check_fixed_pairs(source, roles, heldout_path)
 
     label_role = "clusters" if random_blocks else "train_pairs"
     unknown = load_unknown_signatures({label_role: source / roles[label_role].name})
@@ -240,9 +272,9 @@ def write_model_plan(
         selected += ("augmented",)
 
     permission_path = gated / BENCHMARK_PERMISSIONS_NAME
-    permissions = read(permission_path)["permission_sha256"]
-    if permissions.keys() != {"s2ag", "abstracts"} or not all(map(is_lowercase_sha256, permissions.values())):
-        raise ValueError(f"Invalid benchmark permission digests: {permission_path}")
+    permission_digest = sha256_file(permission_path)
+    permissions = permission_digests(permission_path)
+    sources = benchmark_permission_sources(permission_path)
     corrections = load_population_corrections(gated)
     copies = {pairwise / BENCHMARK_PERMISSIONS_NAME: permission_path}
     if corrections:
@@ -250,13 +282,18 @@ def write_model_plan(
     roles: dict[str, dict[str, Path]] = {}
     counts = {}
     for name in selected:
+        if name not in sources:
+            raise ValueError(f"{name}: missing dataset source digests in {permission_path}")
         roles[name], counts[name] = _dataset_roles(
-            name, gated=gated, work=work, correction=corrections.get(name), copies=copies
+            name, gated=gated, work=work, correction=corrections.get(name), source_hashes=sources[name], copies=copies
         )
     for target, source in copies.items():
         _place_sidecar(source, target)
+    if sha256_file(pairwise / BENCHMARK_PERMISSIONS_NAME) != permission_digest:
+        raise ValueError(f"Permission receipt changed while creating the model plan: {permission_path}")
     payload = {
         "release_version": release_version,
+        "permissions_sha256": permission_digest,
         "eps": eps,
         "datasets": {
             name: {

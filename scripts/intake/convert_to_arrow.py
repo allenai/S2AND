@@ -482,7 +482,8 @@ def _validated_fixed_pair_labels(
     present = {key: path for key, path in candidates.items() if path is not None}
     if not present:
         return {}
-    if "train_pairs" not in present or "test_pairs" not in present:
+    augmented_test_json = sources.dataset == "augmented" and (sources.source_dir / "test_pairs.json").is_file()
+    if "train_pairs" not in present or ("test_pairs" not in present and not augmented_test_json):
         raise ValueError(
             f"Dataset {sources.dataset!r} fixed-pair labels require train_pairs.csv and test_pairs.csv; "
             f"found {sorted(present)}"
@@ -879,10 +880,19 @@ def convert_runtime_dataset_to_arrow(
         "specter_embeddings": embedding_source,
         **({} if sources.clusters_path is None else {"clusters": sources.clusters_path}),
     }
+    provenance_sources.update(
+        (role, path)
+        for role, path in (
+            ("train_pairs", sources.train_pairs_path),
+            ("val_pairs", sources.val_pairs_path),
+            ("test_pairs", sources.test_pairs_path),
+        )
+        if path is not None
+    )
     source_hashes = {role: _file_sha256(path) for role, path in provenance_sources.items()}
     signatures = _load_json(sources.signatures_path)
     pair_rows = _validated_fixed_pair_labels(sources, set(signatures))
-    if dataset_name == "augmented":
+    if dataset_name == "augmented" and (sources.source_dir / "test_pairs.json").is_file():
         # The model plan publishes augmentation's held-out pairs as test_pairs.json.
         pair_rows.pop("test_pairs", None)
     raw_papers = {str(paper_id): record for paper_id, record in _load_json(sources.papers_path).items()}

@@ -13,15 +13,16 @@ import pyarrow.parquet as pq
 import pytest
 
 from s2and._sha256 import sha256_file
-from s2and.arrow_inputs import read_arrow_collection_root
+from s2and.arrow_inputs import RAW_PLANNER_ARROW_BATCH_INDEX_KEYS, read_arrow_collection_root
 from s2and.arrow_provenance import PROVENANCE_FILENAME
-from s2and.arrow_tables import write_name_counts_index
+from s2and.arrow_tables import write_name_counts_index, write_raw_arrow_batch_lookup_indexes
 from s2and.incremental_linking.features import promoted_linker_feature_columns
 from s2and.production_bundle import write_pairwise_production_bundle
 from s2and.production_training_contract import load_model_plan, load_packaged_artifact_authority
 from scripts.common.block_roles import load_block_roles
-from scripts.common.release_root_checks import TRAINING_CONFIG, validate_release_root
-from scripts.common.stage0_invariants import fit_pool_task_content_digest
+from scripts.common.plan_datasets import benchmark_source_digests
+from scripts.common.release_root_checks import TRAINING_CONFIG, pairwise_release_files, validate_release_root
+from scripts.common.stage0_invariants import fit_pool_task_content_digest, require_linker_task_binding
 from scripts.linker import build_linker_inputs, train_linker_and_finalize
 from scripts.linker.build_linker_task_tables import build_linker_task_tables
 from scripts.release.write_release_bundles import main, write_release_bundles
@@ -44,21 +45,27 @@ def _read(path: Path) -> dict[str, Any]:
     return json.loads(path.read_bytes())
 
 
-def _stage_pairwise(work: Path, counts: Path) -> Path:
+def _stage_pairwise(work: Path, counts: Path, permissions: dict[str, str], *, fixed_dataset: str = "augmented") -> Path:
     sources = work / "benchmark_source"
     write_pairwise_dataset(sources, "qian")
-    write_pairwise_dataset(sources, "augmented")
-    qian = convert_release_arrow(sources, "qian", work / "benchmarks", counts, redact_emails=True)
-    augmented = convert_release_arrow(sources, "augmented", work / "pairwise", counts, redact_emails=True)
-    # Fixed-pair conversion has pair files in place of cluster labels.
-    (augmented / "augmented_clusters.json").unlink()
-    arrow_manifest = _read(augmented / "manifest.json")
-    del arrow_manifest["paths"]["clusters"]
-    _write(augmented / "manifest.json", arrow_manifest)
-    for split in ("train", "val"):
-        (augmented / f"{split}_pairs.csv").write_text(
-            "signature_id_1,signature_id_2,label\nsignature-0-0,signature-0-1,1\n", encoding="utf-8"
+    write_pairwise_dataset(sources, fixed_dataset)["clusters"].unlink()
+    fixed_source = sources / fixed_dataset
+    for split, right in (("train", "1"), ("val", "2"), ("test", "3")):
+        (fixed_source / f"{split}_pairs.csv").write_text(
+            f"signature_id_1,signature_id_2,label\nsignature-0-0,signature-0-{right},1\n", encoding="utf-8"
         )
+    fixed_pairs = [{"signature_id_1": "signature-0-0", "signature_id_2": "signature-0-3", "label": 1}]
+    if fixed_dataset == "augmented":
+        _write(fixed_source / "test_pairs.json", fixed_pairs)
+    qian = convert_release_arrow(sources, "qian", work / "benchmarks", counts, redact_emails=True)
+    fixed = convert_release_arrow(
+        sources,
+        fixed_dataset,
+        work / ("pairwise" if fixed_dataset == "augmented" else "benchmarks"),
+        counts,
+        redact_emails=True,
+    )
+    fixed_heldout = fixed if fixed_dataset == "augmented" else work / "pairwise/heldout" / fixed_dataset
     pairs = [{"signature_id_1": "signature-0-0", "signature_id_2": "signature-0-1", "label": 1}]
     heldout = work / "pairwise/heldout/qian"
     plan_path = work / "pairwise/model_plan.json"
@@ -75,17 +82,27 @@ def _stage_pairwise(work: Path, counts: Path) -> Path:
             "excluded_signatures": _write(work / "pairwise/excluded/qian.json", ["signature-0-3"]),
             "unknown_signatures": _write(qian / "restored_unknown_signature_ids_qian.json", ["signature-0-3"]),
         },
-        "augmented": {
-            "arrow": augmented / "manifest.json",
-            "train_pairs": augmented / "train_pairs.csv",
-            "val_pairs": augmented / "val_pairs.csv",
-            "heldout_pairs": _write(augmented / "test_pairs.json", pairs),
+        fixed_dataset: {
+            "arrow": fixed / "manifest.json",
+            "train_pairs": fixed / "train_pairs.csv",
+            "val_pairs": fixed / "val_pairs.csv",
+            "heldout_pairs": _write(fixed_heldout / "test_pairs.json", fixed_pairs),
         },
     }
+    receipt = _write(
+        work / "pairwise/permissions.json",
+        {
+            "permission_sha256": permissions,
+            "dataset_source_sha256": {
+                name: benchmark_source_digests(sources / name, files["heldout_pairs"]) for name, files in roles.items()
+            },
+        },
+    )
     return _write(
         plan_path,
         {
             "release_version": "1.5",
+            "permissions_sha256": sha256_file(receipt),
             "eps": {"grid": [0.5, 0.6], "minimum_dataset_f1": 0.0, "minimum_signature_weighted_f1": 0.0},
             "datasets": {
                 name: {
@@ -105,12 +122,11 @@ def _stage_pairwise(work: Path, counts: Path) -> Path:
 def _work_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     work = tmp_path_factory.mktemp("release_bundles")
     counts, _ = write_name_counts_index(work, tiny_name_counts_tuple())
-    plan = load_model_plan(_stage_pairwise(work, Path(counts)))
     private = work / "linker"
     private.mkdir()
     world = build_stage0_world(private, name_counts_index=Path(counts))
     permissions = _read(private / "requests/datasets/a_ross/request_source.json")["permission_sha256"]
-    _write(work / "pairwise/permissions.json", {"permission_sha256": permissions})
+    plan = load_model_plan(_stage_pairwise(work, Path(counts), permissions))
     authority = load_packaged_artifact_authority(name_counts_index_root=world.name_counts)
     pairwise = work / "pairwise-model"
     clusterer = write_synthetic_pairwise_bundle(
@@ -276,6 +292,8 @@ def test_publish_fit_pool_and_open_merged_release(work: Path, tmp_path: Path) ->
         load_block_roles(role_path)
     with pytest.raises(ValueError, match="requires full frozen block roles"):
         roles.bindings_for({"a ross"})
+    with pytest.raises(ValueError, match="requires full frozen block roles"):
+        roles.require_current_exclusions()
 
 
 def test_stage_data_without_model_and_refuse_existing_output(work: Path, tmp_path: Path) -> None:
@@ -288,6 +306,39 @@ def test_stage_data_without_model_and_refuse_existing_output(work: Path, tmp_pat
         write_release_bundles(work, bundles)
     with pytest.raises(ValueError, match="--linker-tasks requires"):
         write_release_bundles(work, tmp_path / "missing-model", linker_tasks=_options(work)["linker_tasks"])
+
+
+def test_complete_model_requires_linker_artifacts(work: Path, tmp_path: Path) -> None:
+    bundles = tmp_path / "release"
+    model = _options(work)["model"]
+    with pytest.raises(
+        ValueError, match="requires --linker-tasks, --block-role-assignments, and --linker-training-report"
+    ):
+        write_release_bundles(work, bundles, model=model)
+    _nothing_published(bundles)
+    write_release_bundles(work, bundles)
+    root = _user_root(bundles, tmp_path / "merged")
+    shutil.copytree(model, root / "production_model_v1.5")
+    with pytest.raises(ValueError, match="requires linker/ artifacts"):
+        validate_release_root(root)
+
+
+def test_stage_fixed_pair_benchmark(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    counts, _ = write_name_counts_index(work, tiny_name_counts_tuple())
+    plan = load_model_plan(
+        _stage_pairwise(work, Path(counts), dict.fromkeys(("s2ag", "abstracts"), "0" * 64), fixed_dataset="medline")
+    )
+    assert {
+        Path("benchmarks/medline/train_pairs.csv"),
+        Path("benchmarks/medline/val_pairs.csv"),
+        Path("benchmarks/medline/test_pairs.csv"),
+        Path("pairwise/heldout/medline/test_pairs.json"),
+    } <= pairwise_release_files(work, plan)
+    bundles = tmp_path / "release"
+    write_release_bundles(work, bundles)
+    root = _user_root(bundles, tmp_path / "merged")
+    assert validate_release_root(root)["dataset_manifest_count"] == 2
 
 
 def test_stage_previous_augmented_plan_without_rebinding(work: Path, tmp_path: Path) -> None:
@@ -352,6 +403,8 @@ def test_reject_wrong_fit_pool_table(work: Path, tmp_path: Path, change: str, me
         ("plaintext", "Plaintext email scan"),
         ("structured_email", "emails intake did not redact"),
         ("machine_path", "Machine-local path in pairwise_training_config.json"),
+        ("windows_path_after_colon", "Machine-local path in pairwise_training_config.json"),
+        ("posix_path_after_colon", "Machine-local path in pairwise_training_config.json"),
         ("smoke", "SMOKE_MODE_DO_NOT_SHIP"),
         ("mined", "trained with mined_pairs"),
         ("wrong_index_path", "must resolve to the publication root index"),
@@ -382,9 +435,14 @@ def test_publish_rejects_private_or_inconsistent_artifacts(
         )
         with pa.OSFile(str(path), "wb") as stream, pa.ipc.new_file(stream, table.schema) as writer:
             writer.write_table(table)
-    elif change in {"machine_path", "mined"}:
+    elif change in {"machine_path", "windows_path_after_colon", "posix_path_after_colon", "mined"}:
         config = model / TRAINING_CONFIG
-        extra = {"note": r"D:\Users\example\model"} if change == "machine_path" else {"mined_pairs": {}}
+        extra = {
+            "machine_path": {"note": r"D:\Users\example\model"},
+            "windows_path_after_colon": {"note": r"cwd:D:\Users\example\model"},
+            "posix_path_after_colon": {"note": "path:/home/example/model"},
+            "mined": {"mined_pairs": {}},
+        }[change]
         _write(config, _read(config) | extra)
         manifest = _read(model / "manifest.json")
         manifest["sha256"][TRAINING_CONFIG] = sha256_file(config)
@@ -396,6 +454,7 @@ def test_publish_rejects_private_or_inconsistent_artifacts(
         manifest = _read(path)
         manifest["paths"]["name_counts_index"] = "../name_counts_index"
         _write(path, manifest)
+        _rebind_arrow_manifest(work, "qian", path)
     else:
         _write(work / "benchmarks/qian/.qian.staging-0/private.json", {})
     bundles = tmp_path / "release"
@@ -418,6 +477,11 @@ def test_check_public_inventory_and_digest_after_sync(work: Path, tmp_path: Path
     with pytest.raises(ValueError, match="Unexpected public dataset artifact: .*c_lane"):
         validate_release_root(root)
     request.rmdir()
+    for directory in ("production_model_v1.5", "name_counts_index"):
+        stray = _write(root / directory / "SMOKE_MODE_DO_NOT_SHIP.json", {})
+        with pytest.raises(ValueError, match="Unexpected release files.*SMOKE_MODE_DO_NOT_SHIP.json"):
+            validate_release_root(root)
+        stray.unlink()
     (root / "LICENSE.txt").write_text("tampered", encoding="utf-8")
     with pytest.raises(ValueError, match="Dataset checksum mismatch: LICENSE.txt"):
         validate_release_root(root)
@@ -435,6 +499,57 @@ def test_publish_requires_the_training_report_to_bind_the_model(work: Path, tmp_
     with pytest.raises(ValueError, match=field):
         write_release_bundles(work, bundles, **options)
     _nothing_published(bundles)
+
+
+@pytest.mark.parametrize("override", [{"smoke_mode": True}, {"max_query_groups_per_table": 1}])
+def test_publish_rejects_smoke_training_report(work: Path, tmp_path: Path, override: dict[str, Any]) -> None:
+    options = _options(work)
+    assert not (options["model"] / "SMOKE_MODE_DO_NOT_SHIP.json").exists()
+    report = options["linker_training_report"]
+    _write(report, _read(report) | override)
+    bundles = tmp_path / "release"
+    with pytest.raises(ValueError, match="smoke-mode or query-limited linker training report"):
+        write_release_bundles(work, bundles, **options)
+    _nothing_published(bundles)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("seeding_eps", 0.7),
+        ("seeding_batching_threshold", 1),
+        ("s2and_version", "9.9"),
+        ("seeding_close_pair", {"close_pair_bonus": 0.1, "close_pair_distance": 0.2}),
+    ],
+)
+def test_publish_rejects_changed_seeding_provenance(work: Path, tmp_path: Path, field: str, value: Any) -> None:
+    options = _options(work)
+    tasks = options["linker_tasks"]
+    assert _read(tasks).get(field) != value
+    _write(tasks, _read(tasks) | {field: value})
+    bundles = tmp_path / "release"
+    with pytest.raises(ValueError, match="fit_pool_task_content_sha256 does not match"):
+        write_release_bundles(work, bundles, **options)
+    _nothing_published(bundles)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("seeding_eps", float("nan")),
+        ("seeding_eps", 1),
+        ("seeding_eps", 1.1),
+        ("s2and_version", ""),
+        ("use_default_constraints_as_supervision", 1),
+        ("seeding_batching_threshold", 0),
+        ("seeding_batching_threshold", True),
+        ("seeding_close_pair", {"close_pair_bonus": 0.1}),
+    ],
+)
+def test_reject_invalid_seeding_provenance(work: Path, field: str, value: Any) -> None:
+    original = _read(_options(work)["linker_tasks"])
+    with pytest.raises(ValueError, match=field):
+        require_linker_task_binding(original | {field: value}, index_sha256=original["name_counts_index_sha256"])
 
 
 def test_publish_rejects_an_extra_request_arrow_column(work: Path, tmp_path: Path) -> None:
@@ -455,4 +570,100 @@ def test_publish_rejects_an_extra_request_arrow_column(work: Path, tmp_path: Pat
     bundles = tmp_path / "release"
     with pytest.raises(ValueError, match="Unexpected columns in signatures.arrow.*private"):
         write_release_bundles(work, bundles, **options)
+    _nothing_published(bundles)
+
+
+def _rebind_arrow_manifest(work: Path, name: str, manifest_path: Path) -> None:
+    plan_path = work / "pairwise/model_plan.json"
+    plan = _read(plan_path)
+    plan["datasets"][name]["arrow"]["sha256"] = sha256_file(manifest_path)
+    _write(plan_path, plan)
+
+
+def _replace_benchmark_signatures(work: Path, name: str, table: pa.Table) -> None:
+    directory = work / ("pairwise/augmented" if name == "augmented" else f"benchmarks/{name}")
+    path = directory / "signatures.arrow"
+    with pa.OSFile(str(path), "wb") as stream, pa.ipc.new_file(stream, table.schema) as writer:
+        writer.write_table(table)
+    paths, _ = write_raw_arrow_batch_lookup_indexes({"signatures": path}, directory)
+    manifest_path = directory / "manifest.json"
+    manifest = _read(manifest_path)
+    for role in ("signatures", RAW_PLANNER_ARROW_BATCH_INDEX_KEYS["signatures"]):
+        current = Path(paths[role])
+        manifest["files"][role] = {"sha256": sha256_file(current), "byte_count": current.stat().st_size}
+    _write(manifest_path, manifest)
+    provenance_path = directory / PROVENANCE_FILENAME
+    provenance = _read(provenance_path)
+    for role in provenance["arrow_files"]:
+        provenance["arrow_files"][role] = manifest["files"][role]["sha256"]
+    _write(provenance_path, provenance)
+    _rebind_arrow_manifest(work, name, manifest_path)
+
+
+@pytest.mark.parametrize("name", ["qian", "augmented"])
+def test_publish_rejects_an_extra_benchmark_arrow_column(work: Path, tmp_path: Path, name: str) -> None:
+    directory = work / ("pairwise/augmented" if name == "augmented" else f"benchmarks/{name}")
+    with pa.ipc.open_file(directory / "signatures.arrow") as reader:
+        table = reader.read_all()
+    _replace_benchmark_signatures(work, name, table.append_column("private_cluster_label", pa.array([1] * len(table))))
+    bundles = tmp_path / "release"
+    with pytest.raises(ValueError, match="Unexpected columns in signatures.arrow.*private_cluster_label"):
+        write_release_bundles(work, bundles)
+    _nothing_published(bundles)
+
+
+@pytest.mark.parametrize("location", ["arrow_schema", "arrow_field", "parquet_schema", "parquet_field"])
+def test_publish_rejects_workstation_paths_in_table_metadata(work: Path, tmp_path: Path, location: str) -> None:
+    options = _options(work)
+    tasks = options["linker_tasks"]
+    if location.startswith("arrow"):
+        with pa.ipc.open_file(work / "benchmarks/qian/signatures.arrow") as reader:
+            table = reader.read_all()
+        filename = "signatures.arrow"
+    else:
+        filename = "fit_pool.parquet"
+        table = pq.read_table(tasks.parent / filename)
+    metadata = {b"source": b"workspace=/home/example/model"}
+    if location.endswith("field"):
+        table = table.set_column(0, table.schema.field(0).with_metadata(metadata), table.column(0))
+    else:
+        table = table.replace_schema_metadata(metadata)
+    if location.startswith("arrow"):
+        _replace_benchmark_signatures(work, "qian", table)
+        options = {}
+    else:
+        _replace_task_table(tasks, table)
+    bundles = tmp_path / "release"
+    with pytest.raises(ValueError, match=rf"Machine-local path in {filename} schema metadata"):
+        write_release_bundles(work, bundles, **options)
+    _nothing_published(bundles)
+
+
+def test_publish_accepts_links_and_relative_paths(work: Path, tmp_path: Path) -> None:
+    options = _options(work)
+    model = options["model"]
+    config = model / TRAINING_CONFIG
+    _write(config, _read(config) | {"note": "url:https://example.org/model path:../models/model"})
+    manifest = _read(model / "manifest.json")
+    manifest["sha256"][TRAINING_CONFIG] = sha256_file(config)
+    _write(model / "manifest.json", manifest)
+    write_release_bundles(work, tmp_path / "release", **options)
+
+
+@pytest.mark.parametrize(
+    ("dataset", "role"), [("qian", "papers"), ("augmented", "train_pairs"), ("augmented", "heldout_pairs")]
+)
+def test_publish_checks_gated_sources_even_with_bound_permissions(
+    work: Path, tmp_path: Path, dataset: str, role: str
+) -> None:
+    receipt_path = work / "pairwise/permissions.json"
+    receipt = _read(receipt_path)
+    receipt["dataset_source_sha256"][dataset][role] = "1" * 64
+    _write(receipt_path, receipt)
+    plan_path = work / "pairwise/model_plan.json"
+    _write(plan_path, _read(plan_path) | {"permissions_sha256": sha256_file(receipt_path)})
+    bundles = tmp_path / "release"
+    message = "Held-out pairs differ" if role == "heldout_pairs" else f"different {role} source"
+    with pytest.raises(ValueError, match=message):
+        write_release_bundles(work, bundles)
     _nothing_published(bundles)

@@ -441,6 +441,25 @@ def test_benchmark_conversion_publishes_usable_fixed_pair_labels(tmp_path: Path,
     ]
 
 
+@pytest.mark.parametrize(("csv_present", "json_present"), [(True, False), (True, True), (False, True)])
+def test_augmented_conversion_keeps_csv_only_test_pairs(
+    tmp_path: Path, pair_source: Path, csv_present: bool, json_present: bool
+) -> None:
+    augmented = pair_source.with_name("augmented")
+    pair_source.rename(augmented)
+    for path in augmented.glob("pairsonly_*"):
+        path.rename(path.with_name(path.name.replace("pairsonly_", "augmented_", 1)))
+    rows = _PAIR_ROWS if csv_present else {"train_pairs": _PAIR_ROWS["train_pairs"]}
+    _write_pairs(augmented, rows)
+    if json_present:
+        _write_json(augmented / "test_pairs.json", [{"signature_id_1": "5", "signature_id_2": "6", "label": 0}])
+    sources = convert_to_arrow.benchmark_dataset_sources(augmented.parent, "augmented")
+    manifest = _convert(tmp_path, sources)
+    expected_csv = csv_present and not json_present
+    assert ("test_pairs" in manifest["paths"]) == expected_csv
+    assert (tmp_path / "out/augmented/test_pairs.csv").is_file() == expected_csv
+
+
 @pytest.mark.parametrize(
     ("pair_rows", "message"),
     [

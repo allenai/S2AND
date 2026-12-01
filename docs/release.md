@@ -23,7 +23,8 @@ label corrections, or reserved incremental scope before drawing splits.
    at `WORK/name_counts_index`. [Count index producers](../scripts/intake/counts/README.md)
 3. Convert the gated benchmarks once into `WORK/benchmarks/` and augmentation once into
    `WORK/pairwise/augmented/`. Run `prepare_pairwise_inputs.py plan --work-root "$WORK" --release-version 1.5`
-   to bind the Arrow datasets, split sidecars, permissions, and benchmark EPS policy.
+   to bind the Arrow datasets, split sidecars, permission receipt, and benchmark EPS policy.
+   The receipt records the permission digests and the gated source hashes for each dataset.
 4. Export full Arrow requests for the selected blocks. Prepare the private `gate_thresh` incremental
    requests with production seeds and the timestamped arrivals Parquet from the same snapshot.
    Ingest full requests into `WORK/linker/requests` using the same two allowlists and shared index.

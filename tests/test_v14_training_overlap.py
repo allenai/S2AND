@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -145,7 +146,40 @@ def test_inventory_reads_historical_origin_map_and_checks_its_digest(tmp_path: P
         encoding="utf-8",
     )
     bundle = {"initial_query_sources_sha256": sha256_file(source_map)}
-    assert _historical_query_origins(tmp_path, bundle) == {"h_wang": {"visibleq:copy": "10-0"}}
     source_map.write_text("", encoding="utf-8")
     with pytest.raises(ValueError, match="source-map SHA-256 mismatch"):
-        _historical_query_origins(tmp_path, bundle)
+        _historical_query_origins(tmp_path, bundle, {})
+
+
+@pytest.mark.parametrize("change", ["none", "wrong_signature", "wrong_paper", "wrong_derived_arrow_paper"])
+def test_inventory_verifies_historical_origins_against_arrow(tmp_path: Path, change: str) -> None:
+    from scripts.intake.build_v14_training_inventory import _historical_query_origins
+
+    dataset = tmp_path / "datasets/h_wang"
+    dataset.mkdir(parents=True)
+    manifest = dataset / "manifest.json"
+    manifest.write_text(json.dumps({"paths": {"signatures": "signatures.arrow"}}), encoding="utf-8")
+    digest = hashlib.sha256(b'["initial-source-v1","10-0","10"]').hexdigest()
+    clone = f"visibleq:{digest}"
+    derived_paper = f"visiblep:{digest}"
+    actual_paper = "visiblep:stale" if change == "wrong_derived_arrow_paper" else derived_paper
+    table = pa.table({"signature_id": ["10-0", "10-1", clone], "paper_id": ["10", "10", actual_paper]})
+    with pa.OSFile(str(dataset / "signatures.arrow"), "wb") as stream, pa.ipc.new_file(stream, table.schema) as writer:
+        writer.write_table(table)
+    source_map = tmp_path / "incremental_patent_tasks/initial_query_source_map.jsonl"
+    source_map.parent.mkdir()
+    row = {
+        "dataset": "h_wang",
+        "initial_query_signature_id": clone,
+        "source_query_signature_id": "10-1" if change == "wrong_signature" else "10-0",
+        "source_paper_id": "12" if change == "wrong_paper" else "10",
+        "initial_paper_id": actual_paper,
+    }
+    source_map.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    bundle = {"initial_query_sources_sha256": sha256_file(source_map)}
+    if change == "none":
+        assert _historical_query_origins(tmp_path, bundle, {"h_wang": manifest}) == {"h_wang": {clone: "10-0"}}
+    else:
+        message = "Source-map paper differs" if change == "wrong_paper" else "Derived query IDs differ"
+        with pytest.raises(ValueError, match=message):
+            _historical_query_origins(tmp_path, bundle, {"h_wang": manifest})

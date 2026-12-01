@@ -64,6 +64,8 @@ ARROW_FIXED_PAIR_ROLES = frozenset({"arrow", "train_pairs", "val_pairs", "heldou
 UNKNOWN_SIGNATURES_ROLE = "unknown_signatures"
 EXCLUDED_SIGNATURES_ROLE = "excluded_signatures"
 DEV_SPLITS_ROLE = "dev_splits"
+BENCHMARK_PERMISSIONS_NAME = "permissions.json"
+_MODEL_PLAN_FIELDS = {"release_version", "datasets", "eps"}
 _OPTIONAL_RANDOM_BLOCK_ROLES = frozenset({UNKNOWN_SIGNATURES_ROLE, EXCLUDED_SIGNATURES_ROLE, DEV_SPLITS_ROLE})
 _OPTIONAL_FIXED_PAIR_ROLES = frozenset({UNKNOWN_SIGNATURES_ROLE})
 
@@ -198,6 +200,7 @@ class ModelPlan:
     eps: EpsPolicy
     sha256: str
     content_sha256: str
+    permissions_sha256: str | None = None
 
 
 def model_plan_content_sha256(payload: Any) -> str:
@@ -216,8 +219,14 @@ def model_plan_content_sha256(payload: Any) -> str:
         ValueError: If the payload does not have the model-plan structure.
     """
 
-    if not isinstance(payload, Mapping) or set(payload) != {"release_version", "datasets", "eps"}:
+    if not isinstance(payload, Mapping) or set(payload) - {"permissions_sha256"} != _MODEL_PLAN_FIELDS:
         raise ValueError("invalid model plan")
+    permissions = {}
+    if "permissions_sha256" in payload:
+        digest = payload["permissions_sha256"]
+        if not is_lowercase_sha256(digest):
+            raise ValueError("invalid model plan permissions_sha256")
+        permissions["permissions_sha256"] = digest
     raw_datasets = payload["datasets"]
     if not isinstance(raw_datasets, Mapping) or not raw_datasets:
         raise ValueError("invalid model datasets")
@@ -235,7 +244,7 @@ def model_plan_content_sha256(payload: Any) -> str:
                 raise ValueError("invalid model file")
             datasets[name][str(role)] = raw_spec["sha256"]
     return canonical_json_digest(
-        {"release_version": payload["release_version"], "datasets": datasets, "eps": payload["eps"]}
+        {"release_version": payload["release_version"], "datasets": datasets, "eps": payload["eps"], **permissions}
     )
 
 
@@ -276,8 +285,10 @@ def load_model_plan(path: Path) -> ModelPlan:
 
     contents = Path(path).read_bytes()
     payload = json.loads(contents)
-    if not isinstance(payload, dict) or set(payload) != {"release_version", "datasets", "eps"}:
-        raise ValueError("invalid model plan")
+    content_sha256 = model_plan_content_sha256(payload)
+    permissions_sha256 = payload.get("permissions_sha256")
+    if permissions_sha256 is not None and permissions_sha256 != sha256_file(path.parent / BENCHMARK_PERMISSIONS_NAME):
+        raise ValueError("model plan permissions.json digest mismatch")
     release_version = payload["release_version"]
     if not isinstance(release_version, str) or not release_version or release_version.strip() != release_version:
         raise ValueError("invalid release version")
@@ -328,7 +339,8 @@ def load_model_plan(path: Path) -> ModelPlan:
         datasets=datasets,
         eps=eps,
         sha256=hashlib.sha256(contents).hexdigest(),
-        content_sha256=model_plan_content_sha256(payload),
+        content_sha256=content_sha256,
+        permissions_sha256=permissions_sha256,
     )
 
 

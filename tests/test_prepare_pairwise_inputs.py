@@ -46,8 +46,11 @@ from scripts.pairwise.prepare_pairwise_inputs import (
     subset_clusters,
     write,
 )
+from scripts.pairwise.release_pairwise import _heldout_dataset
+from scripts.release.write_release_bundles import write_release_bundles
 from tests.fixture_templates import copy_template
 from tests.helpers import tiny_name_counts_tuple
+from tests.pairwise_release_helpers import convert_release_arrow, write_pairwise_dataset
 
 pytestmark = pytest.mark.tooling
 
@@ -278,11 +281,26 @@ def test_gate_keeps_prepared_roles_and_checks_augmented_origins(_gate_template: 
     }
     assert not (gated / EXCLUDED).exists()
     assert list(gated.rglob(SIGNATURES)) == [gated / BENCHMARK / SIGNATURES]
-    assert read(gated / "permissions.json") == {
-        "permission_sha256": {
-            "s2ag": canonical_json_digest(sorted(retained)),
-            "abstracts": canonical_json_digest(sorted(set(retained) - {restricted})),
-        }
+    receipt = read(gated / "permissions.json")
+    assert receipt["permission_sha256"] == {
+        "s2ag": canonical_json_digest(sorted(retained)),
+        "abstracts": canonical_json_digest(sorted(set(retained) - {restricted})),
+    }
+    assert receipt["dataset_source_sha256"] == {
+        "qian": {
+            "signatures": sha256_file(gated / BENCHMARK / SIGNATURES),
+            "papers": sha256_file(gated / BENCHMARK / PAPERS),
+            "clusters": sha256_file(gated / BENCHMARK / CLUSTERS),
+            "specter_embeddings": sha256_file(gated / BENCHMARK / "qian_specter2.pkl"),
+            "heldout_pairs": sha256_file(gated / HELDOUT / "test_pairs.json"),
+        },
+        "augmented": {
+            "signatures": sha256_file(gated / "augmented/augmented_signatures.json"),
+            "papers": sha256_file(gated / "augmented/augmented_papers.json"),
+            "specter_embeddings": sha256_file(gated / "augmented/augmented_specter2.pkl"),
+            "train_pairs": sha256_file(gated / "augmented/train_pairs.csv"),
+            "heldout_pairs": sha256_file(gated / "augmented/test_pairs.json"),
+        },
     }
     summary = read(gated / "population_summary.json")["datasets"]["qian"]
     assert summary["model_exclusions"]["excluded_development_signatures"] == 0
@@ -425,6 +443,105 @@ def test_direct_plan_rejects_missing_arrow_block_metadata(_gate_template: Path, 
     with pytest.raises(ValueError, match="empty or null author_block in signatures batch"):
         write_model_plan(work_root=work, release_version="1.5")
     assert not (work / "pairwise/model_plan.json").exists()
+
+
+def test_publish_rejects_replaced_gated_policy_receipt(_gate_template: Path, tmp_path: Path) -> None:
+    prepared = _gate_template / "prepared"
+    work = tmp_path / "work"
+    _gate_and_convert_qian(prepared, work, drop_papers=set())
+    write_model_plan(work_root=work, release_version="1.5")
+    broadened = tmp_path / "broader-policy.json"
+    write(broadened, sorted(read(prepared / BENCHMARK / PAPERS).keys() | {"500"}))
+    other = tmp_path / "other-gate"
+    gate_prepared_benchmarks(prepared, other, allowed_papers=broadened, abstract_allowed_papers=broadened)
+    original = read(work / "permissions.json")
+    replacement = read(other / "permissions.json")
+    assert original["dataset_source_sha256"] == replacement["dataset_source_sha256"]
+    assert original["permission_sha256"] != replacement["permission_sha256"]
+    (work / "pairwise/permissions.json").write_bytes((other / "permissions.json").read_bytes())
+    with pytest.raises(ValueError, match="permissions.json digest mismatch"):
+        write_release_bundles(work, tmp_path / "release")
+    assert not (tmp_path / "release").exists()
+
+
+@pytest.mark.parametrize("fold", ("train", "validation", "unused_internal_test"))
+def test_direct_plan_requires_train_and_validation_folds(_gate_template: Path, tmp_path: Path, fold: str) -> None:
+    prepared = _gate_template / "prepared"
+    blocks = read(prepared / IDENTITIES)[fold]
+    work = tmp_path / "work"
+    _gate_and_convert_qian(prepared, work, drop_papers={block[1:] for block in blocks})
+    if fold == "unused_internal_test":
+        write_model_plan(work_root=work, release_version="1.5")
+        assert read(work / "pairwise" / DEV_SPLITS)[fold] == []
+    else:
+        with pytest.raises(ValueError, match="train and validation development folds must be nonempty"):
+            write_model_plan(work_root=work, release_version="1.5")
+
+
+def test_regate_matches_the_population_recorded_by_heldout_evaluation(_gate_template: Path, tmp_path: Path) -> None:
+    prepared = _gate_template / "prepared"
+    first, second, *_ = read(prepared / IDENTITIES)["train"]
+    previous = tmp_path / "previous"
+    _gate_and_convert_qian(prepared, previous, drop_papers={first[1:]})
+    write_model_plan(work_root=previous, release_version="1.5")
+    baseline = load_model_plan(previous / "pairwise/model_plan.json").datasets["qian"]
+    with open_plan_arrow(baseline) as arrow:
+        trained = load_development_dataset("qian", baseline, arrow, name_tuples=frozenset(), random_seed=1111, n_jobs=1)
+    recorded = block_membership_sha256(trained.get_blocks())
+    assert load_population_corrections(previous)["qian"]["original_block_membership_sha256"] != recorded
+    work = tmp_path / "regated"
+    _gate_and_convert_qian(previous, work, drop_papers={second[1:]})
+    write_model_plan(work_root=work, release_version="1.5")
+    evaluation = load_model_plan(work / "pairwise/model_plan.json").datasets["qian"]
+    with open_plan_arrow(evaluation) as arrow:
+        _, blocks = _heldout_dataset(
+            "qian",
+            evaluation,
+            arrow,
+            recorded={"qian": {"block_membership_sha256": recorded}},
+            corrections=load_population_corrections(work / "pairwise"),
+            random_seed=1111,
+            name_tuples=frozenset(),
+            n_jobs=1,
+        )
+    assert blocks == read(previous / HELDOUT / "test_blocks.json")
+
+
+@pytest.mark.parametrize("change", ["none", "train_csv", "heldout_json"])
+def test_plan_checks_gated_fixed_pair_labels(tmp_path: Path, change: str) -> None:
+    sources = tmp_path / "sources"
+    files = write_pairwise_dataset(sources, "medline")
+    fixed = sources / "medline"
+    for split, right in (("train", "1"), ("val", "2"), ("test", "3")):
+        _write_pairs(
+            fixed / f"{split}_pairs.csv",
+            dict(zip(PAIR_FIELDS, ("signature-0-0", f"signature-0-{right}", 1), strict=True)),
+        )
+    prepared = tmp_path / "prepared"
+    report = prepare_benchmark("medline", source_root=sources, output_root=prepared, fixed_pair_root=sources)
+    write(prepared / "population_summary.json", {"datasets": {"medline": report}})
+    if change == "heldout_json":
+        path = prepared / "heldout/medline/test_pairs.json"
+        write(path, [read(path)[0] | {"label": 0}])
+    allowed = tmp_path / "allowed.json"
+    write(allowed, sorted(read(files["papers"])))
+    work = tmp_path / "work"
+    gate_prepared_benchmarks(prepared, work, allowed_papers=allowed, abstract_allowed_papers=allowed)
+    index, _ = write_name_counts_index(work, tiny_name_counts_tuple())
+    convert_release_arrow(work / "benchmark_source", "medline", work / "benchmarks", Path(index), redact_emails=True)
+    if change == "train_csv":
+        path = work / "benchmark_source/medline/train_pairs.csv"
+        _write_pairs(path, _read_pairs(path)[0] | {"label": 0})
+        message = "dataset source digests differ from the gated permission receipt"
+    else:
+        message = "gated test_pairs.csv differs from test_pairs.json"
+    if change == "none":
+        write_model_plan(work_root=work, release_version="1.5")
+        write_release_bundles(work, tmp_path / "release")
+        assert (tmp_path / "release/dataset/benchmarks/medline/test_pairs.csv").is_file()
+    else:
+        with pytest.raises(ValueError, match=message):
+            write_model_plan(work_root=work, release_version="1.5")
 
 
 def test_prepare_rejects_multiple_unknown_sidecars(inputs: Inputs) -> None:

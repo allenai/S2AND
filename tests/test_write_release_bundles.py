@@ -691,6 +691,7 @@ def complete_fit(snapshot: Path, fit_view: Path, tmp_path: Path) -> tuple[Path, 
         ("private_file", "Unexpected files in evaluation_inputs"),
         ("email", "Plaintext email scan found"),
         ("smoke", "SMOKE_MODE_DO_NOT_SHIP"),
+        ("dataset_order", "different model plan dataset order"),
     ],
 )
 def test_publish_complete_fit(
@@ -698,10 +699,18 @@ def test_publish_complete_fit(
 ) -> None:
     model, fit = complete_fit
     output = tmp_path / "release"
-    if change == "clean":
+    if change in {"clean", "dataset_order"}:
         write_release_bundles(snapshot, output, model=model, fit_root=fit, skip_source_bundle=True)
         root = _user_root(output, tmp_path / "synced-final")
-        assert validate_release_root(root)["dataset_manifest_count"] == 1
+        if change == "dataset_order":
+            path = root / "pairwise/model_plan.json"
+            plan = json.loads(path.read_bytes())
+            plan["datasets"] = dict(reversed(list(plan["datasets"].items())))
+            _write(path, plan)
+            with pytest.raises(ValueError, match=message):
+                validate_release_root(root)
+        else:
+            assert validate_release_root(root)["dataset_manifest_count"] == 1
         return
     if change == "pending":
         calibrated = fit / "pairwise-model"

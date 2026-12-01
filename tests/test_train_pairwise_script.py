@@ -91,10 +91,9 @@ def test_preflight_loads_only_declared_arrow_datasets(tmp_path: Path) -> None:
     assert plan.dataset_names == tuple(plan.arrow_dirs) == dataset_names
     assert config["source_dataset_names"] == list(dataset_names)
     assert plan.release_version == "9.9"
-    assert plan.model_plan_sha256 == sha256_file(plan_path)
     assert plan.datasets["inventors_s2and"].split_mode == "random_blocks"
     assert plan.datasets["augmented"].split_mode == "fixed_pairs"
-    assert config["model_plan_sha256"] == plan.model_plan_sha256
+    assert config["model_plan_content_sha256"] == plan.model_plan_content_sha256
     assert "release_version" not in config
     assert all(
         isinstance(path, str) for dataset in config["dataset_inputs"].values() for path in dataset["files"].values()
@@ -187,7 +186,6 @@ def test_augmented_dataset_contract_is_checked_before_featurization(
         dataset_names=("augmented",),
         datasets={"augmented": full_plan.datasets["augmented"]},
         release_root=full_plan.release_root,
-        model_plan_sha256=full_plan.model_plan_sha256,
         model_plan_content_sha256=full_plan.model_plan_content_sha256,
         arrow_dirs={"augmented": full_plan.arrow_dirs["augmented"]},
         matrix_work_dir=full_plan.matrix_work_dir,

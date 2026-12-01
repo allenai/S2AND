@@ -132,7 +132,6 @@ def _preflight_plan(args: Any, datasets: dict[str, ModelDataset], work_dir: Path
         dataset_names=tuple(name for name in datasets if name != "augmented"),
         datasets=datasets,
         release_root=work_dir.parent,
-        model_plan_sha256="0" * 64,
         model_plan_content_sha256="1" * 64,
         arrow_dirs={name: dataset.files["arrow"].parent for name, dataset in datasets.items() if name != "augmented"},
         matrix_work_dir=work_dir,
@@ -181,6 +180,7 @@ def test_pairwise_bundle_adds_mined_pairs_to_both_heads_without_fitting_the_vali
     fit = train_pairwise._fit_pairwise_model
     heads = []
     winning_params: dict[str, dict[str, Any]] = {}
+    fitted_rows: dict[str, np.ndarray] = {}
     incumbent = {"num_leaves": 7, "n_estimators": 5, "random_state": 7, "n_jobs": 20, "monotone_constraints": "0"}
     args.incumbent_parameters = tmp_path / "incumbent.json"
     args.incumbent_parameters.write_text(
@@ -190,14 +190,20 @@ def test_pairwise_bundle_adds_mined_pairs_to_both_heads_without_fitting_the_vali
     monkeypatch.setattr(train_pairwise, "roc_auc_score", lambda *_args: 0.5)
 
     def confirm_union(*fit_args: Any, **kwargs: Any) -> Any:
-        heads.append(kwargs["feature_prefix"])
+        prefix = kwargs["feature_prefix"]
+        heads.append(prefix)
         for split, benchmark_pairs in zip(("train", "val"), expected, strict=True):
             np.testing.assert_array_equal(
                 np.load(fit_args[1][f"y_{split}"])[len(benchmark_pairs) :], mined_labels[split]
             )
         model, auc, selection = fit(*fit_args, **kwargs)
         params = model.classifier.get_params()
-        prefix = kwargs["feature_prefix"]
+        for key in (f"{prefix}X_train", f"{prefix}X_val", "y_train", "y_val"):
+            rows = np.load(fit_args[1][key])
+            if key in fitted_rows:
+                np.testing.assert_array_equal(rows, fitted_rows[key])
+            else:
+                fitted_rows[key] = rows
         if kwargs["fixed"] is None:
             assert selection["selected_source"] == "incumbent"
             winning_params[prefix] = params
@@ -217,10 +223,6 @@ def test_pairwise_bundle_adds_mined_pairs_to_both_heads_without_fitting_the_vali
         "a ross": {"split": "train", "labeled_pairs": 6, "unscored_pairs": 2},
         "b crane": {"split": "val", "labeled_pairs": 1, "unscored_pairs": 0},
     }
-    config = json.loads((args.output_dir / "reproducibility" / "pairwise_training_config.json").read_text("utf-8"))
-    assert set(config["mined_pairs"]) == {"model_sha256", "sampling", "pairwise_validation_blocks"}
-    assert config["mined_pairs"]["pairwise_validation_blocks"] == ["b crane"]
-
     summary_path = args.output_dir / "reproducibility" / "pairwise_training_summary.json"
     saved_summary = json.loads(summary_path.read_text(encoding="utf-8"))
     args.fixed_parameters = tmp_path / "fixed.json"

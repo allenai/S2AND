@@ -109,7 +109,6 @@ class PairwisePreflightPlan:
     dataset_names: tuple[str, ...]
     datasets: Mapping[str, ModelDataset]
     release_root: Path
-    model_plan_sha256: str
     model_plan_content_sha256: str
     arrow_dirs: Mapping[str, Path]
     matrix_work_dir: Path
@@ -206,7 +205,6 @@ def _preflight_pairwise(args: argparse.Namespace) -> PairwisePreflightPlan:
         dataset_names=dataset_names,
         datasets=model_plan.datasets,
         release_root=model_plan_path.parent.parent,
-        model_plan_sha256=model_plan.sha256,
         model_plan_content_sha256=model_plan.content_sha256,
         arrow_dirs=arrow_dirs,
         matrix_work_dir=matrix_work_dir,
@@ -241,7 +239,6 @@ def _training_config(
         "n_jobs": int(args.n_jobs),
         "nan_policy": "preserve_nan",
         "nameless_features_to_use": list(DEFAULT_NAMELESS_FEATURE_GROUPS),
-        "model_plan_sha256": plan.model_plan_sha256,
         "model_plan_content_sha256": plan.model_plan_content_sha256,
         "data_random_seed": int(args.random_seed),
         "model_random_seed": 42,

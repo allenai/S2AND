@@ -183,12 +183,16 @@ def _arrow_model_plan(
     )
 
 
-def _calibration_bundle(tmp_path: Path) -> Path:
+def _calibration_bundle(tmp_path: Path, model_plan: Path) -> Path:
     bundle = tmp_path / "source_bundle"
     (bundle / "reproducibility").mkdir(parents=True)
     _write_json(
         bundle / "reproducibility" / "pairwise_training_config.json",
-        {"training_scope": "production_full", "data_random_seed": 1111},
+        {
+            "training_scope": "production_full",
+            "data_random_seed": 1111,
+            "model_plan_content_sha256": load_model_plan(model_plan).content_sha256,
+        },
     )
     _write_json(
         bundle / "reproducibility" / "pairwise_training_summary.json",
@@ -284,7 +288,7 @@ def test_calibrate_eps_binds_plan_reuses_matrices_applies_floors_and_smallest_ti
         minimum_dataset_f1=0.75,
         minimum_signature_weighted_f1=0.75,
     )
-    bundle = _calibration_bundle(tmp_path)
+    bundle = _calibration_bundle(tmp_path, model_plan)
     clusterer = _StubCalibrationClusterer()
     finalizations, featurizer_calls = _patch_calibration(monkeypatch, clusterer, {0.2: 0.8, 0.4: 0.8, 0.6: 0.7})
     args = _calibration_args(tmp_path, bundle, model_plan, n_jobs=5)
@@ -327,7 +331,7 @@ def test_calibrate_eps_requires_an_opt_in_to_select_a_bonus_at_zero_tolerance(
     allow_zero_tolerance: bool,
 ) -> None:
     model_plan = _arrow_model_plan(tmp_path, eps_grid=[0.6, 0.4, 0.2])
-    bundle = _calibration_bundle(tmp_path)
+    bundle = _calibration_bundle(tmp_path, model_plan)
     clusterer = _StubCalibrationClusterer()
     scores: _CalibrationScores = {0.2: 0.7, 0.4: 0.8, 0.6: 0.75, (True, 0.4): 0.9}
     finalizations, featurizer_calls = _patch_calibration(monkeypatch, clusterer, scores)
@@ -404,7 +408,7 @@ def test_precision_f1_tolerance_selects_the_most_precise_setting_near_the_best_f
     model_plan = _arrow_model_plan(tmp_path, eps_grid=[0.6, 0.4, 0.2], precision_f1_tolerance=tolerance)
     finalizations, _ = _patch_calibration(monkeypatch, _StubCalibrationClusterer(), _FLOOR_SCORES)
 
-    args = _calibration_args(tmp_path, _calibration_bundle(tmp_path), model_plan)
+    args = _calibration_args(tmp_path, _calibration_bundle(tmp_path, model_plan), model_plan)
     args.allow_zero_precision_f1_tolerance = not tolerance
     report = release_pairwise.calibrate_eps(args)
 
@@ -428,7 +432,7 @@ def test_eps_retains_unknown_inputs_scores_knowns_and_rejects_sidecar_drift(
 
     actual_scorer = release_pairwise._B3Scorer
     model_plan = _arrow_model_plan(tmp_path, unknown=["s2"])
-    bundle = _calibration_bundle(tmp_path)
+    bundle = _calibration_bundle(tmp_path, model_plan)
     dataset = load_model_plan(model_plan).datasets["random"]
     sidecar = dataset.files["unknown_signatures"]
     config_path = bundle / "reproducibility" / "pairwise_training_config.json"
@@ -441,10 +445,12 @@ def test_eps_retains_unknown_inputs_scores_knowns_and_rejects_sidecar_drift(
         _write_json(config_path, config)
     plan_payload = json.loads(model_plan.read_text(encoding="utf-8"))
     if sidecar_change == "changed":
-        # A fresh plan declares the new list, so only the training record disagrees.
+        # Keep the plan binding current to exercise the independent sidecar check.
         _write_json(sidecar, [])
         plan_payload["datasets"]["random"]["unknown_signatures"]["sha256"] = _sha256(sidecar)
     _write_json(model_plan, plan_payload)
+    if sidecar_change == "changed":
+        _write_json(config_path, {**config, "model_plan_content_sha256": load_model_plan(model_plan).content_sha256})
     clusterer = _StubCalibrationClusterer()
     finalizations, featurizer_calls = _patch_calibration(monkeypatch, clusterer, {0.3: 1.0, 0.6: 1.0})
     monkeypatch.setattr(release_pairwise, "_B3Scorer", actual_scorer)
@@ -498,21 +504,35 @@ def test_b3_scorer_matches_b3_report(unknown: frozenset[str]) -> None:
         release_pairwise._B3Scorer(true_clusters, signatures, everyone).report(np.zeros(len(signatures)))
 
 
-def test_calibrate_eps_rejects_a_model_trained_on_other_blocks(
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("blocks", "differ from the model's training population for 'random'"),
+        ("eps_grid", "Calibration model plan differs from the training plan"),
+    ],
+)
+def test_calibrate_eps_rejects_a_changed_training_input(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    message: str,
 ) -> None:
     model_plan = _arrow_model_plan(tmp_path)
-    bundle = _calibration_bundle(tmp_path)
-    _write_json(
-        bundle / "reproducibility" / "pairwise_training_summary.json",
-        {"cluster_test_splits": {"random": {"block_membership_sha256": "0" * 64, "test_block_ids": ["b2"]}}},
-    )
+    bundle = _calibration_bundle(tmp_path, model_plan)
+    if change == "blocks":
+        _write_json(
+            bundle / "reproducibility" / "pairwise_training_summary.json",
+            {"cluster_test_splits": {"random": {"block_membership_sha256": "0" * 64, "test_block_ids": ["b2"]}}},
+        )
+    else:
+        plan = json.loads(model_plan.read_bytes())
+        plan["eps"]["grid"] = [0.4]
+        _write_json(model_plan, plan)
     clusterer = _StubCalibrationClusterer()
-    finalizations, featurizer_calls = _patch_calibration(monkeypatch, clusterer, {0.3: 1.0, 0.6: 1.0})
+    finalizations, featurizer_calls = _patch_calibration(monkeypatch, clusterer, {0.3: 1.0, 0.4: 1.0, 0.6: 1.0})
     args = _calibration_args(tmp_path, bundle, model_plan)
 
-    with pytest.raises(ValueError, match="differ from the model's training population for 'random'"):
+    with pytest.raises(ValueError, match=message):
         release_pairwise.calibrate_eps(args)
 
     assert not featurizer_calls
@@ -529,7 +549,7 @@ def test_calibrate_eps_rejects_a_plan_without_published_arrow_data(tmp_path: Pat
     json_plan.write_text(json.dumps(payload), encoding="utf-8")
 
     with pytest.raises(ValueError, match="must name published Arrow data"):
-        release_pairwise.calibrate_eps(_calibration_args(tmp_path, _calibration_bundle(tmp_path), json_plan))
+        release_pairwise.calibrate_eps(_calibration_args(tmp_path, _calibration_bundle(tmp_path, json_plan), json_plan))
 
 
 def test_pairwise_predictions_forward_the_ram_budget_to_rust_featurization(

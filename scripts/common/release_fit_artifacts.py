@@ -289,10 +289,11 @@ def _check_model_binding(root: Path, inference: Path, version: str) -> None:
         raise ValueError("Model plan must match the dataset release version")
     config_name = PAIRWISE_REPRODUCIBILITY_MANIFEST_FILES["pairwise_training_config"]
     for model, manifest in zip((calibrated, inference), manifests, strict=True):
-        if config_name not in manifest["sha256"] or (
-            read_json_object(model / config_name).get("model_plan_content_sha256") != plan.content_sha256
-        ):
+        config = read_json_object(model / config_name) if config_name in manifest["sha256"] else {}
+        if config.get("model_plan_content_sha256") != plan.content_sha256:
             raise ValueError("Model training configuration binds a different model plan")
+        if config.get("source_dataset_names") != list(plan.datasets):
+            raise ValueError("Model training configuration binds a different model plan dataset order")
     if read_json_object(fit / "linker-inputs/inputs_binding.json")["model_sha256"] != _hash_directory(calibrated)[2]:
         raise ValueError("Frozen seeds use a different calibrated pairwise model")
     authority = load_packaged_artifact_authority(name_counts_index_root=root / "name_counts_index")

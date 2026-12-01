@@ -670,6 +670,8 @@ def _calibration_preflight(
     plan = load_model_plan(model_plan_path)
     require_arrow_plan(plan.datasets)
     config = _training_config(source_bundle)
+    if config.get("model_plan_content_sha256") != plan.content_sha256:
+        raise ValueError("Calibration model plan differs from the training plan")
     manifest_sha256 = _sha256_file(source_bundle / "manifest.json")
     return source_bundle, output_bundle, output_report, plan, config, manifest_sha256
 

@@ -366,7 +366,6 @@ def test_incumbent_parameters_compete_with_the_search_winner(
 
     def one_trial(**kwargs: Any) -> PairwiseModeler:
         assert kwargs["max_leaves"] == train_pairwise.DEFAULT_SEARCH_MAX_LEAVES
-        assert kwargs["auc_tie_break_tolerance"] == train_pairwise.DEFAULT_AUC_TIE_BREAK_TOLERANCE
         modeler = PairwiseModeler(**kwargs)
         modeler.search_space = {**searched, "num_leaves": hp.choice("num_leaves", [searched["num_leaves"]])}
         return modeler

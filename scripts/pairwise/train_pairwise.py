@@ -94,10 +94,8 @@ DEFAULT_TRAIN_PAIRS_SIZE = 100_000
 DEFAULT_VALIDATION_PAIRS_SIZE = 10_000
 DEFAULT_N_ITER = 50
 DEFAULT_RANDOM_SEED = 1111
-# Keep fresh production searches inside the QuickScorer kernel (<= 32 leaves) and
-# prefer compact forests within 2e-4 validation AUC so smaller leaves don't inflate tree count.
+# Keep fresh production searches inside the QuickScorer kernel (<= 32 leaves).
 DEFAULT_SEARCH_MAX_LEAVES = MAX_QUICKSCORER_LEAVES
-DEFAULT_AUC_TIE_BREAK_TOLERANCE = 0.0002
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,7 +241,6 @@ def _training_config(
         "data_random_seed": int(args.random_seed),
         "model_random_seed": 42,
         "search_max_leaves": DEFAULT_SEARCH_MAX_LEAVES,
-        "search_auc_tie_break_tolerance": DEFAULT_AUC_TIE_BREAK_TOLERANCE,
         "source_dataset_names": list(plan.dataset_names),
         "train_pairs_size": int(args.train_pairs_size),
         "uses_monotone_constraints": True,
@@ -470,7 +467,6 @@ def _fit_pairwise_model(
         n_jobs=int(args.n_jobs),
         monotone_constraints=monotone_constraints,
         max_leaves=DEFAULT_SEARCH_MAX_LEAVES,
-        auc_tie_break_tolerance=DEFAULT_AUC_TIE_BREAK_TOLERANCE,
     )
     X_train = _load_staged_array(arrays[f"{feature_prefix}X_train"])
     y_train = _load_staged_array(arrays["y_train"])
@@ -502,9 +498,6 @@ def _fit_pairwise_model(
         "selected_source": "search",
         "search_validation_roc_auc": validation_roc_auc,
     }
-    best_raw_auc = getattr(model, "best_raw_validation_roc_auc", None)
-    if best_raw_auc is not None:
-        selection["search_best_raw_validation_roc_auc"] = best_raw_auc
     fitted_num_trees = getattr(model, "fitted_num_trees", None)
     if fitted_num_trees is not None:
         selection["search_num_trees"] = fitted_num_trees

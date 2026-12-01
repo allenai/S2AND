@@ -162,7 +162,7 @@ def minimal_raw_candidate_plan(**overrides: Any) -> dict[str, Any]:
         "retrieval_scores": np.zeros(row_count, dtype=np.float32),
         "retrieval_ranks": np.arange(1, row_count + 1, dtype=np.uint16),
         "pair_row_indices": np.zeros(pair_count, dtype=np.uint32),
-        "component_members": {},
+        "component_member_counts": (0, 0),
         "telemetry": {},
     }
     for raw_key, _signal_key, dtype in RAW_CANDIDATE_PLAN_ROW_SIGNAL_FIELDS:

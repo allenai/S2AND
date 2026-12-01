@@ -142,7 +142,7 @@ def _minimal_raw_candidate_plan(**overrides: Any) -> dict[str, Any]:
         row_component_keys=["c1"],
         retrieval_scores=np.asarray([0.9], dtype=np.float32),
         right_signature_ids=["s1"],
-        component_members={"c1": ["s1"]},
+        component_member_counts=(1, 1),
     )
     raw_plan.pop("telemetry")
     raw_plan.update(overrides)

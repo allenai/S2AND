@@ -1538,26 +1538,6 @@ def _raw_candidate_plan_telemetry_fields(telemetry: Mapping[str, Any] | None) ->
     return fields
 
 
-def _seed_map_from_component_members(
-    component_members: Mapping[str, Sequence[str]],
-) -> dict[str, str]:
-    """Map seed signatures to components, rejecting conflicting membership."""
-    cluster_seeds_require: dict[str, str] = {}
-    for component_key, members in component_members.items():
-        for signature_id in members:
-            normalized_signature_id = str(signature_id)
-            normalized_component_key = str(component_key)
-            existing_component_key = cluster_seeds_require.get(normalized_signature_id)
-            if existing_component_key is not None and existing_component_key != normalized_component_key:
-                raise ValueError(
-                    "raw candidate plan component_members assigns signature_id "
-                    f"{normalized_signature_id!r} to multiple components: "
-                    f"{existing_component_key!r} and {normalized_component_key!r}"
-                )
-            cluster_seeds_require[normalized_signature_id] = normalized_component_key
-    return cluster_seeds_require
-
-
 def _predict_incremental_link_or_abstain_from_preplanned_raw_arrow(
     clusterer: Any,
     artifact: IncrementalLinkingArtifact,
@@ -1566,6 +1546,7 @@ def _predict_incremental_link_or_abstain_from_preplanned_raw_arrow(
     query_signature_ids: Sequence[Any],
     raw_plan_bundle: RawArrowPlanBundle,
     rust_featurizer: Any,
+    partial_supervision_seed_signature_to_component: Mapping[str, Any],
     raw_arrow_featurizer_seconds: float = 0.0,
     raw_arrow_retrieval_seconds: float = 0.0,
     partial_supervision: Mapping[tuple[Any, Any], int | float] | None = None,
@@ -1573,12 +1554,11 @@ def _predict_incremental_link_or_abstain_from_preplanned_raw_arrow(
     n_jobs: int | None = None,
     total_ram_bytes: int | None = None,
     top_k: int | None = None,
-    partial_supervision_seed_signature_to_component: Mapping[str, Any] | None = None,
     cluster_seed_disallow_excluded_components: Mapping[str, Collection[str]] | None = None,
     partial_supervision_is_distance_override: bool = False,
     name_check_exempt_signature_ids: frozenset[str] | None = None,
 ) -> LinkOrAbstainProductionResult:
-    """Shared raw Arrow scoring implementation."""
+    """Score a raw Arrow plan using the caller's seed map and the planner's counts."""
 
     resolved_runtime_context = runtime_context or build_runtime_context(
         "incremental_link_or_abstain_raw_arrow",
@@ -1619,22 +1599,7 @@ def _predict_incremental_link_or_abstain_from_preplanned_raw_arrow(
             "raw Arrow candidate plan query_authors length must match query_signature_ids: "
             f"{len(raw_plan_bundle.query_authors)} != {len(query_signature_id_strings)}"
         )
-    seed_counts: tuple[int, int] | None = None
-    if raw_plan_bundle.component_members is None:
-        # Plans without member lists serve callers with their own seed map; the
-        # members only gave these counts.
-        if partial_supervision_seed_signature_to_component is None or raw_plan_bundle.component_member_counts is None:
-            raise ValueError(
-                "raw Arrow candidate plans without component_members need "
-                "partial_supervision_seed_signature_to_component and component_member_counts"
-            )
-        cluster_seeds_require = partial_supervision_seed_signature_to_component
-        seed_signature_count, seed_component_count = raw_plan_bundle.component_member_counts
-        seed_counts = (seed_signature_count, seed_component_count)
-    else:
-        cluster_seeds_require = _seed_map_from_component_members(raw_plan_bundle.component_members)
-        seed_signature_count = len(cluster_seeds_require)
-        seed_component_count = len(set(cluster_seeds_require.values()))
+    seed_signature_count, seed_component_count = raw_plan_bundle.component_member_counts
     if seed_signature_count == 0 and raw_plan_bundle.telemetry is not None:
         seed_signature_count = int(raw_plan_bundle.telemetry.get("seed_signature_count", 0) or 0)
     raw_arrow_signal_seconds = time.perf_counter() - stage_start
@@ -1646,7 +1611,7 @@ def _predict_incremental_link_or_abstain_from_preplanned_raw_arrow(
         retrieval_batch=retrieval_batch,
         query_signature_ids=query_signature_id_strings,
         partial_supervision=partial_supervision,
-        cluster_seeds_require=cluster_seeds_require,
+        cluster_seeds_require=partial_supervision_seed_signature_to_component,
         partial_supervision_seed_signature_to_component=partial_supervision_seed_signature_to_component,
         runtime_context=resolved_runtime_context,
         n_jobs=n_jobs_resolved,
@@ -1657,7 +1622,7 @@ def _predict_incremental_link_or_abstain_from_preplanned_raw_arrow(
         name_check_exempt_signature_ids=name_check_exempt_signature_ids,
         signature_ids_by_index=featurizer_signature_ids,
         signature_id_to_index=featurizer_signature_id_to_index,
-        seed_counts=seed_counts,
+        seed_counts=raw_plan_bundle.component_member_counts,
     )
     raw_plan_telemetry_fields = _raw_candidate_plan_telemetry_fields(raw_plan_bundle.telemetry)
     telemetry = {

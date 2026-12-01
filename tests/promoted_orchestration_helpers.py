@@ -109,7 +109,6 @@ def _patch_fake_raw_arrow_planner(
             self,
             query_signature_ids: list[str],
             additional_cluster_seed_disallows: list[tuple[str, str]] | None = None,
-            **_kwargs: object,
         ):
             query_ids = tuple(query_signature_ids)
             if captured is not None:
@@ -129,7 +128,7 @@ def _patch_fake_raw_arrow_planner(
                 "pair_signature_ids": list(query_ids),
                 "left_pair_signature_indices": np.asarray([], dtype=np.uint32),
                 "right_pair_signature_indices": np.asarray([], dtype=np.uint32),
-                "component_members": {},
+                "component_member_counts": (0, 0),
             }
             for raw_key, _signal_key, dtype in RAW_CANDIDATE_PLAN_ROW_SIGNAL_FIELDS:
                 plan[raw_key] = np.asarray([], dtype=dtype)

@@ -32,7 +32,6 @@ from s2and.incremental_linking.retrieval import (
     build_linker_retrieval_batch_from_labeled_plan,
     build_linker_retrieval_batch_from_raw_plan_bundle,
 )
-from s2and.incremental_linking.runtime import _seed_map_from_component_members
 from s2and.name_counts_index import NameCountsIndex
 from s2and.runtime import load_s2and_rust_extension
 from tests.helpers import write_test_arrow_artifact_manifest
@@ -75,7 +74,6 @@ def _indexed_pair_matrix(featurizer: Any, pairs: list[tuple[str, str]]) -> np.nd
                 "pair_row_indices": np.asarray([0], dtype=np.uint32),
                 "left_signature_ids": ["q0"],
                 "right_signature_ids": ["s1"],
-                "component_members": {"c1": ["s1"]},
             },
             "left_pair_signature_indices must match",
         ),
@@ -87,7 +85,7 @@ def _indexed_pair_matrix(featurizer: Any, pairs: list[tuple[str, str]]) -> np.nd
             },
             "query_signature_ids must be unique",
         ),
-        ({"component_members": []}, "component_members must be a mapping"),
+        ({"component_member_counts": (1, -2)}, "two nonnegative ints"),
         (
             {
                 "row_count": 1,
@@ -131,7 +129,7 @@ def _indexed_pair_matrix(featurizer: Any, pairs: list[tuple[str, str]]) -> np.nd
     ids=[
         "pair-left-query-mismatch",
         "duplicate-query",
-        "nonmapping-members",
+        "negative-member-count",
         "pair-ids-without-query-prefix",
         "right-ids-out-of-appearance-order",
         "right-position-out-of-range",
@@ -140,13 +138,6 @@ def _indexed_pair_matrix(featurizer: Any, pairs: list[tuple[str, str]]) -> np.nd
 def test_raw_arrow_plan_bundle_rejects_invalid_mapping(overrides, message) -> None:
     with pytest.raises(ValueError, match=message):
         RawArrowPlanBundle.from_native_mapping(_minimal_raw_candidate_plan(**overrides))
-
-
-def test_raw_candidate_plan_seed_map_rejects_duplicate_seed_signature() -> None:
-    raw_plan = {"component_members": {"c1": ["s1", "s2"], "c2": ["s1"]}}
-
-    with pytest.raises(ValueError, match="assigns signature_id 's1' to multiple components"):
-        _seed_map_from_component_members(raw_plan["component_members"])
 
 
 def _append_batch_index_record(
@@ -889,35 +880,19 @@ def test_rust_featurizer_deduplicates_ids_and_checks_signature_order(tmp_path: P
     assert not featurizer.has_signature_order(tuple(reversed(order)))
 
 
-def test_raw_arrow_candidate_plan_without_member_lists_reports_their_counts(tmp_path: Path) -> None:
+def test_raw_arrow_candidate_plan_reports_member_counts(tmp_path: Path) -> None:
     paths = base_arrow_paths(tmp_path)
     planner = native_auto_planner(paths, top_k=2, orcid_enabled=False, num_threads=1)
-    with_members = planner.plan(["q1"])
-    incomplete = with_members.copy()
-    del incomplete["component_members"]
-    with pytest.raises(KeyError, match="component_members"):
+    plan = planner.plan(["q1"])
+    incomplete = plan.copy()
+    del incomplete["component_member_counts"]
+    with pytest.raises(KeyError, match="component_member_counts"):
         RawArrowPlanBundle.from_native_mapping(incomplete)
 
-    without_members = planner.plan(["q1"], include_component_members=False)
-
-    assert without_members["component_members"] is None
-    seed_map = _seed_map_from_component_members(with_members["component_members"])
-    expected_counts = (len(seed_map), len(set(seed_map.values())))
-    assert expected_counts[0] > 0
-    assert tuple(with_members["component_member_counts"]) == expected_counts
-    assert tuple(without_members["component_member_counts"]) == expected_counts
-    bundle = RawArrowPlanBundle.from_native_mapping(without_members)
-    assert bundle.component_members is None
-    assert bundle.component_member_counts == expected_counts
-    assert bundle.contiguous_query_slice(0, 1).component_member_counts == expected_counts
-    _assert_raw_candidate_plans_equal(
-        {**without_members, "component_members": with_members["component_members"]},
-        with_members,
-    )
-    with pytest.raises(ValueError, match="needs component_member_counts"):
-        RawArrowPlanBundle.from_native_mapping({**without_members, "component_member_counts": None})
-    with pytest.raises(ValueError, match="two nonnegative ints"):
-        RawArrowPlanBundle.from_native_mapping({**without_members, "component_member_counts": (1, -2)})
+    assert "component_members" not in plan
+    bundle = RawArrowPlanBundle.from_native_mapping(plan)
+    assert bundle.component_member_counts == (2, 2)
+    assert bundle.contiguous_query_slice(0, 1).component_member_counts == (2, 2)
 
 
 def test_repeated_plan_counts_match_with_retained_seed_rows(tmp_path: Path) -> None:
@@ -1205,7 +1180,7 @@ def test_raw_arrow_candidate_plan_excludes_query_seed_and_handles_missing_metada
     plan = _raw_candidate_plan_arrow(paths, ["q1"], query_view="auto")
 
     assert plan["telemetry"]["excluded_query_seed_count"] == 1
-    assert plan["component_members"]["c_self"] == ["s1"]
+    assert plan["component_member_counts"] == (2, 2)
     assert plan["seed_signature_ids"] == []
     assert plan["telemetry"]["payload_seed_signature_count"] == 0
     assert "seed_component_keys" not in plan
@@ -1218,8 +1193,7 @@ def test_raw_arrow_candidate_plan_excludes_query_seed_and_handles_missing_metada
 
     narrow_plan = _raw_candidate_plan_arrow(paths, ["q1"], top_k=1, query_view="auto")
 
-    assert "c_self" in narrow_plan["component_members"]
-    assert narrow_plan["component_members"]["c_other"] == ["s2"]
+    assert narrow_plan["component_member_counts"] == (2, 2)
 
 
 def test_raw_arrow_candidate_plan_accepts_missing_papers_year_column(tmp_path: Path) -> None:
@@ -1254,7 +1228,6 @@ def test_raw_arrow_plan_bundle_freezes_native_plan_values(monkeypatch: pytest.Mo
         right_signature_ids=["s0"],
         row_query_first_tokens=np.asarray(["Alice"], dtype=object),
         row_component_sizes=np.asarray([3.0], dtype=np.float32),
-        component_members={"c0": ["s0"]},
         telemetry={"seed_signature_count": 1, "timings": {"total_secs": 0.5}},
     )
     source_arrays = {
@@ -1301,7 +1274,6 @@ def test_raw_arrow_plan_bundle_freezes_native_plan_values(monkeypatch: pytest.Mo
     raw_plan["query_authors"][0] = "Changed Author"
     raw_plan["row_component_keys"][0] = "changed-component"
     raw_plan["pair_signature_ids"][1] = "changed-signature"
-    raw_plan["component_members"]["c0"][0] = "changed-signature"
     raw_plan["telemetry"]["seed_signature_count"] = 99
     raw_plan["telemetry"]["timings"]["total_secs"] = 99.0
 
@@ -1332,7 +1304,6 @@ def test_raw_arrow_plan_bundle_freezes_native_plan_values(monkeypatch: pytest.Mo
     assert bundle.query_signature_ids == ("q0",)
     assert bundle.row_component_keys == ("c0",)
     assert plan_pair_ids(bundle) == (["q0"], ["s0"])
-    assert bundle.component_members["c0"] == ("s0",)
     assert bundle.telemetry is not None
     assert bundle.telemetry["seed_signature_count"] == 1
     assert bundle.telemetry["timings"]["total_secs"] == pytest.approx(0.5)

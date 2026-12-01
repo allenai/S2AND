@@ -388,7 +388,8 @@ One row per required seed assignment.
 | `cluster_id` | `string` | no | Required seed component/cluster id |
 
 `signature_id` values must be unique, and `cluster_id` values must be non-empty
-strings.
+strings. `RawBlockQueryCandidatePlanner` reports the number of member signatures
+and nonempty components. The scoring caller supplies the seed assignments.
 
 ### `cluster_seed_disallows.arrow`
 

@@ -157,7 +157,7 @@ def test_raw_plan_contiguous_query_slice_rebases_rows_and_pairs() -> None:
         "retrieval_ranks": np.asarray([1, 2, 1, 1], dtype=np.uint16),
         "pair_row_indices": np.asarray([0, 1, 2, 3], dtype=np.uint32),
         **pair_position_keys(["q0", "q1", "q2"], ["q0", "q0", "q1", "q2"], ["s0", "s1", "s2", "s3"]),
-        "component_members": {f"c{index}": [f"s{index}"] for index in range(4)},
+        "component_member_counts": (4, 4),
         "telemetry": {"query_signature_count": 3},
     }
     for raw_key, _signal_key, dtype in RAW_CANDIDATE_PLAN_ROW_SIGNAL_FIELDS:

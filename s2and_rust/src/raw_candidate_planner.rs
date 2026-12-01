@@ -2256,7 +2256,7 @@ impl RawBlockQueryCandidatePlanner {
                 "RawBlockQueryCandidatePlanner.from_auto_queries requires explicit plan(query_signature_ids)",
             ));
         }
-        self.plan(py, self.planner_query_signature_ids.clone(), None, true)
+        self.plan(py, self.planner_query_signature_ids.clone(), None)
     }
 
     fn name_counts_index(&self) -> Option<NameCountsIndex> {
@@ -2266,21 +2266,13 @@ impl RawBlockQueryCandidatePlanner {
             .map(NameCountsIndex::from_shared)
     }
 
-    /// Plans the queries. With `include_component_members` false the payload's
-    /// `component_members` is None; every payload carries their signature and
-    /// nonempty-component counts, which is all production reads of them.
-    #[pyo3(signature = (
-        query_signature_ids,
-        additional_cluster_seed_disallows = None,
-        *,
-        include_component_members = true,
-    ))]
+    /// Plan queries and report the counts of member signatures and nonempty components.
+    #[pyo3(signature = (query_signature_ids, additional_cluster_seed_disallows = None))]
     fn plan(
         &mut self,
         py: Python<'_>,
         query_signature_ids: Vec<String>,
         additional_cluster_seed_disallows: Option<Vec<(String, String)>>,
-        include_component_members: bool,
     ) -> PyResult<Py<PyDict>> {
         self.ensure_not_released()?;
         validate_raw_arrow_query_signature_ids(&query_signature_ids)?;
@@ -3056,23 +3048,6 @@ impl RawBlockQueryCandidatePlanner {
             component_member_signature_count += count;
             component_member_component_count += usize::from(count > 0);
         }
-        // Each member list became half a million Python strings per plan, which
-        // production only counted.
-        let component_members = if include_component_members {
-            let component_members = PyDict::new(py);
-            for component_key in component_order.iter() {
-                component_members.set_item(
-                    component_key,
-                    members_by_component
-                        .get(component_key)
-                        .cloned()
-                        .unwrap_or_default(),
-                )?;
-            }
-            Some(component_members)
-        } else {
-            None
-        };
         let component_members_payload_secs =
             component_members_payload_start.elapsed().as_secs_f64();
 
@@ -3256,7 +3231,6 @@ impl RawBlockQueryCandidatePlanner {
         payload.set_item("query_views", query_views)?;
         payload.set_item("query_authors", query_authors)?;
         payload.set_item("seed_signature_ids", Vec::<String>::new())?;
-        payload.set_item("component_members", component_members)?;
         payload.set_item(
             "component_member_counts",
             (

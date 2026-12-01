@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 from packaging.version import Version
 
 from s2and._atomic_io import replace_json, write_fresh_json
-from s2and._sha256 import sha256_file
+from s2and._sha256 import is_lowercase_sha256, sha256_file
 from s2and.arrow_inputs import FIT_ARTIFACTS_FIELD
 from s2and.arrow_schema import _contract_tables
 from s2and.incremental_linking.contracts import canonical_json_digest
@@ -28,7 +28,8 @@ from s2and.production_bundle_contract import (
 )
 from s2and.production_training_contract import load_model_plan, load_packaged_artifact_authority
 from scripts.common.arrow_roots import generic_dataset_manifests, read_json_object
-from scripts.common.identity_ledger import INTAKE_SOURCE_RECORD, SNAPSHOT_BINDING
+from scripts.common.block_roles import load_block_roles
+from scripts.common.identity_ledger import FREEZE_SHA256_FIELD, INTAKE_SOURCE_RECORD, SNAPSHOT_BINDING
 from scripts.eps.sweep_eps_on_linking_gold import _hash_directory
 from scripts.intake.build_identity_evidence import EVIDENCE_SCHEMA
 from scripts.intake.requests_to_datasets import DATASET_TABLES
@@ -98,16 +99,38 @@ def _check_csv(path: Path, allowed: set[str]) -> None:
             raise ValueError(f"Inconsistent columns in {path.name}")
 
 
-def _check_gate(path: Path) -> None:
+def _check_request_metadata(path: Path, digest_fields: set[str]) -> None:
+    data = read_json_object(path)
+    hashes = digest_fields | {"name_counts_index_sha256"}
+    permissions = data.get("permission_sha256")
+    if (
+        data.keys() - {"snapshot_id", "permission_sha256", *hashes}
+        or not re.fullmatch(r"[0-9a-f]{32}", str(data.get("snapshot_id")))
+        or not isinstance(permissions, dict)
+        or permissions.keys() != {"s2ag", "abstracts"}
+        or not all(is_lowercase_sha256(value) for value in permissions.values())
+        or not all(is_lowercase_sha256(data[key]) for key in hashes & data.keys())
+    ):
+        raise ValueError(f"Unexpected fit request metadata in {path.name}")
+
+
+def _check_tasks(path: Path, role: str, blocks: set[str]) -> None:
     table = pq.ParquetFile(path)
     try:
         names = table.schema_arrow.names
-        _check_columns(path, names, {*TASK_COLUMNS, "candidate_gold_mixed", "candidate_has_vetoed_identity"})
-        scored = {"query_gold_scored", "candidate_gold_scored"}.intersection(names)
-        label_columns = sorted(scored | ({"label"} & set(names)))
-        for batch in table.iter_batches(columns=label_columns, use_threads=False):
-            if ("label" in label_columns and batch.column("label").null_count != len(batch)) or any(
-                pc.any(batch.column(name)).as_py() for name in scored
+        gate = role == "gate_thresh"
+        extras = {"candidate_gold_mixed", "candidate_has_vetoed_identity"} if gate else set()
+        _check_columns(path, names, set(TASK_COLUMNS) | extras)
+        flags = ("query_gold_scored", "candidate_gold_scored", "gold_safe_target", "whole_author_holdout")
+        columns = ["dataset", "label", *(flags if gate else ())]
+        if set(columns) - set(names):
+            raise ValueError(f"Missing required columns in {path.name}")
+        for batch in table.iter_batches(columns=columns, use_threads=False):
+            if set(pc.unique(batch.column("dataset")).to_pylist()) - blocks:
+                raise ValueError(f"Rows in {path.name} do not match the frozen block roles")
+            if gate and (
+                batch.column("label").null_count != len(batch)
+                or any(not pc.unique(batch.column(name)).equals(pa.array([False])) for name in flags)
             ):
                 raise ValueError("Published gate table contains judged labels")
     finally:
@@ -156,8 +179,7 @@ def _check_fit_layout(fit: Path, files: dict[str, Path]) -> None:
         or {row["dataset"] for row in evidence["blocks"].values()} != requests.keys()
     ):
         raise ValueError("Fit requests must match the accepted identity evidence")
-    if "permission_papers" in read_json_object(fit / "requests" / SNAPSHOT_BINDING):
-        raise ValueError("Private permissions in fit intake")
+    _check_request_metadata(fit / "requests" / SNAPSHOT_BINDING, {FREEZE_SHA256_FIELD})
     for name, path in requests.items():
         base = f"requests/datasets/{name}"
         if path.relative_to(fit).as_posix() != f"{base}/manifest.json":
@@ -166,8 +188,10 @@ def _check_fit_layout(fit: Path, files: dict[str, Path]) -> None:
         if manifest["paths"] != {**_REQUEST_FILES, "name_counts_index": "../../../../name_counts_index"}:
             raise ValueError("Unexpected fit request artifacts or name-counts index path")
         allowed.update(f"{base}/{filename}" for filename in (*_REQUEST_FILES.values(), path.name, INTAKE_SOURCE_RECORD))
-        if "permission_filtered_papers" in read_json_object(path.parent / INTAKE_SOURCE_RECORD):
-            raise ValueError("Private filtered papers in fit intake")
+        _check_request_metadata(
+            path.parent / INTAKE_SOURCE_RECORD,
+            {"dataset_manifest_sha256", "source_bundle_sha256", "permission_filtered_papers_sha256"},
+        )
         for table in DATASET_TABLES:
             with pa.memory_map(str(path.parent / _REQUEST_FILES[table]), "r") as stream:
                 _check_columns(
@@ -201,6 +225,8 @@ def _check_fit_layout(fit: Path, files: dict[str, Path]) -> None:
             seed = fit / directory / entry["seeds"]
             _check_columns(seed, pq.read_schema(seed).names, {"signature_id", "component_key"})
     tables = read_json_object(fit / "linker-tasks/linker_tasks.json")["tables"]
+    roles = load_block_roles(fit / "freeze/assignments.json").block_to_role
+    expected = {role: {block for block, assigned in roles.items() if assigned == role} for role in TASK_ROLES}
     for role, table in tables.items():
         if role not in TASK_ROLES or table["path"] != f"{role}.parquet":
             raise ValueError("Unexpected linker task table")
@@ -213,10 +239,7 @@ def _check_fit_layout(fit: Path, files: dict[str, Path]) -> None:
                 for key in ("input_manifest", "seeds")
             ):
                 raise ValueError("Linker task paths must match fit requests and linker inputs")
-        if role == "gate_thresh":
-            _check_gate(path)
-        else:
-            _check_columns(path, pq.read_schema(path).names, set(TASK_COLUMNS))
+        _check_tasks(path, role, expected[role])
     _require_inventory(files, allowed)
     _check_csv(fit / "freeze/assignments.csv", {"block_key", "role"})
     _check_csv(fit / "mined/pairs.csv", set(PAIR_COLUMNS))

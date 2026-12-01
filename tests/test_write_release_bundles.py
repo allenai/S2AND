@@ -422,9 +422,12 @@ def fit_view(snapshot: Path, tmp_path: Path) -> Path:
     stage = tmp_path / "producer"
     fit = stage / "fit"
     shutil.copytree(root / "name_counts_index", stage / "name_counts_index")
-    archive = request_bundle(tmp_path / "raw", "a lovelace", [("1", None), ("2", None)])
+    archives = [
+        request_bundle(tmp_path / "raw", "a lovelace", [("1", None), ("2", None)]),
+        request_bundle(tmp_path / "raw", "b lovelace", [("1", None)]),
+    ]
     convert_requests(
-        [archive],
+        archives,
         fit / "requests",
         stage / "name_counts_index",
         allowed_papers=frozenset({"1"}),
@@ -435,19 +438,32 @@ def fit_view(snapshot: Path, tmp_path: Path) -> Path:
     assert "permission_filtered_papers" not in json.loads((request / "request_source.json").read_bytes())
     with pa.ipc.open_file(request / "signatures.arrow") as stream:
         assert stream.read_all()["paper_id"].to_pylist() == ["1"]
+    roles = {"fit_pool": ["b lovelace"], "gate_thresh": ["a lovelace"]}
+    blocks = {block: block.replace(" ", "_") for members in roles.values() for block in members}
+    (fit / "evidence").mkdir()
+    evidence = {}
+    for index, (block, name) in enumerate(blocks.items()):
+        filename = f"block-{index:06d}.parquet"
+        pq.write_table(pa.table({"signature_id": ["1-0"]}), fit / "evidence" / filename)
+        dataset = fit / "requests/datasets" / name
+        evidence[block] = {
+            "dataset": name,
+            "path": filename,
+            "dataset_manifest_sha256": sha256_file(dataset / "manifest.json"),
+            "request_source_sha256": sha256_file(dataset / "request_source.json"),
+        }
     _write(
         fit / "evidence/manifest.json",
         {
             "snapshot_root": "../requests",
-            "blocks": {"a lovelace": {"dataset": "a_lovelace", "path": "block-000000.parquet"}},
+            "snapshot_sha256": sha256_file(fit / "requests/manifest.json"),
+            "blocks": evidence,
         },
     )
-    pq.write_table(pa.table({"signature_id": ["1-0"]}), fit / "evidence/block-000000.parquet")
     for directory in ("mining-inputs", "linker-inputs"):
         for name in ("inputs.json", "inputs_binding.json"):
             _write(fit / directory / name, {})
     for name in (
-        "freeze/assignments.json",
         "mined/pairs.csv.manifest.json",
         "pairwise-model/manifest.json",
         *(f"pairwise-model/{path}" for path in PAIRWISE_ONLY_MANIFEST_FILES.values()),
@@ -456,10 +472,54 @@ def fit_view(snapshot: Path, tmp_path: Path) -> Path:
         _write(fit / name, {})
     _write(fit / "linker-target.json", {"note": "https://example.org/fit"})
     _write(
-        fit / "linker-tasks/linker_tasks.json",
-        {"tables": {"gate_thresh": {"path": "gate_thresh.parquet", "blocks": {}}}},
+        fit / "freeze/assignments.json",
+        {
+            "roles": roles,
+            "block_orcids": {block: [] for block in blocks},
+            "verification": {"cross_role_orcid_overlap": 0},
+            "pairwise_validation_blocks": [],
+        },
     )
-    pq.write_table(pa.table({"label": pa.nulls(1, type=pa.int8())}), fit / "linker-tasks/gate_thresh.parquet")
+    inputs = {}
+    tables = {}
+    for role, (block,) in roles.items():
+        name = blocks[block]
+        entry = {
+            "input_manifest": f"{name}/manifest.json",
+            "seeds": f"{name}/seeds.parquet",
+            "queries": f"{name}/queries.json",
+        }
+        inputs[block] = entry
+        _write(fit / "linker-inputs" / entry["input_manifest"], {})
+        _write(fit / "linker-inputs" / entry["queries"], [])
+        pq.write_table(
+            pa.table({"signature_id": ["1-0"], "component_key": ["seed"]}), fit / "linker-inputs" / entry["seeds"]
+        )
+        tables[role] = {
+            "path": f"{role}.parquet",
+            "blocks": {
+                block: {
+                    "arrow_dir": f"../requests/datasets/{name}",
+                    **{key: f"../linker-inputs/{entry[key]}" for key in ("input_manifest", "seeds")},
+                }
+            },
+        }
+        (fit / "linker-tasks").mkdir(exist_ok=True)
+        pq.write_table(
+            pa.table(
+                {
+                    "dataset": [block],
+                    "label": pa.array([None if role == "gate_thresh" else 1], type=pa.int8()),
+                    **dict.fromkeys(
+                        ("query_gold_scored", "candidate_gold_scored", "gold_safe_target", "whole_author_holdout"),
+                        [False],
+                    ),
+                }
+            ),
+            fit / "linker-tasks" / f"{role}.parquet",
+        )
+    _write(fit / "linker-inputs/inputs.json", inputs)
+    _write(fit / "linker-tasks/linker_tasks.json", {"tables": tables})
     (fit / "freeze/assignments.csv").write_text("block_key,role\n", encoding="utf-8")
     (fit / "mined/pairs.csv").write_text("block_key\n", encoding="utf-8")
     publish_fit_inputs(fit, root, place=_copy_fit_file)
@@ -521,12 +581,38 @@ def test_fitless_release_version(snapshot: Path, version: str) -> None:
             validate_release_root(snapshot)
 
 
-@pytest.mark.parametrize("column", ["label", "judge_notes", "query_gold_scored"])
+@pytest.mark.parametrize(
+    "column", ["label", "judge_notes", "query_gold_scored", "gold_safe_target", "whole_author_holdout"]
+)
 def test_fit_manifest_rejects_private_gate_columns(fit_view: Path, column: str) -> None:
     root = fit_view
     gate = root / "fit/linker-tasks/gate_thresh.parquet"
-    pq.write_table(pa.table({column: [True]}), gate)
+    values = pq.read_table(gate).to_pydict()
+    pq.write_table(pa.table({**values, column: [True]}), gate)
     (root / "fit/manifest.json").unlink()
     bind_fit_manifest(root)
     with pytest.raises(ValueError, match="Unexpected columns" if column == "judge_notes" else "judged labels"):
         validate_release_root(root)
+
+
+@pytest.mark.parametrize("change", ["intake", "source", "permission", "row_role"])
+def test_fit_manifest_checks_public_metadata_and_frozen_roles(fit_view: Path, change: str) -> None:
+    fit = fit_view / "fit"
+    if change in {"intake", "source", "permission"}:
+        path = (
+            fit
+            / "requests"
+            / ("datasets/a_lovelace/request_source.json" if change == "source" else "intake_manifest.json")
+        )
+        payload = json.loads(path.read_bytes())
+        target = payload["permission_sha256"] if change == "permission" else payload
+        target["judge_notes"] = "private notes"
+        _write(path, payload)
+        message = "Unexpected fit request metadata"
+    elif change == "row_role":
+        pq.write_table(pa.table({"dataset": ["a lovelace"], "label": [1]}), fit / "linker-tasks/fit_pool.parquet")
+        message = "Rows .* do not match the frozen block roles"
+    (fit / "manifest.json").unlink()
+    bind_fit_manifest(fit_view)
+    with pytest.raises(ValueError, match=message):
+        validate_release_root(fit_view)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -67,6 +68,44 @@ def _spec(path: Path, package: str, quota: int, controls: dict[str, int] | None 
         encoding="utf-8",
     )
     return path
+
+
+@pytest.mark.parametrize("production", [False, True])
+def test_package_rows_skip_candidates_with_any_vetoed_member(
+    tmp_path: Path,
+    gate_packet_inputs: tuple[str, IdentityLedger, Path],
+    production: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    block, ledger, _ = gate_packet_inputs
+    view = ledger.for_block(block)
+    view = replace(view, rows={**view.rows, "31-0": {**view.rows["31-0"], "excluded": True}})
+    monkeypatch.setattr(IdentityLedger, "for_block", lambda *_: view)
+    assert not view.eligibility("13-0").identity_veto
+    assert view.eligibility("31-0").identity_veto
+    capture = _capture(tmp_path / "capture.parquet", [(11, [13], []), (11, [13], [31])], block=block)
+    quotas = {"sample": 1}
+    if production:
+        pq.write_table(
+            pa.Table.from_pylist(
+                [
+                    {
+                        "block": block,
+                        "query_signature_id": "11-0",
+                        "query_view": "full",
+                        "candidate_component": component,
+                        "candidate_signature_ids": members,
+                        "chosen_probability": 0.9,
+                        "exclusion_reason": None,
+                    }
+                    for component, members in (("eligible", ["13-0"]), ("vetoed", ["13-0", "31-0"]))
+                ]
+            ),
+            capture,
+        )
+        quotas = {"full": 1}
+    [row] = judged_bank._package_rows(capture, quotas, ledger)
+    assert row["target_signature_ids"] == ["13-0"]
 
 
 def _votes(path: Path, verdicts: list[str]) -> Path:

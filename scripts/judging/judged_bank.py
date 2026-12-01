@@ -27,7 +27,7 @@ from s2and._atomic_io import write_fresh_json
 from s2and.incremental_linking.contracts import canonical_json_digest
 from s2and.text import normalize_orcid
 from scripts.common.block_roles import load_block_roles, normalize_block_key
-from scripts.common.identity_ledger import IdentityLedger, load_identity_ledger
+from scripts.common.identity_ledger import BlockEligibility, IdentityLedger, load_identity_ledger
 from scripts.judging.gate_exemplars import frozen_packet_papers
 from scripts.judging.review_packets import render_author_pair_package, resolve_answer_key_path, sanitize_paper_item
 
@@ -420,25 +420,32 @@ def _nonnegative_int(value: object, field: str) -> int:
 
 def _package_rows(captured: Path, quotas: Mapping[str, int], ledger: IdentityLedger | None) -> list[dict[str, Any]]:
     table = pq.read_table(captured)
-    if "stratum" in table.column_names:
-        return table.to_pylist()
-    if "candidate_signature_ids" not in table.column_names or quotas.keys() - {"full", "initial_only"}:
+    production = "stratum" not in table.column_names
+    if production and ("candidate_signature_ids" not in table.column_names or quotas.keys() - {"full", "initial_only"}):
         raise ValueError("Production capture quotas must use the full and initial_only query views")
-
-    labels: dict[str, set[str]] = {}
+    views: dict[str, BlockEligibility] = {}
     rows = []
     for row in table.to_pylist():
-        if row["exclusion_reason"] is not None or row["query_view"] not in quotas:
+        if production and (row["exclusion_reason"] is not None or row["query_view"] not in quotas):
             continue
-        if ledger is not None and row["block"] not in labels:
-            labels[row["block"]] = set(ledger.for_block(row["block"]).scored())
-        members = row["candidate_signature_ids"]
+        members = row["candidate_signature_ids" if production else "target_signature_ids"]
+        eligibility = {}
+        if ledger is not None:
+            block = row["block"]
+            if block not in views:
+                views[block] = ledger.for_block(block)
+            eligibility = {sid: views[block].eligibility(sid) for sid in members}
+            if any(item.identity_veto for item in eligibility.values()):
+                continue
+        if not production:
+            rows.append(row)
+            continue
         rows.append(
             {
                 "block": row["block"],
                 "query_signature_id": row["query_signature_id"],
                 "target_signature_ids": members,
-                "labeled_signature_ids": sorted(labels.get(row["block"], set()).intersection(members)),
+                "labeled_signature_ids": sorted(sid for sid, item in eligibility.items() if item.score_orcid),
                 "stratum": row["query_view"],
                 "target_component": row["candidate_component"],
                 "score": row["chosen_probability"],

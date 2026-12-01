@@ -35,7 +35,8 @@ uv run --offline --no-sync python -m scripts.judging.judged_bank build-package \
 Pass a replay capture file or its directory to `--captured` directly. Set quotas for the
 `full` or `initial_only` views you want judged. The bank samples scored choices for links
 and ordinary gate abstentions. It skips rows with an exclusion reason and views without a
-quota. With an identity ledger, the bank uses its scored labels for reuse checks.
+quota. Supply the identity ledger for frozen gate captures. The bank uses it to skip candidates
+with a vetoed member before sampling or reuse and to get scored labels for reuse checks.
 
 For experiment-defined comparisons and strata, provide one row per comparison with these
 Parquet columns:

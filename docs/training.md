@@ -177,8 +177,8 @@ After a complete bundle passes the acceptance checks, [load the model and run in
 - `scripts/pairwise/train_pairwise.py`: pairwise production-bundle stage
 - `scripts/pairwise/release_pairwise.py`: EPS calibration and outer-test
   evaluation
-- `scripts/linker/train_linker_and_finalize.py`: one-fit
-  complete-bundle finalization, reload, and evaluation
+- `scripts/linker/train_linker_and_finalize.py`: fit from frozen tasks, finalize the
+  complete bundle, and write the training report
 - `scripts/tutorial_for_predicting_with_the_prod_model.py`: complete-model
   prediction example on one Arrow or JSON dataset
 - `scripts/README.md`: script catalog

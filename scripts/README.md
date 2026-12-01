@@ -14,7 +14,7 @@ Follow the [release process](../docs/release.md) for production runs.
 | `pairwise/package_pairwise_inputs.py` | Copy prepared pairwise sources and Arrow data into one portable directory |
 | `release/package_corrected_datasets.py` | Package the final corrected records, pairwise populations, and complete incremental tasks with one common index |
 | `release/write_release_bundles.py` | Write the published `inference`, `dataset`, and optional `source` (`--skip-source-bundle`) bundles from the prepared snapshot, scanning for plaintext emails by default |
-| `linker/train_linker_and_finalize.py` | One-fit complete-bundle linker finalization, reload, and evaluation |
+| `linker/train_linker_and_finalize.py` | Fit the ranker from frozen tasks, finalize a complete bundle, and record its provenance |
 | `pairwise/release_pairwise.py` | Validation-only EPS calibration (`calibrate-eps`) and outer-test evaluation (`evaluate-heldout`) |
 | `release/rebind_name_counts_index.py` | Bind a copy of a complete model to a rebuilt `name_counts_index/` without refitting |
 | `intake/build_identity_evidence.py` | Join and audit Gold ORCID labels against a frozen Arrow snapshot |
@@ -24,7 +24,6 @@ Follow the [release process](../docs/release.md) for production runs.
 | `judging/review_packets.py` | Blind review packet builder, embedded ORCID control injector, and pre-launch validator; `judged_bank.py` reuses its renderer |
 | `judging/decision_capture.py` | Record one final linker decision per signature during `sweep_eps_on_linking_gold --capture-dir` |
 | `judging/judged_bank.py` | [Assemble blind author-pair packages, merge frozen verdicts, and check planted controls](../docs/judged_bank.md) |
-| `linker/linker_source_bundle.py` | Assemble and preflight the fresh linker-source bundle and public-data root from reviewed inputs. Use only when the accepted support or replay Arrow roots change; see [data preparation](intake/README.md) |
 | `intake/generate_canonical_name_tuples.py` | Deterministically generate the canonical tuple text file from the reviewed source artifact |
 | `intake/counts/generate_author_counts_from_athena.py` | Export author-table name counts from Athena and build an immutable native `name_counts_index/` (AI2 staff only); see [count producers](intake/counts/README.md) |
 | `intake/counts/generate_name_counts_from_parquet.py` | Build a canonical binary `name_counts_index/` from reviewed weighted raw-name Parquet files. Invoke with `python -m`. |
@@ -46,6 +45,17 @@ The [1.5 runbook](../docs/v15_training_design.md) gives the order and commands.
 | `linker/build_linker_task_tables.py` | Freeze top-25 linker fitting windows and blind-review gate windows |
 | `eps/orcid_b3.py` | Keep giant-block ORCID references outside prediction and score known identities |
 
+Linker fitting can load the calibrated pairwise heads from either a pairwise-only
+or a complete model bundle. The linker task manifest records the pairwise binding
+digest, feature contract and distance policy versions, and name-counts index
+digest. The seeding package version, EPS, close-pair settings when enabled,
+batching threshold, and supervision setting record how the seeds were produced.
+
+The local task directory keeps both role tables and their input receipts for gate
+review and audit. A public `fit_pool` projection can omit the input receipts and
+query lists. Keep each block's seed Parquet path and digest in the projected
+manifest, and preserve its row order when copying it.
+
 ### Tutorials
 
 | Script | What it does |
@@ -66,9 +76,9 @@ Use [the data guide](../docs/data.md) to download them.
 
 | Script | What it does |
 |---|---|
-| `eps/sweep_eps_on_linking_gold.py` | Giant-block release EPS curves with hidden-ORCID identity B3; reuse native distances and linkage trees |
+| `eps/sweep_eps_on_linking_gold.py` | Sweep EPS on frozen calibration blocks with hidden-ORCID B3 and reusable native distances |
 | `eps/plot_b3_eps_sweeps.py` | Plot completed giant-block B3 curves for manual EPS review |
-| `eps/apply_reviewed_eps.py` | Apply the explicit reviewed EPS to a fresh complete model and preserve all trained weights |
+| `eps/apply_reviewed_eps.py` | Stamp reviewed EPS, close-pair settings, and linker cutoffs into a fresh complete model |
 | `release/verification/validate_local_arrow_release.py` | Non-network local Arrow release-root smoke; checks manifests, checksum fields, required files, batch-index paths, replay bundle manifests, and `name_counts_index` targets without scanning large Arrow tables |
 | `release/verification/verify_production_model_distributions.py` | Verify wheel/sdist bytes, require canonical tuple/ORCID assets and an exact `s2and` package inventory, reject packaged default/model paths, and check license notices with `--with-rust-licenses` |
 | `release/verification/smoke_installed_incremental_arrow.py` | Installed-wheel synthetic canonical Arrow/linker smoke; the release runbook additionally requires one smoke with the real v1.3 bundle |
@@ -99,7 +109,6 @@ Code that several stages import. Put new shared helpers here rather than importi
 | `common/identity_ledger.py` | Read the verified identity evidence for exported block signatures |
 | `common/linker_seeds.py` | Read frozen pre-attachment seed membership |
 | `common/stage0_invariants.py` | Check invariants shared by stage-0 producers and consumers |
-| `common/initial_query_sources.py` | Verify derived query origins against the source signature tables |
 | `common/orcid_references.py` | `EXCLUDED_ORCID_GROUPS` and the external ORCID reference-label reader |
 | `common/release_root_checks.py` | `validate_release_root`, the local Arrow release-root check; `release/verification/validate_local_arrow_release.py` is its command line |
 | `common/plan_datasets.py` | Load model-plan datasets from the published Arrow data |
@@ -145,8 +154,6 @@ Look up a former path to find its current location.
 | `scripts/production/generate_canonical_name_tuples.py` | [intake/generate_canonical_name_tuples.py](intake/generate_canonical_name_tuples.py) |
 | `scripts/production/model/__init__.py` | [pairwise/__init__.py](pairwise/__init__.py) |
 | `scripts/production/model/augmented_leakage.py` | [pairwise/augmented_leakage.py](pairwise/augmented_leakage.py) |
-| `scripts/production/model/initial_query_sources.py` | [common/initial_query_sources.py](common/initial_query_sources.py) |
-| `scripts/production/model/linker_source_bundle.py` | [linker/linker_source_bundle.py](linker/linker_source_bundle.py) |
 | `scripts/production/model/pairwise_incumbent_h13.json` | [pairwise/pairwise_incumbent_h13.json](pairwise/pairwise_incumbent_h13.json) |
 | `scripts/production/model/plan_datasets.py` | [common/plan_datasets.py](common/plan_datasets.py) |
 | `scripts/production/model/rebind_name_counts_index.py` | [release/rebind_name_counts_index.py](release/rebind_name_counts_index.py) |

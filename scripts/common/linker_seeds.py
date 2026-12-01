@@ -16,7 +16,7 @@ PRODUCTION_MAX_EXEMPLARS = 4
 
 
 def read_seed_components(path: Path) -> dict[str, str]:
-    """Read one pre-attachment component assignment per seed signature."""
+    """Read one pre-attachment assignment per signature in Parquet row order."""
     rows = pq.read_table(path, columns=["signature_id", "component_key"]).to_pylist()
     components = {row["signature_id"]: row["component_key"] for row in rows}
     if len(components) != len(rows) or any(
@@ -28,7 +28,7 @@ def read_seed_components(path: Path) -> dict[str, str]:
 
 
 def read_frozen_seeds(spec: Mapping[str, Any], *, manifest_dir: Path = Path(".")) -> dict[str, str]:
-    """Check the frozen seed receipt before reading the assignments."""
+    """Read assignments using the seed path and digest in the task block."""
     path = manifest_dir / spec["seeds"]
     if sha256_file(path) != spec["seeds_sha256"]:
         raise ValueError(f"Frozen linker seed assignments changed: {path}")

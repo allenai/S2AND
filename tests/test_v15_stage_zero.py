@@ -23,7 +23,7 @@ from s2and.incremental_linking.feature_block import write_arrow_ipc_table
 from s2and.production_model import load_production_model
 from scripts.common.block_roles import BLOCK_BINDINGS_FIELD, ROLE_SHA256_FIELD, load_block_roles
 from scripts.common.identity_ledger import IdentityLedger, ledger_for_roles, load_identity_evidence
-from scripts.common.linker_seeds import GATE_SEED_DIGESTS
+from scripts.common.linker_seeds import GATE_SEED_DIGESTS, members_by_component
 from scripts.eps import apply_reviewed_eps, orcid_b3, sweep_eps_on_linking_gold
 from scripts.intake import (
     assign_block_roles,
@@ -31,7 +31,7 @@ from scripts.intake import (
     build_identity_evidence,
     requests_to_datasets,
 )
-from scripts.judging import review_packets
+from scripts.judging import gate_exemplars, review_packets
 from scripts.linker import build_linker_inputs, build_linker_task_tables
 from scripts.linker.train_linker_and_finalize import _validate_frozen_task_bindings
 from scripts.pairwise import mine_pairwise_pairs
@@ -560,7 +560,9 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     inc.mkdir()
     inc_export = inc / exports[gate].name
     seed_path = inc / "cluster_seeds.arrow"
-    write_cluster_seeds_arrow(seed_path, {f"{i}-0": "mixed" if i < 502 else f"seed-{i}" for i in range(500, 533)})
+    write_cluster_seeds_arrow(
+        seed_path, {f"{i}-0": "mixed" if i < 502 else f"seed-{i}" for i in (501, 500, *range(502, 533))}
+    )
     with tarfile.open(inc_export, "w:gz") as archive:
         archive.add(raw_gate / "signatures.arrow", arcname="signatures.arrow")
         archive.add(seed_path, arcname=seed_path.name)
@@ -702,7 +704,7 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     assert fit_assignments.keys() == {"102-0", "104-0", "107-0"}
     assert json.loads((inputs / built[gate]["queries"]).read_text()) == ["532-0", "531-0"]
     seed_map = build_linker_task_tables.read_seed_components(inputs / built[gate]["seeds"])
-    assert seed_map["500-0"] == seed_map["501-0"] == "mixed"
+    assert members_by_component(seed_map)["mixed"] == ("501-0", "500-0")
     assert seed_map.keys().isdisjoint({"531-0", "532-0"})
     tasks = tmp_path / "tasks"
     _run(
@@ -756,6 +758,11 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         ],
     )
     natural_item = json.loads(blind_items.read_text())[0]
+    resolved, _ = gate_exemplars.resolve_gate_exemplars(
+        [natural_item], roles, tasks / build_linker_task_tables.TASK_MANIFEST
+    )
+    assert resolved[0]["candidates"][0]["member_signature_ids"] == ("501-0", "500-0")
+    assert resolved[0]["candidates"][0]["exemplars"] == [{"signature_id": "501-0"}, {"signature_id": "500-0"}]
     for sid in ("502-0", "503-0"):
         vetoed_key = seed_map[sid]
         bad_candidate = {"candidate_key": vetoed_key, "member_signature_ids": [], "exemplars": []}
@@ -820,15 +827,9 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     _run(review_packets, "score", *binding, *blind_judges, "--output-json", judged_path)
     gate_table = pq.read_table(tasks / "gate_thresh.parquet").to_pandas()
     task_manifest = json.loads((tasks / build_linker_task_tables.TASK_MANIFEST).read_text())
+    assert set(task_manifest["tables"]) == {"fit_pool", "gate_thresh"}
     index_digest = ledger.evidence.name_counts_index_sha256
     _validate_frozen_task_bindings(task_manifest, roles, index_sha256=index_digest, manifest_dir=tasks)
-    _validate_frozen_task_bindings(
-        task_manifest, roles, task_role="fit_pool", pairwise_model_path=model.parent / "pairwise", manifest_dir=tasks
-    )
-    with pytest.raises(ValueError, match="Frozen seeds use a different pairwise model"):
-        _validate_frozen_task_bindings(
-            task_manifest, roles, task_role="fit_pool", pairwise_model_path=model, manifest_dir=tasks
-        )
     for field, error in (
         ("index_sha256", "Linker inputs use a different name-counts index"),
         ("model_sha256", "Input model, index, or role digest mismatch"),
@@ -928,7 +929,6 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         "1",
         "--route",
         "production",
-        "--allow-all-reference-identities",
         "--compute-missing-dists",
         "--allow-full-run",
         "--eps-values",
@@ -945,8 +945,6 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         "b ross",
         "--arrow-dir",
         snapshot / "datasets" / "b_ross",
-        "--snapshot-root",
-        snapshot,
         "--eps",
         "0.38",
         "--assignments-json",
@@ -956,21 +954,12 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     report = tmp_path / "eps-review.json"
     _run(
         apply_reviewed_eps,
-        *binding,
         "--source-model",
         model,
         "--output-model",
         reviewed_model,
-        "--sweep-root",
-        eps_root,
-        "--datasets",
-        "b_ross",
-        "--expected-batching-threshold",
-        "3",
         "--eps",
         "0.38",
-        "--precision-f1-tolerance",
-        "0.001",
         "--review-note",
         "Synthetic review",
         "--output-report",

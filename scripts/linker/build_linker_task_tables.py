@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from s2and import __version__, feature_port  # noqa: E402
+from s2and import feature_port  # noqa: E402
 from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.arrow_inputs import ArrowDataset  # noqa: E402
 from s2and.incremental_linking.contracts import DEFAULT_RETRIEVAL_TOP_K  # noqa: E402
@@ -33,10 +33,13 @@ from scripts.common.block_roles import (  # noqa: E402
     load_block_roles,
     normalize_block_key,
 )
-from scripts.common.distance_policy import DISTANCE_POLICY_VERSION  # noqa: E402
 from scripts.common.identity_ledger import BlockEligibility, load_identity_ledger  # noqa: E402
-from scripts.common.linker_seeds import read_seed_components  # noqa: E402
-from scripts.common.stage0_invariants import require_linker_input_binding, require_linker_input_receipt  # noqa: E402
+from scripts.common.linker_seeds import members_by_component, read_seed_components  # noqa: E402
+from scripts.common.stage0_invariants import (  # noqa: E402
+    require_linker_input_binding,
+    require_linker_input_receipt,
+    require_linker_task_binding,
+)
 
 TASK_ROLES = ("fit_pool", "gate_thresh")
 TASK_MANIFEST = "linker_tasks.json"
@@ -115,19 +118,18 @@ def _freeze_block_rows(
                 f"ineligible={sorted(seeds.keys() - expected_seeds)[:5]}"
             )
     queries = query_ids
-    members: dict[str, list[str]] = defaultdict(list)
+    members = members_by_component(seeds)
     components_by_orcid: dict[str, set[str]] = defaultdict(set)
     identities_by_component: dict[str, set[str]] = defaultdict(set)
     vetoed_components: set[str] = set()
     for sid, component in seeds.items():
-        members[component].append(sid)
         decision = decisions[sid]
         if decision.identity_veto:
             vetoed_components.add(component)
         for orcid in decision.identities:
             components_by_orcid[orcid].add(component)
             identities_by_component[component].add(orcid)
-    representatives = {component: signatures[0] for component, signatures in members.items()}
+    representatives = {component: component_members[0] for component, component_members in members.items()}
     safe_components: dict[str, set[str]] = defaultdict(set)
     safe_targets: set[str] = set()
     if role != "gate_thresh":
@@ -270,11 +272,11 @@ def build_linker_task_tables(
             f"unexpected={sorted(by_block.keys() - required)}"
         )
     directories = ledger.evidence.dataset_dirs(required)
-    common_binding = require_linker_input_binding(
-        roles,
-        read_json_object(inputs_path.parent / "inputs_binding.json"),
-        index_sha256=ledger.evidence.name_counts_index_sha256,
-    )
+    input_binding = read_json_object(inputs_path.parent / "inputs_binding.json")
+    index_sha256 = ledger.evidence.name_counts_index_sha256
+    common_binding = require_linker_input_binding(roles, input_binding, index_sha256=index_sha256)
+    task_binding = require_linker_task_binding(input_binding, index_sha256=index_sha256)
+    receipt_binding = {**common_binding, **task_binding}
     tables: dict[str, Any] = {}
     output_dir.mkdir(parents=True, exist_ok=False)
     for role in TASK_ROLES:
@@ -303,7 +305,7 @@ def build_linker_task_tables(
                     roles,
                     block,
                     read_json_object(receipt_path),
-                    common_binding,
+                    receipt_binding,
                     {seed_path: seed_digest, query_path: sha256_file(query_path)},
                 )
                 with ArrowDataset.open(arrow_dir, require_specter=True, require_name_counts_index=True) as arrow:
@@ -338,8 +340,7 @@ def build_linker_task_tables(
     manifest = {
         ROLE_SHA256_FIELD: roles.sha256,
         BLOCK_BINDINGS_FIELD: roles.bindings_for(required),
-        "distance_policy_version": DISTANCE_POLICY_VERSION,
-        "s2and_version": __version__,
+        **task_binding,
         "retrieval_top_k": DEFAULT_RETRIEVAL_TOP_K,
         "linker_input_binding": common_binding,
         "seed": seed,

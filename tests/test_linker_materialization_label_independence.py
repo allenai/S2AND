@@ -82,14 +82,15 @@ def test_materialized_features_ignore_labels_and_match_runtime(
             },
         ]
     )
+    rows = rows.assign(retrieval_score=[0.125, 0.125])
     if frozen_retrieval:
         # Tie the scores so the feature order depends on the stored ranks.
-        rows = rows.assign(retrieval_rank=[2, 1], retrieval_score=[0.125, 0.125])
+        rows = rows.assign(retrieval_rank=[2, 1])
     try:
         results = []
         for label in (None, [1, 0]):
             candidate_rows = rows if label is None else rows.assign(label=label)
-            features, summary, selected = materializer._materialize_arrow_rust_dataset_rows(
+            features, summary = materializer._materialize_arrow_rust_dataset_rows(
                 context=context,
                 rows=candidate_rows,
                 target_features=columns,
@@ -98,9 +99,7 @@ def test_materialized_features_ignore_labels_and_match_runtime(
                 n_jobs=1,
                 total_ram_bytes=_MEMORY_BUDGET,
                 max_exemplars=1,
-                frozen_retrieval=frozen_retrieval,
             )
-            np.testing.assert_array_equal(selected, [0, 1])
             assert summary["pair_operation_count"] == 2
             assert summary["fused_pairwise_pairs"] == 2
             assert summary["constraint_seed_bypass_pair_count"] == 2 * int(seed_holdout)
@@ -126,10 +125,10 @@ def test_materialized_features_ignore_labels_and_match_runtime(
         assert list(plan["right_signature_ids"]) == ["1", "2"]
         if frozen_retrieval:
             assert list(plan["retrieval_ranks"]) != rows["retrieval_rank"].tolist()
-            plan.update(
-                retrieval_ranks=rows["retrieval_rank"].to_numpy(),
-                retrieval_scores=rows["retrieval_score"].to_numpy(),
-            )
+        plan.update(
+            retrieval_ranks=rows["retrieval_rank"].to_numpy(),
+            retrieval_scores=rows["retrieval_score"].to_numpy(),
+        )
         featurizer = feature_port.build_rust_featurizer_from_arrow_dataset(
             arrow,
             signature_ids=tuple(plan["signature_ids"]),

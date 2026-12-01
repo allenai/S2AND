@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -28,21 +28,6 @@ _GATE_BUCKETS = (
     "multi_candidate|single_letter_first",
     "single_candidate|multi_letter_first",
     "single_candidate|single_letter_first",
-)
-
-
-_PROMOTED_LOGISTIC_GATE_MODE = "promoted_logistic_topk_multiclass_l2"
-
-
-_UNSUPPORTED_STRATIFIED_THRESHOLD_GATE_KEYS = frozenset(
-    {
-        "fixed_grid_step",
-        "selection_metric",
-        "score_thresholds",
-        "margin_thresholds",
-        "bucketed_score_thresholds",
-        "bucketed_margin_thresholds",
-    }
 )
 
 
@@ -94,50 +79,6 @@ def _classic_gate_first_name_bucket(row: pd.Series | dict[str, Any]) -> str:
     if not token and query_author is not None and pd.notna(query_author) and str(query_author).strip():
         token = _query_first_token(row.get("query_author"))
     return first_name_bucket_from_token_view(token, row.get("query_view", ""))
-
-
-def _promoted_stratified_gate_spec(spec: dict[str, Any]) -> dict[str, Any] | None:
-    """Read the historical source bundle’s calibration and test split names."""
-
-    configured = spec.get("promoted_stratified_gate")
-    if configured is None:
-        return None
-    if not isinstance(configured, dict):
-        raise ValueError("classic.promoted_stratified_gate must be a mapping when provided")
-    out = dict(configured)
-    mode = str(out.get("mode", _PROMOTED_LOGISTIC_GATE_MODE))
-    if mode != _PROMOTED_LOGISTIC_GATE_MODE:
-        raise ValueError(f"classic.promoted_stratified_gate.mode must be {_PROMOTED_LOGISTIC_GATE_MODE!r}")
-    unsupported_keys = sorted(_UNSUPPORTED_STRATIFIED_THRESHOLD_GATE_KEYS.intersection(out))
-    if unsupported_keys:
-        raise ValueError(
-            f"classic.promoted_stratified_gate no longer supports threshold calibration keys: {unsupported_keys}"
-        )
-    out["mode"] = _PROMOTED_LOGISTIC_GATE_MODE
-    split_spec = spec.get("stratified_eval_test_split")
-    split_spec = split_spec if isinstance(split_spec, dict) else {}
-    calibration_splits = out.get("calibration_splits")
-    if calibration_splits is None:
-        calibration_splits = [
-            split_spec.get("calibration_fit_split", "calibration_fit"),
-            split_spec.get("calibration_check_split", "calibration_check"),
-        ]
-    if isinstance(calibration_splits, str) or not isinstance(calibration_splits, Sequence):
-        raise ValueError("classic.promoted_stratified_gate.calibration_splits must be a sequence of split names")
-    resolved_calibration_splits = [str(split).strip() for split in calibration_splits]
-    if not resolved_calibration_splits or any(not split for split in resolved_calibration_splits):
-        raise ValueError("classic.promoted_stratified_gate.calibration_splits must contain nonempty names")
-    if len(set(resolved_calibration_splits)) != len(resolved_calibration_splits):
-        raise ValueError("classic.promoted_stratified_gate.calibration_splits must not contain duplicates")
-    test_split = str(out.get("test_split", split_spec.get("test_split", "test"))).strip()
-    if not test_split:
-        raise ValueError("classic.promoted_stratified_gate.test_split must be nonempty")
-    if test_split in resolved_calibration_splits:
-        raise ValueError("classic.promoted_stratified_gate calibration_splits must not include test_split")
-    out["calibration_splits"] = resolved_calibration_splits
-    out["test_split"] = test_split
-
-    return out
 
 
 def _weighted_error_metrics(
@@ -284,18 +225,6 @@ def _summarize_training_gate_buckets(train_df: pd.DataFrame) -> dict[str, dict[s
     return {
         "query_counts": {bucket: int(query_counts.get(bucket, 0)) for bucket in _GATE_BUCKETS},
         "row_counts": {bucket: int(training_row_counts.get(bucket, 0)) for bucket in _GATE_BUCKETS},
-    }
-
-
-def _gate_bucket_split_counts(predictions: pd.DataFrame, split_order: Sequence[str]) -> dict[str, dict[str, int]]:
-    """Count scored query choices by promoted gate bucket and split."""
-
-    if predictions.empty:
-        return {bucket: {str(split): 0 for split in split_order} for bucket in _GATE_BUCKETS}
-    counts = predictions.groupby(["gate_bucket", "split"], dropna=False, sort=False).size()
-    return {
-        bucket: {str(split): int(counts.get((bucket, str(split)), 0)) for split in split_order}
-        for bucket in _GATE_BUCKETS
     }
 
 

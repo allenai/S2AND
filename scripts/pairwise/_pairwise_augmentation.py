@@ -13,18 +13,16 @@ import struct
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import numpy as np
 import orjson
-import pandas as pd
 import pyarrow as pa
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from s2and._sha256 import sha256_file  # noqa: E402
-from s2and.data import ANDData, _map_fixed_pair_labels  # noqa: E402
 from s2and.text import normalize_text  # noqa: E402
 from scripts.common.unknown_signatures import (  # noqa: E402
     load_unknown_signatures,
@@ -33,6 +31,7 @@ from scripts.common.unknown_signatures import (  # noqa: E402
 from scripts.pairwise.prepare_pairwise_inputs import (  # noqa: E402
     DATASETS,
     dataset_for_split,
+    medline_pair_splits,
     members,
     read,
     write,
@@ -97,27 +96,6 @@ def source_vectors(path: Path) -> tuple[np.ndarray, np.ndarray]:
     return values, keys
 
 
-def medline_pair_splits(source: Path, seed: int) -> dict[str, pd.DataFrame]:
-    """Split the Medline fixed pairs the same way at preparation and finalization.
-
-    Args:
-        source: Medline benchmark source directory with train and test pair CSVs.
-        seed: Augmentation seed that draws the train/validation mask.
-
-    Returns:
-        Train, validation and test pair frames with mapped integer labels.
-    """
-
-    def pairs(split: str) -> pd.DataFrame:
-        # Read IDs as text like the trainer, so "001" and "NA" keep their identity.
-        frame = ANDData.maybe_load_dataframe(str(source / f"{split}_pairs.csv"))
-        return _map_fixed_pair_labels(cast(pd.DataFrame, frame), f"medline {split}")
-
-    train = pairs("train")
-    mask = np.random.RandomState(seed).rand(len(train)) < (0.8 / 0.9)
-    return {"train": train[mask], "val": train[~mask], "test": pairs("test")}
-
-
 def candidates(
     name: str,
     source: Path,
@@ -144,6 +122,7 @@ def candidates(
         clusters = read(source / f"{name}_clusters.json")
         unknown = load_unknown_signatures({"clusters": source / f"{name}_clusters.json"}, filename=unknown_filename).ids
         populations = read(prepared_root / "populations/identities" / f"{name}.json")
+        populations["external_test"] = read(prepared_root / "heldout" / name / "test_blocks.json")
         dataset = dataset_for_split(name, signatures, clusters, seed=seed)
         dataset.random_seed = pair_seed
         selections = {}
@@ -520,6 +499,7 @@ def finalize_augmentation(
                 {"clusters": source / f"{name}_clusters.json"}, filename=unknown_filename
             ).ids
             populations = read(prepared_root / "populations/identities" / f"{name}.json")
+            populations["external_test"] = read(prepared_root / "heldout" / name / "test_blocks.json")
         allowed_by_split = (
             {
                 split: {sid for block in populations[key].values() for sid in block}

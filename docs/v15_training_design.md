@@ -262,8 +262,7 @@ the incumbent on fresh blocks, judging only the decisions where they disagree. I
 test a two-parameter gate on `logit(p)` and target cluster size next, not a many-feature fitted gate.
 The ranker trains only on gold-scored candidates, so it is overconfident on small unlabeled clusters at runtime.
 
-For the cutoff candidate, stamp the reviewed EPS and cutoffs without refitting. Use the no-sweep form
-because the sweep's giant F1 tolerance can reject 0.38. Substitute the reviewed EPS if it moved.
+For the cutoff candidate, stamp the reviewed EPS and cutoffs. Substitute the reviewed EPS if it moved.
 
 ~~~sh
 uv run --offline --no-sync python -m scripts.eps.apply_reviewed_eps \

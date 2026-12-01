@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import csv
-import gzip
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import pytest
@@ -15,38 +11,19 @@ from s2and.incremental_linking.logistic_gate import (
     load_logistic_gate_config,
     logistic_gate_config,
 )
-from s2and.incremental_linking_training.classic import (
-    OfficialBundle,
+from s2and.incremental_linking_training.evaluate import (
+    _evaluate_logistic_manual_holdout,
+    _evaluate_logistic_scored_windows,
+)
+from s2and.incremental_linking_training.gate import _summarize_training_gate_buckets
+from s2and.incremental_linking_training.ranker import (
     _apply_classic_train_row_cap,
     _build_classic_classifier,
     _classic_feature_matrix,
     _drop_unlabeled_singleton_orcid_rows,
-    _evaluate_logistic_manual_holdout,
-    _evaluate_logistic_scored_windows,
     _filter_candidate_rows_to_retrieval_top_k,
-    _promoted_stratified_gate_spec,
     _resolve_classic_monotone_constraints,
-    _resolve_path,
-    _score_classic_stratified_rows,
-    _score_eval_candidate_rows,
-    _summarize_classic_stratified_predictions,
-    _summarize_training_gate_buckets,
-    _validate_stratified_base_identity_split_disjointness,
 )
-from s2and.incremental_linking_training.classic import (
-    _read_csv as _read_official_table,
-)
-
-
-def test_official_table_loader_reads_parquet_with_usecols(tmp_path: Path) -> None:
-    """Official stack loaders should accept parquet paths from the three-phase bundle."""
-
-    path = tmp_path / "rows.parquet"
-    pd.DataFrame([{"query_group_id": "001", "label": 1, "min_distance": 0.2}]).to_parquet(path, index=False)
-
-    loaded = _read_official_table(path, usecols=["query_group_id", "label"])
-
-    assert loaded.to_dict(orient="records") == [{"query_group_id": "001", "label": 1}]
 
 
 def test_drop_unlabeled_singleton_orcid_rows_reports_removed_queries() -> None:
@@ -82,162 +59,6 @@ def test_filter_candidate_rows_to_retrieval_top_k_rejects_invalid_ranks() -> Non
         )
 
 
-def _stratified_bundle(tmp_path):
-    """Create empty candidate sources; scenarios fill only the rows they dispute."""
-    root = tmp_path / "bundle"
-    spec = {
-        "classic_gate_source_path": "calibration/gate_rows.csv.gz",
-        "s2and_eval_path": "test/s2and_eval_rows.csv.gz",
-        "hwang_eval_path": "test/hwang_eval_rows.csv.gz",
-    }
-    columns = [
-        "query_group_id",
-        "base_group_id",
-        "dataset",
-        "query_view",
-        "candidate_component_key",
-        "retrieval_rank",
-        "label",
-    ]
-    for relative_path in spec.values():
-        path = root / relative_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame(columns=columns).to_csv(path, index=False, compression="gzip")
-    assignments = root / "calibration" / "stratified_eval_test_split" / "assignments.csv"
-    assignments.parent.mkdir(parents=True)
-    return OfficialBundle(root, "demo", {}, {"classic": spec}, {}), assignments
-
-
-def _score_stratified_bundle(bundle, assignments, *, split="test"):
-    """Score constant probabilities so source authority alone determines targets."""
-    return _score_classic_stratified_rows(
-        bundle,
-        bundle.models["classic"],
-        {"assignments_path": str(assignments.relative_to(bundle.root))},
-        lambda features: np.ones(len(features), dtype=np.float64),
-        (),
-        splits=(split,),
-        include_calibration_source=True,
-    )
-
-
-def test_stratified_gate_scoring_uses_artifact_retrieval_top_k(tmp_path: Path) -> None:
-    bundle, split_path = _stratified_bundle(tmp_path)
-    spec = bundle.models["classic"]
-    spec["retrieval_top_k"] = 1
-    hwang_path = bundle.root / spec["hwang_eval_path"]
-    pd.DataFrame(
-        {
-            "query_group_id": ["q", "q"],
-            "base_group_id": ["base", "base"],
-            "dataset": ["h_wang", "h_wang"],
-            "query_view": ["full", "full"],
-            "candidate_component_key": ["inside_window", "positive_outside_window"],
-            "retrieval_rank": [1, 30],
-            "label": [0, 1],
-        },
-    ).to_csv(hwang_path, index=False, compression="gzip")
-    pd.DataFrame(
-        [
-            {
-                "query_group_id": "q",
-                "source_key": "hwang_eval",
-                "split": "calibration_fit",
-                "base_group_id": "base",
-            }
-        ]
-    ).to_csv(split_path, index=False)
-    scored = _score_stratified_bundle(bundle, split_path, split="calibration_fit")
-
-    assert scored.rows["candidate_component_key"].tolist() == ["inside_window"]
-    assert scored.choices.loc[0, "query_safe_target"] == 0
-    assert not bool(scored.assignments.loc[0, "has_positive_candidate"])
-
-
-def test_promoted_stratified_loader_prefers_public_rows_over_shadowing_calibration_rows(
-    tmp_path: Path,
-) -> None:
-    """Calibration-source rows must not duplicate active public test rows."""
-
-    bundle, split_path = _stratified_bundle(tmp_path)
-    spec = bundle.models["classic"]
-    calibration_path = bundle.root / spec["classic_gate_source_path"]
-    hwang_path = bundle.root / spec["hwang_eval_path"]
-    pd.DataFrame(
-        [
-            {
-                "query_group_id": "h:q1",
-                "base_group_id": "h:b1",
-                "dataset": "h_wang",
-                "query_view": "full",
-                "candidate_component_key": "c1",
-                "retrieval_rank": 1,
-                "label": 0,
-            }
-        ],
-    ).to_csv(calibration_path, index=False, compression="gzip")
-    pd.DataFrame(
-        [
-            {
-                "query_group_id": "h:q1",
-                "base_group_id": "h:b1",
-                "dataset": "h_wang",
-                "query_view": "full",
-                "candidate_component_key": "c1",
-                "retrieval_rank": 1,
-                "label": 1,
-            }
-        ],
-    ).to_csv(hwang_path, index=False, compression="gzip")
-    pd.DataFrame(
-        [
-            {
-                "query_group_id": "h:q1",
-                "source_key": "hwang_eval",
-                "split": "test",
-                "base_group_id": "h:b1",
-                "source_stratum": "hwang_block",
-                "has_positive_candidate": False,
-                "positive_rank_bucket": "no_positive",
-                "first_name_bucket": "multi_letter_first",
-                "multiple_candidates": False,
-                "stratum_key": "stale",
-            }
-        ]
-    ).to_csv(split_path, index=False)
-    scored = _score_stratified_bundle(bundle, split_path, split="test")
-
-    choice = scored.choices.set_index("query_case_id").loc["h:q1"]
-    assignment = scored.assignments.set_index("query_group_id").loc["h:q1"]
-    assert choice["chosen_candidate_target"] == 1
-    assert choice["query_safe_target"] == 1
-    assert choice["positive_rank_bucket"] == "positive_first"
-    assert assignment["positive_rank_bucket"] == "positive_first"
-
-
-def test_promoted_stratified_gate_spec_rejects_ambiguous_or_leaky_splits() -> None:
-    cases = (
-        ("leaky-test", ["calibration_fit", "test"], "test", "must not include test_split"),
-        ("duplicate", ["calibration_fit", "calibration_fit"], "test", "must not contain duplicates"),
-        ("empty-calibration", [""], "test", "must contain nonempty names"),
-        ("empty-test", ["calibration_fit"], "", "test_split must be nonempty"),
-    )
-    for case_id, calibration_splits, test_split, message in cases:
-        try:
-            _promoted_stratified_gate_spec(
-                {
-                    "promoted_stratified_gate": {
-                        "calibration_splits": calibration_splits,
-                        "test_split": test_split,
-                    }
-                }
-            )
-        except ValueError as error:
-            assert message in str(error), f"{case_id}: {error}"
-        else:
-            raise AssertionError(f"{case_id}: ambiguous/leaky split was accepted")
-
-
 def test_apply_classic_train_row_cap_preserves_positive_queries() -> None:
     train_df = pd.DataFrame(
         {
@@ -260,30 +81,6 @@ def test_apply_classic_train_row_cap_preserves_positive_queries() -> None:
     assert summary["lost_positive_queries"] == 0
     assert summary["positive_rows_after"] == 2
     assert summary["queries_with_row_cap_above_min"] == 1
-
-
-def test_stratified_split_disjointness_requires_complete_per_base_assignments() -> None:
-    assignments = pd.DataFrame(
-        {
-            "query_group_id": ["q1:full", "q1:initial_only", "q2:full"],
-            "base_group_id": ["b1", "b1", "b2"],
-            "split": ["test", "test", "calibration_fit"],
-        }
-    )
-    _validate_stratified_base_identity_split_disjointness(assignments)
-
-    assignments.loc[1, "split"] = "calibration_check"
-    with pytest.raises(ValueError, match="base_group_id values in multiple splits"):
-        _validate_stratified_base_identity_split_disjointness(assignments)
-
-    assignments.loc[1, "split"] = None
-    with pytest.raises(ValueError, match="nonempty split"):
-        _validate_stratified_base_identity_split_disjointness(assignments)
-
-    assignments.loc[1, "split"] = "test"
-    assignments.loc[1, "base_group_id"] = ""
-    with pytest.raises(ValueError, match="nonempty base_group_id"):
-        _validate_stratified_base_identity_split_disjointness(assignments)
 
 
 def test_logistic_eval_summarizes_fresh_and_empty_holdouts() -> None:
@@ -361,96 +158,6 @@ def test_classic_feature_matrix_preserves_valid_cells_and_rejects_invalid_inputs
             _classic_feature_matrix(pd.DataFrame([row]), features)
 
 
-def test_stratified_scoring_recomputes_stale_manual_target_from_active_labels(tmp_path: Path) -> None:
-    bundle_root = tmp_path / "bundle"
-
-    def write_rows(relative_path: str, rows: list[dict[str, object]]) -> None:
-        path = bundle_root / relative_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with gzip.open(path, "wt", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-            writer.writeheader()
-            writer.writerows(rows)
-
-    common_row = {
-        "dataset": "demo",
-        "query_view": "full",
-        "base_group_id": "rescue:b1",
-        "candidate_component_key": "c1",
-        "retrieval_rank": 1,
-        "label": 0,
-    }
-    write_rows("calibration/gate_rows.csv.gz", [{"query_group_id": "cal:q1", **common_row}])
-    write_rows("test/s2and_eval_rows.csv.gz", [{"query_group_id": "s2:q1", **common_row}])
-    write_rows("test/hwang_eval_rows.csv.gz", [{"query_group_id": "h:q1", **common_row}])
-    write_rows(
-        "test/s2and_rescue_reviewed_eval_rows.csv.gz",
-        [{"query_group_id": "rescue:q1", **common_row}],
-    )
-    split_root = bundle_root / "calibration" / "stratified_eval_test_split"
-    split_root.mkdir(parents=True)
-    assignments = pd.DataFrame(
-        [
-            {
-                "query_group_id": "rescue:q1",
-                "source_key": "s2and_rescue_reviewed_eval",
-                "split": "test",
-                "base_group_id": "rescue:b1",
-                "manual_safe_target": 1,
-                "stratum_key": "s2and_block|has_pos=1|positive_first|multi_letter_first|multi_cand=0",
-            }
-        ]
-    )
-    assignments_path = split_root / "combined_query_split_assignments.csv"
-    assignments.to_csv(assignments_path, index=False)
-    spec = {
-        "classic_gate_source_path": "calibration/gate_rows.csv.gz",
-        "s2and_eval_path": "test/s2and_eval_rows.csv.gz",
-        "hwang_eval_path": "test/hwang_eval_rows.csv.gz",
-        "extra_eval_paths": {
-            "s2and_rescue_reviewed": "test/s2and_rescue_reviewed_eval_rows.csv.gz",
-        },
-    }
-    bundle = OfficialBundle(
-        root=bundle_root,
-        bundle_name="demo",
-        assets={},
-        models={"classic": spec},
-        expected_metrics={},
-    )
-
-    scored = _score_stratified_bundle(bundle, assignments_path)
-
-    row = scored.choices.set_index("query_case_id").loc["rescue:q1"]
-    assert row["query_safe_target"] == 0
-    assert row["retrieved_window_safe_target"] == 0
-    assert row["query_safe_target_source"] == "retrieved_window"
-    assert row["manual_safe_target"] == 0
-
-    assert bool(row["manual_safe_target_matches_active_label"])
-
-    assignments.loc[0, "base_group_id"] = "wrong:b1"
-    assignments.to_csv(assignments_path, index=False)
-    with pytest.raises(ValueError, match="base_group_id does not match"):
-        _score_stratified_bundle(bundle, assignments_path)
-
-
-def test_bundle_path_resolution_rejects_absolute_paths_outside_bundle(tmp_path: Path) -> None:
-    """Runtime bundle path resolution should not allow stale external assets."""
-
-    bundle_root = tmp_path / "bundle"
-    bundle_root.mkdir()
-    inside_path = bundle_root / "rows.csv"
-    inside_path.write_text("query_group_id,label\nq1,0\n", encoding="utf-8")
-    outside_path = tmp_path / "old_bundle_rows.csv"
-    outside_path.write_text("query_group_id,label\nq1,1\n", encoding="utf-8")
-    bundle = OfficialBundle(root=bundle_root, bundle_name="demo", assets={}, models={}, expected_metrics={})
-
-    assert _resolve_path(bundle, inside_path) == inside_path.resolve()
-    with pytest.raises(ValueError, match="escapes bundle root"):
-        _resolve_path(bundle, outside_path)
-
-
 def test_resolve_classic_monotone_constraints_requires_explicit_opt_in() -> None:
     feature_columns = ("title_overlap", "cluster_size", "min_distance")
     assert _resolve_classic_monotone_constraints({}, feature_columns) is None
@@ -478,76 +185,6 @@ def test_summarize_training_gate_buckets_counts_queries_and_rows() -> None:
     assert summary["row_counts"]["multi_candidate|multi_letter_first"] == 2
     assert summary["query_counts"]["single_candidate|single_letter_first"] == 1
     assert summary["row_counts"]["single_candidate|single_letter_first"] == 1
-
-
-def test_stratified_summary_tracks_gate_bucket_split_counts_and_errors() -> None:
-    """The promoted split summary should expose joint calibration-bucket metrics."""
-
-    predictions = pd.DataFrame(
-        {
-            "query_case_id": ["fit_pos", "check_neg", "test_false_abstain", "test_wrong_link"],
-            "split": ["calibration_fit", "calibration_check", "test", "test"],
-            "candidate_kind": ["multi_candidate", "multi_candidate", "single_candidate", "single_candidate"],
-            "first_name_bucket": [
-                "multi_letter_first",
-                "single_letter_first",
-                "multi_letter_first",
-                "single_letter_first",
-            ],
-            "predicted_action": ["link_candidate", "abstain", "abstain", "link_candidate"],
-            "query_safe_target": [1, 0, 1, 1],
-            "chosen_candidate_target": [1, 0, 1, 0],
-            "correct": [1, 1, 0, 0],
-        }
-    )
-    assignments = pd.DataFrame(
-        {
-            "query_group_id": ["fit_pos", "check_neg", "test_false_abstain", "test_wrong_link"],
-            "split": ["calibration_fit", "calibration_check", "test", "test"],
-        }
-    )
-
-    summary = _summarize_classic_stratified_predictions(
-        predictions,
-        assignments,
-        {"split_order": ("calibration_fit", "calibration_check", "test")},
-    )
-
-    assert summary["gate_bucket_split_counts"]["multi_candidate|multi_letter_first"]["calibration_fit"] == 1
-    assert summary["gate_bucket_split_counts"]["multi_candidate|single_letter_first"]["calibration_check"] == 1
-    test_breakdowns = summary["test_breakdowns"]["gate_bucket"]
-    assert test_breakdowns["single_candidate|multi_letter_first"]["false_abstain"] == 1
-    assert test_breakdowns["single_candidate|single_letter_first"]["wrong_candidate_link"] == 1
-
-
-def test_score_eval_windows_keep_float64_order_and_use_row_positions() -> None:
-    rows = pd.DataFrame(
-        {
-            "query_group_id": ["q1", "q1", "q2", "q2", "q2"],
-            "dataset": ["demo"] * 5,
-            "query_view": ["full", "full", "initial_only", "initial_only", "initial_only"],
-            "candidate_component_key": ["slightly_higher", "lower_rank", "short", "wide", "outside"],
-            "retrieval_rank": [2, 1, 3, 20, 30],
-            "label": [1, 0, 0, 1, 0],
-        },
-        index=pd.Index([10, 20, 30, 40, 50]),
-    )
-    scored = _score_eval_candidate_rows(
-        rows,
-        probabilities=np.asarray([0.500000020, 0.500000019, 0.3, 0.8, 0.9], dtype=np.float64),
-        include_margin=True,
-    )
-
-    assert scored["second_probability"].dtype == np.dtype(np.float64)
-    assert scored["score_margin"].dtype == np.dtype(np.float64)
-    choices = scored.set_index(["retrieval_rank_limit", "query_case_id"])
-    assert choices["chosen_candidate_component_key"].to_dict() == {
-        (5, "q1"): "slightly_higher",
-        (5, "q2"): "short",
-        (25, "q1"): "slightly_higher",
-        (25, "q2"): "wide",
-    }
-    assert choices.loc[(5, "q1"), "chosen_candidate_target"] == 1
 
 
 def test_build_classic_classifier_uses_configured_thread_count(monkeypatch: pytest.MonkeyPatch) -> None:

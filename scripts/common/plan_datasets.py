@@ -19,13 +19,20 @@ from s2and._sha256 import is_lowercase_sha256, sha256_file
 from s2and.arrow_inputs import ArrowDataset
 from s2and.arrow_training import build_training_anddata_from_arrow
 from s2and.data import ANDData, _map_fixed_pair_labels
-from s2and.production_training_contract import EXCLUDED_SIGNATURES_ROLE, UNKNOWN_SIGNATURES_ROLE, ModelDataset
+from s2and.production_training_contract import (
+    DEV_SPLITS_ROLE,
+    EXCLUDED_SIGNATURES_ROLE,
+    UNKNOWN_SIGNATURES_ROLE,
+    ModelDataset,
+    load_development_splits,
+)
 from scripts.common.unknown_signatures import UnknownSignatures, load_declared_unknown_signatures
 
 # ANDData defaults; pair counts matter only where pairs are sampled for training.
 _DEFAULT_TRAIN_PAIRS_SIZE = 30_000
 _DEFAULT_VAL_PAIRS_SIZE = 5_000
 POPULATION_CORRECTIONS_NAME = "population_corrections.json"
+BENCHMARK_PERMISSIONS_NAME = "permissions.json"
 _POPULATION_CORRECTION_FIELDS = {"original_block_membership_sha256", "corrected_block_membership_sha256"}
 
 
@@ -166,10 +173,15 @@ def load_development_dataset(
             name_tuples=name_tuples,
         )
     withheld = heldout_signature_ids(dataset) | excluded_signature_ids(dataset)
+    split_path = files.get(DEV_SPLITS_ROLE)
+    train, val, test = load_development_splits(split_path) if split_path is not None else (None, None, None)
     return build_training_anddata_from_arrow(
         arrow_dataset,
         name,
         clusters=str(files["clusters"]),
+        train_blocks=train,
+        val_blocks=val,
+        test_blocks=test,
         train_pairs_size=train_pairs_size,
         val_pairs_size=val_pairs_size,
         random_seed=random_seed,

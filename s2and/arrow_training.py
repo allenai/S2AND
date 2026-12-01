@@ -255,6 +255,9 @@ def build_training_anddata_from_arrow(
     train_pairs: str | pd.DataFrame | None = None,
     val_pairs: str | pd.DataFrame | None = None,
     test_pairs: str | pd.DataFrame | None = None,
+    train_blocks: list[str] | set[str] | None = None,
+    val_blocks: list[str] | set[str] | None = None,
+    test_blocks: list[str] | set[str] | None = None,
     train_pairs_size: int = 30_000,
     val_pairs_size: int = 5_000,
     test_pairs_size: int = 5_000,
@@ -276,6 +279,7 @@ def build_training_anddata_from_arrow(
     of the immutable dataset identity.
     ``keep_signature`` selects one population from a complete dataset, such as
     its development blocks; clusters keep only selected members in source order.
+    Explicit block lists preserve the prepared fold order for pair sampling.
     """
 
     if not isinstance(arrow_dataset, ArrowDataset):
@@ -304,6 +308,9 @@ def build_training_anddata_from_arrow(
         train_pairs=train_pairs,
         val_pairs=val_pairs,
         test_pairs=test_pairs,
+        train_blocks=sorted(train_blocks) if isinstance(train_blocks, set) else train_blocks,
+        val_blocks=sorted(val_blocks) if isinstance(val_blocks, set) else val_blocks,
+        test_blocks=sorted(test_blocks) if isinstance(test_blocks, set) else test_blocks,
         train_pairs_size=train_pairs_size,
         val_pairs_size=val_pairs_size,
         test_pairs_size=test_pairs_size,

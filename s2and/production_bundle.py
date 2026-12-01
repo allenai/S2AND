@@ -510,7 +510,7 @@ def finalize_production_bundle(
     target_json: Path,
     expected_artifact_hashes: Mapping[str, Any] | None = None,
 ) -> ProductionBundleSummary:
-    """Assemble a complete bundle using the pairwise manifest as version authority."""
+    """Finalize a calibrated pairwise-only or complete bundle with the supplied linker."""
 
     pairwise_bundle_dir = Path(pairwise_bundle_dir)
     output_bundle_dir = Path(output_bundle_dir)

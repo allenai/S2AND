@@ -15,14 +15,26 @@ import pytest
 from threadpoolctl import threadpool_limits
 
 from s2and._sha256 import sha256_file
-from s2and.production_training_contract import block_membership_sha256
-from scripts.common.plan_datasets import load_population_corrections
+from s2and.arrow_tables import write_name_counts_index
+from s2and.featurizer import resolve_selection_pairs
+from s2and.incremental_linking.contracts import canonical_json_digest
+from s2and.production_training_contract import ModelDataset, block_membership_sha256, load_model_plan
+from scripts.common.plan_datasets import (
+    development_split_members,
+    excluded_signature_ids,
+    load_development_dataset,
+    load_heldout_dataset,
+    load_population_corrections,
+    open_plan_arrow,
+)
+from scripts.intake.convert_to_arrow import benchmark_dataset_sources, convert_runtime_dataset_to_arrow
 from scripts.intake.gate_prepared_benchmarks import gate_prepared_benchmarks
 from scripts.pairwise._pairwise_augmentation import (
     build_augmentation,
     finalize_augmentation,
     make_variant,
 )
+from scripts.pairwise._pairwise_plan import write_model_plan
 from scripts.pairwise.prepare_pairwise_inputs import (
     ModelExclusions,
     dataset_for_split,
@@ -31,14 +43,21 @@ from scripts.pairwise.prepare_pairwise_inputs import (
     members,
     prepare_benchmark,
     read,
+    subset_clusters,
     write,
 )
 from tests.fixture_templates import copy_template
+from tests.helpers import tiny_name_counts_tuple
 
 pytestmark = pytest.mark.tooling
 
 UNKNOWN = "restored_unknown_signature_ids_test.json"
 IDENTITIES = Path("populations/identities/qian.json")
+BENCHMARK = Path("benchmark_source/qian")
+HELDOUT = Path("heldout/qian")
+DEV_SPLITS = Path("dev_splits/qian.json")
+EXCLUDED = Path("excluded/qian.json")
+DEVELOPMENT_ROLES = ("train", "validation", "unused_internal_test")
 SIGNATURES = "qian_signatures.json"
 CLUSTERS = "qian_clusters.json"
 PAPERS = "qian_papers.json"
@@ -180,16 +199,21 @@ def test_names_order_and_nested_real_split(inputs: tuple[Path, Path, Path]) -> N
     populations = read(output / "populations" / "identities" / "qian.json")
     assert set(populations) == {"train", "validation", "unused_internal_test", "external_test"}
     assert "model_exclusions" not in report
-    model = read(output / "populations" / "model_source" / "qian" / "qian_signatures.json")
-    clusters = read(output / "populations" / "model_source" / "qian" / "qian_clusters.json")
+    assert list(output.rglob(SIGNATURES)) == [output / BENCHMARK / SIGNATURES]
+    assert list(output.rglob(CLUSTERS)) == [output / BENCHMARK / CLUSTERS]
+    outer = read(output / HELDOUT / "test_blocks.json")
+    assert outer == populations["external_test"]
+    external = {sid for ids in outer.values() for sid in ids}
+    pairs = read(output / HELDOUT / "test_pairs.json")
+    assert len(pairs) == 10
+    assert {row[field] for row in pairs for field in PAIR_FIELDS[:2]} <= external
+    model = {sid: row for sid, row in prepared.items() if sid not in external}
+    clusters = subset_clusters(read(output / BENCHMARK / CLUSTERS), set(model))
     with threadpool_limits(limits=1):
         inner = dataset_for_split("qian", model, clusters, seed=1234).split_cluster_signatures()
-    for actual, key in zip(inner, ("train", "validation", "unused_internal_test"), strict=True):
+    for actual, key in zip(inner, DEVELOPMENT_ROLES, strict=True):
         assert actual == populations[key]
-    external = {sid for block in populations["external_test"].values() for sid in block}
-    assert not external & model.keys()
     assert external | model.keys() == original.keys()
-    assert list(model) == [sid for sid in original if sid not in external]
 
 
 @pytest.fixture(scope="module")
@@ -240,7 +264,26 @@ def test_gate_keeps_prepared_roles_and_checks_augmented_origins(_gate_template: 
         for role, blocks in roles.items()
     }
     assert read(gated / IDENTITIES) == expected
-    assert read(gated / "populations/evaluation_source/qian/test_blocks.json") == expected["external_test"]
+    assert read(gated / HELDOUT / "test_blocks.json") == expected["external_test"]
+    outer_ids = {sid for ids in expected["external_test"].values() for sid in ids}
+    assert read(gated / HELDOUT / "test_pairs.json") == [
+        row
+        for row in read(prepared / HELDOUT / "test_pairs.json")
+        if row["signature_id_1"] in outer_ids and row["signature_id_2"] in outer_ids
+    ]
+    assert read(gated / DEV_SPLITS) == {
+        "train": list(expected["train"]),
+        "val": list(expected["validation"]),
+        "unused_internal_test": list(expected["unused_internal_test"]),
+    }
+    assert not (gated / EXCLUDED).exists()
+    assert list(gated.rglob(SIGNATURES)) == [gated / BENCHMARK / SIGNATURES]
+    assert read(gated / "permissions.json") == {
+        "permission_sha256": {
+            "s2ag": canonical_json_digest(sorted(retained)),
+            "abstracts": canonical_json_digest(sorted(set(retained) - {restricted})),
+        }
+    }
     summary = read(gated / "population_summary.json")["datasets"]["qian"]
     assert summary["model_exclusions"]["excluded_development_signatures"] == 0
     assert summary["canonical_names"]["rows"] == summary["signature_count"] == 4 * len(retained)
@@ -262,6 +305,126 @@ def test_gate_keeps_prepared_roles_and_checks_augmented_origins(_gate_template: 
     }
     with (gated / "augmented/augmented_specter2.pkl").open("rb") as stream:
         assert pickle.load(stream).keys() == augmented_papers.keys()
+
+
+def _gate_and_convert_qian(prepared: Path, work: Path, *, drop_papers: set[str]) -> Path:
+    allowed = work.with_suffix(".json")
+    write(allowed, sorted(read(prepared / BENCHMARK / PAPERS).keys() - drop_papers))
+    gate_prepared_benchmarks(prepared, work, allowed_papers=allowed, abstract_allowed_papers=allowed)
+    index, _ = write_name_counts_index(work, tiny_name_counts_tuple())
+    arrow = work / "benchmarks/qian"
+    convert_runtime_dataset_to_arrow(
+        sources=benchmark_dataset_sources(work / BENCHMARK.parent, "qian"),
+        output_dir=arrow,
+        root_manifest_dir=arrow.parent,
+        name_counts_index_root=Path(index),
+        n_jobs=1,
+        overwrite=False,
+        skip_name_counts_index=False,
+        redact_emails=True,
+    )
+    return arrow / "manifest.json"
+
+
+def _loaded_qian_folds(dataset: ModelDataset, *, seed: int) -> tuple[dict[str, list[str]], ...]:
+    with open_plan_arrow(dataset) as arrow:
+        development = load_development_dataset(
+            "qian",
+            dataset,
+            arrow,
+            name_tuples=frozenset(),
+            random_seed=seed,
+            n_jobs=1,
+            train_pairs_size=10,
+            val_pairs_size=10,
+        )
+        folds = development.split_cluster_signatures()
+        heldout = load_heldout_dataset("qian", dataset, arrow, name_tuples=frozenset(), n_jobs=1)
+        outer = heldout.get_blocks()
+        excluded = excluded_signature_ids(dataset)
+        assert excluded
+        for population in (development, heldout):
+            assert excluded.isdisjoint(population.signatures)
+        for pairs, blocks in zip(resolve_selection_pairs(development), folds[:2], strict=True):
+            assert pairs
+            assert {sid for left, right, _ in pairs for sid in (left, right)} <= {
+                sid for ids in blocks.values() for sid in ids
+            }
+        return (*folds, outer)
+
+
+def test_direct_plan_preserves_surviving_folds_and_excludes_reserved_signatures(
+    _gate_template: Path, tmp_path: Path
+) -> None:
+    prepared = _gate_template / "prepared"
+    identities = read(prepared / IDENTITIES)
+    dropped_block = next(iter(identities["train"]))
+    original = tmp_path / "original"
+    _gate_and_convert_qian(prepared, original, drop_papers=set())
+    write_model_plan(work_root=original, release_version="1.5")
+    baseline = load_model_plan(original / "pairwise/model_plan.json").datasets["qian"]
+    before = _loaded_qian_folds(baseline, seed=1111)
+    assert before == tuple(identities[role] for role in (*DEVELOPMENT_ROLES, "external_test"))
+
+    work = tmp_path / "work"
+    manifest = _gate_and_convert_qian(prepared, work, drop_papers={dropped_block[1:]})
+    args = ["plan", "--work-root", str(work), "--release-version", "1.5", "--datasets", "qian"]
+    plan_path = work / "pairwise/model_plan.json"
+    manifest_bytes = manifest.read_bytes()
+    payload = read(manifest)
+    assert payload["paths"]["name_counts_index"] == "../../name_counts_index"
+    payload["paths"]["name_counts_index"] = "../../other/name_counts_index"
+    write(manifest, payload)
+    with pytest.raises(ValueError, match="Arrow manifest must reference the work root's name_counts_index"):
+        main(args)
+    manifest.write_bytes(manifest_bytes)
+
+    for relative_path in (Path("permissions.json"), DEV_SPLITS):
+        path = work / relative_path
+        contents = path.read_bytes()
+        path.unlink()
+        with pytest.raises(FileNotFoundError) as error:
+            main(args)
+        assert error.value.filename == str(path)
+        path.write_bytes(contents)
+    assert not plan_path.exists()
+
+    assert main(args) == 0
+    plan = load_model_plan(plan_path)
+    assert plan.release_version == "1.5"
+    (dataset_name,) = plan.datasets
+    assert dataset_name == "qian"
+    dataset = plan.datasets[dataset_name]
+    assert dataset.files["arrow"] == manifest
+    assert dataset.files["dev_splits"] == work / "pairwise" / DEV_SPLITS
+    assert dataset.files["excluded_signatures"] == work / "pairwise" / EXCLUDED
+    assert dataset.files["heldout_blocks"] == work / "pairwise" / HELDOUT / "test_blocks.json"
+    assert (work / "pairwise/permissions.json").read_bytes() == (work / "permissions.json").read_bytes()
+    assert excluded_signature_ids(dataset) == set(read(original / EXCLUDED))
+
+    after = _loaded_qian_folds(dataset, seed=1111)
+    for prior_fold, gated_fold in zip(before, after, strict=True):
+        survivors = {block: ids for block, ids in prior_fold.items() if block != dropped_block}
+        assert gated_fold == survivors
+        assert list(gated_fold) == list(survivors)
+    assert development_split_members("qian", dataset, random_seed=42) == tuple(
+        {sid for members in fold.values() for sid in members} for fold in after[:2]
+    )
+
+
+def test_direct_plan_rejects_missing_arrow_block_metadata(_gate_template: Path, tmp_path: Path) -> None:
+    prepared = tmp_path / "prepared"
+    copy_template(_gate_template / "prepared", prepared)
+    path = prepared / BENCHMARK / SIGNATURES
+    signatures = read(path)
+    signatures["2"]["author_info"]["block"] = ""
+    write(path, signatures)
+    work = tmp_path / "work"
+    _gate_and_convert_qian(prepared, work, drop_papers=set())
+
+    with pytest.raises(ValueError, match="empty or null author_block in signatures batch"):
+        write_model_plan(work_root=work, release_version="1.5")
+    assert not (work / "pairwise/model_plan.json").exists()
 
 
 def test_prepare_rejects_multiple_unknown_sidecars(inputs: Inputs) -> None:
@@ -333,18 +496,20 @@ def test_reserved_scope_stays_out_of_pairs_and_eps(inputs: tuple[Path, Path, Pat
         assert (output / "benchmark_source" / "qian" / filename).read_bytes() == (
             baseline / "benchmark_source" / "qian" / filename
         ).read_bytes()
-    for path in (baseline / "populations" / "evaluation_source" / "qian").iterdir():
-        assert (output / "populations" / "evaluation_source" / "qian" / path.name).read_bytes() == path.read_bytes()
-    model_root = output / "populations" / "model_source" / "qian"
-    model, model_clusters = read(model_root / "qian_signatures.json"), read(model_root / "qian_clusters.json")
+    for filename in ("test_blocks.json", "test_pairs.json"):
+        assert (output / HELDOUT / filename).read_bytes() == (baseline / HELDOUT / filename).read_bytes()
     reserved_ids = {sid for ids in populations["reserved_incremental"].values() for sid in ids}
+    assert read(output / EXCLUDED) == sorted(reserved_ids)
     assert set(blocks[reserved_block]) <= reserved_ids
     assert author_member in reserved_ids
     assert blocks[paper_block][0] in reserved_ids
     assert not set(blocks[author_block][1:]) & reserved_ids
     assert not set(blocks[paper_block][1:]) & reserved_ids
-    assert not model.keys() & reserved_ids
-    assert model.keys() | reserved_ids == read(baseline / "populations/model_source/qian/qian_signatures.json").keys()
+    outer_ids = {sid for ids in populations["external_test"].values() for sid in ids}
+    assert not reserved_ids & outer_ids
+    development_ids = signatures.keys() - outer_ids - reserved_ids
+    model = {sid: row for sid, row in read(output / BENCHMARK / SIGNATURES).items() if sid in development_ids}
+    model_clusters = subset_clusters(read(output / BENCHMARK / CLUSTERS), development_ids)
     assert not model_clusters.keys() & set(report["model_exclusions"]["reserved_author_ids"])
     assert not {str(row["paper_id"]) for row in model.values()} & set(report["model_exclusions"]["reserved_paper_ids"])
     assert report["model_exclusions"]["excluded_development_signatures"] == len(reserved_ids)
@@ -353,9 +518,7 @@ def test_reserved_scope_stays_out_of_pairs_and_eps(inputs: tuple[Path, Path, Pat
         model_dataset = dataset_for_split("qian", model, model_clusters)
         train, eps_validation, unused = model_dataset.split_cluster_signatures()
         pairs = model_dataset.pair_sampling(10, train)
-    for actual, key in zip(
-        (train, eps_validation, unused), ("train", "validation", "unused_internal_test"), strict=True
-    ):
+    for actual, key in zip((train, eps_validation, unused), DEVELOPMENT_ROLES, strict=True):
         assert actual == populations[key]
         assert not reserved_ids & {sid for ids in actual.values() for sid in ids}
     assert not reserved_ids & {sid for left, right, _ in pairs for sid in (left, right)}

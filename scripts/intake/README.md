@@ -11,45 +11,9 @@ Keep model outputs outside the immutable dataset root.
 
 ## Package the current inputs
 
-Reuse accepted augmentation when source identities and omission policy remain valid.
-Release `1.3` excludes patent data.
-Pairwise inputs contain eight sources: seven non-patent benchmarks and the existing non-patent augmented dataset.
-Incremental inputs contain the 13 inherited non-patent datasets.
-Release 1.3 used the maintainers' `s2and_ca_mainline_20261017` snapshot.
-The snapshot passes relocation checks.
-
-```powershell
-uv run --no-sync python scripts/release/package_corrected_datasets.py `
-  --corrected-source-root <final-corrected-master> `
-  --pairwise-inputs-root <prepared-pairwise-package> `
-  --public-data-root <prepared-public-root> `
-  --linker-source-bundle <accepted-incremental-root> `
-  --corrected-replay-root <current-replay-raw-root> `
-  --corrected-replay-embeddings-root <current-replay-vector-root> `
-  --name-counts-index <common-name-counts-index> `
-  --precision-f1-tolerance 0.001 `
-  --output-root <new-combined-snapshot>
-```
-
-The producer copies complete corrected sources and exact fit/evaluation inputs.
-Supply both replay options to preserve accepted raw replay records and vectors in a complete snapshot.
-It writes `pairwise/inputs.json` and an internal `pairwise/model_plan.json` with relative paths.
-Publish and train from the bundles that `write_release_bundles.py` writes from this snapshot.
-See [release bundles](../release/README.md#release-bundles).
-It includes fit/evaluation Arrow projections, benchmark projections, and the complete incremental source dataset.
-All projections reference one physical count index at the snapshot root.
-It validates hashes, boundaries, source identities, and native loaders.
-A changed package requires a new output path.
-
-The default grid for the clustering threshold (`EPS`) spans `0.00` to `1.00` in steps of `0.01`.
-Both default minimum F1 floors equal zero.
-Set `--eps-grid`, `--minimum-dataset-f1`, and `--minimum-signature-weighted-f1` for a different declared policy.
-These options do not authorize a model fit.
-
-Move a small real package to another directory before the full publication package.
-Verify the model plan and native Arrow datasets from the new directory.
-Verify incremental labels, membership tables, and split assignments there.
-The package does not use directory junctions or external support paths.
+Write the pairwise model plan directly in the work root after gating and converting the benchmark records.
+The plan uses relative paths to the Arrow data and split sidecars. Every Arrow dataset references
+the shared `name_counts_index/` in the work root. See [the preparation commands](#prepare-the-next-data-update).
 
 ## Prepare the next data update
 
@@ -82,7 +46,7 @@ Current cluster labels and uncertainty masks remain authoritative.
 Unknown signatures remain available for inference but do not supply supervised labels.
 
 Seed 1111 reserves the declared outer test blocks.
-The production trainer splits the remaining development blocks again.
+Benchmark preparation also assigns the remaining development blocks to train, validation, and unused test folds.
 Seed 12455678 controls pair samples.
 Preserve exact populations and pair lists because source order also affects selection.
 A block split does not guarantee whole-paper independence.
@@ -92,8 +56,9 @@ The producer reserves declared blocks, authors, and query papers from model deve
 It preserves the exact outer test population.
 
 Place accepted or freshly finalized augmentation at `<prepared-root>/augmented`. Gate the prepared records into
-a fresh root. The gate keeps each surviving signature in its original block and split. It checks augmented variants
-against their original paper IDs and writes `population_corrections.json` when development membership changes.
+a fresh root. The gate keeps each surviving signature in its original block and fold. It checks augmented variants
+against their original paper IDs and records the paper and abstract allowlist digests in `permissions.json`.
+The gate writes `population_corrections.json` when development membership changes.
 
 ```powershell
 uv run --no-sync python -m scripts.intake.gate_prepared_benchmarks `
@@ -103,35 +68,30 @@ uv run --no-sync python -m scripts.intake.gate_prepared_benchmarks `
   --output-root <gated-root>
 ```
 
-Stage the shared index at `<gated-root>/name_counts_global/name_counts_index`, then convert the gated populations
-and benchmark projection. Use the same index for every conversion.
+Stage the shared index at `<gated-root>/name_counts_index`. Convert each gated benchmark once and convert
+augmentation if present. The plan binds those Arrow datasets and the `dev_splits/`, `heldout/`, and `excluded/`
+sidecars used by training, validation, and outer-test evaluation.
 
 ```powershell
 $gated = '<gated-root>'
-$index = "$gated/name_counts_global/name_counts_index"
-$projections = @{
-  release = 'populations/model_source'
-  evaluation = 'populations/evaluation_source'
-  benchmarks = 'benchmark_source'
-}
-foreach ($target in $projections.Keys) {
+$index = "$gated/name_counts_index"
+uv run --no-sync python -m scripts.intake.convert_to_arrow benchmark `
+  --source-root "$gated/benchmark_source" --output-root "$gated/benchmarks" `
+  --datasets $benchmarks --name-counts-index-root $index --n-jobs 1
+if (Test-Path "$gated/augmented") {
   uv run --no-sync python -m scripts.intake.convert_to_arrow benchmark `
-    --source-root "$gated/$($projections[$target])" --output-root "$gated/arrow/$target" `
-    --datasets $benchmarks --name-counts-index-root $index --n-jobs 1
-}
-foreach ($target in @('release', 'evaluation')) {
-  uv run --no-sync python -m scripts.intake.convert_to_arrow benchmark `
-    --source-root $gated --output-root "$gated/arrow/$target" `
+    --source-root $gated --output-root "$gated/pairwise" `
     --datasets augmented --name-counts-index-root $index --n-jobs 1
 }
-uv run --no-sync python -m scripts.pairwise.package_pairwise_inputs `
-  --prepared-root $gated --output-root <prepared-pairwise-package> --release-version <release-version>
+uv run --no-sync python -m scripts.pairwise.prepare_pairwise_inputs plan `
+  --work-root $gated --release-version <release-version>
 ```
 
-For [snapshot packaging](#package-the-current-inputs), pass `$gated/benchmark_source` as `--corrected-source-root`
-and `$gated/arrow/benchmarks` as `--public-data-root`. The bundle writer publishes the optional corrections file
-beside `pairwise/model_plan.json`. Verify its original fingerprints against the released model's
-`reproducibility/pairwise_training_summary.json` as part of [Stage 0](../../docs/release.md#stage-0-choose-the-input-snapshot).
+The `plan` command writes `pairwise/model_plan.json` and copies permission and population metadata beside it.
+By default the clustering threshold (`EPS`) grid spans `0.00` to `1.00` in steps of `0.01`.
+Both minimum F1 floors default to zero. The precision F1 tolerance defaults to `0.001`.
+Set `--eps-grid`, `--minimum-dataset-f1`, `--minimum-signature-weighted-f1`, or `--precision-f1-tolerance`
+to declare a different policy.
 
 ## Regenerate augmentation only when required
 
@@ -191,17 +151,9 @@ Use `scripts/intake/convert_to_arrow.py` for changed record/vector projections.
 It stores raw source text and obfuscates only emails.
 Build tables and batch indexes together.
 Carry current cluster labels and uncertainty masks into the prepared projections.
-`package_pairwise_inputs.py` packages the exact fit/evaluation populations before the combined snapshot step.
-Use `linker_source_bundle.py` only when the accepted support or replay Arrow roots change.
-A query whose ORCID occurs once is `unlabeled_singleton_orcid` until review establishes its labels.
-The linker drops those unlabeled rows. For each dataset in each label table, source preflight
-requires at least 10% of marked `negative_singleton_orcid` views to have a positive candidate
-after filtering when ten or more views are marked. Remove split assignments for excluded queries.
-
-Preflight uses the trainer's rules to resolve calibration and test assignments to eligible rows with
-matching `base_group_id` values. Calibration groups can resolve from the calibration source, and each
-assigned eval table must still contribute eligible calibration rows. Test groups resolve from their
-assigned eval tables.
+`prepare_pairwise_inputs.py plan` binds the exact fit and evaluation populations to the converted benchmarks.
+Use `build_linker_inputs.py` and `build_linker_task_tables.py` to freeze seed memberships and
+candidate windows against the calibrated pairwise model and block-role assignments.
 
 The snapshot uses Arrow IPC, Parquet, JSON, and CSV according to the current contracts.
 It is not an all-IPC dataset.

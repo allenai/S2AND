@@ -37,7 +37,6 @@ def test_role_b3_masks_shared_orcids_and_rejects_other_roles(tmp_path: Path) -> 
     with ArrowDataset.open(spec["arrow_dir"]) as arrow:
         report = orcid_b3.score_block_role(
             arrow,
-            tmp_path,
             block,
             roles_path=roles_path,
             role="eps_cal",
@@ -50,7 +49,6 @@ def test_role_b3_masks_shared_orcids_and_rejects_other_roles(tmp_path: Path) -> 
         with pytest.raises(ValueError, match="is outside role"):
             orcid_b3.score_block_role(
                 arrow,
-                tmp_path,
                 block,
                 roles_path=roles_path,
                 role="final_test",
@@ -122,7 +120,6 @@ def test_role_b3_rejects_partial_reference_assignments(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="Unmatched external ORCID labels.*1"):
             score_block_role(
                 arrow,
-                tmp_path,
                 block,
                 roles_path=roles_path,
                 role="dev_test",
@@ -133,7 +130,6 @@ def test_role_b3_rejects_partial_reference_assignments(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="Incomplete ORCID reference coverage.*missing 6"):
             score_block_role(
                 arrow,
-                tmp_path,
                 block,
                 roles_path=roles_path,
                 role="dev_test",
@@ -166,8 +162,6 @@ def test_role_b3_scores_singleton_only_reference(tmp_path: Path, capsys: pytest.
                 block,
                 "--arrow-dir",
                 str(spec["arrow_dir"]),
-                "--snapshot-root",
-                str(tmp_path),
                 "--assignments-json",
                 str(assignments),
                 "--external-labels",

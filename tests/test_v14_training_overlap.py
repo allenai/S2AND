@@ -8,6 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from s2and._sha256 import sha256_file
 from s2and.arrow_tables import write_name_counts_index
 from scripts.intake.assign_block_roles import freeze_identity_roles
 from scripts.intake.build_freeze_input import build_freeze_input
@@ -125,3 +126,26 @@ def test_build_inventory_uses_giant_and_private_training_labels(tmp_path: Path) 
         {"signature_id": "31-2", "orcid": a, "paper_id": "31", "position": 2},
         {"signature_id": "42-5", "orcid": b, "paper_id": None, "position": None},
     ]
+
+
+def test_inventory_reads_historical_origin_map_and_checks_its_digest(tmp_path: Path) -> None:
+    from scripts.intake.build_v14_training_inventory import _historical_query_origins
+
+    source_map = tmp_path / "incremental_patent_tasks" / "initial_query_source_map.jsonl"
+    source_map.parent.mkdir()
+    source_map.write_text(
+        json.dumps(
+            {
+                "dataset": "h_wang",
+                "initial_query_signature_id": "visibleq:copy",
+                "source_query_signature_id": "10-0",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    bundle = {"initial_query_sources_sha256": sha256_file(source_map)}
+    assert _historical_query_origins(tmp_path, bundle) == {"h_wang": {"visibleq:copy": "10-0"}}
+    source_map.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="source-map SHA-256 mismatch"):
+        _historical_query_origins(tmp_path, bundle)

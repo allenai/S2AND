@@ -1,6 +1,6 @@
 """Sweep FastCluster EPS values against an ORCID-masked identity B3 reference.
 
-Load Arrow linker-replay datasets, plan target-bearing blocks, and compute
+Load Arrow datasets from the frozen EPS calibration pool, plan target-bearing blocks, and compute
 pairwise distances through the native Arrow featurizer. Reuse each subblock
 linkage across the EPS grid.
 
@@ -18,7 +18,6 @@ import logging
 import math
 import os
 import pickle
-import shutil
 import sys
 import time
 from collections import defaultdict
@@ -40,7 +39,10 @@ from s2and._sha256 import sha256_file as _hash_file
 from s2and.arrow_inputs import ArrowDataset, arrow_block_name
 from s2and.corrections.block_corrections import arrow_small_block_signatures, year_gap_split_enabled
 from s2and.incremental_linking.attach_reuse import AttachReuse
-from scripts.common.initial_query_sources import MAP_SHA256_FIELD, load_initial_query_sources
+
+# Keep the alias for release_fit_artifacts until the release writer stops using it.
+from scripts.common.bundle_hashes import hash_directory as _hash_directory
+from scripts.common.orcid_free_arrow import write_orcid_free_dataset
 from scripts.eps.sweep_curves import (
     CLUSTERING_SOURCE,
     DEFAULT_OUTPUT_ROOT,
@@ -69,25 +71,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--identity-evidence", type=Path)
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--arrow-root", type=Path, required=True)
-    parser.add_argument(
-        "--replay-bundle", default=None, help="Select a declared replay catalog from a combined snapshot."
-    )
     parser.add_argument("--model-path", type=Path, required=True, help="Complete native production bundle path.")
     parser.add_argument("--score-mode", choices=["orcid-b3"], default="orcid-b3")
-    parser.add_argument("--block-role-assignments", type=Path, help="Require the frozen eps_cal block roles.")
+    parser.add_argument("--block-role-assignments", type=Path, required=True, help="Frozen eps_cal block roles.")
     parser.add_argument(
         "--reference-labels",
         type=Path,
         default=None,
         help="Optional external parquet (signature_id, orcid) for the ORCID B3 reference.",
-    )
-    parser.add_argument(
-        "--allow-all-reference-identities",
-        action="store_true",
-        help="Use all reference identities without final-test exclusion (only for block-disjoint E-Cal/test pools).",
-    )
-    parser.add_argument(
-        "--expected-initial-query-map-sha256", help="Require this frozen initial-query source-map SHA-256."
     )
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--distance-cache-dir", type=Path, default=None)
@@ -200,14 +191,12 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--compute-missing-dists requires --max-subblocks or explicit --allow-full-run")
     if args.use_orcid_subblocking or not args.suppress_orcid_constraints:
         raise ValueError("ORCID-B3 requires hidden ORCID constraints and hidden ORCID subblocking")
-    if getattr(args, "block_role_assignments", None) is not None and not args.allow_all_reference_identities:
-        raise ValueError("--block-role-assignments requires --allow-all-reference-identities")
     if args.route == "production" and args.max_subblocks is not None:
         raise ValueError("--route production clusters whole blocks; use --route bulk with --max-subblocks")
     if getattr(args, "capture_dir", None) is not None and (
         args.route != "production" or args.dry_run or len(args.eps_values or ()) != 1
     ):
-        raise ValueError("--capture-dir requires a production replay with one explicit --eps-values value")
+        raise ValueError("--capture-dir requires a production sweep with one explicit --eps-values value")
 
 
 def _output_dir(args: argparse.Namespace) -> Path:
@@ -219,7 +208,6 @@ def _output_dir(args: argparse.Namespace) -> Path:
 
 
 def _read_target_blocks(
-    args: argparse.Namespace,
     arrow_dataset: ArrowDataset,
     target_signature_ids: set[str],
 ) -> dict[str, list[str]]:
@@ -237,10 +225,6 @@ def _read_target_blocks(
 
     table = table.select(["signature_id", "author_block"])
     pc_any = cast(Any, pc)
-    excluded = getattr(args, "_excluded_signature_ids", frozenset())
-    if excluded:
-        excluded_values = pa.array(sorted(excluded), type=table["signature_id"].type)
-        table = table.filter(pc_any.invert(pc_any.is_in(table["signature_id"], value_set=excluded_values)))
     target_values = pa.array(sorted(target_signature_ids), type=table["signature_id"].type)
     target_table = table.filter(pc_any.is_in(table["signature_id"], value_set=target_values))
     found_target_ids = {str(signature_id) for signature_id in target_table["signature_id"].to_pylist()}
@@ -564,26 +548,6 @@ def _path_stat_cache_key(path: Path) -> tuple[Any, ...]:
             )
         return ("dir", str(path), tuple(entries))
     return ("other", str(path), int(stat.st_size), int(stat.st_mtime_ns))
-
-
-def _hash_directory(path: Path) -> tuple[int, int, str]:
-    digest = hashlib.sha256()
-    digest.update(b"s2and-directory-fingerprint-v1\0")
-    total_size = 0
-    max_mtime_ns = int(path.stat().st_mtime_ns)
-    for child in sorted(candidate for candidate in path.rglob("*") if candidate.is_file()):
-        rel_path = child.relative_to(path).as_posix()
-        child_stat = child.stat()
-        total_size += int(child_stat.st_size)
-        max_mtime_ns = max(max_mtime_ns, int(child_stat.st_mtime_ns))
-        rel_bytes = rel_path.encode("utf-8")
-        digest.update(len(rel_bytes).to_bytes(8, "little", signed=False))
-        digest.update(rel_bytes)
-        digest.update(int(child_stat.st_size).to_bytes(8, "little", signed=False))
-        with child.open("rb") as infile:
-            for chunk in iter(lambda: infile.read(1024 * 1024), b""):
-                digest.update(chunk)
-    return total_size, max_mtime_ns, digest.hexdigest()
 
 
 def _model_fingerprint(args: argparse.Namespace) -> dict[str, Any]:
@@ -919,84 +883,6 @@ def _cache_order(
     return ordered
 
 
-def _write_orcid_free_dataset(source_dir: Path, target_dir: Path) -> Path:
-    """Write a dataset copy whose signatures carry no ORCID; link every other table.
-
-    Production code reads ORCIDs in several native ingest paths. Removing them from the data hides them
-    from every path at once, as ORCID-B3 scoring requires. The copy records the source manifest digest,
-    and a retry reuses it only for the same source. It is built beside the target and renamed into
-    place, so a stopped build never looks complete.
-    """
-    from s2and.arrow_inputs import build_arrow_artifact_manifest, write_arrow_artifact_manifest
-    from s2and.incremental_linking.feature_block import write_arrow_batch_lookup_index
-
-    # The manifest does not hash the name-count index it points to, so bind that too.
-    source_manifest = json.loads((source_dir / "manifest.json").read_text(encoding="utf-8"))
-    index_dir = source_manifest.get("paths", {}).get("name_counts_index")
-    index_manifest = (source_dir / index_dir / "manifest.json").resolve() if index_dir else None
-    index_digest = _hash_file(index_manifest) if index_manifest is not None and index_manifest.is_file() else "none"
-    source_digest = f"{_hash_file(source_dir / 'manifest.json')}:{index_digest}"
-    marker_name = "source_manifest.sha256"
-    if target_dir.exists():
-        marker = target_dir / marker_name
-        if marker.is_file() and marker.read_text(encoding="utf-8").strip() == source_digest:
-            return target_dir
-        raise ValueError(
-            f"ORCID-free dataset copy was made from another source or is incomplete: {target_dir}; "
-            "remove it or use a new output directory"
-        )
-    final_dir = target_dir
-    target_dir = final_dir.with_name(final_dir.name + ".partial")
-    if target_dir.exists():
-        # Only this function writes the staging directory; a leftover is an interrupted build.
-        shutil.rmtree(target_dir)
-    target_dir.mkdir(parents=True)
-    manifest = json.loads((source_dir / "manifest.json").read_text(encoding="utf-8"))
-    paths: dict[str, Path] = {key: (source_dir / value).resolve() for key, value in manifest["paths"].items()}
-    for key, path in list(paths.items()):
-        if key in {"signatures", "signatures_batch_index", "name_counts_index"}:
-            continue
-        # Manifests accept only files inside their directory; a hard link avoids copying large tables.
-        link = target_dir / path.name
-        if not link.exists():
-            try:
-                os.link(path, link)
-            except OSError:
-                shutil.copy2(path, link)
-        paths[key] = link
-    signatures_path = target_dir / "signatures.arrow"
-    rows = 0
-    with pa.memory_map(str(paths["signatures"]), "r") as source:
-        reader = ipc.open_file(source)
-        schema = reader.schema
-        orcid_index = schema.get_field_index("author_orcid")
-        with signatures_path.open("wb") as sink, ipc.new_file(sink, schema) as writer:
-            # Keep the batch layout so only the ORCID column differs.
-            for batch_index in range(reader.num_record_batches):
-                batch = reader.get_batch(batch_index)
-                columns = list(batch.columns)
-                if orcid_index >= 0:
-                    columns[orcid_index] = pa.nulls(batch.num_rows, type=schema.field(orcid_index).type)
-                writer.write_batch(pa.RecordBatch.from_arrays(columns, schema=schema))
-                rows += batch.num_rows
-    index_path = target_dir / "signatures.signatures_batch_index.bin"
-    write_arrow_batch_lookup_index(signatures_path, index_path, key_column="signature_id", table_name="signatures")
-    paths["signatures"] = signatures_path
-    paths["signatures_batch_index"] = index_path
-    write_arrow_artifact_manifest(build_arrow_artifact_manifest(paths, target_dir), target_dir)
-    with pa.memory_map(str(signatures_path), "r") as written:
-        table = ipc.open_file(written).read_all()
-        keeps_rows_without_orcids = table.num_rows == rows and (
-            "author_orcid" not in table.column_names or table["author_orcid"].null_count == rows
-        )
-    del table
-    if not keeps_rows_without_orcids:
-        raise ValueError(f"ORCID-free dataset copy kept ORCID values or lost rows: {target_dir}")
-    (target_dir / marker_name).write_text(source_digest + "\n", encoding="utf-8", newline="\n")
-    target_dir.rename(final_dir)
-    return final_dir
-
-
 def _production_assignments_for_eps(
     *,
     eps: float,
@@ -1068,22 +954,26 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     # Protect completed sweeps written before the proxy mode was retired.
     if any((output_dir / name).exists() for name in ("eps_b3.tsv", "eps_overall.tsv", "summary.json")):
         raise FileExistsError("Use a fresh sweep output; reuse --distance-cache-dir for unchanged distances")
-    snapshot_root = args.arrow_root.resolve()
-    query_sources = load_initial_query_sources(
-        snapshot_root,
-        arrow_datasets={},
-        expected_sha256=getattr(args, "expected_initial_query_map_sha256", None),
+    from s2and.production_model import load_production_model
+    from scripts.common.block_roles import BLOCK_BINDINGS_FIELD, load_block_roles
+    from scripts.common.identity_ledger import ledger_for_roles
+    from scripts.eps.orcid_b3 import (
+        load_external_reference_labels,
+        planning_targets,
+        read_reference,
+        score_assignments,
     )
 
-    from s2and.production_model import load_production_model
-
-    dataset_root = arrow_dataset_dir(snapshot_root, args.dataset, args.replay_bundle)
+    block_roles = load_block_roles(args.block_role_assignments)
+    if block_roles.role_for(args.dataset) != "eps_cal":
+        raise ValueError(f"Dataset {args.dataset!r} is not in the frozen eps_cal pool")
+    ledger = ledger_for_roles(args.identity_evidence, block_roles)
+    dataset_root = arrow_dataset_dir(args.arrow_root.resolve(), args.dataset)
     with ArrowDataset.open(
         dataset_root,
         require_specter=True,
         require_name_counts_index=True,
     ) as arrow_dataset:
-        query_sources.validate_arrow_dataset(args.dataset, arrow_dataset)
         output_dir.mkdir(parents=True, exist_ok=True)
         logging.basicConfig(
             level=logging.INFO,
@@ -1101,47 +991,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         if isinstance(best_params, Mapping) and "eps" in best_params:
             model_eps = float(best_params["eps"])
 
-        from scripts.common.block_roles import BLOCK_BINDINGS_FIELD, load_block_roles
-        from scripts.common.identity_ledger import ledger_for_roles
-        from scripts.eps.orcid_b3 import (
-            ORCID_ERROR_RECORDS,
-            final_test_query_identities,
-            load_external_reference_labels,
-            planning_targets,
-            read_reference,
-            reviewed_error_records,
-            score_assignments,
-        )
-
-        allow_all = bool(getattr(args, "allow_all_reference_identities", False))
-        roles_path = getattr(args, "block_role_assignments", None)
-        block_roles = load_block_roles(roles_path) if roles_path is not None else None
-        ledger = ledger_for_roles(getattr(args, "identity_evidence", None), block_roles)
-        if block_roles is not None and block_roles.role_for(args.dataset) != "eps_cal":
-            raise ValueError(f"Dataset {args.dataset!r} is not in the frozen eps_cal pool")
-        external_path = getattr(args, "reference_labels", None)
+        external_path = args.reference_labels
         external_labels = (
             load_external_reference_labels(external_path, dataset=args.dataset) if external_path is not None else None
         )
-        test_identities = (
-            frozenset() if allow_all else final_test_query_identities(snapshot_root, args.dataset, query_sources)
-        )
-        error_records = (
-            reviewed_error_records(snapshot_root, args.dataset)
-            if (snapshot_root / ORCID_ERROR_RECORDS).is_file() or not allow_all
-            else frozenset()
-        )
         reference = read_reference(
-            arrow_dataset,
-            snapshot_root,
-            args.dataset,
-            test_identities=test_identities,
-            error_records=error_records,
-            query_sources=query_sources,
-            external_labels=external_labels,
-            allow_all_identities=allow_all,
-            block_roles=block_roles,
-            ledger=ledger,
+            arrow_dataset, args.dataset, external_labels=external_labels, block_roles=block_roles, ledger=ledger
         )
         if unmatched := reference.stats.get("external_labels_unmatched", 0):
             raise ValueError(f"Unmatched external ORCID labels for {args.dataset!r}: {unmatched}")
@@ -1151,7 +1006,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         if external_path is not None:
             reference_stats["reference_labels_path"] = str(external_path.resolve())
             reference_stats["reference_labels_sha256"] = _hash_file(external_path)
-        args._excluded_signature_ids = reference.excluded_copies
         # The singleton-inclusive reference contains the repeated one, so one plan covers both curves.
         gold = planning_targets(args.dataset, diagnostic_reference)
         reference_path = output_dir / "orcid_reference.parquet"
@@ -1166,7 +1020,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         target_signature_ids = set(gold["query_signature_id"].astype(str)) | set(
             gold["member_signature_id"].astype(str)
         )
-        block_dict = _read_target_blocks(args, arrow_dataset, target_signature_ids)
+        block_dict = _read_target_blocks(arrow_dataset, target_signature_ids)
         selected_subblocks, plan, all_subblocks = _plan_subblocks(args, clusterer, block_dict, gold, arrow_dataset)
         plan["model_eps"] = model_eps
         plan["model_manifest_sha256"] = _hash_file(args.model_path / "manifest.json")
@@ -1174,7 +1028,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         plan["reference"] = reference_stats
         if ledger is not None:
             plan[BLOCK_BINDINGS_FIELD] = ledger.roles.bindings_for({args.dataset})
-        plan[MAP_SHA256_FIELD] = query_sources.sha256
         plan["limited_run"] = args.max_subblocks is not None
         plan["gold_selection"] = dict.fromkeys(("task_splits", "max_queries_per_dataset", "target_kind"))
         plan["use_orcid_subblocking"] = bool(args.use_orcid_subblocking)
@@ -1214,7 +1067,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     pd.DataFrame(linkage_rows).to_csv(output_dir / "linkage_builds.tsv", sep="\t", index=False)
     selected_cluster_blocks = {key: cluster_blocks[key] for key in selected_subblocks}
     production_root = (
-        _write_orcid_free_dataset(dataset_root, output_dir / "orcid_free_arrow") if args.route == "production" else None
+        write_orcid_free_dataset(dataset_root, output_dir / "orcid_free_arrow") if args.route == "production" else None
     )
 
     b3_rows: list[dict[str, Any]] = []

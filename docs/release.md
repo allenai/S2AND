@@ -196,9 +196,8 @@ By default the best signature-weighted F1 wins.
 Set `precision_f1_tolerance` in the model plan's `eps` section to lean toward precision.
 Calibration then selects the most precise setting whose F1 is within that tolerance of the best.
 With the close-pair bonus, F1 is nearly flat over a wide range of EPS, so a small tolerance buys a clear gain in precision.
-Packaging requires `--precision-f1-tolerance` and records the supplied value, including zero.
-Calibration treats a legacy plan without the field as zero. If a close-pair bonus wins at zero tolerance,
-calibration requires `--allow-zero-precision-f1-tolerance` to write the selected settings.
+`prepare_pairwise_inputs.py plan` records `--precision-f1-tolerance`, which defaults to `0.001`.
+Calibration treats an omitted tolerance as zero and applies both F1 floors before selecting the winning settings.
 The rule needs no earlier model, so a dataset update or a new pairwise fit does not change how it works.
 Calibration writes a fresh calibrated sibling and preserves both boosters.
 Verify that only clusterer configuration and bundle metadata change.
@@ -217,9 +216,10 @@ Compare old and new models on the same population when a matched comparison is r
 Do not compare historical rates from different data or split populations as a matched baseline.
 Use the saved signature mask for a historical overlap comparison. Verify the same known signature counts per dataset.
 
-Run `train_linker_and_finalize.py` once against the calibrated model and the synced data root.
-The command requires initial ranker cutoffs. It computes fresh features, fits the ranker, writes a complete sibling, and reloads it.
-The [1.5 runbook](v15_training_design.md#2-reseed-freeze-tasks-and-fit-the-linker) uses frozen tasks. The legacy `--source-bundle-root` path evaluates its declared test split.
+Run `train_linker_and_finalize.py` with the calibrated model, frozen tasks, and initial ranker cutoffs.
+It computes fresh features, fits the ranker, writes a complete bundle, and reloads it. The training
+report binds the ranker to the exact task manifest. Follow the [1.5 runbook](v15_training_design.md#2-reseed-freeze-tasks-and-fit-the-linker)
+for the fit and its subsequent evaluation.
 
 On the legacy path, the fixed classic booster uses 53 features and 675 trees and fits training rows.
 Before computing features, the trainer reads complete holdout query and base identities from the source tables.

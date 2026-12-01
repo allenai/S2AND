@@ -22,15 +22,12 @@ SINGLETON_INCLUSIVE_CURVE = "eps_b3_with_singletons.tsv"
 # How a sweep clustered its cached distances. Sweeps from before this value cut their own
 # linkage trees and skipped later production steps such as name-conflict repair.
 CLUSTERING_SOURCE = "Clusterer.predict_eps_grid_from_rust_featurizer"
-# Release EPS needs curves that ran the production attachment passes.
-RELEASE_ROUTE = "production"
 
 
 def write_json(path: Path, payload: Any) -> None:
     """Write pretty JSON with a trailing newline."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Reviewed EPS writes checksummed model files with this helper.
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
 
 
@@ -40,26 +37,13 @@ def sha1_text(value: str) -> str:
     return hashlib.sha1(value.encode("utf-8")).hexdigest()
 
 
-def arrow_dataset_dir(arrow_root: Path, dataset: str, replay_bundle: str | None = None) -> Path:
-    """Return a dataset directory declared by a validated Arrow root."""
-
-    dataset_manifests, replay_bundles, _release_version = read_arrow_collection_root(arrow_root / "manifest.json")
-    if replay_bundle is not None:
-        if replay_bundle not in replay_bundles:
-            raise ValueError(f"Arrow root does not declare replay bundle={replay_bundle!r}")
-        dataset_manifests, _, _ = read_arrow_collection_root(replay_bundles[replay_bundle])
-        replay_bundles = {}
-    manifest_path = dataset_manifests.get(dataset)
-    if manifest_path is None:
-        matches: list[Path] = []
-        for replay_manifest in replay_bundles.values():
-            replay_datasets, _, _ = read_arrow_collection_root(replay_manifest)
-            if dataset in replay_datasets:
-                matches.append(replay_datasets[dataset])
-        if len(matches) != 1:
-            raise ValueError(f"Arrow root does not declare one unambiguous dataset={dataset!r}")
-        manifest_path = matches[0]
-    return manifest_path.parent
+def arrow_dataset_dir(arrow_root: Path, dataset: str) -> Path:
+    """Return a dataset directory declared directly by the Arrow root."""
+    datasets, _, _ = read_arrow_collection_root(arrow_root / "manifest.json")
+    manifest = datasets.get(dataset)
+    if manifest is None:
+        raise ValueError(f"Arrow root does not declare dataset={dataset!r}")
+    return manifest.parent
 
 
 def read_sweep_curve(

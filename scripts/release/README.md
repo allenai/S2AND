@@ -140,48 +140,28 @@ Apply the manual EPS choice with `scripts/eps/apply_reviewed_eps.py`.
 An EPS-only change does not invalidate incremental features.
 A booster or feature-contract change requires new incremental features and a fresh linker fit.
 
-## Complete model and linker evaluation
+## Complete model and linker training
 
-For 1.5, use `$Root/fit/linker-tasks/linker_tasks.json`, `$Root/fit/freeze/assignments.json`,
-`$Root/fit/linker-target.json`, and the calibrated `$Root/fit/pairwise-model` as shown in the refit commands.
-The legacy command below uses the incremental replay source and evaluates its declared linker test split.
+Use the frozen task manifest, block-role assignments, target JSON, and name-counts index.
+Supply a calibrated pairwise-only bundle or a complete bundle with the matching pairwise binding.
 
-Freeze incremental task labels, assignments, target, and evaluation policy before the fit:
-Use the index path that the root's Arrow manifests resolve.
-An identical index at another path does not satisfy the linker preflight check.
-
-```powershell
-uv run --no-sync python scripts/linker/train_linker_and_finalize.py `
-  --source-bundle-root $Root `
-  --target-json tests/fixtures/incremental_linker_training_target.json `
+~~~powershell
+uv run --offline --no-sync python scripts/linker/train_linker_and_finalize.py `
+  --linker-task-manifest $LinkerTaskManifest `
+  --block-role-assignments $BlockRoleAssignments `
+  --target-json $LinkerTarget `
   --pairwise-model-path $CalibratedModel `
   --name-counts-index-root "$Root/name_counts_index" `
   --output-dir "$RunRoot/complete" `
   --gate-cutoffs $TFull $TInit `
-  --n-jobs 12 `
-  --total-ram-bytes 137438953472
-```
+  --n-jobs 12
+~~~
 
-The finalizer computes features, fits once, writes the complete model, reloads it, and evaluates the declared linker test split.
-Set `$TFull` and `$TInit` to the judged gate cutoffs ([1.5 runbook](../../docs/v15_training_design.md)).
-The trainer stamps them as the gate and fits only the ranker.
-The run report retains evaluation diagnostics and both feature summaries.
-Its complete output uses the calibrated model's basename.
-The complete model includes the incremental booster, gate metadata, and target JSON.
-The pairwise-only input remains unchanged.
-The linker binds the exact pairwise feature contract and both boosters.
-
-The trainer validates each derived query against its source signature and paper before a model load.
-Every `visibleq:` signature requires a complete source-map entry.
-The feature bundle preserves the map bytes and records `initial_query_sources_sha256` in `bundle.json`.
-The linker evaluation report records the same digest.
-Use `--expected-initial-query-map-sha256` to require a digest from frozen run inputs.
-The trainer also enforces any digest that the source bundle declares.
-
-The EPS gold and sweep commands accept the same digest option.
-Their summaries, references, and plans record the observed map digest.
-EPS application rejects plans with a missing or changed map digest when a source map exists.
-Create new sweep plans before EPS application if existing plans omit the map digest.
+The trainer preserves frozen candidate windows, fits the ranker, and reloads the complete model.
+The output directory contains `linker_training_report.json` with the task manifest and booster
+digests. The complete bundle uses the source model's basename. A run with
+`--max-query-groups-per-table` writes `smoke_model_DO_NOT_SHIP`.
+Use the [1.5 runbook](../../docs/v15_training_design.md) for gate review and final evaluation.
 
 Unknown-signature sidecars require one plain basename that matches `restored_unknown_signature_ids_*.json`.
 Preparation rejects an invalid basename before it creates output.

@@ -621,7 +621,7 @@ def test_eps_sweep_orcid_subblocking_flag_matches_production_only_when_enabled(t
 
 def test_eps_sweep_orcid_free_copy_plans_like_hidden_orcid_sweep(tmp_path, monkeypatch):
     """Production always repairs by ORCID; on the ORCID-free copy that equals the sweep's hidden-ORCID plan."""
-    from scripts.eps.sweep_eps_on_linking_gold import _write_orcid_free_dataset
+    from scripts.common.orcid_free_arrow import write_orcid_free_dataset
 
     load_s2and_rust_extension()
     shared_orcid = "0000-0002-1825-0097"
@@ -635,7 +635,7 @@ def test_eps_sweep_orcid_free_copy_plans_like_hidden_orcid_sweep(tmp_path, monke
     _production, swept, _telemetry = _eps_sweep_and_production_subblocks(source, monkeypatch, batching_threshold=3)
     source.close()
 
-    copy_root = _write_orcid_free_dataset(source_root, tmp_path / "copy")
+    copy_root = write_orcid_free_dataset(source_root, tmp_path / "copy")
     with (
         pa.memory_map(str(copy_root / "signatures.arrow"), "r") as copied,
         pa.memory_map(str(source_root / "signatures.arrow"), "r") as original,
@@ -650,12 +650,12 @@ def test_eps_sweep_orcid_free_copy_plans_like_hidden_orcid_sweep(tmp_path, monke
     copy.close()
     assert production_on_copy == swept[False]
     # A retry reuses the copy of the same source and refuses a copy of another source.
-    assert _write_orcid_free_dataset(source_root, tmp_path / "copy") == copy_root
+    assert write_orcid_free_dataset(source_root, tmp_path / "copy") == copy_root
     other_root = tmp_path / "other"
     other_root.mkdir()
     _hui_wang_graph_arrow_dataset(
         other_root, first_names=("hui", "hao", "hong", "hung"), orcids=(shared_orcid, None, shared_orcid, None)
     ).close()
     with pytest.raises(ValueError, match="another source"):
-        _write_orcid_free_dataset(other_root, tmp_path / "copy")
+        write_orcid_free_dataset(other_root, tmp_path / "copy")
     assert not (tmp_path / "copy.partial").exists()

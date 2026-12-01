@@ -4,22 +4,25 @@ from __future__ import annotations
 
 import argparse
 import copy
+import csv
 import json
 import os
 import shutil
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+import numpy as np
 import orjson
+import pandas as pd
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from s2and._sha256 import sha256_file  # noqa: E402
-from s2and.data import ANDData  # noqa: E402
+from s2and.data import ANDData, _map_fixed_pair_labels  # noqa: E402
 from scripts.common.unknown_signatures import (  # noqa: E402
     load_unknown_signatures,
     validate_unknown_filename,
@@ -27,6 +30,7 @@ from scripts.common.unknown_signatures import (  # noqa: E402
 from scripts.intake.convert_to_arrow import join_canonical_benchmark_names  # noqa: E402
 
 DATASETS = ("aminer", "arnetminer", "inspire", "kisti", "medline", "pubmed", "qian", "zbmath")
+Blocks = dict[str, list[str]]
 
 
 @dataclass(frozen=True)
@@ -170,10 +174,29 @@ def reserve_model_scope(
     }
 
 
-def link(source: Path, target: Path) -> None:
-    """Share immutable paper and vector inputs across populations."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    os.link(source, target)
+def development_splits(populations: Mapping[str, Blocks]) -> dict[str, list[str]]:
+    """Project prepared development identities to their ordered block keys."""
+    return {
+        "train": list(populations["train"]),
+        "val": list(populations["validation"]),
+        "unused_internal_test": list(populations["unused_internal_test"]),
+    }
+
+
+def medline_pair_splits(source: Path, seed: int) -> dict[str, pd.DataFrame]:
+    """Read frozen Medline pairs, or split the upstream training CSV once."""
+
+    def pairs(split: str) -> pd.DataFrame:
+        # Read the IDs as text so leading zeros and literal NA survive.
+        frame = ANDData.maybe_load_dataframe(str(source / f"{split}_pairs.csv"))
+        mapped = _map_fixed_pair_labels(cast(pd.DataFrame, frame), f"medline {split}")
+        return mapped.set_axis(["signature_id_1", "signature_id_2", "label"], axis=1)
+
+    train = pairs("train")
+    if (source / "val_pairs.csv").is_file():
+        return {"train": train, "val": pairs("val"), "test": pairs("test")}
+    mask = np.random.RandomState(seed).rand(len(train)) < (0.8 / 0.9)
+    return {"train": train[mask], "val": train[~mask], "test": pairs("test")}
 
 
 def prepare_benchmark(
@@ -228,8 +251,13 @@ def prepare_benchmark(
     report["scalar_email_count"] = scalar_emails
     report["source_signature_order_preserved"] = True
     if name == "medline":
-        for split in ("train", "test"):
-            shutil.copyfile(fixed_pair_root / "medline" / f"{split}_pairs.csv", destination / f"{split}_pairs.csv")
+        for split, pairs in medline_pair_splits(fixed_pair_root / name, seed).items():
+            with (destination / f"{split}_pairs.csv").open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream, lineterminator="\n")
+                writer.writerow(("signature_id_1", "signature_id_2", "label"))
+                writer.writerows(pairs.itertuples(index=False, name=None))
+            if split == "test":
+                write(output_root / "heldout" / name / "test_pairs.json", pairs.to_dict(orient="records"))
         report["fixed_pair_label_source"] = "s2and/data-backup/medline"
     else:
         original_path = source / f"{name}_clusters.json"
@@ -311,23 +339,18 @@ def prepare_benchmark(
             )
         if development_ids & heldout_ids or development_ids | heldout_ids | reserved_ids != set(signatures):
             raise ValueError(f"Population overlap or loss: {name}")
-        selected_root = output_root / "populations"
-        model_directory = selected_root / "model_source" / name
-        eval_directory = selected_root / "evaluation_source" / name
-        for directory, ids in ((model_directory, development_ids), (eval_directory, heldout_ids)):
-            directory.mkdir(parents=True, exist_ok=True)
-            write(directory / f"{name}_signatures.json", {sid: row for sid, row in signatures.items() if sid in ids})
-            write(directory / f"{name}_clusters.json", subset_clusters(clusters, ids))
-            write(directory / sidecar.name, sorted(unknown & ids))
-        write(selected_root / "identities" / f"{name}.json", populations)
-        write(eval_directory / "test_blocks.json", heldout)
+        write(output_root / "populations" / "identities" / f"{name}.json", populations)
+        if reserved_ids:
+            write(output_root / "excluded" / f"{name}.json", sorted(reserved_ids))
+        heldout_directory = output_root / "heldout" / name
+        write(heldout_directory / "test_blocks.json", heldout)
         dataset.random_seed = pair_seed
         dataset.test_pairs_size = evaluation_pairs
         known_heldout = {block: [sid for sid in ids if sid not in unknown] for block, ids in heldout.items()}
         known_heldout = {block: ids for block, ids in known_heldout.items() if ids}
         test_pairs = dataset.pair_sampling(evaluation_pairs, known_heldout)
         write(
-            eval_directory / "test_pairs.json",
+            heldout_directory / "test_pairs.json",
             [
                 {"signature_id_1": left, "signature_id_2": right, "label": int(label)}
                 for left, right, label in test_pairs
@@ -344,10 +367,6 @@ def prepare_benchmark(
     added_signatures = source / f"{name}_added_signatures.json"
     if added_signatures.is_file():
         shutil.copyfile(added_signatures, destination / added_signatures.name)
-    if name != "medline":
-        for mode in ("model_source", "evaluation_source"):
-            for filename in (f"{name}_papers.json", f"{name}_specter2.pkl"):
-                link(destination / filename, output_root / "populations" / mode / name / filename)
     write(destination / "preparation_report.json", report)
     print(name, json.dumps(report.get("populations", {})), flush=True)
     return report
@@ -389,6 +408,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     finalize.add_argument("--models-root", type=Path)
     finalize.add_argument("--batch-size", type=int, default=16)
     finalize.add_argument("--device", default="cuda")
+    from scripts.pairwise._pairwise_plan import DEFAULT_EPS_GRID, write_model_plan
+
+    plan = stages.add_parser("plan", help="Write a model plan against the final gated Arrow datasets")
+    plan.add_argument("--work-root", type=Path, required=True)
+    plan.add_argument("--prepared-root", type=Path, help="Gated source root. Defaults to --work-root.")
+    plan.add_argument("--release-version", required=True)
+    plan.add_argument("--datasets", nargs="+", choices=DATASETS, help="Default: all gated benchmarks.")
+    plan.add_argument("--eps-grid", type=float, nargs="+", default=DEFAULT_EPS_GRID)
+    plan.add_argument("--minimum-dataset-f1", type=float, default=0.0)
+    plan.add_argument("--minimum-signature-weighted-f1", type=float, default=0.0)
+    plan.add_argument(
+        "--precision-f1-tolerance",
+        type=float,
+        default=0.001,
+        help="F1 that EPS selection may give up to gain precision. Zero selects the best F1.",
+    )
+    plan.add_argument("--n-jobs", type=int, default=1)
     for stage in (benchmark, augmentation, finalize):
         stage.add_argument("--datasets", nargs="+", default=DATASETS)
         stage.add_argument(
@@ -411,7 +447,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     pa.set_io_thread_count(args.n_jobs)
     options = vars(args).copy()
     options.pop("stage")
-    options["datasets"] = tuple(options["datasets"])
+    if options["datasets"] is not None:
+        options["datasets"] = tuple(options["datasets"])
     with threadpool_limits(limits=args.n_jobs):
         if args.stage == "benchmarks":
             options["output_root"] = options.pop("output")
@@ -440,6 +477,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if options[option] < 1:
                     parser.error(f"--{option.replace('_', '-')} must be positive")
             report = build_augmentation(**options)
+        elif args.stage == "plan":
+            options.pop("n_jobs")
+            report = write_model_plan(**options)
         else:
             encode = options.pop("encode")
             models_root = options.pop("models_root")

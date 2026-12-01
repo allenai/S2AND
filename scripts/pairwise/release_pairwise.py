@@ -805,48 +805,10 @@ def _compute_eps_calibration_report(
 
 
 def calibrate_eps(args: argparse.Namespace) -> dict[str, Any]:
-    """Select EPS and save trials for an explicit retry if a zero-tolerance bonus wins."""
+    """Select EPS and close-pair settings, then write a calibrated bundle and report."""
     source_bundle, output_bundle, output_report, plan, config, manifest_sha256 = _calibration_preflight(args)
-    pending_path = output_report.with_name(f"{output_report.name}.pending.json")
-    if any(_paths_overlap(pending_path, bundle) for bundle in (source_bundle, output_bundle)):
-        raise ValueError("Pending calibration trials must be outside source and output bundles")
     artifacts = _load_release_artifacts(args)
-    inputs = {
-        "source_manifest_sha256": manifest_sha256,
-        "model_plan_sha256": plan.sha256,
-        "artifact_hashes": artifacts.hashes,
-    }
-    approval_message = (
-        "EPS calibration selected a close-pair bonus with zero precision_f1_tolerance. "
-        f"Trials are saved at {pending_path}. "
-        "Rerun with the same inputs and --allow-zero-precision-f1-tolerance to reuse them."
-    )
-    allow_bonus = getattr(args, "allow_zero_precision_f1_tolerance", False)
-    resuming = pending_path.exists()
-    if resuming:
-        pending = _read_json(pending_path)
-        if (
-            not isinstance(pending, dict)
-            or pending.get("inputs") != inputs
-            or not isinstance(pending.get("report"), dict)
-        ):
-            raise ValueError(
-                f"Pending calibration trials do not match the inputs: {pending_path}. Use a fresh report path."
-            )
-        if not allow_bonus:
-            raise ValueError(approval_message)
-        # Verify the files behind the hash-bound plan without rebuilding validation distances.
-        for dataset in plan.datasets.values():
-            if dataset.split_mode == "random_blocks":
-                plan_unknown_signatures(dataset)
-                with open_plan_arrow(dataset):
-                    pass
-        report = pending["report"]
-    else:
-        report = _compute_eps_calibration_report(args, source_bundle, plan, config, artifacts)
-        if plan.eps.precision_f1_tolerance == 0 and report["selected_close_pair_bonus"] > 0 and not allow_bonus:
-            write_fresh_json(pending_path, {"inputs": inputs, "report": report}, private=True)
-            raise ValueError(approval_message)
+    report = _compute_eps_calibration_report(args, source_bundle, plan, config, artifacts)
 
     finalize_pairwise_eps(
         source_bundle_dir=source_bundle,
@@ -858,8 +820,6 @@ def calibrate_eps(args: argparse.Namespace) -> dict[str, Any]:
         expected_artifact_hashes=artifacts.hashes,
     )
     write_fresh_json(output_report, report, private=True)
-    if resuming:
-        pending_path.unlink(missing_ok=True)
     return report
 
 
@@ -882,11 +842,6 @@ def build_parser() -> argparse.ArgumentParser:
     calibrate.add_argument("--name-counts-index-root", type=Path, required=True)
     calibrate.add_argument("--n-jobs", type=_positive_int, default=1)
     calibrate.add_argument("--total-ram-bytes", type=_positive_int)
-    calibrate.add_argument(
-        "--allow-zero-precision-f1-tolerance",
-        action="store_true",
-        help="Allow calibration to select a close-pair bonus with zero precision_f1_tolerance.",
-    )
     calibrate.set_defaults(handler=calibrate_eps)
 
     heldout = commands.add_parser("evaluate-heldout", help="Score the model plan's outer test without a baseline.")

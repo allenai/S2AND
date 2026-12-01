@@ -3,24 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
+import re
 import tempfile
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
+from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
-from s2and.incremental_linking_training.source_bundle import load_bundle
 from scripts.common.arrow_roots import generic_dataset_manifests, read_json_object
 from scripts.common.block_roles import normalize_block_key
-from scripts.common.initial_query_sources import load_initial_query_sources
 from scripts.intake.check_v14_training_overlap import canonical_id, checked_orcid, paper_position
 from scripts.intake.prepare_identity_labels import canonical_gold_block_filter
-from scripts.linker.train_linker_and_finalize import _release_table_plan
 
 V14_LINKER_GIANTS = ("a khan", "h wang", "j smith", "s feldman", "s gupta", "s lee", "s park")
 _SCHEMA = pa.schema(
@@ -60,35 +61,88 @@ def _source_batches(path: Path, *, gold_giants: bool) -> Iterator[pa.RecordBatch
             yield pa.RecordBatch.from_pylist(rows, schema=_SCHEMA)
 
 
+def _historical_table_plan(
+    root: Path, classic: Mapping[str, Any], tables: Mapping[str, str]
+) -> dict[str, set[str] | None]:
+    """Select the ranker training table and the gate's calibration queries."""
+    plan: dict[str, set[str] | None] = {"train_path": None}
+    if "classic_gate_source_path" in tables:
+        plan["classic_gate_source_path"] = None
+    if "stratified_eval_test_split" not in classic:
+        return plan
+    split = classic["stratified_eval_test_split"]
+    gate = classic["promoted_stratified_gate"]
+    default_splits = [split.get(f"calibration_{kind}_split", f"calibration_{kind}") for kind in ("fit", "check")]
+    calibration_splits = set(gate.get("calibration_splits", default_splits))
+    if gate.get("test_split", split.get("test_split", "test")) in calibration_splits:
+        raise ValueError("Historical linker calibration includes the test split")
+    with (root / split["assignments_path"]).open(encoding="utf-8", newline="") as source:
+        queries: dict[str, set[str]] = defaultdict(set)
+        for row in csv.DictReader(source):
+            if row["split"] in calibration_splits:
+                queries[row["source_key"]].add(row["query_group_id"])
+    if not queries:
+        raise ValueError("Historical linker calibration splits contain no assigned queries")
+    paths = {key.removesuffix("_path"): classic[key] for key in tables if key.endswith("_eval_path") and key in classic}
+    for dataset, path in (classic.get("extra_eval_paths") or {}).items():
+        slug = re.sub(r"[^0-9a-z]+", "_", dataset.lower()).strip("_")
+        paths[f"{slug}_eval"] = path
+    table_keys = {(root / path).resolve(): key for key, path in tables.items()}
+    for source, path in paths.items():
+        if source in queries:
+            key = table_keys[(root / path).resolve()]
+            if key not in plan:
+                plan[key] = set()
+            if (selected := plan[key]) is not None:
+                selected.update(queries[source])
+    return plan
+
+
+def _historical_query_origins(root: Path, bundle: Mapping[str, Any]) -> dict[str, dict[str, str]]:
+    """Read the origin IDs of synthetic initial-only training queries."""
+    path = root / "incremental_patent_tasks/initial_query_source_map.jsonl"
+    expected = bundle.get("initial_query_sources_sha256")
+    origins: dict[str, dict[str, str]] = defaultdict(dict)
+    if expected is not None and (not path.is_file() or sha256_file(path) != expected):
+        raise ValueError(f"Historical initial-query source-map SHA-256 mismatch: {path}")
+    if path.is_file():
+        with path.open(encoding="utf-8") as source:
+            for line in source:
+                row = json.loads(line)
+                clone, signature = row["initial_query_signature_id"], row["source_query_signature_id"]
+                entries = origins[row["dataset"]]
+                if clone in entries or not signature or signature == clone or signature.startswith("visibleq:"):
+                    raise ValueError(f"Invalid historical query origin: {path}: {clone!r}")
+                entries[clone] = signature
+    return origins
+
+
 def _training_linker_mentions(root: Path) -> Iterator[tuple[pa.RecordBatch, int, int]]:
     """Resolve training and gate calibration queries and full candidate components to corpus positions."""
     bundle = read_json_object(root / "bundle.json")
     assets = bundle["assets"]
     tables = assets["featureless_rows"]["files"]
-    training_keys = ["train_path"]
-    if "classic_gate_source_path" in tables:
-        training_keys.append("classic_gate_source_path")
-    query_ids: dict[str, set[str]] = {}
-    if "stratified_eval_test_split" in bundle.get("models", {}).get("classic", {}):
-        planned_keys, query_ids, _ = _release_table_plan(load_bundle(root))
-        training_keys = list(planned_keys)
+    plan = _historical_table_plan(root, bundle.get("models", {}).get("classic", {}), tables)
     member_paths = assets["candidate_members"]["datasets"]
     datasets = generic_dataset_manifests(root)
     corpus_datasets = {name for name in datasets if normalize_block_key(name) in V14_LINKER_GIANTS}
-    origins = load_initial_query_sources(root, dataset_names=sorted(corpus_datasets)).origins
+    origins = _historical_query_origins(root, bundle)
     queries: dict[str, set[str]] = defaultdict(set)
     components: dict[str, set[str]] = defaultdict(set)
     fields = ["dataset", "query_signature_id", "candidate_component_key"]
-    for key in training_keys:
+    for key, queries_in_split in plan.items():
         source = ds.dataset(root / tables[key], format="parquet")
         predicate = ds.field("dataset").isin(sorted(corpus_datasets))
-        if key in query_ids:
-            predicate &= ds.field("query_group_id").isin(sorted(query_ids[key]))
+        if queries_in_split is not None:
+            predicate &= ds.field("query_group_id").isin(sorted(queries_in_split))
         for batch in source.to_batches(columns=fields, filter=predicate):
             for row in batch.to_pylist():
                 name = row["dataset"]
                 sid = row["query_signature_id"]
-                queries[name].add(origins.get(name, {}).get(sid, sid))
+                dataset_origins = origins.get(name, {})
+                if sid.startswith("visibleq:") and sid not in dataset_origins:
+                    raise ValueError(f"Historical query copy has no source-map origin: {name}/{sid}")
+                queries[name].add(dataset_origins.get(sid, sid))
                 components[name].add(row["candidate_component_key"])
     for name in sorted(queries):
         directory = datasets[name].parent

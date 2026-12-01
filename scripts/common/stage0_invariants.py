@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 from collections.abc import Collection, Mapping, Set
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from s2and._sha256 import is_lowercase_sha256, sha256_file
+from s2and.production_bundle_contract import PAIRWISE_FEATURE_CONTRACT_VERSION
 from scripts.common.block_roles import ROLE_SHA256_FIELD, BlockRoles
+from scripts.common.distance_policy import DISTANCE_POLICY_VERSION
 
 PairId = tuple[str, str]
 Fold = Literal["train", "val"]
@@ -97,11 +99,48 @@ def require_linker_input_binding(
     return {ROLE_SHA256_FIELD: roles.sha256, "index_sha256": index, "model_sha256": model}
 
 
+def require_linker_task_binding(
+    manifest: Mapping[str, Any],
+    *,
+    index_sha256: str,
+    pairwise_bundle_binding_digest: str | None = None,
+) -> dict[str, Any]:
+    """Check public task compatibility and return the binding and seeding provenance."""
+    require_intake_index(index_sha256, manifest.get("name_counts_index_sha256"), context="Linker tasks")
+    binding = manifest.get("pairwise_bundle_binding_digest")
+    if not is_lowercase_sha256(binding) or (
+        pairwise_bundle_binding_digest is not None and binding != pairwise_bundle_binding_digest
+    ):
+        raise ValueError("Linker tasks require a matching pairwise_bundle_binding_digest")
+    for field, expected in (
+        ("distance_policy_version", DISTANCE_POLICY_VERSION),
+        ("feature_contract_version", PAIRWISE_FEATURE_CONTRACT_VERSION),
+    ):
+        value = manifest.get(field)
+        if type(value) is not int or value != expected:
+            raise ValueError(f"Linker tasks require {field}={expected}, got {value!r}")
+    required_fields = (
+        "name_counts_index_sha256",
+        "pairwise_bundle_binding_digest",
+        "distance_policy_version",
+        "feature_contract_version",
+        "seeding_eps",
+        "use_default_constraints_as_supervision",
+        "s2and_version",
+    )
+    if missing := sorted(set(required_fields) - manifest.keys()):
+        raise ValueError(f"Linker tasks lack seeding provenance: {missing}")
+    return {
+        **{key: manifest[key] for key in required_fields},
+        **{key: manifest[key] for key in ("seeding_close_pair", "seeding_batching_threshold") if key in manifest},
+    }
+
+
 def require_linker_input_receipt(
     roles: BlockRoles,
     block: str,
     receipt: Mapping[str, object],
-    common: Mapping[str, str],
+    common: Mapping[str, object],
     files: Mapping[Path, str],
 ) -> None:
     """Match a block's input receipt to the frozen binding and files in use."""

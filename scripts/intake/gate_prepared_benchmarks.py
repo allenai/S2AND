@@ -9,13 +9,16 @@ from typing import Any
 
 import ijson
 
+from s2and.incremental_linking.contracts import canonical_json_digest
 from s2and.production_training_contract import block_membership_sha256
-from scripts.common.plan_datasets import POPULATION_CORRECTIONS_NAME
+from scripts.common.plan_datasets import (
+    BENCHMARK_PERMISSIONS_NAME,
+    POPULATION_CORRECTIONS_NAME,
+    load_population_corrections,
+)
 from scripts.common.unknown_signatures import resolve_unknown_signature_sidecar
 from scripts.intake.gate_public_snapshot import gate_public_dataset, load_paper_id_set
-from scripts.pairwise.prepare_pairwise_inputs import DATASETS, read, write
-
-Blocks = dict[str, list[str]]
+from scripts.pairwise.prepare_pairwise_inputs import DATASETS, Blocks, development_splits, read, write
 
 
 def _gate_directory(
@@ -59,6 +62,7 @@ def _gate_benchmark(
     allowed: frozenset[str],
     abstract_allowed: frozenset[str],
     report: dict[str, Any],
+    prior_correction: dict[str, str] | None,
 ) -> dict[str, str] | None:
     projection = Path("benchmark_source") / name
     counts = _gate_directory(prepared / projection, output / projection, allowed, abstract_allowed)
@@ -84,21 +88,27 @@ def _gate_benchmark(
         )
         write(output / added, kept)
 
+    evaluation = Path("heldout") / name
+    pairs = [
+        row
+        for row in read(prepared / evaluation / "test_pairs.json")
+        if str(row["signature_id_1"]) in signature_ids and str(row["signature_id_2"]) in signature_ids
+    ]
+    write(output / evaluation / "test_pairs.json", pairs)
     correction = None
     if "populations" in report:
         identity_path = Path("populations/identities") / f"{name}.json"
         original: dict[str, Blocks] = read(prepared / identity_path)
         populations = {role: _filter_blocks(blocks, signature_ids) for role, blocks in original.items()}
         write(output / identity_path, populations)
-        for mode in ("model_source", "evaluation_source"):
-            source = Path("populations") / mode / name
-            _gate_directory(prepared / source, output / source, allowed, abstract_allowed)
-        evaluation = output / "populations/evaluation_source" / name
-        test_blocks = read(prepared / "populations/evaluation_source" / name / "test_blocks.json")
+        test_blocks = read(prepared / evaluation / "test_blocks.json")
         if test_blocks != original["external_test"]:
             raise ValueError(f"Prepared test blocks differ from the external-test identities: {name}")
-        write(evaluation / "test_blocks.json", _filter_blocks(test_blocks, signature_ids))
-        pairs = read(evaluation / "test_pairs.json")
+        write(output / evaluation / "test_blocks.json", populations["external_test"])
+        write(output / "dev_splits" / f"{name}.json", development_splits(populations))
+        reserved = populations.get("reserved_incremental", {})
+        if reserved:
+            write(output / "excluded" / f"{name}.json", sorted(sid for ids in reserved.values() for sid in ids))
         report["unknown_count"] = counts["unknown_signatures_after"]
         report["populations"] = {
             role: {"blocks": len(blocks), "signatures": sum(map(len, blocks.values()))}
@@ -128,6 +138,10 @@ def _gate_benchmark(
             )
         original_digest = _development_digest(original)
         corrected_digest = _development_digest(populations)
+        if prior_correction is not None:
+            if prior_correction["corrected_block_membership_sha256"] != original_digest:
+                raise ValueError(f"Prepared development identities differ from prior correction: {name}")
+            original_digest = prior_correction["original_block_membership_sha256"]
         if original_digest != corrected_digest:
             correction = {
                 "original_block_membership_sha256": original_digest,
@@ -172,16 +186,29 @@ def gate_prepared_benchmarks(
         raise ValueError(f"Invalid prepared benchmark datasets: {list(datasets)}")
     allowed = load_paper_id_set(allowed_papers)
     abstract_allowed = load_paper_id_set(abstract_allowed_papers)
+    prior_corrections = load_population_corrections(prepared)
     corrections = {}
     output.mkdir(parents=True, exist_ok=False)
     for name, report in datasets.items():
-        if correction := _gate_benchmark(name, prepared, output, allowed, abstract_allowed, report):
+        if correction := _gate_benchmark(
+            name, prepared, output, allowed, abstract_allowed, report, prior_corrections.get(name)
+        ):
             corrections[name] = correction
     if (prepared / "augmented").is_dir():
         _gate_augmentation(prepared / "augmented", output / "augmented", allowed, abstract_allowed)
     if corrections:
         write(output / POPULATION_CORRECTIONS_NAME, corrections)
     write(output / "population_summary.json", summary)
+    # Request intake hashes the same sorted, normalized paper IDs.
+    write(
+        output / BENCHMARK_PERMISSIONS_NAME,
+        {
+            "permission_sha256": {
+                "s2ag": canonical_json_digest(sorted(allowed)),
+                "abstracts": canonical_json_digest(sorted(abstract_allowed)),
+            }
+        },
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

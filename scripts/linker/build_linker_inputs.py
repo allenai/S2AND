@@ -18,20 +18,30 @@ import pyarrow.dataset as ds
 import pyarrow.ipc as ipc
 import pyarrow.parquet as pq
 
+from s2and import __version__
 from s2and._atomic_io import exclusive_file_lock
 from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
 from s2and.arrow_tables import read_cluster_seeds_arrow
+from s2and.incremental_linking.contracts import canonical_json_digest
+from s2and.incremental_linking.policy import NAME_COUNTS_MANIFEST_SHA256_FIELD
 from s2and.incremental_linking_training.data_loading import load_clusterer
-from s2and.production_bundle_contract import PAIRWISE_ONLY_BUNDLE_KIND, infer_bundle_kind
-from s2and.production_model import load_production_model
+from s2and.production_bundle_contract import (
+    CLOSE_PAIR_FIELDS,
+    PAIRWISE_ONLY_BUNDLE_KIND,
+    PAIRWISE_ONLY_MANIFEST_FILES,
+    infer_bundle_kind,
+)
+from s2and.production_model import load_production_model, pairwise_bundle_binding
 from s2and.subblocking import _make_subblocks_with_telemetry_arrow_rust
 from scripts.common.arrow_roots import _replace_json, fit_work_path, read_json_object, resolved_manifest_artifact_path
 from scripts.common.block_roles import BLOCK_BINDINGS_FIELD, ROLE_SHA256_FIELD, load_block_roles, normalize_block_key
+from scripts.common.bundle_hashes import hash_directory
+from scripts.common.distance_policy import DISTANCE_POLICY_VERSION
 from scripts.common.identity_ledger import IdentityLedger, MentionEvidence, load_identity_ledger
 from scripts.common.linker_seeds import read_seed_components
+from scripts.common.orcid_free_arrow import write_orcid_free_dataset
 from scripts.common.stage0_invariants import read_fit_pool_queries
-from scripts.eps.sweep_eps_on_linking_gold import _hash_directory, _write_orcid_free_dataset
 from scripts.intake.prepare_identity_labels import canonical_gold_block_filter
 from scripts.intake.requests_to_datasets import REQUEST_SUFFIX, extract_request_tables, request_dataset_name
 from scripts.linker.build_linker_task_tables import TASK_ROLES, _read_signatures
@@ -152,13 +162,35 @@ def build_linker_inputs(
             raise ValueError(f"{block!r} cannot supply linker or mining inputs")
     directories = ledger.evidence.dataset_dirs(requested)
     incremental_requests = incremental_requests or {}
-    model_digest = _hash_directory(model_path)[2] if model_path.is_dir() else sha256_file(model_path)
+    pairwise_binding_digest = canonical_json_digest(pairwise_bundle_binding(model_path))
+    model_manifest = read_json_object(model_path / "manifest.json")
+    model_config = read_json_object(model_path / PAIRWISE_ONLY_MANIFEST_FILES["clusterer_config"])
+    pairwise_only = infer_bundle_kind(model_manifest["sha256"]) == PAIRWISE_ONLY_BUNDLE_KIND
+    index_digest = ledger.evidence.name_counts_index_sha256
+    model_index_digest = model_config["feature_contract"].get(NAME_COUNTS_MANIFEST_SHA256_FIELD)
+    if model_index_digest is not None and model_index_digest != index_digest:
+        raise ValueError("Linker seeding model uses a different name-counts index")
+    cluster_model = model_config["cluster_model"]
+    common_binding = {
+        ROLE_SHA256_FIELD: roles.sha256,
+        "index_sha256": index_digest,
+        "model_sha256": hash_directory(model_path)[2],
+        "name_counts_index_sha256": index_digest,
+        "pairwise_bundle_binding_digest": pairwise_binding_digest,
+        "distance_policy_version": DISTANCE_POLICY_VERSION,
+        "feature_contract_version": model_manifest["feature_contract_version"],
+        "seeding_eps": float(cluster_model["eps"]),
+        "seeding_batching_threshold": batching_threshold,
+        "use_default_constraints_as_supervision": model_config["use_default_constraints_as_supervision"],
+        "s2and_version": __version__,
+    }
+    if "close_pair_bonus" in cluster_model:
+        common_binding["seeding_close_pair"] = {field: float(cluster_model[field]) for field in CLOSE_PAIR_FIELDS}
     output_dir = output_dir.resolve()
     work = fit_work_path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     inputs_path = output_dir / "inputs.json"
     model = None
-    pairwise_only = False
     counts: dict[str, dict[str, Any]] = {}
     if arrivals is not None and (requests_per_block is None or requests_per_block < 1 or since is None):
         raise ValueError("Arrival requests require a positive --requests-per-block and --since")
@@ -185,19 +217,14 @@ def build_linker_inputs(
             index_path = resolved_manifest_artifact_path(
                 arrow_manifest, read_json_object(arrow_manifest)["paths"]["name_counts_index"], key="name_counts_index"
             )
-            common_binding = {
-                "index_sha256": sha256_file(index_path / "manifest.json"),
-                "model_sha256": model_digest,
-                ROLE_SHA256_FIELD: roles.sha256,
-            }
-            if common_binding["index_sha256"] != ledger.evidence.name_counts_index_sha256:
+            if sha256_file(index_path / "manifest.json") != index_digest:
                 raise ValueError(f"Linker input name-counts index does not match intake for {block!r}")
             with exclusive_file_lock(work / ".inputs.lock"):
                 path = output_dir / "inputs_binding.json"
                 if not path.is_file():
                     _replace_json(path, common_binding)
                 elif read_json_object(path) != common_binding:
-                    raise ValueError(f"Existing linker inputs differ in model, index, or roles: {output_dir}")
+                    raise ValueError(f"Existing linker inputs differ in model, index, roles, or seeding: {output_dir}")
             binding = {
                 "generation": arrow.generation_id,
                 **common_binding,
@@ -263,21 +290,17 @@ def build_linker_inputs(
                     production = _production_seeds(request, block, view.rows, queries)
                     if not production:
                         raise ValueError(f"No production seeds remain for {block!r}")
-                    rows = sorted(production.items())
+                    rows = list(production.items())
                     components = len(set(production.values()))
                     request_stats["unseeded_remaining"] = len(remaining) - len(production)
                 else:
                     if model is None:
-                        pairwise_only = (
-                            model_path.is_dir()
-                            and infer_bundle_kind(read_json_object(model_path / "manifest.json")["sha256"])
-                            == PAIRWISE_ONLY_BUNDLE_KIND
-                        )
                         if pairwise_only:
                             model = load_clusterer(model_path, n_jobs=n_jobs)
                         else:
+                            # Keep the production linker for attachment between oversized subblocks.
                             model = load_production_model(model_path, n_jobs=n_jobs)
-                    free = _write_orcid_free_dataset(arrow_dir, work / "orcid_free_arrow" / name)
+                    free = write_orcid_free_dataset(arrow_dir, work / "orcid_free_arrow" / name)
                     with ArrowDataset.open(free, require_specter=True, require_name_counts_index=True) as hidden:
                         prediction_blocks = {block: remaining}
                         if pairwise_only and len(remaining) > batching_threshold:

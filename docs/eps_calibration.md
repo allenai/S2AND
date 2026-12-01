@@ -1,181 +1,61 @@
 # Giant-block EPS review
 
-Use this procedure before final release evaluation.
-Through 1.4, benchmark validation supplied the initial EPS. The release owner reviewed the giant-block curves to choose the final EPS.
-For 1.5, follow the [pinned EPS review](v15_training_design.md#3-review-production-eps). Use the curves below as diagnostics.
+Use the [1.5 runbook](v15_training_design.md#3-review-production-eps) to select the production
+clustering threshold (EPS). Use the B-cubed (B3) sweeps below to diagnose that choice before
+final release evaluation.
 
-## Inputs
+## Freeze the inputs
 
-Use one root that combines the `inference` and `dataset` bundles, and the complete candidate model.
-The 1.3 snapshot includes seven giant datasets. They are `a_khan`, `a_silva`, `h_wang`, `j_smith`, `s_gupta`, `s_lee`, and `s_park`.
-Their Arrow data, profile memberships, dev labels, and initial-query source map already belong to the `dataset` bundle.
-Use `--replay-bundle incremental` to select that catalog from the combined public root.
-Obtain the model and index from the `inference` bundle.
-No second giant-data copy is required.
+Use a complete calibrated candidate model, an Arrow collection that directly declares each
+calibration dataset, and the frozen block-role assignments. Pass the identity evidence manifest
+for ledger-backed assignments. Run the sweep for datasets in the `eps_cal` role. The identity
+ledger supplies eligible ORCID labels and excludes records assigned to other roles from scoring.
 
-## Close-pair bonus
+The primary B3 curve uses repeated ORCID identities. The singleton-inclusive curve adds
+one-record identities and reveals additional merge errors. Unknown identities still participate
+in clustering. ORCIDs stay hidden from pairwise features, constraints, subblocking, and linker attachment.
 
-A candidate model can carry a close-pair bonus, selected with EPS in benchmark calibration.
-The sweep builds each cached tree with the candidate's bonus, so the curves review EPS for that linkage.
-In a sweep review, `apply_reviewed_eps.py` keeps the bonus and applies the reviewed EPS.
-To change the bonus itself, rerun the sweep on a candidate that carries the new value.
-Without snapshot curves, `--close-pair BONUS DISTANCE` sets a reviewed bonus, and the review note cites the evidence.
-`--release-version` names a model that differs from its source only in these linkage settings.
+## Run the sweep
 
-With the bonus, a score that weights precision above recall has no peak on giant blocks: recall falls slowly as EPS falls, so the score keeps rising.
-The precision-weighted review score, (2 × precision + recall) / 3, therefore cannot select EPS for a bundle that uses the bonus.
-Use the model plan's `precision_f1_tolerance` instead, in benchmark calibration and in this review.
+Set `$Dataset` to an `eps_cal` dataset key from the Arrow root manifest and use fresh output
+directories. Set `$N` and `$RamBytes` to the approved allocations and `$BatchingThreshold` to
+the production limit.
 
-Pass the plan's tolerance to `apply_reviewed_eps.py` as `--precision-f1-tolerance`.
-The command then rejects an EPS whose pooled giant-block F1 is more than the tolerance below the best swept F1.
-Benchmark calibration picks the most precise EPS within the tolerance on validation; this check keeps that choice within the same tolerance on giant blocks.
-If it rejects the EPS, review the next higher value on the grid.
-Sweep enough EPS values around the candidate for the best swept F1 to be meaningful.
+~~~powershell
+uv run --offline --no-sync python scripts/eps/sweep_eps_on_linking_gold.py `
+  --dataset $Dataset --arrow-root $ArrowRoot --model-path $Candidate `
+  --block-role-assignments $Roles --identity-evidence $Evidence `
+  --output-dir "$EpsRun/smoke/$Dataset" --route bulk `
+  --batching-threshold $BatchingThreshold --n-jobs $N --total-ram-bytes $RamBytes `
+  --max-subblocks 1 --subblock-selection smallest --compute-missing-dists --eps-values $Grid
+~~~
 
-## Freeze populations
+Inspect the smoke log and plan. Use `--dry-run` with the production route to estimate subblock,
+signature, and pair counts. For the full sweep, use `--route production --compute-missing-dists
+--allow-full-run`, remove the smoke limits, and set a fresh output directory. Use
+`--distance-cache-dir` to reuse compatible distances across grids. Plan and score hashes bind
+completed curves to their inputs. Keep the logs and process ID for a long run.
 
-Treat EPS reference labels as development data.
-Freeze the giant dataset list, EPS grid, subblock size, input snapshot, and model before the sweep.
-Keep final test labels out of EPS selection.
-The B-cubed (B3) sweep reads the snapshot's frozen final-test assignments.
-It resolves each initial-only query copy to its source record through the snapshot map.
-A final-test record excludes its entire ORCID group from both reference views.
-Excluded records remain available as inference context.
-`plan.json` reports the excluded groups, their signature count, and their fraction of ORCID references.
-The sweep stops if a final-test record remains in a reference.
+The production route reuses native bulk linkage trees across EPS values before running block
+corrections and linker attachment. The candidate's close-pair bonus applies throughout the sweep.
+Use `plot_b3_eps_sweeps.py` to inspect `eps_b3.tsv` and `eps_b3_with_singletons.tsv`.
+`eps_b3_bulk_only.tsv` shows the production run before linker attachment.
 
-The identity view uses repeated ORCID references after normalization.
-It excludes the 19 reviewed mixed-identity groups and synthetic initial-query copies.
-It also excludes each record in `orcid_error_query_signatures.json`; the rest of that ORCID group remains.
-A second B3 curve, `eps_b3_with_singletons.tsv`, also keeps one-record ORCID groups.
-Those records cannot lose recall, but a wrong merge lowers their precision.
-The sweep review uses the repeated view and treats the singleton-inclusive curve as a diagnostic.
-ORCID IDs remain hidden from native features, constraints, and subblocking repair.
-Unknown identities remain in inference context; B3 scores only known references.
+## Apply the reviewed settings
 
-The default `--route production` scores what `predict_from_arrow` returns at each EPS.
-It clusters the full-name subblocks from cached distances with the production block-clustering code, including the block corrections.
-The ORCID-B3 sweep hides ORCIDs from those corrections and the final subblock join.
-`plan.json` records this as `clustering_source`; the release review rejects a sweep without it.
-Production code then reunites no-middle records that the size cap split, and attaches initial-only groups through the linker.
-Those steps run on `orcid_free_arrow/` in the output directory, a dataset copy without ORCIDs.
-`eps_b3_bulk_only.tsv` keeps the curve before the linker steps as a diagnostic.
-`--route bulk` scores only bulk clustering of the target subblocks and keeps cross-subblock split errors.
-Use it for `--max-subblocks` smoke runs; it does not select EPS.
-ORCID references do not establish complete or error-free identity gold.
+Record the selected EPS, the evidence location, and the tradeoff in the review note.
 
-See [evaluation traps](negative_results.md#evaluation-traps) for pitfalls with proxy labels.
+~~~powershell
+uv run --offline --no-sync python scripts/eps/apply_reviewed_eps.py `
+  --source-model $Candidate --output-model $ReviewedModel --eps $ReviewedEps `
+  --review-note '<decision, tradeoff, and evidence location>' --output-report "$EpsRun/eps_review.json"
+~~~
 
-## Rehearse and measure the workload
-
-Set explicit paths outside the checkout:
-
-```powershell
-$Snapshot = '<combined-inference-and-dataset-root>'
-$Candidate = '<complete-model-directory>'
-$EpsRun = '<fresh-EPS-run-directory>'
-$BatchingThreshold = 15000
-$Giants = @('a_khan', 'h_wang', 'j_smith', 's_gupta', 's_lee', 's_park')
-$Grid = @('0.40', '0.45', '0.50', '0.55', '0.60', '0.62', '0.64', '0.65', '0.66', '0.68', '0.70', '0.75', '0.80')
-
-uv run --no-sync python scripts/eps/sweep_eps_on_linking_gold.py `
-  --dataset j_smith --arrow-root $Snapshot --replay-bundle incremental --model-path $Candidate `
-  --score-mode orcid-b3 --output-dir "$EpsRun/smoke/j_smith" --route bulk `
-  --batching-threshold $BatchingThreshold `
-  --max-subblocks 1 --subblock-selection smallest --compute-missing-dists `
-  --eps-values $Grid --n-jobs 12 --total-ram-bytes 137438953472
-```
-
-The examples use a production subblock limit of 15,000, 12 threads, and 128 GiB of RAM.
-Set the limit to the one used in production and the threads and RAM to your allocation.
-Set `$Giants` to the datasets with linker calibration assignments outside `s2and_eval` in the snapshot's split file.
-The example lists the 1.4 development giants.
-Every sweep requires the limit and records it in `plan.json`.
-Inspect the smoke log and `plan.json` before a larger run.
-Run `--dry-run` for each full dataset to obtain subblock, signature, and pair counts.
-Use fresh output paths for plans and measured runs.
-Review the runtime estimate and approved resource limits before the full run.
-Keep stdout, stderr, and a process ID for long jobs.
-Distance caches permit recovery after an interrupted run.
-Reuse requires matching package, distance policy, and pairwise bundle feature contract. Use `--overwrite-dists --compute-missing-dists` to rebuild incompatible caches.
-The production route caches every subblock of each target block and runs the linker steps once per EPS value.
-Time one EPS value on the largest giant before choosing the grid.
-
-## Run the B3 sweep
-
-Run each giant sequentially within the approved resource budget:
-
-```powershell
-foreach ($Dataset in $Giants) {
-  uv run --no-sync python scripts/eps/sweep_eps_on_linking_gold.py `
-    --dataset $Dataset --arrow-root $Snapshot --replay-bundle incremental --model-path $Candidate `
-    --score-mode orcid-b3 --output-dir "$EpsRun/b3/$Dataset" `
-    --distance-cache-dir "$EpsRun/b3-cache/$Dataset" `
-    --batching-threshold $BatchingThreshold `
-    --eps-values $Grid --n-jobs 12 --total-ram-bytes 137438953472 `
-    --compute-missing-dists --allow-full-run
-  if ($LASTEXITCODE -ne 0) { throw "B3 sweep fails for $Dataset" }
-}
-
-uv run --no-sync python scripts/eps/plot_b3_eps_sweeps.py `
-  --root "$EpsRun/b3" --datasets $Giants --output "$EpsRun/b3.png" --reference-eps 0.57
-```
-
-Set `--reference-eps` to the actual initial EPS for another release.
-Keep completed output directories immutable.
-Use a new output directory and the same verified distance-cache directory for a refined grid.
-Each cache binds the model, Arrow generation, signature order, and ORCID policy.
-Each completed curve binds its plan and score bytes.
-Plots reject missing datasets, incomplete grids, and mixed models.
-
-## Review and apply EPS
-
-Review B3 precision, recall, and F1 for every giant.
-Compare the repeated curves (solid) with the singleton-inclusive curves (dashed).
-Check full reference coverage and the matched benchmark validation curve.
-Verify booster hashes before reuse of a benchmark validation report.
-Set `$ReviewedEps` to the value you select.
-Record the reason for that choice.
-
-```powershell
-$PrecisionF1Tolerance = (Get-Content -Raw "$Snapshot/pairwise/model_plan.json" | ConvertFrom-Json).eps.precision_f1_tolerance
-if ($null -eq $PrecisionF1Tolerance) { $PrecisionF1Tolerance = 0 }
-uv run --no-sync python scripts/eps/apply_reviewed_eps.py `
-  --source-model $Candidate --output-model "$EpsRun/reviewed/production_model_v1.3.1" `
-  --sweep-root "$EpsRun/b3" --datasets $Giants --eps $ReviewedEps `
-  --expected-batching-threshold $BatchingThreshold --precision-f1-tolerance $PrecisionF1Tolerance `
-  --review-note '<human decision and tradeoff>' --output-report "$EpsRun/eps_review.json"
-```
-
-The command rejects stale models, partial curves, hidden-label violations, and bounded smoke results.
-It requires each plan's subblock limit to match `--expected-batching-threshold`.
-The command resolves the snapshot's linker calibration assignments outside `s2and_eval`
-against their declared sources. It rejects an assignment whose dataset differs from its source rows.
-The `--datasets` list must match the resulting datasets. The command reports and ignores other sweep folders.
-The plans must all point to the same snapshot. Apply and the plotters check each plan's recorded
-dataset name. Apply requires both completed curves for every requested dataset.
-It reads the final-test assignments again and rejects a reference that contains a final-test record.
-It requires identity B3 curves.
-It writes a fresh complete model and preserves every trained artifact byte.
-
-When internal evidence supplies the review, omit `--sweep-root` and the dataset and threshold options.
-Cite the evidence in the review note.
-It still checks the EPS range, the fresh output paths, the model load, and the unchanged artifacts.
-Release `1.3` used this form:
-
-```powershell
-uv run --no-sync python scripts/eps/apply_reviewed_eps.py `
-  --source-model $Candidate --output-model "$EpsRun/reviewed/production_model_v1.3" `
-  --eps 0.53 --review-note '<decision, tradeoff, and internal evidence location>' `
-  --output-report "$EpsRun/eps_review.json"
-```
-An EPS-only review updates `clusterer.json` and the manifest. To stamp reviewed linker cutoffs in the
-same step, add `--gate-cutoffs T_FULL T_INIT`. Both reviews preserve the fitted boosters.
-Repeat affected cluster evaluation and real-model inference checks with the reviewed package before acceptance.
-
-Keep sweep outputs and distance caches local.
-Keep their input roles and hashes distinct from untouched final tests.
-See [the release process](release.md) for acceptance and publication.
+Use `--close-pair BONUS DISTANCE` to set reviewed linkage settings,
+`--gate-cutoffs T_FULL T_INIT` to set reviewed linker cutoffs, and `--release-version` to set the
+bundle version. The command reloads the staged complete model, verifies the original booster hashes,
+and writes the source and output manifest hashes to the report. Repeat the affected evaluations
+with the reviewed model before release.
 
 ## Recorded release decisions
 

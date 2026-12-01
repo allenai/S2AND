@@ -14,7 +14,7 @@ from hyperopt.pyll import stochastic
 from sklearn.base import BaseEstimator
 
 from s2and.consts import MAX_FAST_PLAN_LEAVES, MAX_QUICKSCORER_LEAVES
-from s2and.incremental_linking_training.classic import _build_classic_classifier
+from s2and.incremental_linking_training.ranker import _build_classic_classifier
 from s2and.model import PairwiseModeler
 from scripts.pairwise import train_pairwise
 from tests.helpers import pairwise_training_args

@@ -287,7 +287,7 @@ def _read_json(path: Path) -> dict[str, Any]:
 def _validate_manifest(
     bundle_dir: Path,
     *,
-    expected_bundle_kind: BundleKind,
+    expected_bundle_kind: BundleKind | None,
     expected_eps_calibration: EpsCalibration,
 ) -> dict[str, Any]:
     manifest_path = bundle_dir / "manifest.json"
@@ -325,10 +325,13 @@ def _validate_manifest(
         raise ValueError("Production model bundle manifest sha256 must be an object")
     bundle_kind = infer_bundle_kind(expected_hashes)
     bundle_kind, eps_calibration = require_bundle_state(bundle_kind, manifest["eps_calibration"])
-    if bundle_kind != expected_bundle_kind or eps_calibration != expected_eps_calibration:
+    if (expected_bundle_kind is not None and bundle_kind != expected_bundle_kind) or (
+        eps_calibration != expected_eps_calibration
+    ):
+        expected_kind = expected_bundle_kind or "pairwise_only or complete"
         raise ValueError(
             "Production model bundle lifecycle mismatch: "
-            f"expected=({expected_bundle_kind!r}, {expected_eps_calibration!r}) "
+            f"expected=({expected_kind!r}, {expected_eps_calibration!r}) "
             f"observed=({bundle_kind!r}, {eps_calibration!r})"
         )
 
@@ -538,12 +541,12 @@ def pairwise_bundle_binding(
     *,
     expected_artifact_hashes: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return the immutable pairwise contract used to bind a linker artifact."""
+    """Return the pairwise binding from a calibrated pairwise-only or complete bundle."""
 
     root = Path(bundle_dir)
     manifest = _validate_manifest(
         root,
-        expected_bundle_kind=PAIRWISE_ONLY_BUNDLE_KIND,
+        expected_bundle_kind=None,
         expected_eps_calibration=CALIBRATED_EPS_CALIBRATION,
     )
     clusterer_config = _read_json(root / PAIRWISE_ONLY_MANIFEST_FILES["clusterer_config"])
@@ -664,7 +667,7 @@ def _load_bundle_clusterer(
     bundle_dir: Path,
     manifest: dict[str, Any],
     *,
-    bundle_kind: BundleKind,
+    load_incremental_linker: bool,
     expected_artifact_hashes: Mapping[str, Any] | None = None,
 ) -> Clusterer:
     clusterer_config = _read_json(bundle_dir / PAIRWISE_ONLY_MANIFEST_FILES["clusterer_config"])
@@ -748,7 +751,7 @@ def _load_bundle_clusterer(
     # Validate retired fields because published format-1 bundles still contain them.
     _config_choice(clusterer_config, "incremental_precluster_broadcast_mode", allowed=_INCREMENTAL_BROADCAST_MODES)
     _config_choice(clusterer_config, "incremental_seed_score_mode", allowed=_INCREMENTAL_SEED_SCORE_MODES)
-    if bundle_kind == COMPLETE_BUNDLE_KIND:
+    if load_incremental_linker:
         incremental_linker_dir = bundle_dir / "incremental_linker"
         incremental_booster_relpath = COMPLETE_MANIFEST_FILES["incremental_linker_booster"]
         incremental_linker_artifact = _validate_incremental_linker_metadata(
@@ -792,7 +795,7 @@ def _load_pairwise_staging_model(
     clusterer = _load_bundle_clusterer(
         bundle_dir,
         manifest,
-        bundle_kind=PAIRWISE_ONLY_BUNDLE_KIND,
+        load_incremental_linker=False,
         expected_artifact_hashes=expected_artifact_hashes,
     )
     if (
@@ -803,6 +806,28 @@ def _load_pairwise_staging_model(
             f"Pending pairwise bundle EPS must be {PENDING_PAIRWISE_EPS}, got {clusterer.cluster_model.eps}"
         )
     return clusterer
+
+
+def _load_calibrated_pairwise_model(
+    path: str | Path,
+    *,
+    expected_artifact_hashes: Mapping[str, Any] | None = None,
+) -> Clusterer:
+    """Load just the calibrated pairwise heads from a native bundle."""
+    bundle_dir = Path(path).resolve()
+    if not bundle_dir.is_dir():
+        raise ValueError(f"Calibrated pairwise model must be a native bundle directory: {bundle_dir}")
+    manifest = _validate_manifest(
+        bundle_dir,
+        expected_bundle_kind=None,
+        expected_eps_calibration=CALIBRATED_EPS_CALIBRATION,
+    )
+    return _load_bundle_clusterer(
+        bundle_dir,
+        manifest,
+        load_incremental_linker=False,
+        expected_artifact_hashes=expected_artifact_hashes,
+    )
 
 
 def load_production_model(
@@ -838,7 +863,7 @@ def load_production_model(
     clusterer = _load_bundle_clusterer(
         bundle_dir,
         manifest,
-        bundle_kind=COMPLETE_BUNDLE_KIND,
+        load_incremental_linker=True,
         expected_artifact_hashes=expected_artifact_hashes,
     )
     if requested_n_jobs is not None:

@@ -12,7 +12,9 @@ import pyarrow.parquet as pq
 
 from s2and._sha256 import sha256_file
 from s2and.arrow_tables import write_name_counts_index
+from s2and.production_model import canonical_artifact_hashes
 from scripts.common.block_roles import BLOCK_BINDINGS_FIELD, ROLE_SHA256_FIELD, BlockRoles, load_block_roles
+from scripts.common.bundle_hashes import hash_directory
 from scripts.common.identity_ledger import IdentityLedger, load_identity_ledger
 from scripts.intake.assign_block_roles import freeze_identity_roles
 from scripts.intake.build_freeze_input import build_freeze_input
@@ -22,6 +24,7 @@ from scripts.linker.build_linker_inputs import build_linker_inputs
 from scripts.pairwise.mine_pairwise_pairs import BlockInput
 from tests.helpers import request_bundle
 from tests.pairwise_release_helpers import write_pairwise_artifacts
+from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
 
 
 @dataclass(frozen=True)
@@ -113,8 +116,10 @@ def build_stage0_world(
     evidence, roles = freeze(root / "evidence")
     index = sha256_file(name_counts / "manifest.json")
     model = root / "model"
-    model.write_bytes(b"fixture model")
-    model_digest = sha256_file(model) if all_ineligible_block else "a" * 64
+    model_digest = "a" * 64
+    if all_ineligible_block:
+        write_synthetic_pairwise_bundle(model, artifact_hashes=canonical_artifact_hashes(), release_version="9.9")
+        model_digest = hash_directory(model)[2]
     query = "13-0" if with_query or sampling_hazard == "query_in_assignments" else None
     inputs = {}
     for block, cluster_ids in clusters.items():

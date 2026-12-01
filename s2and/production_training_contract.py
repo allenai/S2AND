@@ -8,7 +8,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from s2and._sha256 import is_lowercase_sha256, sha256_file
 from s2and.incremental_linking.contracts import canonical_json_digest
@@ -63,7 +63,8 @@ ARROW_RANDOM_BLOCK_ROLES = frozenset({"arrow", "clusters", "heldout_blocks", "he
 ARROW_FIXED_PAIR_ROLES = frozenset({"arrow", "train_pairs", "val_pairs", "heldout_pairs"})
 UNKNOWN_SIGNATURES_ROLE = "unknown_signatures"
 EXCLUDED_SIGNATURES_ROLE = "excluded_signatures"
-_OPTIONAL_RANDOM_BLOCK_ROLES = frozenset({UNKNOWN_SIGNATURES_ROLE, EXCLUDED_SIGNATURES_ROLE})
+DEV_SPLITS_ROLE = "dev_splits"
+_OPTIONAL_RANDOM_BLOCK_ROLES = frozenset({UNKNOWN_SIGNATURES_ROLE, EXCLUDED_SIGNATURES_ROLE, DEV_SPLITS_ROLE})
 _OPTIONAL_FIXED_PAIR_ROLES = frozenset({UNKNOWN_SIGNATURES_ROLE})
 
 
@@ -79,6 +80,32 @@ def _split_mode_for_roles(roles: frozenset[str]) -> str | None:
     ):
         return "fixed_pairs"
     return None
+
+
+def load_development_splits(path: Path) -> tuple[list[str], list[str], list[str]]:
+    """Read ordered train, validation, and unused test block keys from a plan role.
+
+    Each fold lists block keys or maps them to member signatures. The Arrow
+    population supplies the current member signatures in either form.
+    """
+    payload = json.loads(path.read_bytes())
+    if not isinstance(payload, dict) or payload.keys() != {"train", "val", "unused_internal_test"}:
+        raise ValueError(f"Invalid development split folds: {path}")
+
+    def fold_blocks(fold: str) -> list[str]:
+        value = payload[fold]
+        if isinstance(value, dict) and all(
+            isinstance(ids, list) and ids and all(isinstance(sid, str) and sid for sid in ids) for ids in value.values()
+        ):
+            value = list(value)
+        if not isinstance(value, list) or any(not isinstance(block, str) or not block for block in value):
+            raise ValueError(f"Development fold {fold!r} must list nonempty block keys: {path}")
+        return cast(list[str], value)
+
+    train, val, test = (fold_blocks(fold) for fold in ("train", "val", "unused_internal_test"))
+    if len(set(train) | set(val) | set(test)) != len(train) + len(val) + len(test):
+        raise ValueError(f"Development splits repeat block keys: {path}")
+    return train, val, test
 
 
 def block_membership_sha256(blocks: Mapping[str, Sequence[str]]) -> str:
@@ -221,18 +248,8 @@ def _unit_float(value: Any) -> float:
     return result
 
 
-def load_model_plan(path: Path) -> ModelPlan:
-    """Load and verify one unversioned model-development plan."""
-
-    contents = Path(path).read_bytes()
-    payload = json.loads(contents)
-    if not isinstance(payload, dict) or set(payload) != {"release_version", "datasets", "eps"}:
-        raise ValueError("invalid model plan")
-    release_version = payload["release_version"]
-    if not isinstance(release_version, str) or not release_version or release_version.strip() != release_version:
-        raise ValueError("invalid release version")
-
-    raw_eps = payload["eps"]
+def parse_eps_policy(raw_eps: Any) -> EpsPolicy:
+    """Validate the EPS policy that a model plan declares."""
     # precision_f1_tolerance is optional, so plans written before it existed keep their bytes and identity.
     if not isinstance(raw_eps, dict) or set(raw_eps) - {"precision_f1_tolerance"} != {
         "grid",
@@ -246,12 +263,25 @@ def load_model_plan(path: Path) -> ModelPlan:
     grid = tuple(sorted(_unit_float(value) for value in raw_grid))
     if len(grid) != len(set(grid)):
         raise ValueError("duplicate EPS")
-    eps = EpsPolicy(
+    return EpsPolicy(
         grid=grid,
         minimum_dataset_f1=_unit_float(raw_eps["minimum_dataset_f1"]),
         minimum_signature_weighted_f1=_unit_float(raw_eps["minimum_signature_weighted_f1"]),
         precision_f1_tolerance=_unit_float(raw_eps.get("precision_f1_tolerance", 0.0)),
     )
+
+
+def load_model_plan(path: Path) -> ModelPlan:
+    """Load and verify one unversioned model-development plan."""
+
+    contents = Path(path).read_bytes()
+    payload = json.loads(contents)
+    if not isinstance(payload, dict) or set(payload) != {"release_version", "datasets", "eps"}:
+        raise ValueError("invalid model plan")
+    release_version = payload["release_version"]
+    if not isinstance(release_version, str) or not release_version or release_version.strip() != release_version:
+        raise ValueError("invalid release version")
+    eps = parse_eps_policy(payload["eps"])
 
     raw_datasets = payload["datasets"]
     if not isinstance(raw_datasets, dict) or not raw_datasets:
@@ -291,6 +321,8 @@ def load_model_plan(path: Path) -> ModelPlan:
             files=files,
             sha256={role: observed_digests[path] for role, path in files.items()},
         )
+        if DEV_SPLITS_ROLE in files:
+            load_development_splits(files[DEV_SPLITS_ROLE])
     return ModelPlan(
         release_version=release_version,
         datasets=datasets,

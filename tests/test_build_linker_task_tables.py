@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ import pytest
 from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
 from s2and.featurizer import FeaturizationInfo
+from s2and.incremental_linking.contracts import canonical_json_digest
 from s2and.incremental_linking.feature_block import write_name_counts_index
 from s2and.incremental_linking.features import promoted_linker_feature_columns
 from s2and.incremental_linking.logistic_gate import (
@@ -21,11 +23,14 @@ from s2and.incremental_linking.logistic_gate import (
     feature_values_from_candidate_frame,
 )
 from s2and.incremental_linking.policy import NAME_COUNTS_MANIFEST_SHA256_FIELD
-from s2and.production_model import load_production_model
+from s2and.production_bundle_contract import PAIRWISE_FEATURE_CONTRACT_VERSION
+from s2and.production_model import load_production_model, pairwise_bundle_binding
 from s2and.production_training_contract import load_packaged_artifact_authority
 from scripts.common.block_roles import BlockRoles
 from scripts.common.distance_policy import DISTANCE_POLICY_VERSION
 from scripts.common.identity_ledger import BlockEligibility, MentionEvidence
+from scripts.common.linker_seeds import read_frozen_seeds
+from scripts.common.stage0_invariants import require_linker_task_binding
 from scripts.linker import build_linker_inputs, train_linker_and_finalize
 from scripts.linker.build_linker_task_tables import (
     TASK_MANIFEST,
@@ -164,6 +169,15 @@ def test_fitting_linker_inputs_reconcile_queries_and_seeds(tmp_path: Path, hazar
     directory = spec.assignments.parent
     receipt_path = directory / "manifest.json"
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["binding"].update(
+        name_counts_index_sha256=world.ledger.evidence.name_counts_index_sha256,
+        pairwise_bundle_binding_digest="1" * 64,
+        feature_contract_version=PAIRWISE_FEATURE_CONTRACT_VERSION,
+        distance_policy_version=DISTANCE_POLICY_VERSION,
+        seeding_eps=0.5,
+        use_default_constraints_as_supervision=True,
+        s2and_version="1.5.0b1",
+    )
     common = {key: value for key, value in receipt["binding"].items() if key != "block_bindings"}
     binding_path = directory / "inputs_binding.json"
     binding_path.write_text(json.dumps(common), encoding="utf-8")
@@ -231,7 +245,7 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
         return {sid: [sid] for signatures in blocks.values() for sid in signatures}, None
 
     monkeypatch.setattr(
-        build_linker_inputs, "load_production_model", lambda *_a, **_kw: SimpleNamespace(predict_from_arrow=predict)
+        build_linker_inputs, "load_clusterer", lambda *_a, **_kw: SimpleNamespace(predict_from_arrow=predict)
     )
     input_dir, output = tmp_path / "inputs", tmp_path / "tasks"
     authority = load_packaged_artifact_authority(name_counts_index_root=world.name_counts)
@@ -247,6 +261,47 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
         identity_evidence=world.evidence_path,
     )
     assert set(manifest["tables"]) == {"fit_pool"}
+    binding_digest = canonical_json_digest(pairwise_bundle_binding(pairwise))
+    index_digest = world.ledger.evidence.name_counts_index_sha256
+    assert manifest["pairwise_bundle_binding_digest"] == binding_digest
+    assert manifest["feature_contract_version"] == PAIRWISE_FEATURE_CONTRACT_VERSION
+    assert manifest["distance_policy_version"] == DISTANCE_POLICY_VERSION
+    assert manifest["name_counts_index_sha256"] == index_digest
+    assert manifest["seeding_eps"] == 0.5
+    assert "seeding_close_pair" not in manifest
+    assert manifest["seeding_batching_threshold"] == build_linker_inputs.BATCHING_THRESHOLD
+    public = tmp_path / "release" / "tasks"
+    (public / "seeds").mkdir(parents=True)
+    fit_table = manifest["tables"]["fit_pool"]
+    shutil.copy2(output / fit_table["path"], public / fit_table["path"])
+    projected_blocks = {}
+    for block, spec in fit_table["blocks"].items():
+        seed_path = f"seeds/{block.replace(' ', '_')}.parquet"
+        shutil.copy2(output / spec["seeds"], public / seed_path)
+        projected = {**spec, "seeds": seed_path}
+        del projected["input_manifest"]
+        projected_blocks[block] = projected
+    earlier_package = {
+        **manifest,
+        "s2and_version": "1.5.0b1",
+        "tables": {"fit_pool": {**fit_table, "blocks": projected_blocks}},
+    }
+    del earlier_package["linker_input_binding"]
+    public_manifest = public / "manifest.json"
+    public_manifest.write_text(json.dumps(earlier_package), encoding="utf-8")
+    earlier_package = json.loads(public_manifest.read_text(encoding="utf-8"))
+    assert (
+        require_linker_task_binding(
+            earlier_package, index_sha256=index_digest, pairwise_bundle_binding_digest=binding_digest
+        )["s2and_version"]
+        == "1.5.0b1"
+    )
+    for block, spec in earlier_package["tables"]["fit_pool"]["blocks"].items():
+        assert list(read_frozen_seeds(spec, manifest_dir=public).items()) == list(
+            read_frozen_seeds(fit_table["blocks"][block], manifest_dir=output).items()
+        )
+    with pytest.raises(ValueError, match="matching pairwise_bundle_binding_digest"):
+        require_linker_task_binding(manifest, index_sha256=index_digest, pairwise_bundle_binding_digest="0" * 64)
     manifest_bytes = (output / TASK_MANIFEST).read_bytes()
     assert b"\r" not in manifest_bytes
     assert manifest_bytes == (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -261,28 +316,27 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
         featurizer_info=FeaturizationInfo(["year_diff"]),
         nameless_classifier=None,
         nameless_featurizer_info=None,
+        use_default_constraints_as_supervision=manifest["use_default_constraints_as_supervision"],
         feature_contract={NAME_COUNTS_MANIFEST_SHA256_FIELD: world.ledger.evidence.name_counts_index_sha256},
     )
     roles = world.roles
-    feature_rows, summaries = _materialize_frozen_linker_tasks(
+    fit_rows, summaries, digest = _materialize_frozen_linker_tasks(
         output / TASK_MANIFEST,
         roles,
         target_features=promoted_linker_feature_columns(),
         name_tuples=frozenset(),
         clusterer=clusterer,
+        pairwise_bundle_binding_digest=binding_digest,
         n_jobs=1,
         total_ram_bytes=1_000_000_000,
         max_query_groups=None,
     )
-    assert set(feature_rows) == {"fit_pool"}
-    assert sum(s["rows"] for s in summaries) == len(rows)
-    for role, rows in feature_rows.items():
-        frozen_rows = pd.read_parquet(output / f"{role}.parquet")
-        assert rows["candidate_component_key"].tolist() == frozen_rows["candidate_component_key"].tolist()
-        np.testing.assert_array_equal(rows["retrieval_rank"], frozen_rows["retrieval_rank"])
-        np.testing.assert_allclose(rows["retrieval_score"], frozen_rows["retrieval_score"])
-        assert set(promoted_linker_feature_columns()) <= set(rows)
-    fit_rows = feature_rows["fit_pool"]
+    assert sum(summary["rows"] for summary in summaries) == len(rows)
+    assert digest == sha256_file(output / TASK_MANIFEST)
+    assert fit_rows["candidate_component_key"].tolist() == rows["candidate_component_key"].tolist()
+    np.testing.assert_array_equal(fit_rows["retrieval_rank"], rows["retrieval_rank"])
+    np.testing.assert_allclose(fit_rows["retrieval_score"], rows["retrieval_score"])
+    assert set(promoted_linker_feature_columns()) <= set(fit_rows)
     gate_columns = default_logistic_gate_feature_names()
     matrix, choices = build_logistic_gate_matrix(
         gate_columns,
@@ -333,6 +387,10 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
     assert report["artifact_summary"]["gate_config"]["training_summary"] == {"t_full": 0.6, "t_init": 0.8}
     model_path = Path(report["complete_model_path"])
     assert model_path.name == "smoke_model_DO_NOT_SHIP"
+    assert json.loads((model_path / "SMOKE_MODE_DO_NOT_SHIP.json").read_bytes()) == {
+        "smoke_mode": True,
+        "max_query_groups_per_table": 2,
+    }
     artifact = load_production_model(model_path).incremental_linker_artifact
     assert artifact is not None
     np.testing.assert_array_equal(artifact.gate_model.predict_link(np.array([[0.7, 0], [0.7, 1]])), [True, False])
@@ -341,13 +399,14 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
     manifest_path.write_text(
         json.dumps({**manifest, "distance_policy_version": DISTANCE_POLICY_VERSION - 1}), encoding="utf-8"
     )
-    with pytest.raises(ValueError, match="different distance policy"):
+    with pytest.raises(ValueError, match="require distance_policy_version"):
         _materialize_frozen_linker_tasks(
             manifest_path,
             roles,
             target_features=(),
             name_tuples=frozenset(),
             clusterer=clusterer,
+            pairwise_bundle_binding_digest=binding_digest,
             n_jobs=1,
             total_ram_bytes=1_000_000_000,
             max_query_groups=None,
@@ -361,6 +420,7 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
             target_features=(),
             name_tuples=frozenset(),
             clusterer=clusterer,
+            pairwise_bundle_binding_digest=binding_digest,
             n_jobs=1,
             total_ram_bytes=1_000_000_000,
             max_query_groups=None,

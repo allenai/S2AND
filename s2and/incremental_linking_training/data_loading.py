@@ -6,8 +6,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from s2and.production_bundle_contract import CALIBRATED_EPS_CALIBRATION
-from s2and.production_model import _load_pairwise_staging_model
+from s2and.model import Clusterer
+from s2and.production_model import _load_calibrated_pairwise_model
 
 
 def load_clusterer(
@@ -15,12 +15,11 @@ def load_clusterer(
     *,
     n_jobs: int,
     expected_artifact_hashes: Mapping[str, Any] | None = None,
-) -> Any:
-    """Load the production clusterer and prepare it for inference."""
+) -> Clusterer:
+    """Load the calibrated pairwise heads used for linker fitting and replay."""
 
-    clusterer = _load_pairwise_staging_model(
+    clusterer = _load_calibrated_pairwise_model(
         model_path,
-        expected_eps_calibration=CALIBRATED_EPS_CALIBRATION,
         expected_artifact_hashes=expected_artifact_hashes,
     )
     clusterer.n_jobs = int(n_jobs)

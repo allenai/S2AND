@@ -4,7 +4,6 @@ import argparse
 import json
 import pickle
 import re
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -34,7 +33,14 @@ pytestmark = pytest.mark.tooling
 
 
 def _cli(*extra: str) -> list[str]:
-    return ["--dataset=dummy", "--arrow-root=arrow", "--model-path=model", "--batching-threshold=15000", *extra]
+    return [
+        "--dataset=dummy",
+        "--arrow-root=arrow",
+        "--block-role-assignments=roles.json",
+        "--model-path=model",
+        "--batching-threshold=15000",
+        *extra,
+    ]
 
 
 def test_cli_rejects_unbounded_distance_computation() -> None:
@@ -162,7 +168,7 @@ def test_eps_sweep_resolves_bound_model_and_arrow_inputs(tmp_path: Path) -> None
         },
     )
     assert sweep_curves.arrow_dataset_dir(arrow, "dummy") == manifest.parent.resolve()
-    with pytest.raises(ValueError, match="^Arrow root does not declare one unambiguous dataset='other'$"):
+    with pytest.raises(ValueError, match="^Arrow root does not declare dataset='other'$"):
         sweep_curves.arrow_dataset_dir(arrow, "other")
 
 
@@ -371,45 +377,15 @@ def external_orcid_reference(tmp_path_factory: pytest.TempPathFactory) -> tuple[
     return root, orcid_b3.load_external_reference_labels(gold, dataset="unit"), valid
 
 
-@pytest.mark.parametrize(
-    ("final_test", "allow_all", "error"),
-    [
-        # A final-test record omitted from external labels still excludes its ORCID group.
-        (["s2"], False, "No repeated ORCID references for dataset=unit"),
-        ([], True, None),
-        (["q1"], True, "allow_all_identities cannot be set when test_identities is non-empty"),
-    ],
-    ids=["excluded-unlabeled-final-test-orcid", "all-identities", "all-identities-with-final-test"],
-)
-def test_orcid_b3_external_labels_and_allow_all_identities(
+def test_orcid_b3_reads_external_labels(
     external_orcid_reference: tuple[Path, dict[str, str], str],
-    final_test: list[str],
-    allow_all: bool,
-    error: str | None,
 ) -> None:
     root, labels, orcid = external_orcid_reference
     with ArrowDataset.open(root / "raw") as dataset:
-
-        def reference():
-            return orcid_b3.read_reference(
-                dataset,
-                root,
-                "unit",
-                test_identities=frozenset(final_test),
-                error_records=frozenset(),
-                external_labels=labels.copy(),
-                allow_all_identities=allow_all,
-            )
-
-        if error is not None:
-            with pytest.raises(ValueError, match=f"^{error}$"):
-                reference()
-        else:
-            result = reference()
-            assert result.repeated == {"q1": orcid, "s1": orcid}
-            assert result.stats["reference_policy"] == orcid_b3.REFERENCE_POLICY_ALL_IDENTITIES
-            assert result.stats["reference_source"] == "external_labels"
-            assert result.stats["external_labels_matched"] == 2
+        result = orcid_b3.read_reference(dataset, "unit", external_labels=labels)
+    assert result.repeated == {"q1": orcid, "s1": orcid}
+    assert result.stats["reference_source"] == "external_labels"
+    assert result.stats["external_labels_matched"] == 2
 
 
 def test_distance_cache_rejects_a_different_pairwise_contract(tmp_path: Path) -> None:
@@ -435,18 +411,12 @@ def test_eps_sweep_rejects_sealed_dataset_before_reference_collection(
     write_json(roles, assign_block_roles([BlockSpec("dummy", 2)], {"final_test": 1}))
     args = sweep.parse_args(
         _cli(
-            "--allow-all-reference-identities",
             f"--block-role-assignments={roles}",
             f"--output-dir={tmp_path / 'out'}",
             f"--arrow-root={tmp_path}",
             "--n-jobs=1",
         )
     )
-    sources = SimpleNamespace(validate_arrow_dataset=lambda *_: None)
-    monkeypatch.setattr(sweep, "load_initial_query_sources", lambda *a, **kw: sources)
-    monkeypatch.setattr(sweep, "arrow_dataset_dir", lambda *_: tmp_path)
-    monkeypatch.setattr(ArrowDataset, "open", lambda *a, **kw: nullcontext(object()))
-    monkeypatch.setattr("s2and.production_model.load_production_model", lambda _: SimpleNamespace())
 
     def reject_read(*args, **kwargs):
         pytest.fail("sealed identities reached reference collection")

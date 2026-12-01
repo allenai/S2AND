@@ -318,65 +318,6 @@ def test_calibrate_eps_binds_plan_reuses_matrices_applies_floors_and_smallest_ti
     assert report_bytes == (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-def test_calibrate_eps_saves_and_resumes_trials_only_with_opt_in(
-    calibration_args: argparse.Namespace,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    args = calibration_args
-    _set_eps(args, grid=[0.6, 0.4, 0.2])
-    scores: _CalibrationScores = {0.2: 0.7, 0.4: 0.8, 0.6: 0.75, (True, 0.4): 0.9}
-    finalizations, featurizer_calls = _patch_calibration(monkeypatch, _StubCalibrationClusterer(), scores)
-    cli_args = ["calibrate-eps"]
-    for name in ("source_bundle", "model_plan", "output_bundle", "output_report", "name_counts_index_root"):
-        cli_args.extend((f"--{name.replace('_', '-')}", str(getattr(args, name))))
-    parser = release_pairwise.build_parser()
-    approved = parser.parse_args([*cli_args, "--allow-zero-precision-f1-tolerance"])
-    unapproved = parser.parse_args(cli_args)
-    pending_path = args.output_report.with_name(f"{args.output_report.name}.pending.json")
-    approval_message = (
-        r"EPS calibration selected a close-pair bonus with zero precision_f1_tolerance\. Trials are saved"
-    )
-    with pytest.raises(ValueError, match=approval_message):
-        release_pairwise.calibrate_eps(unapproved)
-    assert not finalizations
-    assert not args.output_bundle.exists()
-    assert not args.output_report.exists()
-    original_pending = pending_path.read_bytes()
-    pending = json.loads(original_pending)
-    assert pending["report"]["selected_close_pair_bonus"] == 8.0
-    assert len(pending["report"]["trials"]) == 3 * len(release_pairwise.CLOSE_PAIR_CANDIDATES)
-
-    with pytest.raises(ValueError, match=approval_message):
-        release_pairwise.calibrate_eps(unapproved)
-    assert len(featurizer_calls) == 1
-    assert not finalizations
-
-    original_plan = args.model_plan.read_bytes()
-    args.model_plan.write_bytes(original_plan + b"\n")
-    with pytest.raises(ValueError, match="Pending calibration trials do not match the inputs"):
-        release_pairwise.calibrate_eps(approved)
-    assert len(featurizer_calls) == 1
-    assert not finalizations
-    assert pending_path.read_bytes() == original_pending
-    args.model_plan.write_bytes(original_plan)
-
-    report = release_pairwise.calibrate_eps(approved)
-    assert len(featurizer_calls) == 1
-    assert not pending_path.exists()
-    assert json.loads(args.output_report.read_text(encoding="utf-8")) == report
-    bonus, distance = release_pairwise.CLOSE_PAIR_CANDIDATES[1]
-    assert (report["selected_eps"], report["selected_close_pair_bonus"], report["selected_close_pair_distance"]) == (
-        pytest.approx(0.4),
-        bonus,
-        distance,
-    )
-    assert (finalizations[0]["close_pair_bonus"], finalizations[0]["close_pair_distance"]) == (bonus, distance)
-    assert len(report["trials"]) == 3 * len(release_pairwise.CLOSE_PAIR_CANDIDATES)
-    assert {(trial["close_pair_bonus"], trial["eps"]) for trial in report["trials"]} == {
-        (candidate[0], eps) for candidate in release_pairwise.CLOSE_PAIR_CANDIDATES for eps in (0.2, 0.4, 0.6)
-    }
-
-
 _FLOOR_SCORES: _CalibrationScores = {
     # Plain linkage.
     0.2: (0.99, 0.50, 0.66),
@@ -390,35 +331,56 @@ _FLOOR_SCORES: _CalibrationScores = {
 
 
 @pytest.mark.parametrize(
-    ("tolerance", "expected_eps"),
-    # Bonus F1 is 0.86, 0.875 and 0.884 at EPS 0.2, 0.4 and 0.6, with precision falling as EPS rises.
-    [(None, 0.6), (0.01, 0.4)],
-    ids=["highest-f1", "highest-precision"],
+    ("tolerance", "dataset_floor", "weighted_floor", "expected_eps"),
+    [
+        (None, 0.0, 0.0, 0.6),
+        (0.0, 0.0, 0.0, 0.6),
+        (0.03, 0.0, 0.0, 0.2),
+        (0.03, 0.87, 0.0, 0.4),
+        (0.03, 0.0, 0.87, 0.4),
+    ],
+    ids=["omitted-tolerance", "zero-tolerance", "highest-precision", "dataset-floor", "weighted-floor"],
 )
-def test_precision_f1_tolerance_selects_the_most_precise_setting_near_the_best_f1(
+def test_calibrate_eps_selects_close_pair_directly_with_quality_floors(
     calibration_args: argparse.Namespace,
     monkeypatch: pytest.MonkeyPatch,
     tolerance: float | None,
+    dataset_floor: float,
+    weighted_floor: float,
     expected_eps: float,
 ) -> None:
     args = calibration_args
-    eps: dict[str, object] = {"grid": [0.6, 0.4, 0.2]}
+    eps: dict[str, object] = {
+        "grid": [0.6, 0.4, 0.2],
+        "minimum_dataset_f1": dataset_floor,
+        "minimum_signature_weighted_f1": weighted_floor,
+    }
     if tolerance is not None:
         eps["precision_f1_tolerance"] = tolerance
     _set_eps(args, **eps)
-    finalizations, _ = _patch_calibration(monkeypatch, _StubCalibrationClusterer(), _FLOOR_SCORES)
+    finalizations, featurizer_calls = _patch_calibration(monkeypatch, _StubCalibrationClusterer(), _FLOOR_SCORES)
+    cli = ["calibrate-eps"]
+    for name in ("source_bundle", "model_plan", "output_bundle", "output_report", "name_counts_index_root"):
+        cli.extend((f"--{name.replace('_', '-')}", str(getattr(args, name))))
 
-    args.allow_zero_precision_f1_tolerance = not tolerance
-    report = release_pairwise.calibrate_eps(args)
+    report = release_pairwise.calibrate_eps(release_pairwise.build_parser().parse_args(cli))
 
-    assert (report["selected_eps"], report["selected_close_pair_bonus"]) == (pytest.approx(expected_eps), 8.0)
-    assert finalizations[0]["new_eps"] == pytest.approx(expected_eps)
-    assert finalizations[0]["close_pair_bonus"] == 8.0
-    assert finalizations[0]["close_pair_distance"] == release_pairwise.CLOSE_PAIR_CANDIDATES[1][1]
+    assert len(featurizer_calls) == 1
+    assert args.output_bundle.is_dir()
+    assert not list(args.output_report.parent.glob("*.pending.json"))
+    assert json.loads(args.output_report.read_bytes()) == report
+    (finalized,) = finalizations
+    bonus, distance = release_pairwise.CLOSE_PAIR_CANDIDATES[1]
+    assert report["selected_eps"] == finalized["new_eps"] == expected_eps
+    assert report["selected_close_pair_bonus"] == finalized["close_pair_bonus"] == bonus
+    assert report["selected_close_pair_distance"] == finalized["close_pair_distance"] == distance
     assert report["precision_f1_tolerance"] == (tolerance or 0.0)
     assert report["selection_rule"].startswith(
         "highest precision within" if tolerance else "highest signature-weighted F1"
     )
+    assert {(trial["close_pair_bonus"], trial["eps"]) for trial in report["trials"]} == {
+        (candidate[0], eps) for candidate in release_pairwise.CLOSE_PAIR_CANDIDATES for eps in (0.2, 0.4, 0.6)
+    }
 
 
 def _set_unknowns(args: argparse.Namespace, ids: list[str]) -> dict[str, Any]:

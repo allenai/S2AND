@@ -25,6 +25,7 @@ from s2and.consts import LARGE_INTEGER
 from s2and.data import ANDData
 from s2and.incremental_linking.artifact import save_incremental_linking_artifact
 from s2and.incremental_linking.logistic_gate import logistic_gate_config
+from s2and.incremental_linking_training.data_loading import load_clusterer
 from s2and.model import Clusterer, _selected_feature_indices
 from s2and.model_pairwise import _validated_classifier_features
 from s2and.production_bundle import (
@@ -160,6 +161,7 @@ def _write_synthetic_linker(
     linker_dir: Path,
     *,
     expected_artifact_hashes: dict[str, str] | None = None,
+    target_spec: dict[str, Any] | None = None,
 ) -> Path:
     booster, _fixture = build_tiny_promoted_booster()
     gate_config = logistic_gate_config(
@@ -169,7 +171,7 @@ def _write_synthetic_linker(
         missing_values=np.asarray([0.0], dtype=np.float64),
         calibration_mode="test",
     )
-    target_spec: dict[str, Any] = {}
+    target_spec = {} if target_spec is None else target_spec
     save_incremental_linking_artifact(
         booster,
         linker_dir,
@@ -1055,6 +1057,8 @@ def test_pending_pairwise_loader_requires_placeholder_eps(pending_pairwise_bundl
         _load_pairwise_staging_model(pending_bundle)
     with pytest.raises(ValueError, match="lifecycle mismatch"):
         pairwise_bundle_binding(pending_bundle)
+    with pytest.raises(ValueError, match="lifecycle mismatch"):
+        load_clusterer(pending_bundle, n_jobs=1)
 
     config = _read_json(pending_bundle / "clusterer.json")
     config["cluster_model"]["eps"] = 0.4
@@ -1204,6 +1208,44 @@ def test_linker_identity_rejected_before_publication_and_after_rehash(
     if published:
         _refresh_manifest_checksum(output, relpath)
     _load_pairwise_staging_model(finalization["pairwise_bundle_dir"])
+
+
+def test_linker_refit_accepts_either_calibrated_bundle_kind(tmp_path: Path, finalization: _FinalizationArgs) -> None:
+    pairwise = finalization["pairwise_bundle_dir"]
+    complete = finalize_production_bundle(**finalization).bundle_dir
+    assert pairwise_bundle_binding(complete) == pairwise_bundle_binding(pairwise)
+    with pytest.raises(ValueError, match="lifecycle mismatch"):
+        load_production_model(pairwise)
+
+    staged_heads = load_clusterer(pairwise, n_jobs=1)
+    complete_heads = load_clusterer(complete, n_jobs=1)
+    assert staged_heads.best_params == complete_heads.best_params
+    assert staged_heads.feature_contract == complete_heads.feature_contract
+    assert staged_heads.incremental_linker_artifact is complete_heads.incremental_linker_artifact is None
+    for head in ("classifier", "nameless_classifier"):
+        staged_head = getattr(staged_heads, head)
+        complete_head = getattr(complete_heads, head)
+        features = np.random.default_rng(5).normal(size=(32, staged_head.n_features_in_))
+        np.testing.assert_array_equal(staged_head.predict_proba(features), complete_head.predict_proba(features))
+
+    (complete / "incremental_linker" / "stray.json").write_text("{}", encoding="utf-8")
+    refit_linker = tmp_path / "refit-linker"
+    refit_target = _write_synthetic_linker(complete, refit_linker, target_spec={"refit": True})
+    refitted = finalize_production_bundle(
+        pairwise_bundle_dir=complete,
+        output_bundle_dir=tmp_path / "refitted",
+        incremental_linker_artifact_dir=refit_linker,
+        target_json=refit_target,
+    ).bundle_dir
+    assert pairwise_bundle_binding(refitted) == pairwise_bundle_binding(pairwise)
+    assert {path.name for path in (refitted / "incremental_linker").iterdir()} == {"booster.lgb", "metadata.json"}
+    assert (
+        refitted / "reproducibility" / "incremental_linker_training_target.json"
+    ).read_bytes() == refit_target.read_bytes()
+    old_linker = load_production_model(complete).incremental_linker_artifact
+    new_linker = load_production_model(refitted).incremental_linker_artifact
+    assert old_linker is not None and new_linker is not None
+    assert old_linker.target_spec_digest != new_linker.target_spec_digest
 
 
 def test_normal_load_hashes_each_declared_file_exactly_once(

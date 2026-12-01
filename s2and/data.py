@@ -1229,13 +1229,15 @@ class ANDData:
         self,
     ) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, list[str]]]:
         """
-        Splits the block dict into train/val/test blocks based on split type requested.
+        Use explicit train/val/test blocks when supplied, or draw the requested split.
         Options for splitting are `signatures`, `blocks`, and `time`
 
         Returns
         -------
         train/val/test block dictionaries
         """
+        if self.train_blocks is not None:
+            return self.split_cluster_signatures_fixed()
         _validate_split_ratios(self.train_ratio, self.val_ratio, self.test_ratio)
         blocks = self.get_blocks()
 
@@ -1314,6 +1316,11 @@ class ANDData:
                         val_block_dict[block_id] = signature
                 elif block_id in self.test_blocks:
                     test_block_dict[block_id] = signature
+        elif self.arrow_dataset is not None:
+            # Prepared folds record the block order used by the seeded pair sampler.
+            train_block_dict = {block: blocks[block] for block in self.train_blocks if block in blocks}
+            val_block_dict = {block: blocks[block] for block in self.val_blocks if block in blocks}
+            test_block_dict = {block: blocks[block] for block in self.test_blocks if block in blocks}
         else:
             train_blocks = set(self.train_blocks)
             val_blocks = set(self.val_blocks)
@@ -1570,9 +1577,7 @@ def _resolve_signature_splits(
     Returns:
         Train, validation, and test signatures grouped by block.
     """
-    if dataset.train_blocks is not None:
-        return dataset.split_cluster_signatures_fixed()
-    if dataset.train_signatures is not None:
+    if dataset.train_blocks is None and dataset.train_signatures is not None:
         return dataset.split_data_signatures_fixed()
     return dataset.split_cluster_signatures()
 

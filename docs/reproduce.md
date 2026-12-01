@@ -2,6 +2,8 @@
 
 Run the production training process on the published `1.3` data to approximate the released `1.3.1` model.
 `1.3.1` uses the `1.3` boosters and linker with a close-pair bonus of `8` for pairs under `0.05` and a clustering distance threshold (EPS) of `0.40`.
+Use the historical release checkout for this workflow. The current linker trainer uses frozen 1.5 tasks.
+See [Refit from the published bundles](v15_training_design.md#refit-from-the-published-bundles) for 1.5.
 
 - **Name counts.** Use the released `1.3.1` index. Rebuilding it requires internal data.
 - **Final EPS review.** Internal production exports support this check, which kept the validation choice of `0.40`. See [giant-block EPS review](eps_calibration.md).
@@ -73,41 +75,16 @@ average linkage and once with the close-pair bonus.
 It selects the setting with the best signature-weighted B-cubed (B3) F1.
 When the plan sets `precision_f1_tolerance`, it selects the most precise setting within that tolerance of the best F1.
 The `1.3.1` plan sets it to `0.001`.
-If a close-pair bonus wins with a zero or omitted tolerance, calibration saves the trials beside
-the report as `<output-report>.pending.json`. Rerun with the same inputs and
-`--allow-zero-precision-f1-tolerance` to approve the selection and reuse those trials.
+With a zero or omitted tolerance, calibration selects the highest F1 setting and writes the
+selected settings and trial report in the same run. The minimum F1 floors apply at every tolerance.
 Use a fresh report path if you change the plan.
 Test blocks never select EPS.
 
 ### 3. Incremental linker training and the complete model
 
-```bash
-uv run --no-sync python scripts/linker/train_linker_and_finalize.py \
-  --source-bundle-root "$ROOT" \
-  --target-json tests/fixtures/incremental_linker_training_target.json \
-  --pairwise-model-path "$RUN/calibrated/production_model_v1.3.1" \
-  --name-counts-index-root "$ROOT/name_counts_index" \
-  --output-dir "$RUN/complete" \
-  --gate-cutoffs "$T_FULL" "$T_INIT" \
-  --n-jobs 12
-```
-
-Set `T_FULL` and `T_INIT` to the judged gate cutoffs for full-name and initial-only queries.
-See [the 1.5 runbook](v15_training_design.md) for how to judge them.
-
-The step computes incremental features with the calibrated pairwise model and fits the linker.
-It writes the complete model, reloads it, and evaluates the declared linker test split.
-Preflight resolves the frozen calibration and test assignments before featurization.
-Calibration groups can use the calibration source, and each assigned evaluation table must still contribute eligible calibration rows.
-Test groups must have eligible rows in their assigned evaluation tables.
-The linker fit, `evaluate_linker`, and the EPS tools reject an assignment whose source key
-has no declared evaluation table.
-Rows marked `unlabeled_singleton_orcid` are excluded from both splits.
-Preflight checks each dataset in each label table. When ten or more views are marked
-`negative_singleton_orcid`, at least 10% of those views must have a positive candidate
-after the linker filters the labels. Mark unreviewed views `unlabeled_singleton_orcid`
-and remove split assignments for excluded queries.
-Source bundle assembly and corrected dataset packaging validate labels before copying.
+Follow the linker training instructions in the historical release checkout. Use the published
+replay data and the calibrated pairwise bundle from step 2. The evaluation commands below assume
+the rebuilt model lives at `$RUN/complete/production_model_v1.3.1`.
 
 ### 4. Outer-test evaluation
 

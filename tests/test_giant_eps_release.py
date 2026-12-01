@@ -15,32 +15,25 @@ from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
 from s2and.metrics import b3_precision_recall_fscore
 from s2and.production_bundle import finalize_production_bundle
+from s2and.production_bundle_contract import COMPLETE_MANIFEST_FILES
 from s2and.production_model import canonical_artifact_hashes, load_production_model
 from s2and.rust_calls import get_constraint_labels_index_arrays_rust
-from scripts.common.block_roles import load_block_roles
-from scripts.common.initial_query_sources import MAP_SHA256_FIELD, InitialQuerySources, derived_query_id
 from scripts.eps import apply_reviewed_eps as apply_reviewed_eps_module
 from scripts.eps import orcid_b3, plot_b3_eps_sweeps, sweep_eps_on_linking_gold
 from scripts.eps.apply_reviewed_eps import apply_reviewed_eps
 from scripts.eps.sweep_curves import (
-    CLUSTERING_SOURCE,
     DISTANCE_POLICY_VERSION,
-    RELEASE_ROUTE,
     SINGLETON_INCLUSIVE_CURVE,
-    arrow_dataset_dir,
     read_sweep_curve,
     write_json,
 )
-from scripts.intake.assign_block_roles import BlockSpec, assign_block_roles
-from tests.fixture_templates import copy_template
 from tests.helpers import write_arrow_tables_bundle, write_test_arrow_artifact_manifest
 from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
-from tests.raw_arrow_helpers import base_arrow_paths, write_ipc
+from tests.raw_arrow_helpers import base_arrow_paths
 from tests.test_production_model import _write_synthetic_linker
 
 pytestmark = pytest.mark.tooling
 
-_SOURCE_MAP = Path("incremental_patent_tasks/initial_query_source_map.jsonl")
 _SCORES = "eps_b3.tsv"
 
 
@@ -69,13 +62,6 @@ def complete_model(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return _complete_model(tmp_path_factory.mktemp("eps-model"))
 
 
-@pytest.fixture
-def source_manifest(tmp_path: Path) -> Path:
-    source = tmp_path / "source"
-    write_json(source / "manifest.json", {})
-    return source
-
-
 def _read_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_bytes())
 
@@ -94,97 +80,13 @@ def _review_args(tmp_path: Path, source: Path, *extra: str, eps: str = "0.65") -
 def _sweep_args(root: Path, output: Path, *extra: str, model: str = "model") -> list[str]:
     return [
         "--dataset=unit",
+        "--block-role-assignments=roles.json",
         f"--arrow-root={root}",
         f"--model-path={model}",
         "--batching-threshold=15000",
         f"--output-dir={output}",
         *extra,
     ]
-
-
-def _apply(
-    tmp_path: Path, source: Path, *, datasets: tuple[str, ...] = ("unit",), eps: float = 0.65, **options: Any
-) -> dict[str, Any]:
-    return apply_reviewed_eps(
-        source,
-        tmp_path / "output",
-        tmp_path / "curves",
-        datasets,
-        eps,
-        "Fixture review",
-        tmp_path / "review.json",
-        expected_batching_threshold=15000,
-        **options,
-    )
-
-
-def _assert_no_review(tmp_path: Path) -> None:
-    assert not (tmp_path / "output").exists()
-    assert not (tmp_path / "review.json").exists()
-
-
-def _source_snapshot(root: Path, *, source: str = "q1", with_clone: bool = False) -> Path:
-    dataset = root / "datasets" / "unit"
-    ids, papers = [source, "other"], ["source-paper", "other-paper"]
-    if with_clone:
-        ids.append(derived_query_id("visibleq:", source, "source-paper"))
-        papers.append(derived_query_id("visiblep:", source, "source-paper"))
-    write_ipc(dataset / "signatures.arrow", pa.table({"signature_id": ids, "paper_id": papers}))
-    write_json(dataset / "manifest.json", {"paths": {"signatures": "signatures.arrow"}})
-    path = root / _SOURCE_MAP
-    if with_clone:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps({"dataset": "unit", "source_query_signature_id": source, "initial_query_signature_id": ids[-1]})
-            + "\n",
-            encoding="utf-8",
-        )
-    return path
-
-
-def _write_sweep_assignments(
-    root: Path, calibration_datasets: tuple[str, ...] = ("unit",), *, test_signature: str = "q1"
-) -> None:
-    assignments = root / "splits" / "assignments.csv"
-    assignments.parent.mkdir(parents=True, exist_ok=True)
-    extra_datasets = (*calibration_datasets, "held_out")
-    rows = [
-        (dataset, "fit" if index == 0 else "check", f"{dataset}_eval")
-        for index, dataset in enumerate(calibration_datasets)
-    ]
-    rows.extend([("s2and", "fit", "s2and_eval"), ("held_out", "test", "held_out_eval"), ("unit", "test", "unit_eval")])
-    frame = pd.DataFrame(rows, columns=pd.Index(["dataset", "split", "source_key"]))
-    frame["query_group_id"] = frame["dataset"] + ":" + frame["split"]
-    frame["base_group_id"] = frame["query_group_id"]
-    frame.to_csv(assignments, index=False)
-    candidates = frame.drop(columns=["source_key", "split"]).assign(
-        query_signature_id="calibration",
-        candidate_component_key="candidate",
-        retrieval_rank=1,
-        label=1,
-    )
-    candidates.loc[frame["split"].eq("test"), "query_signature_id"] = test_signature
-    for dataset, dataset_rows in candidates.groupby("dataset"):
-        dataset_rows.to_parquet(root / f"{dataset}.parquet", index=False)
-    candidates.iloc[:1].assign(query_group_id="unassigned").to_parquet(root / "calibration.parquet", index=False)
-    write_json(
-        root / "bundle.json",
-        {
-            "bundle_name": "snapshot",
-            "assets": {},
-            "expected_metrics": {},
-            "models": {
-                "classic": {
-                    "classic_gate_source_path": "calibration.parquet",
-                    "s2and_eval_path": "s2and.parquet",
-                    "hwang_eval_path": "hwang.parquet",
-                    "extra_eval_paths": {dataset: f"{dataset}.parquet" for dataset in extra_datasets},
-                    "promoted_stratified_gate": {"calibration_splits": ["fit", "check"]},
-                    "stratified_eval_test_split": {"assignments_path": "splits/assignments.csv", "test_split": "test"},
-                }
-            },
-        },
-    )
 
 
 def _write_scores(path: Path, *, precision: list[float], recall: list[float], f1: list[float]) -> None:
@@ -210,104 +112,6 @@ def _update_summary(dataset: Path, field: str, filename: str) -> None:
 def _update_curve_plan(dataset: Path, plan: dict[str, Any]) -> None:
     write_json(dataset / "plan.json", plan)
     _update_summary(dataset, "plan_sha256", "plan.json")
-
-
-@pytest.fixture(scope="module")
-def curve_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    root = tmp_path_factory.mktemp("eps-curve")
-    dataset, snapshot = root / "unit", root / "snapshot"
-    dataset.mkdir()
-    reference = dataset / "orcid_reference.parquet"
-    pd.DataFrame({"signature_id": ["r1", "r2"], "orcid": "o", "repeated": True}).to_parquet(reference, index=False)
-    _source_snapshot(snapshot)
-    _write_sweep_assignments(snapshot)
-    _update_curve_plan(
-        dataset,
-        {
-            "dataset": "unit",
-            "model_manifest_sha256": "a" * 64,
-            "score_mode": "orcid-b3",
-            "limited_run": False,
-            "clustering_source": CLUSTERING_SOURCE,
-            "route": RELEASE_ROUTE,
-            "distance_policy_version": DISTANCE_POLICY_VERSION,
-            "batching_threshold": 15000,
-            "eps_values": [0.55, 0.65],
-            "use_orcid_subblocking": False,
-            "suppress_orcid_constraints": True,
-            "arrow_root": str(snapshot),
-            MAP_SHA256_FIELD: None,
-            "reference": {
-                "reference_policy": orcid_b3.REFERENCE_POLICY,
-                "sha256": sha256_file(reference),
-                MAP_SHA256_FIELD: None,
-            },
-        },
-    )
-    _write_scores(dataset / _SCORES, precision=[1, 0.8], recall=[0.8, 1], f1=[8 / 9, 8 / 9])
-    _write_scores(dataset / SINGLETON_INCLUSIVE_CURVE, precision=[0.9, 0.7], recall=[0.8, 1], f1=[0.85, 0.82])
-    _update_summary(dataset, "score_sha256", _SCORES)
-    _update_summary(dataset, "singleton_inclusive_score_sha256", SINGLETON_INCLUSIVE_CURVE)
-    return root
-
-
-@pytest.fixture
-def curve(tmp_path: Path, curve_template: Path) -> Path:
-    root = tmp_path / "curves"
-    copy_template(curve_template, root)
-    dataset = root / "unit"
-    # Copying rebases the plan's snapshot path. Bind the resulting bytes.
-    _update_summary(dataset, "plan_sha256", "plan.json")
-    return dataset
-
-
-def _bind_model(curve: Path, source: Path) -> None:
-    plan = _read_json(curve / "plan.json")
-    _update_curve_plan(curve, plan | {"model_manifest_sha256": sha256_file(source / "manifest.json")})
-
-
-def _bind_source_map(curve: Path, signature: str = "q1") -> Path:
-    snapshot = curve.parent / "snapshot"
-    path = _source_snapshot(snapshot, source=signature, with_clone=True)
-    _write_sweep_assignments(snapshot, test_signature=derived_query_id("visibleq:", signature, "source-paper"))
-    plan = _read_json(curve / "plan.json")
-    plan[MAP_SHA256_FIELD] = plan["reference"][MAP_SHA256_FIELD] = sha256_file(path)
-    _update_curve_plan(curve, plan)
-    return path
-
-
-@pytest.mark.parametrize(
-    ("options", "expected"),
-    [
-        (("0.01",), None),
-        (("0.01", "--allow-wide-tolerance"), 0.01),
-    ],
-    ids=["wide-without-override", "wide-with-override"],
-)
-def test_reviewed_eps_cli_tolerance_override(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    options: tuple[str, ...],
-    expected: float | None,
-) -> None:
-    received = []
-
-    def apply(*args: object, precision_f1_tolerance: float, **kwargs: object) -> dict[str, Any]:
-        received.append(precision_f1_tolerance)
-        return {}
-
-    monkeypatch.setattr(apply_reviewed_eps_module, "apply_reviewed_eps", apply)
-    args = _review_args(tmp_path, tmp_path / "source", "--precision-f1-tolerance", *options, eps="0.38")
-    if expected is None:
-        with pytest.raises(SystemExit) as exc:
-            apply_reviewed_eps_module.main(args)
-        assert exc.value.code == 2
-        assert "--precision-f1-tolerance above 0.005 requires --allow-wide-tolerance" in capsys.readouterr().err
-        assert not received
-    else:
-        apply_reviewed_eps_module.main(args)
-        assert received == [expected]
 
 
 def test_orcid_b3_matches_standard_metric_and_retains_boundary_splits() -> None:
@@ -336,124 +140,6 @@ def _write_raw_signatures(root: Path, paths: dict[str, str], table: pa.Table) ->
     write_test_arrow_artifact_manifest(root, paths | changed)
 
 
-def test_orcid_reference_normalizes_ids_and_excludes_copies(tmp_path: Path) -> None:
-    root = tmp_path / "raw"
-    raw, table = _raw_signatures(root)
-    rows = table.to_pylist()
-    clone = derived_query_id("visibleq:", "q1", "p_q")
-    clone_paper = derived_query_id("visiblep:", "q1", "p_q")
-    valid = "0000-0002-1694-233X"
-    rows[0]["author_orcid"] = "https://orcid.org/" + valid
-    rows[1]["author_orcid"] = "000000021694233X"
-    rows[2]["author_orcid"] = "https://orcid.org/0000-0002-1825-0097"
-    rows.append({**rows[2], "signature_id": "bad_copy"})
-    rows.append({**rows[0], "signature_id": clone, "paper_id": clone_paper})
-    rows.append({**rows[0], "signature_id": "lonely", "author_orcid": "0000-0001-5000-0007"})
-    _write_raw_signatures(root, raw, pa.Table.from_pylist(rows, schema=table.schema))
-    map_path = tmp_path / "incremental_patent_tasks" / "initial_query_source_map.jsonl"
-    map_path.parent.mkdir()
-    map_path.write_text(
-        json.dumps({"dataset": "unit", "source_query_signature_id": "q1", "initial_query_signature_id": clone}) + "\n",
-        encoding="utf-8",
-    )
-    other = "0000-0001-5000-0007"
-    with ArrowDataset.open(root) as dataset:
-        reference = orcid_b3.read_reference(
-            dataset, tmp_path, "unit", test_identities=frozenset(), error_records=frozenset()
-        )
-        assert reference.repeated == {"q1": valid, "s1": valid}
-        assert reference.with_singletons == {"q1": valid, "s1": valid, "lonely": other}
-        assert reference.excluded_copies == {clone}
-        assert reference.stats[MAP_SHA256_FIELD] == sha256_file(map_path)
-        assert reference.stats["excluded_mixed_orcid_rows"] == 2
-        assert reference.stats["reference_policy"] == orcid_b3.REFERENCE_POLICY
-        # A final-test record removes its complete ORCID group, not only its own row.
-        separated = orcid_b3.read_reference(
-            dataset, tmp_path, "unit", test_identities=frozenset({"lonely"}), error_records=frozenset()
-        )
-        assert separated.with_singletons == {"q1": valid, "s1": valid}
-        assert separated.stats["excluded_final_test_orcid_groups"] == 1
-        assert separated.stats["excluded_final_test_group_signatures"] == 1
-        with pytest.raises(ValueError, match="^No repeated ORCID references for dataset=unit$"):
-            orcid_b3.read_reference(
-                dataset, tmp_path, "unit", test_identities=frozenset({"q1"}), error_records=frozenset()
-            )
-        # A reviewed wrong ORCID removes only that record.
-        corrected = orcid_b3.read_reference(
-            dataset, tmp_path, "unit", test_identities=frozenset(), error_records=frozenset({"lonely"})
-        )
-        assert corrected.with_singletons == {"q1": valid, "s1": valid}
-        assert corrected.stats["excluded_reviewed_error_records"] == 1
-        map_path.write_text(
-            json.dumps({"dataset": "unit", "source_query_signature_id": "s1", "initial_query_signature_id": clone})
-            + "\n",
-            encoding="utf-8",
-        )
-        with pytest.raises(ValueError, match="^Derived query IDs differ from the source-map origin: unit/"):
-            orcid_b3.read_reference(dataset, tmp_path, "unit", test_identities=frozenset(), error_records=frozenset())
-
-
-def test_final_test_identities_use_label_dataset_when_assignment_is_stale(tmp_path: Path) -> None:
-    _source_snapshot(tmp_path, source="origin", with_clone=True)
-    _write_sweep_assignments(tmp_path, test_signature=derived_query_id("visibleq:", "origin", "source-paper"))
-    assignments_path = tmp_path / "splits" / "assignments.csv"
-    assignments = pd.read_csv(assignments_path)
-    assignments.loc[assignments["query_group_id"].eq("unit:test"), "dataset"] = "stale_dataset"
-    assignments.to_csv(assignments_path, index=False)
-
-    assert orcid_b3.final_test_query_identities(tmp_path, "unit") == frozenset({"origin"})
-
-
-def test_final_test_identities_use_promoted_gate_test_split(tmp_path: Path) -> None:
-    _source_snapshot(tmp_path)
-    _write_sweep_assignments(tmp_path)
-    bundle_path = tmp_path / "bundle.json"
-    bundle = _read_json(bundle_path)
-    bundle["models"]["classic"]["promoted_stratified_gate"]["test_split"] = "final"
-    write_json(bundle_path, bundle)
-    assignments_path = tmp_path / "splits" / "assignments.csv"
-    assignments = pd.read_csv(assignments_path)
-    final = assignments.loc[assignments["query_group_id"].eq("unit:test")].assign(
-        split="final", query_group_id="unit:final", base_group_id="unit:final"
-    )
-    pd.concat([assignments, final]).to_csv(assignments_path, index=False)
-    labels_path = tmp_path / "unit.parquet"
-    rows = pd.read_parquet(labels_path)
-    final_rows = rows.loc[rows["query_group_id"].eq("unit:test")].assign(
-        query_group_id="unit:final", base_group_id="unit:final", query_signature_id="held-record"
-    )
-    pd.concat([rows, final_rows]).to_parquet(labels_path, index=False)
-
-    assert orcid_b3.final_test_query_identities(tmp_path, "unit") == frozenset({"held-record"})
-
-
-def test_final_test_identities_reject_groups_only_in_calibration_source(tmp_path: Path) -> None:
-    _source_snapshot(tmp_path)
-    _write_sweep_assignments(tmp_path)
-    assignments_path = tmp_path / "splits" / "assignments.csv"
-    assignments = pd.read_csv(assignments_path)
-    assignments.loc[assignments["query_group_id"].eq("unit:test"), "source_key"] = "s2and_eval"
-    assignments.to_csv(assignments_path, index=False)
-    rows = pd.read_parquet(tmp_path / "unit.parquet")
-    rows.loc[rows["query_group_id"].eq("unit:test")].to_parquet(tmp_path / "calibration.parquet", index=False)
-
-    with pytest.raises(ValueError, match="did not all match source rows.*unit:test"):
-        orcid_b3.final_test_query_identities(tmp_path, "unit")
-
-
-def test_final_test_identities_resolve_copies_and_reject_unmapped_copies() -> None:
-    rows = pd.DataFrame(
-        {
-            "dataset": ["unit", "unit", "unit", "other"],
-            "query_group_id": ["g1", "g1", "g2", "g3"],
-            "query_signature_id": ["s1", "s1", "visibleq:c", "s9"],
-        }
-    )
-    assert orcid_b3.resolve_test_query_identities(rows, {"visibleq:c": "s2"}, "unit") == {"s1", "s2"}
-    with pytest.raises(ValueError, match=r"^Final-test query copies have no source record: unit \['visibleq:c'\]$"):
-        orcid_b3.resolve_test_query_identities(rows, {}, "unit")
-
-
 def test_native_eps_featurizer_hides_orcid_ids(tmp_path: Path) -> None:
     root = tmp_path / "raw"
     raw, table = _raw_signatures(root)
@@ -479,6 +165,26 @@ def test_native_eps_featurizer_hides_orcid_ids(tmp_path: Path) -> None:
     assert np.isnan(labels[1])
 
 
+@pytest.fixture
+def curve(tmp_path: Path) -> Path:
+    dataset = tmp_path / "curves" / "unit"
+    dataset.mkdir(parents=True)
+    _update_curve_plan(
+        dataset,
+        {
+            "dataset": "unit",
+            "score_mode": "orcid-b3",
+            "distance_policy_version": DISTANCE_POLICY_VERSION,
+            "eps_values": [0.55, 0.65],
+        },
+    )
+    _write_scores(dataset / _SCORES, precision=[1, 0.8], recall=[0.8, 1], f1=[8 / 9, 8 / 9])
+    _write_scores(dataset / SINGLETON_INCLUSIVE_CURVE, precision=[0.9, 0.7], recall=[0.8, 1], f1=[0.85, 0.82])
+    _update_summary(dataset, "score_sha256", _SCORES)
+    _update_summary(dataset, "singleton_inclusive_score_sha256", SINGLETON_INCLUSIVE_CURVE)
+    return dataset
+
+
 def test_completed_curve_rejects_stale_scores(curve: Path) -> None:
     path = curve / _SCORES
     pd.read_csv(path, sep="\t").iloc[:1].to_csv(path, sep="\t", index=False)
@@ -490,62 +196,6 @@ def test_completed_curve_rejects_stale_scores(curve: Path) -> None:
         plot_b3_eps_sweeps.plot(curve.parent, ["unit"], curve.parent / "plot.png")
 
 
-@pytest.mark.parametrize(
-    ("field", "value", "error"),
-    [
-        ("limited_run", True, "A bounded smoke curve cannot select release EPS: unit"),
-        ("batching_threshold", 5000, "The EPS sweep used batching_threshold=5000, expected 15000; rerun it: unit"),
-    ],
-    ids=["bounded", "different-batching-threshold"],
-)
-def test_review_rejects_ineligible_sweep_plans(
-    tmp_path: Path, source_manifest: Path, curve: Path, field: str, value: bool | int, error: str
-) -> None:
-    _bind_model(curve, source_manifest)
-    _update_curve_plan(curve, _read_json(curve / "plan.json") | {field: value})
-
-    with pytest.raises(ValueError, match=f"^{error}$"):
-        _apply(tmp_path, source_manifest)
-    _assert_no_review(tmp_path)
-
-
-def test_review_rejects_final_test_overlap(tmp_path: Path, source_manifest: Path, curve: Path) -> None:
-    _bind_model(curve, source_manifest)
-    _bind_source_map(curve, "r2")
-    with pytest.raises(ValueError, match=r"^The EPS reference contains final-test records: unit \['r2'\]$"):
-        _apply(tmp_path, source_manifest)
-    _assert_no_review(tmp_path)
-
-
-@pytest.mark.parametrize("options", [(), ("--expected-batching-threshold", "0")], ids=["missing", "zero"])
-def test_review_cli_requires_a_positive_batching_threshold(
-    tmp_path: Path, source_manifest: Path, options: tuple[str, ...]
-) -> None:
-    args = _review_args(tmp_path, source_manifest, "--sweep-root", "curves", "--datasets", "unit", *options)
-    with pytest.raises(ValueError, match="^A sweep review needs a positive --expected-batching-threshold$"):
-        apply_reviewed_eps_module.main(args)
-    _assert_no_review(tmp_path)
-
-
-def test_eps_sweep_rejects_an_unmatched_expected_source_map(tmp_path: Path) -> None:
-    _source_snapshot(tmp_path, with_clone=True)
-    output = tmp_path / "output"
-    args = sweep_eps_on_linking_gold.parse_args(
-        _sweep_args(tmp_path, output, "--expected-initial-query-map-sha256", "0" * 64)
-    )
-    with pytest.raises(ValueError, match="^Initial-query source-map SHA-256 differs from the expected digest$"):
-        sweep_eps_on_linking_gold.run(args)
-    assert not output.exists()
-
-
-def test_release_review_requires_all_calibration_datasets(tmp_path: Path, complete_model: Path, curve: Path) -> None:
-    _bind_model(curve, complete_model)
-    _write_sweep_assignments(curve.parent / "snapshot", ("unit", "other"))
-    with pytest.raises(ValueError, match=r"calibration assignments outside s2and_eval: expected \['other', 'unit'\]"):
-        _apply(tmp_path, complete_model)
-    _assert_no_review(tmp_path)
-
-
 def _changed_files(source: Path, output: Path) -> set[str]:
     before = {path.relative_to(source).as_posix(): path.read_bytes() for path in source.rglob("*") if path.is_file()}
     after = {path.relative_to(output).as_posix(): path.read_bytes() for path in output.rglob("*") if path.is_file()}
@@ -553,106 +203,11 @@ def _changed_files(source: Path, output: Path) -> set[str]:
     return {path for path in before if before[path] != after[path]}
 
 
-def test_eps_only_update_accepts_an_explicit_dataset_list_and_preserves_artifacts(
-    tmp_path: Path, complete_model: Path, curve: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _bind_model(curve, complete_model)
-    _bind_source_map(curve)
-    shutil.copytree(curve, curve.parent / "unit_archived")
-
-    report = _apply(tmp_path, complete_model)
-
-    assert report["sweep_plans"].keys() == {"unit"}
-    assert "unit_archived" in capsys.readouterr().err
-    assert report["sweep_plans"]["unit"]["reference"]["reference_policy"] == orcid_b3.REFERENCE_POLICY
-    output = tmp_path / "output"
-    assert _changed_files(complete_model, output) == {"clusterer.json", "manifest.json"}
-    assert load_production_model(output).cluster_model.eps == 0.65
-    assert load_production_model(complete_model).cluster_model.eps == 0.5
-
-
-@pytest.mark.parametrize(
-    ("labels", "error"),
-    [
-        (
-            {"s1": "local", "s2": "local", "q1": "shared"},
-            "The EPS reference contains an ORCID outside its home role: unit",
-        ),
-        ({"s1": "local", "s2": "local"}, None),
-    ],
-    ids=["shared-orcid-unmasked", "shared-orcid-masked"],
-)
-def test_eps_release_accepts_shared_orcid_only_when_sweep_masks_it(
-    tmp_path: Path,
-    complete_model: Path,
-    curve: Path,
-    labels: dict[str, str],
-    error: str | None,
-) -> None:
-    shared, local = "0000-0002-1694-233X", "0000-0001-5000-0007"
-    role_path = tmp_path / "assignments.json"
-    result = assign_block_roles(
-        [
-            BlockSpec("unit", 3, frozenset({shared, local}), source_split="development"),
-            BlockSpec("sealed", 2, frozenset({shared}), source_split="holdout"),
-        ],
-        {"eps_cal": 1, "final_test": 1},
-        enforce_source_splits=True,
-    )
-    write_json(role_path, result)
-    assert result["verification"]["raw_cross_role_orcid_overlap"] == 1
-    assert result["verification"]["cross_role_orcid_overlap"] == 0
-    block_roles = load_block_roles(role_path)
-    _bind_model(curve, complete_model)
-    plan = _read_json(curve / "plan.json")
-    root = tmp_path / "raw"
-    raw, table = _raw_signatures(root)
-    table = table.set_column(
-        table.schema.get_field_index("author_orcid"), "author_orcid", pa.array([shared, local, local])
-    )
-    table = table.append_column("author_block", pa.array(["unit"] * 3))
-    _write_raw_signatures(root, raw, table)
-    with ArrowDataset.open(root) as arrow:
-        reference = orcid_b3.read_reference(
-            arrow,
-            Path(plan["arrow_root"]),
-            "unit",
-            test_identities=frozenset(),
-            error_records=frozenset(),
-            allow_all_identities=True,
-            block_roles=block_roles,
-        )
-    assert reference.with_singletons == {"s1": local, "s2": local}
-    assert reference.stats["excluded_non_home_role_records"] == 1
-
-    orcids = {"local": local, "shared": shared}
-    path = curve / "orcid_reference.parquet"
-    pd.DataFrame(
-        {
-            "signature_id": list(labels),
-            "orcid": [orcids[label] for label in labels.values()],
-            "repeated": pd.Series([True] * len(labels), dtype=bool),
-        }
-    ).to_parquet(path)
-    _update_curve_plan(curve, plan | {"reference": reference.stats | {"sha256": sha256_file(path)}})
-
-    if error is not None:
-        with pytest.raises(ValueError, match=f"^{error}$"):
-            _apply(tmp_path, complete_model, block_role_assignments=role_path)
-        _assert_no_review(tmp_path)
-    else:
-        report = _apply(tmp_path, complete_model, block_role_assignments=role_path)
-        assert report["sweep_plans"]["unit"]["reference"][orcid_b3.BLOCK_ROLE_SHA256_FIELD] == block_roles.sha256
-        assert load_production_model(tmp_path / "output").cluster_model.eps == 0.65
-
-
 def test_owner_review_can_set_the_close_pair_bonus_and_release_version(tmp_path: Path, complete_model: Path) -> None:
     output = tmp_path / "output"
     report = apply_reviewed_eps(
         complete_model,
         output,
-        None,
-        [],
         0.41,
         "Internal review",
         tmp_path / "review.json",
@@ -666,93 +221,9 @@ def test_owner_review_can_set_the_close_pair_bonus_and_release_version(tmp_path:
         8.0,
         0.05,
     )
-    assert report["sweep_plans"] is None
+    assert report["review_note"] == "Internal review"
     assert model.production_model_release_version == "9.9.1" == report["release_version"]
     assert load_production_model(complete_model).cluster_model.close_pair_bonus == 0.0
-
-
-def test_sweep_review_cannot_change_the_close_pair_bonus(tmp_path: Path, source_manifest: Path) -> None:
-    with pytest.raises(
-        ValueError, match="^Snapshot sweeps review EPS only; set the close-pair bonus before the sweep$"
-    ):
-        _apply(tmp_path, source_manifest, close_pair=(8.0, 0.05))
-    _assert_no_review(tmp_path)
-
-
-@pytest.fixture(scope="module")
-def bonus_model(tmp_path_factory: pytest.TempPathFactory, complete_model: Path) -> Path:
-    root = tmp_path_factory.mktemp("eps-bonus")
-    bonus = root / "bonus"
-    apply_reviewed_eps(
-        complete_model, bonus, None, [], 0.65, "Internal review", root / "review.json", close_pair=(8.0, 0.05)
-    )
-    return bonus
-
-
-@pytest.mark.parametrize(
-    ("tolerance", "eps", "error"),
-    [
-        (None, 0.65, "A sweep review of a close-pair bonus bundle needs --precision-f1-tolerance"),
-        (0.01, 0.55, r"Giant-block F1 .* at EPS 0\.55 is more than 0\.01 below the best swept F1 .* at EPS 0\.65"),
-        (0.01, 0.65, None),
-    ],
-    ids=["no-tolerance", "outside-tolerance", "within-tolerance"],
-)
-def test_sweep_review_of_a_bonus_bundle_requires_the_f1_tolerance(
-    tmp_path: Path,
-    bonus_model: Path,
-    curve: Path,
-    tolerance: float | None,
-    eps: float,
-    error: str | None,
-) -> None:
-    _bind_model(curve, bonus_model)
-    _write_scores(curve / _SCORES, precision=[1, 0.8], recall=[0.5, 1], f1=[2 / 3, 8 / 9])
-    _update_summary(curve, "score_sha256", _SCORES)
-    options: dict[str, Any] = {"test_identities": lambda *_: frozenset(), "precision_f1_tolerance": tolerance}
-    if error is not None:
-        with pytest.raises(ValueError, match=f"^{error}$"):
-            _apply(tmp_path, bonus_model, eps=eps, **options)
-        _assert_no_review(tmp_path)
-    else:
-        record = _apply(tmp_path, bonus_model, eps=eps, **options)["giant_f1_tolerance"]
-        assert (record["best_eps"], record["tolerance"]) == (0.65, 0.01)
-        assert record["selected_f1"] == pytest.approx(8 / 9)
-
-
-def _second_block(tmp_path: Path, *, eps: list[float], recall: list[float], references: int) -> None:
-    """Add block "other" to the fixture sweep, with its own EPS grid, recall and reference count."""
-    source, dataset = tmp_path / "curves" / "unit", tmp_path / "curves" / "other"
-    shutil.copytree(source, dataset)
-    pd.DataFrame({"signature_id": [f"r{i}" for i in range(references)], "orcid": "o", "repeated": True}).to_parquet(
-        dataset / "orcid_reference.parquet", index=False
-    )
-    rows = {"eps": eps, "precision": [1.0] * len(eps), "recall": recall, "f1": [0.5] * len(eps)}
-    pd.DataFrame(rows | {"reference_coverage": 1}).to_csv(dataset / "eps_b3.tsv", sep="\t", index=False)
-    plan = _read_json(dataset / "plan.json")
-    plan["dataset"] = "other"
-    plan["eps_values"] = eps
-    plan["reference"]["sha256"] = sha256_file(dataset / "orcid_reference.parquet")
-    _update_curve_plan(dataset, plan)
-    _update_summary(dataset, "score_sha256", _SCORES)
-
-
-def test_pooled_curve_weights_each_scored_reference_equally(tmp_path: Path, curve: Path) -> None:
-    # "unit" has 2 references with recall 0.8 and 1.0; "other" has 6 with recall 0.4 and 0.6.
-    _second_block(tmp_path, eps=[0.55, 0.65], recall=[0.4, 0.6], references=6)
-
-    pooled = apply_reviewed_eps_module._pooled_curve(tmp_path / "curves", ["unit", "other"])
-
-    assert pooled["recall"].tolist() == pytest.approx([(2 * 0.8 + 6 * 0.4) / 8, (2 * 1.0 + 6 * 0.6) / 8])
-    assert pooled["precision"].tolist() == pytest.approx([1.0, (2 * 0.8 + 6 * 1.0) / 8])
-    duplicate = apply_reviewed_eps_module._pooled_curve(tmp_path / "curves", ["unit", "unit", "other"])
-    pd.testing.assert_frame_equal(pooled, duplicate)
-
-    shutil.rmtree(tmp_path / "curves" / "other")
-    _second_block(tmp_path, eps=[0.65, 0.75], recall=[0.4, 0.6], references=6)
-
-    with pytest.raises(ValueError, match="^The giant-block sweeps cover different EPS values:"):
-        apply_reviewed_eps_module._pooled_curve(tmp_path / "curves", ["unit", "other"])
 
 
 def test_completed_output_cannot_be_rebound_by_dry_run(curve: Path) -> None:
@@ -766,83 +237,11 @@ def test_completed_output_cannot_be_rebound_by_dry_run(curve: Path) -> None:
     assert plan.read_bytes() == before
 
 
-def test_eps_resolves_hash_bound_replay_data_in_combined_snapshot(tmp_path: Path) -> None:
-    dataset_manifest = tmp_path / "datasets" / "giant" / "manifest.json"
-    write_json(dataset_manifest, {})
-    replay = tmp_path / "replay_manifest.json"
-    benchmark = tmp_path / "benchmarks" / "unit" / "manifest.json"
-    write_json(benchmark, {})
-    write_json(
-        replay,
-        {
-            "kind": "s2and_arrow_collection",
-            "format_version": 1,
-            "dataset_manifests": {
-                "giant": {"path": "datasets/giant/manifest.json", "sha256": sha256_file(dataset_manifest)}
-            },
-        },
-    )
-    write_json(
-        tmp_path / "manifest.json",
-        {
-            "kind": "s2and_public_data",
-            "format_version": 1,
-            "release_version": "1.3",
-            "dataset_manifests": {"giant": {"path": "benchmarks/unit/manifest.json", "sha256": sha256_file(benchmark)}},
-            "replay_bundles": {"incremental": {"path": "replay_manifest.json", "sha256": sha256_file(replay)}},
-        },
-    )
-    assert arrow_dataset_dir(tmp_path, "giant", replay_bundle="incremental") == dataset_manifest.parent
-    assert arrow_dataset_dir(tmp_path, "giant") == benchmark.parent
-    replay.write_bytes(replay.read_bytes() + b"\n")
-    with pytest.raises(ValueError, match=r"replay_bundles\.incremental\.sha256 mismatch:"):
-        arrow_dataset_dir(tmp_path, "giant")
-
-
 def test_manual_curve_reader_rejects_hash_valid_old_distance_policy(curve: Path) -> None:
     plan = _read_json(curve / "plan.json")
     _update_curve_plan(curve, plan | {"distance_policy_version": DISTANCE_POLICY_VERSION - 1})
     with pytest.raises(ValueError, match="^The EPS sweep for 'unit' uses another distance policy$"):
         read_sweep_curve(curve.parent, "unit")
-
-
-def test_eps_release_rejects_nonmember_without_shared_orcids(tmp_path: Path) -> None:
-    block = "a ross"
-    home, sealed = "0000-0001-5000-0007", "0000-0002-1694-233X"
-    role_path = tmp_path / "roles.json"
-    write_json(
-        role_path,
-        assign_block_roles(
-            [BlockSpec(block, 2, frozenset({home})), BlockSpec("b ross", 2, frozenset({sealed}))],
-            {"eps_cal": 1, "final_test": 1},
-            pinned_roles={block: "eps_cal", "b ross": "final_test"},
-        ),
-    )
-    roles = load_block_roles(role_path)
-    ref = tmp_path / block / "orcid_reference.parquet"
-    ref.parent.mkdir()
-    pd.DataFrame({"signature_id": ["one", "two"], "orcid": [sealed, sealed]}).to_parquet(ref, index=False)
-    digest = "a" * 64
-    report = {
-        "arrow_root": str(tmp_path),
-        MAP_SHA256_FIELD: digest,
-        "reference": {
-            "reference_policy": orcid_b3.REFERENCE_POLICY_ALL_IDENTITIES,
-            "sha256": sha256_file(ref),
-            MAP_SHA256_FIELD: digest,
-            orcid_b3.BLOCK_ROLE_SHA256_FIELD: roles.sha256,
-        },
-    }
-    with pytest.raises(ValueError, match=f"^ORCID '{sealed}' is absent from frozen block '{block}'$"):
-        apply_reviewed_eps_module._require_test_separated_reference(
-            tmp_path,
-            block,
-            report,
-            lambda *_: frozenset(),
-            InitialQuerySources(datasets={}, sha256=digest),
-            verified_eps_cal_blocks=frozenset({block}),
-            block_roles=roles,
-        )
 
 
 def test_internal_review_stamps_gate_cutoffs_and_keeps_the_ranker(tmp_path: Path, complete_model: Path) -> None:
@@ -859,3 +258,40 @@ def test_internal_review_stamps_gate_cutoffs_and_keeps_the_ranker(tmp_path: Path
     assert gate["training_summary"] == {"t_full": 0.702, "t_init": 0.792}
     assert load_production_model(output).cluster_model.eps == 0.38
     assert _read_json(tmp_path / "review.json")["gate_cutoffs"] == [0.702, 0.792]
+
+
+@pytest.mark.parametrize("eps", [-0.01, 1.01, float("nan")])
+def test_review_rejects_eps_outside_unit_interval(tmp_path: Path, complete_model: Path, eps: float) -> None:
+    with pytest.raises(ValueError, match="EPS must be finite and within"):
+        apply_reviewed_eps(complete_model, tmp_path / "output", eps, "Review", tmp_path / "review.json")
+    assert not (tmp_path / "output").exists()
+    assert not (tmp_path / "review.json").exists()
+
+
+def test_review_requires_calibrated_complete_source(tmp_path: Path) -> None:
+    source = tmp_path / "pending"
+    write_synthetic_pairwise_bundle(
+        source, artifact_hashes=canonical_artifact_hashes(), release_version="9.9", eps_calibration="pending"
+    )
+    with pytest.raises(ValueError, match="complete.*calibrated"):
+        apply_reviewed_eps(source, tmp_path / "output", 0.65, "Review", tmp_path / "review.json")
+    assert not (tmp_path / "output").exists()
+
+
+def test_review_rejects_corrupted_staged_booster(
+    tmp_path: Path, complete_model: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_copy = shutil.copytree
+    booster = COMPLETE_MANIFEST_FILES["incremental_linker_booster"]
+
+    def corrupt_copy(source: Path, staging: Path, *args: Any, **kwargs: Any) -> Path:
+        result = original_copy(source, staging, *args, **kwargs)
+        if source == complete_model:
+            (staging / booster).write_bytes(b"changed")
+        return result
+
+    monkeypatch.setattr(apply_reviewed_eps_module.shutil, "copytree", corrupt_copy)
+    with pytest.raises(RuntimeError, match="EPS review changes a trained artifact"):
+        apply_reviewed_eps(complete_model, tmp_path / "output", 0.65, "Review", tmp_path / "review.json")
+    assert not (tmp_path / "output").exists()
+    assert not (tmp_path / "review.json").exists()

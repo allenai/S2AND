@@ -21,10 +21,8 @@ from s2and.arrow_inputs import FIT_ARTIFACTS_FIELD
 from s2and.arrow_schema import _contract_tables
 from s2and.incremental_linking.contracts import canonical_json_digest
 from s2and.production_bundle_contract import (
-    PAIRWISE_ONLY_BUNDLE_KIND,
     PAIRWISE_ONLY_MANIFEST_FILES,
     PAIRWISE_REPRODUCIBILITY_MANIFEST_FILES,
-    infer_bundle_kind,
 )
 from s2and.production_training_contract import load_model_plan, load_packaged_artifact_authority
 from scripts.common.arrow_roots import generic_dataset_manifests, read_json_object
@@ -37,7 +35,6 @@ from scripts.linker.build_linker_task_tables import TASK_COLUMNS, TASK_ROLES
 from scripts.pairwise.mine_pairwise_pairs import PAIR_COLUMNS
 
 FIT_DIRECTORY = "fit"
-PAIRWISE_HEADS = tuple(PAIRWISE_ONLY_MANIFEST_FILES[f"pairwise_{head}_model"] for head in ("main", "nameless"))
 _INPUT_FILES = {"input_manifest": "manifest.json", "seeds": "seeds.parquet", "queries": "queries.json"}
 _REQUEST_FILES = {table: f"{table}.arrow" for table in DATASET_TABLES} | {
     f"{table}_batch_index": f"{table}.{table}_batch_index.bin" for table in DATASET_TABLES
@@ -121,6 +118,8 @@ def _check_tasks(path: Path, role: str, blocks: set[str]) -> None:
         gate = role == "gate_thresh"
         extras = {"candidate_gold_mixed", "candidate_has_vetoed_identity"} if gate else set()
         _check_columns(path, names, set(TASK_COLUMNS) | extras)
+        if not table.metadata.num_rows:
+            raise ValueError(f"No candidate rows in frozen role {role!r}")
         flags = ("query_gold_scored", "candidate_gold_scored", "gold_safe_target", "whole_author_holdout")
         columns = ["dataset", "label", *(flags if gate else ())]
         if set(columns) - set(names):
@@ -231,8 +230,10 @@ def _check_fit_layout(fit: Path, files: dict[str, Path]) -> None:
     tables = read_json_object(fit / "linker-tasks/linker_tasks.json")["tables"]
     roles = load_block_roles(fit / "freeze/assignments.json").block_to_role
     expected = {role: {block for block, assigned in roles.items() if assigned == role} for role in TASK_ROLES}
+    if "fit_pool" not in tables or tables.keys() != {role for role, blocks in expected.items() if blocks}:
+        raise ValueError("Linker task tables do not match the frozen block roles")
     for role, table in tables.items():
-        if role not in TASK_ROLES or table["path"] != f"{role}.parquet":
+        if table["path"] != f"{role}.parquet" or table["blocks"].keys() != expected[role]:
             raise ValueError("Unexpected linker task table")
         path = fit / "linker-tasks" / table["path"]
         allowed.add(path.relative_to(fit).as_posix())
@@ -276,20 +277,13 @@ def bind_fit_manifest(root: Path) -> None:
 
 
 def _check_model_binding(root: Path, inference: Path, version: str) -> None:
-    from s2and.production_model import load_production_model
+    from s2and.production_model import load_production_model, pairwise_bundle_binding
 
     fit = root / FIT_DIRECTORY
     calibrated = fit / "pairwise-model"
     manifests = [read_json_object(path / "manifest.json") for path in (calibrated, inference)]
     if any(manifest["release_version"] != version for manifest in manifests):
         raise ValueError("Fit and inference models must match the dataset release version")
-    hashes = manifests[0]["sha256"]
-    if infer_bundle_kind(hashes) != PAIRWISE_ONLY_BUNDLE_KIND:
-        raise ValueError("Fit must contain a pairwise-only model")
-    for name, digest in hashes.items():
-        check_digest(calibrated / name, digest)
-    if any(hashes[head] != manifests[1]["sha256"][head] for head in PAIRWISE_HEADS):
-        raise ValueError("Fit and inference use different pairwise heads")
     plan = load_model_plan(root / "pairwise/model_plan.json")
     if plan.release_version != version:
         raise ValueError("Model plan must match the dataset release version")
@@ -310,13 +304,11 @@ def _check_model_binding(root: Path, inference: Path, version: str) -> None:
         inference, n_jobs=1, expected_artifact_hashes=authority.hashes
     ).incremental_linker_artifact
     assert linker is not None
+    binding = pairwise_bundle_binding(calibrated, expected_artifact_hashes=authority.hashes)
+    if canonical_json_digest(binding) != linker.pairwise_bundle_binding_digest:
+        raise ValueError("Published fit uses a different pairwise bundle binding")
     if canonical_json_digest(read_json_object(fit / "linker-target.json")) != linker.target_spec_digest:
         raise ValueError("Published fit uses a different linker target")
-    config, final_config = (read_json_object(path / "clusterer.json") for path in (calibrated, inference))
-    if any(
-        config[key] != final_config[key] for key in ("feature_contract", "featurizer_info", "nameless_featurizer_info")
-    ):
-        raise ValueError("Published fit uses a different pairwise feature contract")
 
 
 def validate_fit_artifacts(root: Path, version: str, binding: Any) -> None:

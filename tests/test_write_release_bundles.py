@@ -599,7 +599,7 @@ def test_fit_manifest_rejects_private_gate_columns(fit_view: Path, column: str) 
         validate_release_root(root)
 
 
-@pytest.mark.parametrize("change", ["intake", "source", "permission", "row_role"])
+@pytest.mark.parametrize("change", ["intake", "source", "permission", "row_role", "gate_only", "wrong_blocks"])
 def test_fit_manifest_checks_public_metadata_and_frozen_roles(fit_view: Path, change: str) -> None:
     fit = fit_view / "fit"
     if change in {"intake", "source", "permission"}:
@@ -616,6 +616,17 @@ def test_fit_manifest_checks_public_metadata_and_frozen_roles(fit_view: Path, ch
     elif change == "row_role":
         pq.write_table(pa.table({"dataset": ["a lovelace"], "label": [1]}), fit / "linker-tasks/fit_pool.parquet")
         message = "Rows .* do not match the frozen block roles"
+    else:
+        path = fit / "linker-tasks/linker_tasks.json"
+        manifest = json.loads(path.read_bytes())
+        if change == "gate_only":
+            del manifest["tables"]["fit_pool"]
+            (path.parent / "fit_pool.parquet").unlink()
+            message = "Linker task tables do not match the frozen block roles"
+        else:
+            manifest["tables"]["fit_pool"]["blocks"] = {}
+            message = "Unexpected linker task table"
+        _write(path, manifest)
     (fit / "manifest.json").unlink()
     bind_fit_manifest(fit_view)
     with pytest.raises(ValueError, match=message):
@@ -673,6 +684,7 @@ def complete_fit(snapshot: Path, fit_view: Path, tmp_path: Path) -> tuple[Path, 
     ("change", "message"),
     [
         ("clean", ""),
+        ("pending", "lifecycle mismatch"),
         ("stale_table", "Fit artifact digest mismatch: papers.arrow"),
         ("rewritten_manifest", "Fit artifact digest mismatch: manifest.json"),
         ("rewritten_source", "Fit artifact digest mismatch: request_source.json"),
@@ -688,7 +700,12 @@ def test_publish_complete_fit(
         root = _user_root(output, tmp_path / "synced-final")
         assert validate_release_root(root)["dataset_manifest_count"] == 1
         return
-    if change in {"stale_table", "rewritten_manifest"}:
+    if change == "pending":
+        calibrated = fit / "pairwise-model"
+        manifest = calibrated / "manifest.json"
+        _write(manifest, {**json.loads(manifest.read_bytes()), "eps_calibration": "pending"})
+        _write(fit / "linker-inputs/inputs_binding.json", {"model_sha256": _hash_directory(calibrated)[2]})
+    elif change in {"stale_table", "rewritten_manifest"}:
         path = fit / "requests/datasets/a_lovelace/papers.arrow"
         with pa.ipc.open_file(path) as reader:
             table = reader.read_all()

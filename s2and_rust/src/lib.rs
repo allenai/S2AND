@@ -82,10 +82,7 @@ use raw_arrow_features::{
     mask_raw_arrow_query, raw_arrow_name_count_rarity_row, raw_arrow_paper_evidence_row,
     recorded_author_count, round_six,
 };
-use raw_candidate_planner::{
-    raw_arrow_labeled_candidate_plan, RawArrowLabeledCandidatePlanner,
-    RawBlockQueryCandidatePlanner,
-};
+use raw_candidate_planner::{RawArrowLabeledCandidatePlanner, RawBlockQueryCandidatePlanner};
 use rayon_pool::install_with_optional_rayon_pool;
 pub(crate) use retrieval::*;
 pub(crate) use rust_featurizer::{RawFeaturizerRows, RustFeaturizer};
@@ -893,7 +890,6 @@ fn _s2and_rust(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     name_normalization::add_to_module(m)?;
     name_rules_py::add_to_module(m)?;
     text_py::add_to_module(m)?;
-    m.add_function(wrap_pyfunction!(raw_arrow_labeled_candidate_plan, m)?)?;
     m.add_class::<RawArrowLabeledCandidatePlanner>()?;
     promoted_linker::add_to_module(m)?;
     lightgbm_booster::add_to_module(m)?;

@@ -1320,8 +1320,7 @@ def test_raw_arrow_labeled_plan_preserves_ordered_schema_and_native_dtypes(tmp_p
         [] if empty else ["q1-full"],
         [] if empty else ["c_match"],
         np.asarray([] if empty else [1], dtype=np.uint16),
-        # Empty rows return before parsing component metadata.
-        object() if empty else {"c_match": ["s1"]},
+        {} if empty else {"c_match": ["s1"]},
         num_threads=1,
     )
     query_keys = ("query_views", "query_authors")
@@ -1415,7 +1414,14 @@ def _assert_plan_arrays_are_independent(first: dict[str, Any], second: dict[str,
         assert second[key].tobytes() == expected_bytes, key
 
 
-def test_raw_arrow_labeled_candidate_plan_scores_frozen_rows_without_cluster_seeds(tmp_path: Path) -> None:
+def test_raw_arrow_labeled_plan_rejects_unknown_row_component(tmp_path: Path) -> None:
+    with pytest.raises(KeyError, match="missing from component_members.*c_unknown"):
+        native_labeled_plan(
+            base_arrow_paths(tmp_path), ["q1"], ["full"], ["q1-full"], ["c_unknown"], [1], {"c_match": ["s1"]}
+        )
+
+
+def test_raw_arrow_labeled_plan_scores_frozen_rows_without_cluster_seeds(tmp_path: Path) -> None:
     paths = base_arrow_paths(tmp_path)
     paths.pop("cluster_seeds")
 
@@ -1515,7 +1521,7 @@ def test_raw_arrow_candidate_plans_initial_view_keep_full_first_token(tmp_path: 
     ],
     ids=["local-member", "foreign-only"],
 )
-def test_raw_arrow_labeled_candidate_plan_selects_block_local_members(
+def test_raw_arrow_labeled_plan_selects_block_local_members(
     tmp_path: Path,
     blocks,
     affiliations,

@@ -19,6 +19,7 @@ from s2and.runtime import build_runtime_context
 from scripts.linker import train_linker_and_finalize as materializer
 from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
 from tests.model_helpers import constant_distance_classifier
+from tests.raw_arrow_helpers import native_labeled_plan
 
 pytestmark = pytest.mark.tooling
 
@@ -108,8 +109,8 @@ def test_materialized_features_ignore_labels_and_match_runtime(
 
         # The production inference resolver never sees target labels. Run its
         # real feature assembly on the same native-planned candidate identities.
-        plan = feature_port._require_rust_runtime().raw_arrow_labeled_candidate_plan(
-            arrow.native,
+        plan = native_labeled_plan(
+            arrow,
             ["0", "0"],
             ["full", "full"],
             ["q", "q"],

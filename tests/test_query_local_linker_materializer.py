@@ -20,7 +20,7 @@ from s2and.incremental_linking.retrieval import RawArrowPlanBundle, build_linker
 from scripts.common.initial_query_sources import derived_query_id
 from scripts.linker import train_linker_and_finalize as trainer
 from tests.model_helpers import constant_distance_classifier
-from tests.raw_arrow_helpers import base_arrow_paths, open_arrow_dataset, write_ipc
+from tests.raw_arrow_helpers import base_arrow_paths, native_labeled_plan, open_arrow_dataset, write_ipc
 
 pytestmark = pytest.mark.tooling
 
@@ -101,10 +101,9 @@ def test_materializer_ranks_match_the_native_labeled_plan(tmp_path: Path) -> Non
         encoding="utf-8",
     )
     feature_names = list(trainer.promoted_linker_feature_columns())
-    runtime = feature_port._require_rust_runtime()  # noqa: SLF001
     with open_arrow_dataset(paths) as arrow:
-        global_plan = runtime.raw_arrow_labeled_candidate_plan(
-            arrow.native,
+        global_plan = native_labeled_plan(
+            arrow,
             rows["query_signature_id"].tolist(),
             rows["query_view"].tolist(),
             rows["query_group_id"].tolist(),

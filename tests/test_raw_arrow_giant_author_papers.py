@@ -24,6 +24,7 @@ from s2and.feature_port import _require_rust_runtime
 from s2and.incremental_linking.feature_block_arrow import temporary_cluster_seed_sidecars
 from s2and.text import normalize_text
 from tests.helpers import write_arrow_tables_bundle
+from tests.raw_arrow_helpers import native_labeled_plan
 
 PAPER_COUNT = 3
 AUTHORS_PER_PAPER = 2000
@@ -220,19 +221,16 @@ def test_labeled_rows_on_giant_papers_match_reference_and_stay_fast(giant_datase
                 ranks.append(rank)
     with ArrowDataset.open(giant_dataset["root"]) as arrow:
         started = time.process_time()
-        payload = dict(
-            _require_rust_runtime().raw_arrow_labeled_candidate_plan(
-                arrow.native,
-                row_queries,
-                ["full"] * len(row_queries),
-                [f"{query}|full" for query in row_queries],
-                row_keys,
-                ranks,
-                components,
-                orcid_enabled=True,
-                num_threads=2,
-                max_exemplars=4,
-            )
+        payload = native_labeled_plan(
+            arrow,
+            row_queries,
+            ["full"] * len(row_queries),
+            [f"{query}|full" for query in row_queries],
+            row_keys,
+            ranks,
+            components,
+            orcid_enabled=True,
+            num_threads=2,
         )
         elapsed = time.process_time() - started
     row_members = [
@@ -310,19 +308,16 @@ def test_heavy_queries_score_many_components_quickly_and_match_direct_scores(gia
         plan_queries = [str(query) for query in payload["query_signature_ids"]]
         row_queries = [plan_queries[int(index)] for index in payload["row_query_signature_indices"]]
         row_keys = [str(key) for key in payload["row_component_keys"]]
-        labeled = dict(
-            runtime.raw_arrow_labeled_candidate_plan(
-                arrow.native,
-                row_queries,
-                ["auto"] * len(row_queries),
-                [f"{query}|auto" for query in row_queries],
-                row_keys,
-                [int(rank) for rank in payload["retrieval_ranks"]],
-                components,
-                orcid_enabled=True,
-                num_threads=2,
-                max_exemplars=4,
-            )
+        labeled = native_labeled_plan(
+            arrow,
+            row_queries,
+            ["auto"] * len(row_queries),
+            [f"{query}|auto" for query in row_queries],
+            row_keys,
+            [int(rank) for rank in payload["retrieval_ranks"]],
+            components,
+            orcid_enabled=True,
+            num_threads=2,
         )
     planner_scores = np.asarray(payload["retrieval_scores"], dtype=np.float32).astype(np.float64)
     rounded = np.round(planner_scores * 1_000_000.0) / 1_000_000.0
@@ -333,71 +328,3 @@ def test_heavy_queries_score_many_components_quickly_and_match_direct_scores(gia
     )
     assert len(row_keys) == 5 * len(queries)
     assert elapsed < 3.0, f"{len(queries)} heavy queries over {len(components)} components used {elapsed:.2f} CPU s"
-
-
-def _labeled_rows(giant_dataset: dict[str, Any], queries: list[str]) -> tuple[list[Any], ...]:
-    """Rows of `queries` against their own and the next person's components."""
-
-    signatures = giant_dataset["signatures"]
-    components = giant_dataset["components"]
-    rows: tuple[list[Any], ...] = ([], [], [], [], [])
-    for query in queries:
-        person = signatures[query][2]
-        for rank, key in enumerate((f"person-{person}", f"person-{person + 1}"), start=1):
-            if key in components:
-                for column, value in zip(rows, (query, "full", f"{query}|full", key, rank), strict=True):
-                    column.append(value)
-    return rows
-
-
-def _assert_same_plan(observed: dict[str, Any], expected: dict[str, Any]) -> None:
-    assert observed.keys() == expected.keys()
-    for key, value in expected.items():
-        if key == "telemetry":
-            continue
-        if isinstance(value, np.ndarray):
-            assert (observed[key].dtype, observed[key].shape) == (value.dtype, value.shape), key
-            assert observed[key].tobytes() == value.tobytes(), key
-        else:
-            assert observed[key] == value, key
-
-
-def test_labeled_planner_matches_planning_each_shard_alone(giant_dataset: dict[str, Any]) -> None:
-    """One planner across shards equals the one-shot plan, with and without an excluded origin.
-
-    Training plans every shard of a dataset against one component table. The
-    planner featurizes its members once; an excluded origin leaves every
-    component for one plan, and later plans see the full table again.
-    """
-
-    components = giant_dataset["components"]
-    signatures = giant_dataset["signatures"]
-    queries = giant_dataset["queries"][::4]
-    shards = [queries[0::3], queries[1::3], queries[2::3]]
-    excluded_query, origin = next(
-        (query, member)
-        for query in shards[1]
-        for member in components[f"person-{signatures[query][2]}"]
-        if member != query
-    )
-    rest = [query for query in shards[1] if query != excluded_query]
-    plans = [(shards[0], []), ([excluded_query], [origin]), (rest, []), (shards[2], [])]
-    rust = _require_rust_runtime()
-    with ArrowDataset.open(giant_dataset["root"]) as arrow:
-        planner = rust.RawArrowLabeledCandidatePlanner(
-            arrow.native, components, orcid_enabled=True, num_threads=2, max_exemplars=4
-        )
-        for shard_queries, excluded in plans:
-            rows = _labeled_rows(giant_dataset, shard_queries)
-            table = (
-                {key: [member for member in members if member not in excluded] for key, members in components.items()}
-                if excluded
-                else components
-            )
-            expected = dict(
-                rust.raw_arrow_labeled_candidate_plan(
-                    arrow.native, *rows, table, orcid_enabled=True, num_threads=2, max_exemplars=4
-                )
-            )
-            observed = dict(planner.plan(*rows, excluded_signature_ids=excluded, num_threads=2))
-            _assert_same_plan(observed, expected)

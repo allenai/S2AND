@@ -3713,110 +3713,11 @@ fn require_labeled_row_components(
     Ok(())
 }
 
-#[pyfunction]
-#[pyo3(signature = (
-    dataset,
-    row_query_signature_ids,
-    row_query_views,
-    row_query_group_ids,
-    row_component_keys,
-    stored_retrieval_ranks,
-    component_members,
-    orcid_enabled = false,
-    num_threads = None,
-    max_exemplars = 4
-))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn raw_arrow_labeled_candidate_plan<'py>(
-    py: Python<'py>,
-    dataset: PyRef<'py, ArrowDataset>,
-    row_query_signature_ids: Vec<String>,
-    row_query_views: Vec<String>,
-    row_query_group_ids: Vec<String>,
-    row_component_keys: Vec<String>,
-    stored_retrieval_ranks: Vec<u16>,
-    component_members: &Bound<'py, PyAny>,
-    orcid_enabled: bool,
-    num_threads: Option<usize>,
-    max_exemplars: usize,
-) -> PyResult<Py<PyDict>> {
-    let total_start = Instant::now();
-    let Some((rows, query_signature_ids)) = labeled_rows_and_queries(
-        row_query_signature_ids,
-        row_query_views,
-        row_query_group_ids,
-        row_component_keys,
-        stored_retrieval_ranks,
-    )?
-    else {
-        return raw_arrow_labeled_empty_plan(py);
-    };
-    let dataset = dataset.shared();
-    let (component_order, raw_members_by_component) = labeled_component_table(component_members)?;
-    require_labeled_row_components(&rows, &raw_members_by_component)?;
-
-    let mut needed_signature_ids = Vec::<String>::new();
-    let mut needed_seen = HashSet::<String>::default();
-    for signature_id in query_signature_ids.iter() {
-        if needed_seen.insert(signature_id.clone()) {
-            needed_signature_ids.push(signature_id.clone());
-        }
-    }
-    for component_key in component_order.iter() {
-        let members = raw_members_by_component.get(component_key).ok_or_else(|| {
-            pyo3::exceptions::PyKeyError::new_err(format!(
-                "component_key '{}' disappeared while collecting needed signatures",
-                component_key
-            ))
-        })?;
-        for signature_id in members.iter() {
-            if needed_seen.insert(signature_id.clone()) {
-                needed_signature_ids.push(signature_id.clone());
-            }
-        }
-    }
-
-    let mut inputs = LabeledPlanInputs::new(py)?;
-    let load = inputs.load(
-        py,
-        &dataset,
-        &needed_signature_ids,
-        orcid_enabled,
-        num_threads,
-    )?;
-    let reused_name_counts_index = dataset.name_counts().shared_index().is_some();
-    let mut components = build_labeled_components(
-        py,
-        &component_order,
-        &raw_members_by_component,
-        &HashSet::default(),
-        &inputs,
-        max_exemplars,
-        num_threads,
-    )?;
-    let summary_secs = components.summary_secs;
-    labeled_plan_rows(
-        py,
-        &inputs,
-        &mut components,
-        rows,
-        query_signature_ids,
-        max_exemplars,
-        orcid_enabled,
-        reused_name_counts_index,
-        &load,
-        summary_secs,
-        total_start,
-        num_threads,
-    )
-}
-
 /// Labeled candidate plans over one dataset's fixed component table.
 ///
 /// Training plans many shards of a dataset against the same components. The
 /// planner reads and featurizes their members once; each `plan` reads only
-/// its new query signatures. A plan equals `raw_arrow_labeled_candidate_plan`
-/// with the same rows and the table without `excluded_signature_ids`.
+/// its new query signatures.
 #[pyclass]
 pub(crate) struct RawArrowLabeledCandidatePlanner {
     dataset: ArrowDatasetResources,
@@ -3874,7 +3775,7 @@ impl RawArrowLabeledCandidatePlanner {
         })
     }
 
-    /// Plan `rows` as `raw_arrow_labeled_candidate_plan` would.
+    /// Plan labeled rows against the component table supplied at construction.
     ///
     /// `excluded_signature_ids` leave every component for this plan only, as an
     /// origin query leaves its own candidate cluster.
@@ -4514,7 +4415,7 @@ fn labeled_plan_rows(
         {
             row_retrieval_ranks[row_index] = retrieval_rank_from_zero_based_offset(
                 rank_offset,
-                "raw_arrow_labeled_candidate_plan",
+                "RawArrowLabeledCandidatePlanner.plan",
             )
             .map_err(retrieval_error_to_py)?;
         }

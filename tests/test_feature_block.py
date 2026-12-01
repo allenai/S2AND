@@ -54,7 +54,7 @@ from tests.helpers import (
     write_minimal_arrow_prediction_bundle,
     write_test_arrow_artifact_manifest,
 )
-from tests.raw_arrow_helpers import pair_position_keys
+from tests.raw_arrow_helpers import native_labeled_plan, pair_position_keys
 
 
 def _raw_test_clusterer(
@@ -715,8 +715,8 @@ def test_arrow_validation_and_planner_share_one_native_name_count_snapshot(
         retained_native = arrow_dataset.native_name_counts_index
         assert retained_native is not None
 
-        labeled_plan = real_extension.raw_arrow_labeled_candidate_plan(
-            arrow_dataset.native,
+        labeled_plan = native_labeled_plan(
+            arrow_dataset,
             ["q"],
             ["full"],
             ["group-q"],

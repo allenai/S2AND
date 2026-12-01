@@ -1,10 +1,13 @@
 """Tiny raw Arrow bundles and native planners shared across test domains."""
 
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pyarrow as pa
+from numpy.typing import NDArray
 
 from s2and.arrow_inputs import ArrowDataset
 from s2and.incremental_linking.feature_block import write_raw_arrow_batch_lookup_indexes
@@ -108,10 +111,33 @@ def native_auto_planner(
         )
 
 
-def native_labeled_plan(paths: dict[str, str], *args: Any, **kwargs: Any) -> dict[str, Any]:
-    """Build a native labeled plan while owning the fixture's Arrow handles."""
-    with open_arrow_dataset(paths) as arrow_dataset:
-        return load_s2and_rust_extension().raw_arrow_labeled_candidate_plan(arrow_dataset.native, *args, **kwargs)
+def native_labeled_plan(
+    dataset: ArrowDataset | dict[str, str],
+    row_query_signature_ids: Sequence[str],
+    row_query_views: Sequence[str],
+    row_query_group_ids: Sequence[str],
+    row_component_keys: Sequence[str],
+    stored_retrieval_ranks: Sequence[int] | NDArray[np.uint16],
+    component_members: Mapping[str, Sequence[str]],
+    *,
+    orcid_enabled: bool = False,
+    num_threads: int | None = None,
+    max_exemplars: int = 4,
+) -> dict[str, Any]:
+    """Plan labeled rows using an open dataset or fixture Arrow paths."""
+    context = nullcontext(dataset) if isinstance(dataset, ArrowDataset) else open_arrow_dataset(dataset)
+    with context as arrow_dataset:
+        planner = load_s2and_rust_extension().RawArrowLabeledCandidatePlanner(
+            arrow_dataset.native, component_members, orcid_enabled, num_threads, max_exemplars
+        )
+        return planner.plan(
+            row_query_signature_ids,
+            row_query_views,
+            row_query_group_ids,
+            row_component_keys,
+            stored_retrieval_ranks,
+            num_threads=num_threads,
+        )
 
 
 def pair_position_keys(

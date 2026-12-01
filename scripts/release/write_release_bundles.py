@@ -43,6 +43,7 @@ from scripts.common.email_redaction import (  # noqa: E402
     redact_source_tree,
     scan_tree_for_plaintext_emails,
 )
+from scripts.common.initial_query_sources import MAP_RELATIVE_PATH  # noqa: E402
 from scripts.common.plan_datasets import require_arrow_plan  # noqa: E402
 from scripts.common.release_fit_artifacts import (  # noqa: E402
     FIT_DIRECTORY,
@@ -62,7 +63,7 @@ DATASET_FILES = (
     "orcid_error_query_signatures.json",
 )
 DATASET_DIRS = ("benchmarks", "datasets", "labels", "components", "splits")
-DATASET_OPTIONAL_DIRS = ("evaluation_inputs", "incremental_patent_tasks")
+DATASET_OPTIONAL_FILES = (Path("evaluation_inputs/gold_identity_cases_seed13.json"), MAP_RELATIVE_PATH)
 SOURCE_FILES = ("LICENSE.txt",)
 SOURCE_OPTIONAL_FILES = ("excluded_query_views.json",)
 SOURCE_DIRS = ("corrected_sources",)
@@ -273,7 +274,7 @@ def write_release_bundles(
             to hashing structured email columns (default on).
         verify_no_plaintext_emails: Scan every staged file with both email detectors, reject
             file types, text encodings and Arrow column types the scan cannot read, and fail if any
-            plaintext email remains (default on).
+            plaintext email remains. Always scan when publishing a model or fit inputs.
 
     Returns:
         File counts, byte counts, the dataset model-plan digest, and email redaction counts per tree.
@@ -284,7 +285,7 @@ def write_release_bundles(
             does not rebuild the prepared populations, a replay, benchmark or pairwise dataset
             still needs redaction, an input holds a leftover conversion folder, the staged
             dataset root fails the normal release-root reader or its conversion provenance, or
-            plaintext emails remain when ``verify_no_plaintext_emails`` is enabled.
+            plaintext emails remain in a scanned bundle.
     """
 
     snapshot = snapshot.resolve()
@@ -383,9 +384,12 @@ def _assemble_release(
         _place(snapshot / name, dataset / name)
     for name in DATASET_DIRS:
         _place_tree(snapshot / name, dataset / name)
-    for name in DATASET_OPTIONAL_DIRS:
-        if (snapshot / name).is_dir():
-            _place_tree(snapshot / name, dataset / name)
+    for relative in DATASET_OPTIONAL_FILES:
+        directory = snapshot / relative.parent
+        if directory.is_dir() and any(path.name != relative.name for path in directory.iterdir()):
+            raise ValueError(f"Unexpected files in {relative.parent}")
+        if (snapshot / relative).is_file():
+            _place(snapshot / relative, dataset / relative)
     if not skip_source_bundle:
         for name in SOURCE_FILES:
             _place(snapshot / name, source / name)
@@ -462,7 +466,7 @@ def _assemble_release(
         email_redaction[tree.name] = pending
     if source.is_dir():
         email_redaction[source.name] = redact_source_tree(source, scrub_free_text=scrub_free_text_emails)
-    if verify_no_plaintext_emails:
+    if verify_no_plaintext_emails or model is not None or fit_root is not None:
         findings = scan_tree_for_plaintext_emails(output_root, strict=True)
         if findings:
             # Paths and locations are masked by the scanner; the matched text is never printed.
@@ -498,7 +502,7 @@ def main(argv: list[str] | None = None) -> None:
         dest="verify_no_plaintext_emails",
         action="store_false",
         default=True,
-        help="Skip the default plaintext-email scan on staged bundles (not recommended for public releases).",
+        help="Skip the plaintext-email scan when staging pre-fit inputs.",
     )
     args = parser.parse_args(argv)
     print(

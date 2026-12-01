@@ -40,7 +40,9 @@ The writer checks the file and column allowlists and rejects judged gate labels.
 Omit `--model` and `--fit-root` to stage pre-fit Arrow inputs. A published release from 1.5 requires both.
 
 It hashes and scrubs emails in the source tree and verifies that intake already redacted the replay, benchmark, and pairwise trees.
-Then it scans every staged file and fails on any remaining address, retired email token, or unreadable content.
+When publishing a model or fit inputs it always scans every staged file and fails on remaining addresses,
+retired email tokens, or unreadable content. The optional evaluation and patent-task folders accept only
+the documented gold-case file and initial-query map.
 Last, it opens the dataset bundle with the normal release-root reader and checks every conversion provenance record.
 It refuses leftover `.<name>.staging-*` and `.<name>.previous-*` conversion folders in the snapshot.
 It builds the release in a sibling staging folder and renames it into place only after every check passes.

@@ -688,6 +688,8 @@ def complete_fit(snapshot: Path, fit_view: Path, tmp_path: Path) -> tuple[Path, 
         ("stale_table", "Fit artifact digest mismatch: papers.arrow"),
         ("rewritten_manifest", "Fit artifact digest mismatch: manifest.json"),
         ("rewritten_source", "Fit artifact digest mismatch: request_source.json"),
+        ("private_file", "Unexpected files in evaluation_inputs"),
+        ("email", "Plaintext email scan found"),
     ],
 )
 def test_publish_complete_fit(
@@ -726,6 +728,10 @@ def test_publish_complete_fit(
     elif change == "rewritten_source":
         path = fit / "requests/datasets/a_lovelace/request_source.json"
         _write(path, {**json.loads(path.read_bytes()), "source_bundle_sha256": "0" * 64})
+    elif change == "private_file":
+        _write(snapshot / "evaluation_inputs/private-judgments.json", {"verdict": "same"})
+    elif change == "email":
+        _write(fit / "mined/pairs.csv.manifest.json", {"note": "Contact someone@example.org"})
     with pytest.raises(ValueError, match=message):
         write_release_bundles(
             snapshot,
@@ -733,5 +739,6 @@ def test_publish_complete_fit(
             model=model,
             fit_root=fit,
             skip_source_bundle=True,
+            verify_no_plaintext_emails=change != "email",
         )
     _assert_nothing_published(output)

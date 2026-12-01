@@ -48,8 +48,7 @@
   leftovers.
 - The scrubber removes everything either detector flags, so scrubbed text passes the scan.
 - `write_release_bundles.py` now scrubs free text by default: `--scrub-free-text-emails` became
-  `--no-scrub-free-text-emails`. Verification was already on by default
-  (`--no-verify-no-plaintext-emails` is unchanged).
+  `--no-scrub-free-text-emails`. Verification is on by default and mandatory when publishing a model or fit inputs.
 - `write_release_bundles.py` assembles the release in a sibling staging folder and renames it only
   after every check passes; any failure, including a corrupt gzip, leaves nothing at the output path.
   It redacts the source tree, and only verifies the replay, benchmark and pairwise trees: those

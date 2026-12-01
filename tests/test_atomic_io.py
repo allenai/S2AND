@@ -15,7 +15,7 @@ import pytest
 
 import s2and._atomic_io as atomic_io_module
 import s2and.consts as consts_module
-from s2and._atomic_io import exclusive_file_lock, write_fresh_json
+from s2and._atomic_io import exclusive_file_lock, replace_json, write_fresh_json
 from s2and._sha256 import is_lowercase_sha256, sha256_file
 
 
@@ -51,13 +51,17 @@ def test_write_fresh_json_publishes_240_character_basename(tmp_path: Path) -> No
 
 @pytest.mark.skipif(os.name != "posix", reason="file modes depend on POSIX umask")
 @pytest.mark.parametrize("mask, report_mode", [(0o022, 0o644), (0o027, 0o640)])
-def test_write_fresh_json_applies_umask(tmp_path: Path, mask: int, report_mode: int) -> None:
+@pytest.mark.parametrize("replace", [False, True])
+def test_json_publication_applies_umask(tmp_path: Path, mask: int, report_mode: int, replace: bool) -> None:
     report = tmp_path / "report.json"
     private = tmp_path / "private.json"
     previous = os.umask(mask)
     try:
         write_fresh_json(report, {})
         write_fresh_json(private, {}, private=True)
+        if replace:
+            replace_json(report, {"replaced": True})
+            replace_json(private, {"replaced": True}, private=True)
     finally:
         os.umask(previous)
 

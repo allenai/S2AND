@@ -239,7 +239,9 @@ def convert_requests(
         }
         intake = {**prior, **binding}
         _replace_json(
-            _permission_file(work, permission_sha256), {key: sorted(papers) for key, papers in permissions.items()}
+            _permission_file(work, permission_sha256),
+            {key: sorted(papers) for key, papers in permissions.items()},
+            private=True,
         )
         return _convert_datasets(
             by_name,
@@ -327,7 +329,7 @@ def _convert_datasets(
                 staged_manifest = write_arrow_artifact_manifest(artifact_manifest, staging)
                 record["dataset_manifest_sha256"] = sha256_file(staged_manifest)
                 record["permission_filtered_papers_sha256"] = _permission_digest(frozenset(filtered_papers))
-                _replace_json(work / f"{name}.filtered.json", {"papers": sorted(filtered_papers)})
+                _replace_json(work / f"{name}.filtered.json", {"papers": sorted(filtered_papers)}, private=True)
                 _replace_json(staging / SOURCE_RECORD, record)
                 pending[staging] = target
             manifests[name] = manifest.relative_to(root).as_posix()

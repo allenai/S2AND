@@ -184,9 +184,9 @@ def write_fresh_json(
     _publish_json(Path(path), payload, private=private, sort_keys=sort_keys, replace=False)
 
 
-def replace_json(path: Path, payload: Mapping[str, Any] | Sequence[Any]) -> None:
-    """Atomically replace a JSON file with sorted, UTF-8 content and LF endings."""
-    _publish_json(path, payload, private=False, sort_keys=True, replace=True)
+def replace_json(path: Path, payload: Mapping[str, Any] | Sequence[Any], *, private: bool = False) -> None:
+    """Replace UTF-8 JSON atomically, with mode 0600 before umask when private."""
+    _publish_json(path, payload, private=private, sort_keys=True, replace=True)
 
 
 def _publish_json(

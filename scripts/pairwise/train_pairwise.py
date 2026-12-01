@@ -31,6 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from s2and import model_pairwise  # noqa: E402
 from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.arrow_inputs import ArrowDataset  # noqa: E402
 from s2and.consts import MAX_FAST_PLAN_LEAVES, MAX_QUICKSCORER_LEAVES  # noqa: E402
@@ -458,6 +459,7 @@ def _fit_pairwise_model(
     feature_prefix: str,
     monotone_constraints: Any,
     feature_names: list[str],
+    validation_groups: np.ndarray,
     incumbent: Mapping[str, Any] | None = None,
     fixed: Mapping[str, Any] | None = None,
 ) -> tuple[PairwiseModeler, float, dict[str, Any]]:
@@ -472,6 +474,7 @@ def _fit_pairwise_model(
     y_train = _load_staged_array(arrays["y_train"])
     X_val = _load_staged_array(arrays[f"{feature_prefix}X_val"])
     y_val = _load_staged_array(arrays["y_val"])
+    applied = {}
     if fixed is not None:
         # Fit the search's own estimator with known parameters and skip the search, so a
         # refit on corrected data repeats the chosen recipe exactly.
@@ -481,30 +484,27 @@ def _fit_pairwise_model(
         if monotone_constraints is not None:
             applied["monotone_constraints"] = monotone_constraints
         model.estimator.set_params(**applied)
-        model.fit(X_train, y_train, X_val, y_val, feature_names=feature_names)
-        _validate_native_lightgbm_model(model, role)
-        # Record what the booster used, so the summary can seed a later refit unchanged.
-        model.best_params = applied
-        validation_roc_auc = _finite_validation_roc_auc(roc_auc_score(y_val, model.predict_proba(X_val)[:, 1]))
-        gc.collect()
-        return model, validation_roc_auc, {"selected_source": "fixed", "fixed_validation_roc_auc": validation_roc_auc}
     # Capture the shared settings before the search adds trial parameters.
     search_defaults = model.estimator.get_params() if incumbent is not None else {}
     # Named fits write feature names into the saved boosters, as in the released 1.3 model.
-    model.fit(X_train, y_train, X_val, y_val, feature_names=feature_names)
+    model.fit(X_train, y_train, X_val, y_val, feature_names=feature_names, validation_groups=validation_groups)
     _validate_native_lightgbm_model(model, role)
-    validation_roc_auc = _finite_validation_roc_auc(roc_auc_score(y_val, model.predict_proba(X_val)[:, 1]))
-    selection: dict[str, Any] = {
-        "selected_source": "search",
-        "search_validation_roc_auc": validation_roc_auc,
-    }
-    fitted_num_trees = getattr(model, "fitted_num_trees", None)
+    selected_probabilities = model.predict_proba(X_val)[:, 1]
+    mean_auc, aucs_by_dataset = model_pairwise.validation_roc_auc_scores(
+        y_val, selected_probabilities, validation_groups
+    )
+    source = "search" if fixed is None else "fixed"
+    selection: dict[str, Any] = {"selected_source": source, f"{source}_validation_dataset_mean_roc_auc": mean_auc}
+    if fixed is not None:
+        # Record the applied parameters so the summary can seed a later refit.
+        model.best_params = applied
+    fitted_num_trees = model.fitted_num_trees if fixed is None else None
     if fitted_num_trees is not None:
         selection["search_num_trees"] = fitted_num_trees
-    fitted_total_leaves = getattr(model, "fitted_total_leaves", None)
+    fitted_total_leaves = model.fitted_total_leaves if fixed is None else None
     if fitted_total_leaves is not None:
         selection["search_total_leaves"] = fitted_total_leaves
-    if incumbent is not None:
+    if incumbent is not None and fixed is None:
         # A known configuration competes on the same train and validation rows; it wins ties,
         # so the search must improve on it to replace it.
         # Use the run's thread budget, random state, and feature constraints for both candidates.
@@ -520,14 +520,18 @@ def _fit_pairwise_model(
         probabilities = np.asarray(
             classifier.predict_proba(_validated_classifier_features(classifier, X_val)), dtype=np.float64
         )[:, 1]
-        incumbent_roc_auc = _finite_validation_roc_auc(roc_auc_score(y_val, probabilities))
-        selection["incumbent_validation_roc_auc"] = incumbent_roc_auc
-        if incumbent_roc_auc >= validation_roc_auc:
+        incumbent_mean_auc, incumbent_aucs = model_pairwise.validation_roc_auc_scores(
+            y_val, probabilities, validation_groups
+        )
+        selection["incumbent_validation_dataset_mean_roc_auc"] = incumbent_mean_auc
+        if incumbent_mean_auc >= mean_auc:
             model.classifier = classifier
             model.best_params = applied
-            validation_roc_auc = incumbent_roc_auc
+            selected_probabilities, mean_auc, aucs_by_dataset = probabilities, incumbent_mean_auc, incumbent_aucs
             selection["selected_source"] = "incumbent"
     gc.collect()
+    validation_roc_auc = _finite_validation_roc_auc(roc_auc_score(y_val, selected_probabilities))
+    selection.update(validation_dataset_mean_roc_auc=mean_auc, validation_roc_auc_by_dataset=aucs_by_dataset)
     return model, validation_roc_auc, selection
 
 
@@ -750,21 +754,22 @@ def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
 
         validation_dataset_names = tuple(name for name in plan.dataset_names if name != "augmented")
         union_members = {
-            "X_train": plan.dataset_names,
-            "y_train": plan.dataset_names,
-            "nameless_X_train": plan.dataset_names,
-            "X_val": validation_dataset_names,
-            "y_val": validation_dataset_names,
-            "nameless_X_val": validation_dataset_names,
+            role: [(name, staged_datasets[name][role]) for name in names]
+            + [("mined", paths[role]) for paths in mined_arrays if role in paths]
+            for split, names in (("train", plan.dataset_names), ("val", validation_dataset_names))
+            for role in (f"X_{split}", f"y_{split}", f"nameless_X_{split}")
         }
-        union_arrays = {
-            role: _concatenate_staged_arrays(
-                matrix_work_dir / f"union_{role}.npy",
-                [staged_datasets[name][role] for name in names]
-                + [paths[role] for paths in mined_arrays if role in paths],
-            )
-            for role, names in union_members.items()
+        union_arrays: dict[str, Path] = {
+            role: _concatenate_staged_arrays(matrix_work_dir / f"union_{role}.npy", [path for _, path in sources])
+            for role, sources in union_members.items()
         }
+        validation_labels = union_members["y_val"]
+        if "mined" in validation_dataset_names and len(validation_labels) > len(validation_dataset_names):
+            raise ValueError("The validation group name 'mined' is reserved for mined pairs")
+        validation_groups = np.repeat(
+            [name for name, _ in validation_labels],
+            [_load_staged_array(path).shape[0] for _, path in validation_labels],
+        )
 
         logger.info("fitting pairwise model")
         union_classifier, main_validation_roc_auc, main_selection = _fit_pairwise_model(
@@ -773,6 +778,7 @@ def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
             feature_prefix="",
             monotone_constraints=monotone_constraints,
             feature_names=featurizer_info.get_feature_names(),
+            validation_groups=validation_groups,
             incumbent=incumbents.get("main"),
             fixed=fixed_parameters.get("main"),
         )
@@ -784,6 +790,7 @@ def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
             feature_prefix="nameless_",
             monotone_constraints=nameless_monotone_constraints,
             feature_names=nameless_featurizer_info.get_feature_names(),
+            validation_groups=validation_groups,
             incumbent=incumbents.get("nameless"),
             fixed=fixed_parameters.get("nameless"),
         )

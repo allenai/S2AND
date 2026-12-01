@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from hyperopt import hp
 from lightgbm import LGBMClassifier
+from sklearn.metrics import roc_auc_score
 
 from s2and import production_training_contract
 from s2and._sha256 import sha256_file
@@ -344,22 +345,29 @@ def test_selected_validation_roc_auc_must_be_finite() -> None:
 
 
 @pytest.mark.parametrize(
-    ("incumbent_auc", "overrides", "selected"),
-    [(0.9, {}, "incumbent"), (0.8, {}, "search"), (0.9, {"monotone_constraints_method": "basic"}, "incumbent")],
-    ids=["tie-keeps-incumbent", "search-better", "explicit-method"],
+    ("best_mean", "overrides", "selected"),
+    [
+        ("tie", {}, "incumbent"),
+        ("search", {}, "search"),
+        ("incumbent", {"monotone_constraints_method": "basic"}, "incumbent"),
+    ],
+    ids=["tie-keeps-incumbent", "search-better", "incumbent-better"],
 )
 def test_incumbent_parameters_compete_with_the_search_winner(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    incumbent_auc: float,
+    best_mean: str,
     overrides: dict[str, str],
     selected: str,
 ) -> None:
-    rng = np.random.default_rng(0)
+    high_pooled = np.array([0.1, 0.9, 0.2, 0.8, 0.3, 0.7, 0.6, 0.4])
+    high_mean = np.array([0.1, 0.9, 0.2, 0.8, 0.65, 0.4, 0.05, 0.15])
+    groups = np.repeat(["large", "small"], [6, 2])
+    labels = np.tile([0, 1], 4)
+    features = np.column_stack((labels, np.arange(labels.size)))
     arrays = {}
     for split in ("train", "val"):
-        features = rng.normal(size=(64, 2))
-        for key, values in ((f"X_{split}", features), (f"y_{split}", (features[:, 0] > 0).astype(np.int8))):
+        for key, values in ((f"X_{split}", features), (f"y_{split}", labels)):
             arrays[key] = tmp_path / f"{key}.npy"
             np.save(arrays[key], values)
     searched = {"num_leaves": 7, "n_estimators": 5, "monotone_penalty": 1, "min_child_samples": 5}
@@ -380,10 +388,15 @@ def test_incumbent_parameters_compete_with_the_search_winner(
     incumbent_file = tmp_path / "incumbent.json"
     incumbent = {**searched, **overrides, "n_jobs": 20, "random_state": 7, "monotone_constraints": "0,0"}
     incumbent_file.write_text(json.dumps({"main": incumbent}), encoding="utf-8", newline="\n")
-    search_auc = 0.9
-    scores = iter([search_auc, incumbent_auc])
+    search_scores = high_pooled if best_mean == "incumbent" else high_mean
+    incumbent_scores = high_pooled if best_mean == "search" else high_mean
+
+    def predict(estimator: LGBMClassifier, *_args: Any) -> np.ndarray:
+        scores = incumbent_scores if len(fits) == 3 and estimator is fits[2][0] else search_scores
+        return np.column_stack((1 - scores, scores))
+
     monkeypatch.setattr(train_pairwise, "PairwiseModeler", one_trial)
-    monkeypatch.setattr(train_pairwise, "roc_auc_score", lambda *_args: next(scores))
+    monkeypatch.setattr(LGBMClassifier, "predict_proba", predict)
     monkeypatch.setattr(LGBMClassifier, "fit", record_fit)
     args = _args(tmp_path, n_iter=1, n_jobs=1)
 
@@ -393,6 +406,7 @@ def test_incumbent_parameters_compete_with_the_search_winner(
         feature_prefix="",
         monotone_constraints="1,0",
         feature_names=["left", "right"],
+        validation_groups=groups,
         incumbent=train_pairwise._load_incumbent_parameters(incumbent_file)["main"],
     )
 
@@ -410,9 +424,20 @@ def test_incumbent_parameters_compete_with_the_search_winner(
     assert trial_fit == {}
     assert refit_fit == incumbent_fit == {"feature_name": ["left", "right"]}
     assert selection["selected_source"] == selected
-    assert selection["search_validation_roc_auc"] == search_auc
-    assert selection["incumbent_validation_roc_auc"] == incumbent_auc
-    assert auc == max(search_auc, incumbent_auc)
+    scores_by_source = {"search": search_scores, "incumbent": incumbent_scores}
+    for source, scores in scores_by_source.items():
+        by_dataset = {
+            name: roc_auc_score(labels[groups == name], scores[groups == name]) for name in ("large", "small")
+        }
+        expected_mean = sum(by_dataset.values()) / len(by_dataset)
+        assert selection[f"{source}_validation_dataset_mean_roc_auc"] == expected_mean
+        if source == selected:
+            assert selection["validation_roc_auc_by_dataset"] == by_dataset
+            assert selection["validation_dataset_mean_roc_auc"] == expected_mean
+            assert auc == roc_auc_score(labels, scores)
+    if best_mean != "tie":
+        other = "incumbent" if selected == "search" else "search"
+        assert auc < roc_auc_score(labels, scores_by_source[other])
     if selected == "incumbent":
         assert model.classifier is candidate
         assert model.best_params == incumbent_params

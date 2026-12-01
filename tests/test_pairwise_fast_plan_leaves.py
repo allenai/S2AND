@@ -9,7 +9,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from hyperopt import hp
 from hyperopt.pyll import stochastic
+from sklearn.base import BaseEstimator
 
 from s2and.consts import MAX_FAST_PLAN_LEAVES, MAX_QUICKSCORER_LEAVES
 from s2and.incremental_linking_training.classic import _build_classic_classifier
@@ -90,10 +92,21 @@ def test_fixed_parameters_fit_both_heads_without_search(tmp_path: Path) -> None:
 
     # Featurizer info supplies the constraints as a comma-separated string.
     model, auc, selection = train_pairwise._fit_pairwise_model(
-        args, arrays, feature_prefix="", monotone_constraints="1,0,0", feature_names=["a", "b", "c"], fixed=fixed
+        args,
+        arrays,
+        feature_prefix="",
+        monotone_constraints="1,0,0",
+        feature_names=["a", "b", "c"],
+        validation_groups=np.repeat("toy", 80),
+        fixed=fixed,
     )
 
-    assert selection == {"selected_source": "fixed", "fixed_validation_roc_auc": auc}
+    assert selection == {
+        "selected_source": "fixed",
+        "fixed_validation_dataset_mean_roc_auc": auc,
+        "validation_dataset_mean_roc_auc": auc,
+        "validation_roc_auc_by_dataset": {"toy": auc},
+    }
     # The summary records the applied values, not the file's overridden ones.
     assert model.best_params == {**fixed, "n_jobs": 1, "monotone_constraints": "1,0,0"}
     assert model.hyperopt_trials_store == {}
@@ -130,6 +143,7 @@ def test_fixed_pairwise_fit_rejects_nonfinite_leaves(tmp_path: Path, prefix: str
             feature_prefix=prefix,
             monotone_constraints=None,
             feature_names=["score"],
+            validation_groups=np.repeat("toy", 64),
             fixed={"learning_rate": 1.75e308, "n_estimators": 2, "num_leaves": 2},
         )
 
@@ -184,14 +198,64 @@ def test_train_pairwise_search_uses_quickscorer_leaf_cap_and_records_forest_size
 
     args = argparse.Namespace(n_iter=2, n_jobs=1)
     model, auc, selection = train_pairwise._fit_pairwise_model(
-        args, arrays, feature_prefix="", monotone_constraints="1,0,0", feature_names=["a", "b", "c"]
+        args,
+        arrays,
+        feature_prefix="",
+        monotone_constraints="1,0,0",
+        feature_names=["a", "b", "c"],
+        validation_groups=np.repeat("toy", 80),
     )
 
     assert model.max_leaves == MAX_QUICKSCORER_LEAVES
     assert model.best_params["num_leaves"] <= MAX_QUICKSCORER_LEAVES
     assert selection["selected_source"] == "search"
-    assert selection["search_validation_roc_auc"] == auc
+    assert selection["search_validation_dataset_mean_roc_auc"] == auc
     assert isinstance(selection["search_num_trees"], int)
     assert selection["search_num_trees"] > 0
     assert isinstance(selection["search_total_leaves"], int)
     assert selection["search_total_leaves"] >= selection["search_num_trees"]
+
+
+class _PrecomputedScores(BaseEstimator):
+    def __init__(self, candidate: int = 0):
+        self.candidate = candidate
+
+    def fit(self, _features: np.ndarray, _labels: np.ndarray) -> _PrecomputedScores:
+        return self
+
+    def predict_proba(self, candidates: np.ndarray) -> np.ndarray:
+        scores = candidates[:, self.candidate]
+        return np.column_stack((1 - scores, scores))
+
+
+@pytest.mark.parametrize(
+    ("groups", "winner", "losses"),
+    [
+        (None, 0, {0: -15 / 16, 1: -13 / 16}),
+        (np.repeat(["large", "small"], [6, 2]), 1, {0: -0.5, 1: -(8 / 9 + 1) / 2}),
+    ],
+    ids=["pooled", "dataset-mean"],
+)
+def test_pairwise_search_uses_the_best_validation_score(
+    groups: np.ndarray | None, winner: int, losses: dict[int, float]
+) -> None:
+    scores = np.array(
+        [[0.1, 0.1], [0.9, 0.9], [0.2, 0.2], [0.8, 0.8], [0.3, 0.65], [0.7, 0.4], [0.6, 0.05], [0.4, 0.15]]
+    )
+    labels = np.tile([0, 1], 4)
+    model = PairwiseModeler(
+        estimator=_PrecomputedScores(), search_space={"candidate": hp.choice("candidate", [0, 1])}, n_iter=6
+    )
+    trials = model.fit(scores, labels, scores, labels, validation_groups=groups)
+
+    assert model.best_params == {"candidate": winner}
+    assert {trial["misc"]["vals"]["candidate"][0]: trial["result"]["loss"] for trial in trials.trials} == losses
+
+
+def test_pairwise_search_rejects_one_class_validation_group() -> None:
+    scores = np.array([[0.1], [0.9], [0.5]])
+    labels = np.array([0, 1, 1])
+    model = PairwiseModeler(estimator=_PrecomputedScores(), search_space={"candidate": 0}, n_iter=1)
+
+    with pytest.raises(ValueError, match="Validation group 'mined' must contain both classes"):
+        model.fit(scores, labels, scores, labels, validation_groups=np.array(["benchmark", "benchmark", "mined"]))

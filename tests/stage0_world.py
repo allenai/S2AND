@@ -50,12 +50,16 @@ def build_stage0_world(
     validation_blocks: tuple[str, ...] = ("b crane",),
     sampling_hazard: str | None = None,
     with_query: bool = False,
+    validation_negative: bool = False,
 ) -> Stage0World:
     """Build a real intake and frozen assignments with optional handoff hazards."""
     _, name_counts, _ = write_pairwise_artifacts(root)
     snapshot = root / "snapshot"
     papers = {"a ross": [10, 11, 12, 13, 14], "b crane": [20, 21], "c lane": [30]}
     clusters = {"a ross": ["x", "y", "x", "z", "x"], "b crane": ["x", "x"]}
+    if validation_negative:
+        papers["b crane"].append(22)
+        clusters["b crane"].append("y")
     if empty_block or all_ineligible_block:
         papers["e vale"] = [40]
         clusters["e vale"] = ["x"]
@@ -81,7 +85,7 @@ def build_stage0_world(
         }
         for block, labels in {
             "a ross": {10: first, 11: first, 12: second, 13: second},
-            "b crane": {20: first, 21: first},
+            "b crane": {20: first, 21: first, **({22: second} if validation_negative else {})},
             "c lane": {30: gate},
         }.items()
         for paper, orcid in labels.items()

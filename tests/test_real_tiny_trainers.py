@@ -146,7 +146,7 @@ def test_pairwise_bundle_adds_mined_pairs_to_both_heads_without_fitting_the_vali
     from s2and.featurizer import resolve_selection_pairs
     from tests.stage0_world import build_stage0_world
 
-    world = build_stage0_world(tmp_path)
+    world = build_stage0_world(tmp_path, validation_negative=True)
     name_counts = world.name_counts
     args = pairwise_training_args(
         tmp_path,
@@ -176,7 +176,7 @@ def test_pairwise_bundle_adds_mined_pairs_to_both_heads_without_fitting_the_vali
         encoding="utf-8",
     )
     expected = resolve_selection_pairs(_json_selection(files, "qian", args))
-    mined_labels = {"train": [1, 0, 0, 0, 0, 1], "val": [1]}
+    mined_labels = {"train": [1, 0, 0, 0, 0, 1], "val": [0, 0, 1]}
     fit = train_pairwise._fit_pairwise_model
     heads = []
     winning_params: dict[str, dict[str, Any]] = {}
@@ -187,16 +187,18 @@ def test_pairwise_bundle_adds_mined_pairs_to_both_heads_without_fitting_the_vali
         json.dumps({"main": incumbent, "nameless": incumbent}), encoding="utf-8", newline="\n"
     )
     # Force ties so both fits select and record an incumbent.
-    monkeypatch.setattr(train_pairwise, "roc_auc_score", lambda *_args: 0.5)
+    monkeypatch.setattr("sklearn.metrics.roc_auc_score", lambda *_args: 0.5)
 
     def confirm_union(*fit_args: Any, **kwargs: Any) -> Any:
         prefix = kwargs["feature_prefix"]
         heads.append(prefix)
         for split, benchmark_pairs in zip(("train", "val"), expected, strict=True):
             np.testing.assert_array_equal(
-                np.load(fit_args[1][f"y_{split}"])[len(benchmark_pairs) :], mined_labels[split]
+                np.sort(np.load(fit_args[1][f"y_{split}"])[len(benchmark_pairs) :]), sorted(mined_labels[split])
             )
+        np.testing.assert_array_equal(kwargs["validation_groups"], ["qian"] * len(expected[1]) + ["mined"] * 3)
         model, auc, selection = fit(*fit_args, **kwargs)
+        assert selection["validation_roc_auc_by_dataset"] == {"qian": 0.5, "mined": 0.5}
         params = model.classifier.get_params()
         for key in (f"{prefix}X_train", f"{prefix}X_val", "y_train", "y_val"):
             rows = np.load(fit_args[1][key])
@@ -221,7 +223,7 @@ def test_pairwise_bundle_adds_mined_pairs_to_both_heads_without_fitting_the_vali
             assert summary[f"{head}_{split}_rows"] == len(benchmark_pairs) + len(mined_labels[split])
     assert summary["mined_pairs_by_block"] == {
         "a ross": {"split": "train", "labeled_pairs": 6, "unscored_pairs": 2},
-        "b crane": {"split": "val", "labeled_pairs": 1, "unscored_pairs": 0},
+        "b crane": {"split": "val", "labeled_pairs": 3, "unscored_pairs": 0},
     }
     summary_path = args.output_dir / "reproducibility" / "pairwise_training_summary.json"
     saved_summary = json.loads(summary_path.read_text(encoding="utf-8"))

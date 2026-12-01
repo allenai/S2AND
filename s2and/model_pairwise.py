@@ -285,6 +285,26 @@ def _fitted_forest_size(estimator: Any) -> tuple[int | None, int | None]:
     return num_trees, total_leaves
 
 
+def validation_roc_auc_scores(
+    y_true: np.ndarray, y_score: np.ndarray, groups: np.ndarray | None
+) -> tuple[float, dict[str, float]]:
+    """Return mean and per-group ROC AUCs, or pooled ROC AUC without groups."""
+    from sklearn.metrics import roc_auc_score
+
+    if groups is None:
+        return float(roc_auc_score(y_true, y_score)), {}
+    if groups.shape != y_true.shape or not groups.size:
+        raise ValueError("validation_groups must contain one name per validation row and cannot be empty")
+    aucs = {}
+    for name in np.unique(groups):
+        mask = groups == name
+        labels = y_true[mask]
+        if np.unique(labels).size < 2:
+            raise ValueError(f"Validation group {str(name)!r} must contain both classes for ROC AUC")
+        aucs[str(name)] = float(roc_auc_score(labels, y_score[mask]))
+    return sum(aucs.values()) / len(aucs), aucs
+
+
 class PairwiseModeler:
     """
     Wrapper to learn the pairwise model + hyperparameter optimization
@@ -392,6 +412,7 @@ class PairwiseModeler:
         y_val: np.ndarray,
         *,
         feature_names: Sequence[str] | None = None,
+        validation_groups: np.ndarray | None = None,
     ) -> Trials | dict[Any, Any]:
         """
         Fits the classifier
@@ -410,6 +431,9 @@ class PairwiseModeler:
             column names for the final fit of a LightGBM estimator. Its saved
             booster then names features instead of using Column_N; the trees
             are unchanged.
+        validation_groups: optional one-dimensional array of str
+            one name per validation row, with both classes per group. Search maximizes
+            the unweighted mean of group ROC AUCs, or pooled AUC when omitted.
 
         Returns
         -------
@@ -417,7 +441,6 @@ class PairwiseModeler:
         """
         if len(self.search_space) > 0:
             from hyperopt import STATUS_OK, Trials, fmin, space_eval, tpe
-            from sklearn.metrics import roc_auc_score
 
             def obj(params):
                 params = {k: intify(v) for k, v in params.items()}
@@ -426,7 +449,7 @@ class PairwiseModeler:
                 y_pred_proba = np.asarray(self.estimator.predict_proba(X_val), dtype=np.float64)[:, 1]
                 num_trees, total_leaves = _fitted_forest_size(self.estimator)
                 return {
-                    "loss": -float(roc_auc_score(y_val, y_pred_proba)),
+                    "loss": -validation_roc_auc_scores(y_val, y_pred_proba, validation_groups)[0],
                     "status": STATUS_OK,
                     "num_trees": num_trees,
                     "total_leaves": total_leaves,

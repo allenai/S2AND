@@ -103,11 +103,11 @@ Unknown signatures remain in inference context but do not supply supervised labe
 Each head runs a 50-trial tree-structured Parzen estimator (TPE) search by default.
 `--incumbent-parameters` adds one known LightGBM configuration per head.
 The incumbent and the search candidates fit on the same training rows.
-The incumbent wins ties on validation area under the receiver operating characteristic curve (ROC AUC).
+The unweighted mean of per-dataset validation area under the receiver operating characteristic curve (ROC AUC) ranks trials and compares the winner with the incumbent, which wins ties.
 `--fixed-parameters` takes the same JSON shape for both heads and fits them directly, with no search.
 Use it to refit a chosen configuration after a data correction. Pass only one parameter option.
 The search and both parameter options limit `num_leaves` to 256 (`MAX_FAST_PLAN_LEAVES`).
-The training summary records the selected source and both validation scores.
+The training summary records the selected source, candidate dataset means, and the selected model’s pooled, mean, and per-dataset validation ROC AUCs.
 
 The output is an immutable pairwise-only model with `eps_calibration: "pending"` and placeholder EPS `0.5`.
 It contains both boosters and both required prediction fixtures.

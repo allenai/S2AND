@@ -14,6 +14,7 @@
   every platform; observations must be real numbers.
 - Pairwise incumbent fits inherit the search's LightGBM defaults, including the `advanced`
   method for monotone constraints, while honoring explicit recipe values in the incumbent file.
+  Both heads rank search trials and compare the winner with the incumbent by mean per-dataset validation ROC AUC.
 - Removed `Clusterer.fit`, `Clusterer.set_params`, and the clustering optimizer
   options. Train pairwise heads with `train_pairwise.py` and choose EPS with
   `release_pairwise.py calibrate-eps`. Supply a configured `FastCluster` to set

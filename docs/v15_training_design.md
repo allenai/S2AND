@@ -146,7 +146,8 @@ endpoints, fits only pairs with two ledger scores, and requires mined validation
 
 A new release fit competes against the shipped 1.4 recipes: copy
 `scripts/pairwise/pairwise_incumbent_v14.json` to `incumbents.json`. The fit records them as
-`incumbent_parameters`, which a later refit of that release reuses.
+`incumbent_parameters`, which a later refit of that release reuses. Each head selects the best trial by mean per-dataset validation ROC AUC,
+and the incumbent replaces it if its mean is at least as high.
 The trainer requires an existing Arrow-backed model plan. Run `scripts.release.write_release_bundles`
 on the prepared snapshot with `--model` omitted. Copy the contents of the `dataset` bundle and the
 `inference/name_counts_index` directory into one fresh root. The dataset manifests resolve the index

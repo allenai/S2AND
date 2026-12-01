@@ -29,6 +29,25 @@ is single-threaded.
 `Clusterer.n_jobs` updates estimators that expose an `n_jobs` parameter.
 Serial estimators, including decision trees inside fitted random forests, stay serial.
 
+### Batched model scoring
+
+On x86-64 CPUs with AVX2, eligible numerical models evaluate 128 or 256 rows
+together per Rayon work item. Smaller tails use the model's existing traversal.
+Fused pair scoring uses the same kernel inside each featurization worker.
+Both routes keep the original tree order.
+
+The batched kernel accepts forests with at least 16 trees and a largest tree
+of 8 to 256 leaves. It accepts numerical splits with ordinary or NaN missing
+handling, up to 256 input features, and at most 255 distinct thresholds per
+feature. The sum of those threshold counts must fit within 8,192, which caps
+the split masks at 512 KiB per active scoring thread. Eligibility depends on
+the fitted trees. Training examples per leaf have no direct effect.
+
+Each spawned process loads its own booster. With an outer process pool, divide
+the available compute threads among workers using `n_jobs` per process. For
+eight available compute threads, four processes can each use `n_jobs=2`.
+Warm workers reuse their loaded models across batches.
+
 ## Python preprocessing parallelism
 
 S2AND has two main Python preprocessing phases that can dominate end-to-end runtime:

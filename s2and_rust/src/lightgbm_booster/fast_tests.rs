@@ -634,7 +634,7 @@ fn assert_specialized_matches_baseline(
     label: &str,
 ) {
     let num_features = model.num_features;
-    let FastPlan::QuickScorer(kernel) = plan else {
+    let fast::Traversal::QuickScorer(kernel) = &plan.traversal else {
         panic!("{label}: not quickscorer");
     };
     let rows_f32: Vec<f32> = rows.iter().map(|value| *value as f32).collect();
@@ -885,6 +885,146 @@ fn chained_walks_cross_chunk_boundaries() {
     let expected = predict_rows(&model, &rows, num_features, 1, false);
     let actual = plan.predict_rows_specialized(&model, &rows, false, &spec);
     assert_same_bits(&actual, &expected, &rows, "chunk edges pruned");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn batched_leaf_indices_cover_all_bytes_and_tile_tails() {
+    let tree = balanced(
+        8,
+        &|_| 0,
+        &|level, position| ((2 * position + 1) << (7 - level)) as f64 - 0.5,
+        10,
+        &mut 0.0,
+    );
+    let mut trees = vec![Node::Leaf(0.0); 15];
+    trees.push(tree);
+    let model = parse(1, &trees);
+    let plan = FastPlan::build(&model).unwrap();
+    assert_eq!(
+        plan.has_batch_plan(),
+        std::arch::is_x86_feature_detected!("avx2")
+    );
+    // An odd stride visits all 256 leaves and changes every byte position in the tile.
+    let rows: Vec<f64> = (0..2049).map(|i| ((i * 73) % 256) as f64).collect();
+    for count in [127, 128, 129, 255, 256, 257, 383, 384, 385, 2049] {
+        assert_matches_baseline(&model, &plan, &rows[..count], "all leaf indices");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn batch_mask_budget_keeps_large_models_on_the_existing_traversal() {
+    let trees: Vec<_> = (0..33)
+        .map(|feature| {
+            balanced(
+                8,
+                &|_| feature,
+                &|level, position| ((2 * position + 1) << (7 - level)) as f64,
+                10,
+                &mut 0.0,
+            )
+        })
+        .collect();
+    // Each feature has 255 thresholds and two possible missing directions.
+    for features in [32, 33] {
+        let model = parse(features, &trees[..features]);
+        let plan = FastPlan::build(&model).unwrap();
+        assert_eq!(
+            plan.has_batch_plan(),
+            features == 32 && std::arch::is_x86_feature_detected!("avx2")
+        );
+        let rows = adversarial_rows(&model, 257, 219);
+        assert_matches_baseline(&model, &plan, &rows, "batch mask budget");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn high_thread_predict_rows_keeps_batch_plan_tiles_and_reuses_scratch() {
+    let mut rng = Rng(0xBA7C_4100_0000_0512);
+    let pool = |rng: &mut Rng| -> Vec<f64> {
+        let mut values = vec![f64::NEG_INFINITY, -K, -0.0, 0.0, K, 0.5, 1.0, f64::INFINITY];
+        values.extend((0..16).map(|_| (rng.unit() - 0.5) * 6.0));
+        values
+    };
+    let large_pools: Vec<Vec<f64>> = (0..6).map(|_| pool(&mut rng)).collect();
+    let large_trees: Vec<Node> = (0..24)
+        .map(|i| {
+            let leaves = if i == 0 { 64 } else { 8 + rng.below(56) };
+            random_tree(&mut rng, leaves, &large_pools, &NAN_AND_NONE_DECISION_TYPES)
+        })
+        .collect();
+    let large_model = parse(6, &large_trees);
+    let large_plan = FastPlan::build(&large_model).expect("large fast plan");
+    assert_eq!(large_plan.kernel_name(), "lockstep");
+
+    let small_pools: Vec<Vec<f64>> = (0..3).map(|_| pool(&mut rng)).collect();
+    let small_trees: Vec<Node> = (0..20)
+        .map(|i| {
+            let leaves = if i == 0 { 16 } else { 8 + rng.below(16) };
+            random_tree(&mut rng, leaves, &small_pools, &NAN_AND_NONE_DECISION_TYPES)
+        })
+        .collect();
+    let small_model = parse(3, &small_trees);
+    let small_plan = FastPlan::build(&small_model).expect("small fast plan");
+    assert_eq!(small_plan.kernel_name(), "quickscorer");
+
+    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    for (label, model, plan) in [
+        ("lockstep", &large_model, &large_plan),
+        ("quickscorer", &small_model, &small_plan),
+    ] {
+        assert_eq!(plan.has_batch_plan(), has_avx2, "{label}");
+        if has_avx2 {
+            assert_eq!(plan.predict_tile_rows(512, 10), 128, "{label} 512x10");
+            assert_eq!(plan.predict_tile_rows(512, 14), 128, "{label} 512x14");
+            assert_eq!(plan.predict_tile_rows(512, 50), 128, "{label} 512x50");
+            assert_eq!(plan.predict_tile_rows(1500, 10), 256, "{label} 1500x10");
+            assert!(plan.predict_tile_rows(127, 10) < 128, "{label} 127x10");
+        }
+        for row_count in [512, 600] {
+            let rows = adversarial_rows(model, row_count, 0x5120 ^ row_count as u64);
+            let rows_f32: Vec<f32> = rows.iter().map(|v| *v as f32).collect();
+            for apply_sigmoid in [false, true] {
+                let expected = predict_rows(model, &rows, model.num_features, 1, apply_sigmoid);
+                let actual = plan.predict_rows(model, &rows, 10, apply_sigmoid);
+                assert_same_bits(
+                    &actual,
+                    &expected,
+                    &rows,
+                    &format!("{label} rows={row_count} threads=10 sigmoid={apply_sigmoid} f64"),
+                );
+                let expected_f32 =
+                    predict_rows_f32(model, &rows_f32, model.num_features, 1, apply_sigmoid);
+                let actual_f32 = plan.predict_rows(model, &rows_f32, 10, apply_sigmoid);
+                assert_same_bits(
+                    &actual_f32,
+                    &expected_f32,
+                    &rows,
+                    &format!("{label} rows={row_count} threads=10 sigmoid={apply_sigmoid} f32"),
+                );
+            }
+        }
+    }
+    // Exercise reusing the same thread-local scratch from a larger model to a smaller one.
+    let large_rows = adversarial_rows(&large_model, 512, 0x1111);
+    let small_rows = adversarial_rows(&small_model, 512, 0x2222);
+    let _ = large_plan.predict_rows(&large_model, &large_rows, 1, false);
+    let expected_small = predict_rows(
+        &small_model,
+        &small_rows,
+        small_model.num_features,
+        1,
+        false,
+    );
+    let actual_small = small_plan.predict_rows(&small_model, &small_rows, 1, false);
+    assert_same_bits(
+        &actual_small,
+        &expected_small,
+        &small_rows,
+        "reused scratch shrink",
+    );
 }
 
 /// One stump on feature 0 per threshold in `values`, cycling through NaN/None

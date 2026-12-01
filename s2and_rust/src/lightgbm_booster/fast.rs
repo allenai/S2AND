@@ -12,6 +12,7 @@
 //! Dispatch is per model, never per tree. A single constant or stump uses the
 //! baseline; otherwise QuickScorer handles models whose trees all have at most
 //! [`MAX_QUICKSCORER_LEAVES`] leaves, and larger trees use lockstep traversal.
+//! Eligible batches on AVX2 use row masks to evaluate many rows at each split.
 //!
 //! Why the scores are bit-identical to the baseline:
 //! - **Bin keys.** Each feature's distinct thresholds form a strictly
@@ -40,6 +41,9 @@
 //! `f32` rows widen losslessly to `f64` before normalization; this is
 //! equivalent to the baseline's `f32` normalization followed by widening,
 //! because widening is exact and monotone.
+
+#[cfg(target_arch = "x86_64")]
+mod batch;
 
 use rayon::prelude::*;
 
@@ -95,7 +99,14 @@ impl FeatureValue for f32 {
 
 /// Exact fast scorer for one model.
 #[derive(Debug, Clone)]
-pub(super) enum FastPlan {
+pub(super) struct FastPlan {
+    pub(super) traversal: Traversal,
+    #[cfg(target_arch = "x86_64")]
+    batch: Option<batch::BatchPlan>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum Traversal {
     QuickScorer(QuickScorer),
     Lockstep(Lockstep),
 }
@@ -124,11 +135,23 @@ impl FastPlan {
             return None;
         }
         let keys = KeyTable::build(model)?;
-        if max_leaves <= MAX_QUICKSCORER_LEAVES {
-            QuickScorer::build(model, keys).map(Self::QuickScorer)
+        #[cfg(target_arch = "x86_64")]
+        let batch = batch::BatchPlan::build(model, &keys, max_leaves);
+        let traversal = if max_leaves <= MAX_QUICKSCORER_LEAVES {
+            Traversal::QuickScorer(QuickScorer::build(model, keys)?)
         } else {
-            Lockstep::build(model, keys).map(Self::Lockstep)
-        }
+            Traversal::Lockstep(Lockstep::build(model, keys)?)
+        };
+        Some(Self {
+            traversal,
+            #[cfg(target_arch = "x86_64")]
+            batch,
+        })
+    }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(super) fn has_batch_plan(&self) -> bool {
+        self.batch.is_some()
     }
 
     /// Raw margins from the portable kernels, skipping any CPU-specific
@@ -145,9 +168,9 @@ impl FastPlan {
             .chunks(num_features * TILE_ROWS)
             .zip(margins.chunks_mut(TILE_ROWS))
         {
-            match self {
-                Self::QuickScorer(kernel) => kernel.score_tile_generic(tile, scores),
-                Self::Lockstep(kernel) => kernel.score_tile(tile, scores),
+            match &self.traversal {
+                Traversal::QuickScorer(kernel) => kernel.score_tile_generic(tile, scores),
+                Traversal::Lockstep(kernel) => kernel.score_tile(tile, scores),
             }
         }
         margins
@@ -155,10 +178,34 @@ impl FastPlan {
 
     #[cfg(test)]
     pub(super) fn kernel_name(&self) -> &'static str {
-        match self {
-            Self::QuickScorer(_) => "quickscorer",
-            Self::Lockstep(_) => "lockstep",
+        match &self.traversal {
+            Traversal::QuickScorer(_) => "quickscorer",
+            Traversal::Lockstep(_) => "lockstep",
         }
+    }
+
+    /// Tile size used by `predict_rows`.
+    ///
+    /// Keeps enough work items for mid-size parallel batches while ensuring
+    /// batches eligible for `BatchPlan` stay at `>= batch::MIN_ROWS` (128) and
+    /// aligned to native batch tiles (`128` or `256`) instead of silently
+    /// shrinking below the batch threshold on high-thread workers.
+    pub(super) fn predict_tile_rows(&self, row_count: usize, num_threads: usize) -> usize {
+        if num_threads <= 1 {
+            return TILE_ROWS;
+        }
+        #[cfg(target_arch = "x86_64")]
+        let min_tile = if self.batch.is_some() && row_count >= batch::MIN_ROWS {
+            batch::MIN_ROWS
+        } else {
+            QUICKSCORER_ROWS
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let min_tile = QUICKSCORER_ROWS;
+        row_count
+            .div_ceil(num_threads)
+            .next_multiple_of(min_tile)
+            .clamp(min_tile, TILE_ROWS)
     }
 
     /// Scores rectangular rows; mirrors the baseline `predict_rows` contract.
@@ -169,17 +216,8 @@ impl FastPlan {
         num_threads: usize,
         apply_sigmoid: bool,
     ) -> Vec<f64> {
-        // Keep enough work items for mid-size parallel batches without changing
-        // the 256-row tiles used for larger batches or single-threaded calls.
         let row_count = rows.len() / model.num_features;
-        let tile_rows = if num_threads > 1 {
-            row_count
-                .div_ceil(num_threads)
-                .next_multiple_of(QUICKSCORER_ROWS)
-                .clamp(QUICKSCORER_ROWS, TILE_ROWS)
-        } else {
-            TILE_ROWS
-        };
+        let tile_rows = self.predict_tile_rows(row_count, num_threads);
         self.predict_rows_tiled(model, rows, num_threads, apply_sigmoid, tile_rows)
     }
 
@@ -195,10 +233,7 @@ impl FastPlan {
         spec: &RowSpecialization,
     ) -> Vec<f64> {
         let mut margins = vec![0.0; rows.len() / model.num_features];
-        match self {
-            Self::QuickScorer(kernel) => kernel.score_rows_specialized(rows, &mut margins, spec),
-            Self::Lockstep(kernel) => kernel.score_rows_specialized(rows, &mut margins, spec),
-        }
+        self.score_batch(model, rows, &mut margins, Some(spec));
         if apply_sigmoid {
             for raw in &mut margins {
                 *raw = model.raw_to_probability(*raw);
@@ -220,10 +255,7 @@ impl FastPlan {
         let row_count = rows.len() / num_features;
         let mut scores = vec![0.0; row_count];
         let score_tile = |(tile, margins): (&[F], &mut [f64])| {
-            match self {
-                Self::QuickScorer(kernel) => kernel.score_tile(tile, margins),
-                Self::Lockstep(kernel) => kernel.score_tile(tile, margins),
-            }
+            self.score_batch(model, tile, margins, None);
             if apply_sigmoid {
                 for raw in margins {
                     *raw = model.raw_to_probability(*raw);
@@ -242,6 +274,38 @@ impl FastPlan {
                 .for_each(score_tile);
         }
         scores
+    }
+
+    /// Score complete SIMD batches and pass the tail to the existing traversal.
+    fn score_batch<F: FeatureValue>(
+        &self,
+        _model: &LgbModel,
+        rows: &[F],
+        margins: &mut [f64],
+        spec: Option<&RowSpecialization>,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        let (rows, margins) = if let Some(plan) = &self.batch {
+            let keys = match &self.traversal {
+                Traversal::QuickScorer(kernel) => &kernel.keys,
+                Traversal::Lockstep(kernel) => &kernel.keys,
+            };
+            let done = plan.score(_model, keys, rows, margins);
+            (&rows[done * _model.num_features..], &mut margins[done..])
+        } else {
+            (rows, margins)
+        };
+        if margins.is_empty() {
+            return;
+        }
+        match (&self.traversal, spec) {
+            (Traversal::QuickScorer(k), Some(spec)) => {
+                k.score_rows_specialized(rows, margins, spec)
+            }
+            (Traversal::Lockstep(k), Some(spec)) => k.score_rows_specialized(rows, margins, spec),
+            (Traversal::QuickScorer(k), None) => k.score_tile(rows, margins),
+            (Traversal::Lockstep(k), None) => k.score_tile(rows, margins),
+        }
     }
 }
 

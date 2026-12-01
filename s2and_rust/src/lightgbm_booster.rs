@@ -17,7 +17,7 @@
 //! exhaustive proof over every model LightGBM can produce.
 //!
 //! Construction also builds an optional [`fast::FastPlan`]: QuickScorer or
-//! lockstep traversal over integer bin keys, which is bit-identical to the
+//! lockstep traversal, with batched AVX2 row masks for eligible models. All are bit-identical to the
 //! baseline traversal below by construction. Models outside its guards, such
 //! as Zero-missing splits, shared-child graphs, or more than 255 distinct
 //! thresholds for one feature, are scored by the baseline, which also serves

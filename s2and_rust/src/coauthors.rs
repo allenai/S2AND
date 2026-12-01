@@ -44,6 +44,8 @@ pub(crate) struct PaperCoauthors {
     /// key. Empty when n-gram features are not preprocessed.
     grams: Vec<(u32, u32)>,
     gram_total: u32,
+    /// Counts at the most frequent ranks, zero for absent grams.
+    dense_prefix: Option<Box<[u16; DENSE_PREFIX_LEN]>>,
 }
 
 /// A signature's own author on its paper, which its coauthors exclude.
@@ -350,11 +352,22 @@ impl PaperEntry {
             .sum();
         // Dense tables pay for themselves only across the many big papers of a
         // build that ranks grams by frequency.
-        let (grams, gram_total) = match name_grams.ranked {
-            Some(ranked) if occurrences >= DENSE_GRAM_SUM_MIN_OCCURRENCES => dense_gram_sum(
-                authors.iter().map(|(_, name)| name_grams.of(Some(*name))),
-                ranked,
-            ),
+        let (grams, gram_total, dense_prefix) = match name_grams.ranked {
+            Some(ranked) if occurrences >= DENSE_GRAM_SUM_MIN_OCCURRENCES => {
+                let (grams, gram_total) = dense_gram_sum(
+                    authors.iter().map(|(_, name)| name_grams.of(Some(*name))),
+                    ranked,
+                );
+                #[cfg(target_arch = "x86_64")]
+                let dense_prefix = if std::arch::is_x86_feature_detected!("avx2") {
+                    dense_gram_prefix(&grams)
+                } else {
+                    None
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let dense_prefix = None;
+                (grams, gram_total, dense_prefix)
+            }
             _ => {
                 let mut all_grams: Vec<(u32, u32)> = authors
                     .iter()
@@ -370,7 +383,7 @@ impl PaperEntry {
                         _ => grams.push((key, count)),
                     }
                 }
-                (grams, gram_total)
+                (grams, gram_total, None)
             }
         };
         if gram_total > MAX_PAPER_GRAM_TOTAL {
@@ -384,6 +397,7 @@ impl PaperEntry {
                 blocks,
                 grams,
                 gram_total: gram_total as u32,
+                dense_prefix,
             },
             authors,
             name_counts,
@@ -400,6 +414,20 @@ const RANKED_GRAMS_MIN_BIG_PAPERS: usize = 64;
 /// Thousand-author papers have tens of thousands of occurrences but far fewer
 /// distinct grams, so sorting only the distinct ones is cheaper.
 const DENSE_GRAM_SUM_MIN_OCCURRENCES: usize = 4096;
+
+/// Number of frequency ranks stored as dense counts on big papers.
+const DENSE_PREFIX_LEN: usize = 256;
+
+fn dense_gram_prefix(grams: &[(u32, u32)]) -> Option<Box<[u16; DENSE_PREFIX_LEN]>> {
+    let mut prefix = [0; DENSE_PREFIX_LEN];
+    for &(rank, count) in grams {
+        let Some(slot) = prefix.get_mut(rank as usize) else {
+            break;
+        };
+        *slot = u16::try_from(count).ok()?;
+    }
+    Some(Box::new(prefix))
+}
 
 thread_local! {
     /// Per-thread count table over gram ranks; all zero between uses.
@@ -875,6 +903,36 @@ fn for_each_common<T>(
 /// Gram entries compared per side per step by `gram_min_sum_avx2`.
 const GRAM_BLOCK: usize = 8;
 
+/// Above this ratio, scalar galloping also avoids the separate own-gram scan.
+#[cfg(target_arch = "x86_64")]
+const SIMD_GRAM_MERGE_MAX_RATIO: usize = 32;
+
+/// Skip full blocks below `target`, leaving any partial block for the tail.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn skip_gram_blocks(grams: &[(u32, u32)], start: usize, target: u32) -> usize {
+    let blocks = (grams.len() - start) / GRAM_BLOCK;
+    let below = |block: usize| grams[start + (block + 1) * GRAM_BLOCK - 1].0 < target;
+    // The caller already ruled out block zero. Gallop over the remaining
+    // block ends, then find the first block that can contain the target.
+    let mut low = 1;
+    let mut high = 1;
+    while high < blocks && below(high) {
+        low = high + 1;
+        high *= 2;
+    }
+    high = high.min(blocks);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if below(mid) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    start + low * GRAM_BLOCK
+}
+
 /// Sum, over the keys two sorted, key-distinct gram lists share, of the
 /// smaller count. Stops once the sum reaches `stop_at`: the result is the
 /// full sum when that is below `stop_at`, and otherwise a partial sum at or
@@ -920,14 +978,14 @@ unsafe fn gram_min_sum_avx2(grams1: &[(u32, u32)], grams2: &[(u32, u32)], stop_a
     let mut sums = _mm256_setzero_si256();
     while i + GRAM_BLOCK <= n1 && j + GRAM_BLOCK <= n2 {
         // A block entirely below the other side's block shares no key with
-        // it or with anything after it; skip it without the compare. Skewed
-        // lists spend most steps here.
-        if grams2.get_unchecked(j + GRAM_BLOCK - 1).0 < grams1.get_unchecked(i).0 {
-            j += GRAM_BLOCK;
+        // it or with anything after it. Skip runs of such blocks together.
+        let (first1, first2) = (grams1.get_unchecked(i).0, grams2.get_unchecked(j).0);
+        if grams2.get_unchecked(j + GRAM_BLOCK - 1).0 < first1 {
+            j = skip_gram_blocks(grams2, j, first1);
             continue;
         }
-        if grams1.get_unchecked(i + GRAM_BLOCK - 1).0 < grams2.get_unchecked(j).0 {
-            i += GRAM_BLOCK;
+        if grams1.get_unchecked(i + GRAM_BLOCK - 1).0 < first2 {
+            i = skip_gram_blocks(grams1, i, first2);
             continue;
         }
         let (keys1, counts1) = load(grams1, i);
@@ -956,6 +1014,35 @@ unsafe fn gram_min_sum_avx2(grams1: &[(u32, u32)], grams2: &[(u32, u32)], stop_a
         j += usize::from(key2 <= key1);
     }
     sum
+}
+
+/// Sum the unsigned minimum count at each rank in the two prefixes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dense_prefix_min_sum_avx2(
+    prefix1: &[u16; DENSE_PREFIX_LEN],
+    prefix2: &[u16; DENSE_PREFIX_LEN],
+) -> u64 {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_si256();
+    let (mut low, mut high) = (zero, zero);
+    for (first, second) in prefix1.chunks_exact(16).zip(prefix2.chunks_exact(16)) {
+        // SAFETY: Each slice has 16 u16 counts, exactly one unaligned vector.
+        let (a, b) = unsafe {
+            (
+                _mm256_loadu_si256(first.as_ptr().cast()),
+                _mm256_loadu_si256(second.as_ptr().cast()),
+            )
+        };
+        let minima = _mm256_min_epu16(a, b);
+        // Zero-extend counts before summing so all u16 values are valid.
+        low = _mm256_add_epi32(low, _mm256_unpacklo_epi16(minima, zero));
+        high = _mm256_add_epi32(high, _mm256_unpackhi_epi16(minima, zero));
+    }
+    let mut lanes = [0u32; 8];
+    // SAFETY: The destination holds all eight u32 lanes.
+    unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), _mm256_add_epi32(low, high)) };
+    u64::from(lanes.iter().sum::<u32>())
 }
 
 /// Count of `key` in a sorted gram list, found by scanning forward from the
@@ -1120,9 +1207,16 @@ fn removed_gram_jaccard_with(
         (paper2.grams.len(), paper1.grams.len())
     };
     #[cfg(target_arch = "x86_64")]
+    let simd_merge =
+        shorter >= GRAM_BLOCK && longer < shorter.saturating_mul(SIMD_GRAM_MERGE_MAX_RATIO);
+    #[cfg(target_arch = "x86_64")]
+    let prefixes = paper1
+        .dense_prefix
+        .as_deref()
+        .zip(paper2.dense_prefix.as_deref());
+    #[cfg(target_arch = "x86_64")]
     if allow_simd
-        && shorter >= GRAM_BLOCK
-        && longer < shorter.saturating_mul(SIMD_MERGE_MAX_RATIO)
+        && (simd_merge || prefixes.is_some())
         && std::arch::is_x86_feature_detected!("avx2")
     {
         // Removing the own authors lowers a shared gram's smaller count by
@@ -1130,14 +1224,22 @@ fn removed_gram_jaccard_with(
         // sum minus both own totals; past this bound it is at the cap.
         let stop_at =
             GRAM_SIMILARITY_DENOMINATOR_MAX_COUNT + u64::from(own_total1) + u64::from(own_total2);
-        // SAFETY: AVX2 was detected above.
-        let shared = unsafe { gram_min_sum_avx2(&paper1.grams, &paper2.grams, stop_at) };
-        if shared >= stop_at {
-            return 1.0;
+        if let Some((prefix1, prefix2)) = prefixes {
+            // SAFETY: AVX2 was detected above.
+            if unsafe { dense_prefix_min_sum_avx2(prefix1, prefix2) } >= stop_at {
+                return 1.0;
+            }
         }
-        // SAFETY: AVX2 was detected above.
-        let intersection = shared - unsafe { own_gram_excess_avx2(paper1, own1, paper2, own2) };
-        return capped_gram_jaccard(intersection, sum1, sum2);
+        if simd_merge {
+            // SAFETY: AVX2 was detected above.
+            let shared = unsafe { gram_min_sum_avx2(&paper1.grams, &paper2.grams, stop_at) };
+            if shared >= stop_at {
+                return 1.0;
+            }
+            // SAFETY: AVX2 was detected above.
+            let intersection = shared - unsafe { own_gram_excess_avx2(paper1, own1, paper2, own2) };
+            return capped_gram_jaccard(intersection, sum1, sum2);
+        }
     }
     let _ = (allow_simd, shorter, longer);
     let mut own1 = OwnGramCursor {
@@ -1589,10 +1691,9 @@ mod tests {
         let paper = |grams: Vec<(u32, u32)>| {
             let gram_total = grams.iter().map(|(_, count)| *count).sum();
             PaperCoauthors {
-                names: Vec::new(),
-                blocks: Vec::new(),
                 grams,
                 gram_total,
+                ..PaperCoauthors::default()
             }
         };
         let mut saturated = 0;
@@ -1605,13 +1706,180 @@ mod tests {
                 *count *= scale;
             }
             let (own1, own2) = (own_of(&mut rng, &first), own_of(&mut rng, &second));
-            let (paper1, paper2) = (paper(first), paper(second));
+            let with_prefix = round % 3 == 0;
+            let (paper1, paper2) = if with_prefix {
+                (
+                    paper_with_grams(first, true),
+                    paper_with_grams(second, true),
+                )
+            } else {
+                (paper(first), paper(second))
+            };
             let simd = removed_gram_jaccard_with(&paper1, &own1, &paper2, &own2, true);
             let scalar = removed_gram_jaccard_with(&paper1, &own1, &paper2, &own2, false);
             assert_eq!(simd.to_bits(), scalar.to_bits(), "round {round}");
             saturated += usize::from(simd == 1.0);
         }
         assert!(saturated > 1_000, "{saturated}");
+    }
+
+    fn paper_with_grams(grams: Vec<(u32, u32)>, with_prefix: bool) -> PaperCoauthors {
+        PaperCoauthors {
+            dense_prefix: with_prefix.then(|| dense_gram_prefix(&grams)).flatten(),
+            gram_total: grams.iter().map(|(_, count)| *count).sum(),
+            grams,
+            ..PaperCoauthors::default()
+        }
+    }
+
+    fn assert_gram_parity(
+        paper1: &PaperCoauthors,
+        own1: &[(u32, u32)],
+        paper2: &PaperCoauthors,
+        own2: &[(u32, u32)],
+        expected: f64,
+    ) {
+        let scalar = removed_gram_jaccard_with(paper1, own1, paper2, own2, false);
+        let simd = removed_gram_jaccard_with(paper1, own1, paper2, own2, true);
+        assert_eq!(scalar.to_bits(), expected.to_bits());
+        assert_eq!(simd.to_bits(), scalar.to_bits());
+    }
+
+    #[test]
+    fn paper_build_stores_only_eligible_dense_prefixes() {
+        let build = |ranked: bool, occurrences, count| {
+            let mut entries: Vec<_> = (0..occurrences).map(|rank| (rank, 1)).collect();
+            entries[DENSE_PREFIX_LEN - 1].1 = count;
+            entries[DENSE_PREFIX_LEN].1 = 65_536;
+            let names = NameGrams {
+                offsets: vec![0, occurrences],
+                entries,
+                ranked: ranked.then_some(occurrences as usize),
+            };
+            PaperEntry::build("1", vec![(0, 0)], &[0], &names)
+                .unwrap()
+                .coauthors
+        };
+        let big = DENSE_GRAM_SUM_MIN_OCCURRENCES as u32;
+        let eligible = build(true, big, 65_535);
+        assert_eq!(eligible.dense_prefix.as_ref().unwrap()[255], 65_535);
+        assert_eq!(eligible.grams[256], (256, 65_536));
+        let overflow = build(true, big, 65_536);
+        assert!(overflow.dense_prefix.is_none());
+        assert!(build(false, big, 65_535).dense_prefix.is_none());
+        assert!(build(true, big - 1, 65_535).dense_prefix.is_none());
+        // An overflowing paper still participates in the exact merge.
+        let own = &[(255, 65_535), (256, 65_536)];
+        assert_gram_parity(&eligible, own, &overflow, own, 4094.0 / 4095.0);
+    }
+
+    #[test]
+    fn dense_prefix_sums_full_unsigned_counts_above_u16() {
+        let paper1 = paper_with_grams(vec![(0, 65_535), (255, 65_535), (256, 65_536)], true);
+        let paper2 = paper_with_grams(vec![(0, 65_535), (255, 65_534), (256, 25)], true);
+        let own1 = &[(256, 65_536)];
+        let own2 = &[(255, 5_000)];
+        assert_gram_parity(&paper1, own1, &paper2, own2, 1.0);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected above.
+            let sum = unsafe {
+                dense_prefix_min_sum_avx2(
+                    paper1.dense_prefix.as_deref().unwrap(),
+                    paper2.dense_prefix.as_deref().unwrap(),
+                )
+            };
+            assert_eq!(sum, 131_069);
+        }
+        // Discriminate unsigned _mm256_min_epu16 from signed _mm256_min_epi16:
+        // values >= 32,768 wrap negative under signed compare and would flip the minimum.
+        let high = paper_with_grams(vec![(0, 65_535), (1, 40_000)], true);
+        let low = paper_with_grams(vec![(0, 1), (1, 100)], true);
+        assert_gram_parity(&high, &[], &low, &[], 101.0 / 5000.0);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected above.
+            let sum = unsafe {
+                dense_prefix_min_sum_avx2(
+                    high.dense_prefix.as_deref().unwrap(),
+                    low.dense_prefix.as_deref().unwrap(),
+                )
+            };
+            assert_eq!(sum, 101);
+        }
+    }
+
+    #[test]
+    fn dense_prefix_preserves_the_saturation_boundary() {
+        let own1 = &[(1, 40)];
+        let own2 = &[(255, 35)];
+        for (shared, expected) in [(5_074, 4999.0 / 5000.0), (5_075, 1.0), (5_076, 1.0)] {
+            let common = [(1, 100), (127, shared - 200), (255, 100)];
+            let mut grams1 = common.to_vec();
+            grams1.push((256, 100));
+            let mut grams2 = common.to_vec();
+            grams2.push((257, 100));
+            let (paper1, paper2) = (
+                paper_with_grams(grams1, true),
+                paper_with_grams(grams2, true),
+            );
+            assert_gram_parity(&paper1, own1, &paper2, own2, expected);
+        }
+    }
+
+    #[test]
+    fn dense_prefix_fallback_subtracts_own_grams_across_the_boundary() {
+        let paper = paper_with_grams((250..266).map(|key| (key, 400)).collect(), true);
+        let own1 = &[(255, 395), (256, 400), (257, 300)];
+        let own2 = &[(254, 395), (255, 200), (258, 200)];
+        assert_gram_parity(&paper, own1, &paper, own2, 4710.0 / 5000.0);
+        assert_gram_parity(&paper, &paper.grams, &paper, own2, f64::NAN);
+        let mut mixed = paper.clone();
+        mixed.dense_prefix = None;
+        assert_gram_parity(&mixed, own1, &paper, own2, 4710.0 / 5000.0);
+    }
+
+    #[test]
+    fn gram_block_skips_keep_matches_in_skewed_lists() {
+        for small_len in [8, 17, 24, 32] {
+            for large_len in [1_000, 3_001, 15_000] {
+                let large = paper_with_grams((0..large_len).map(|i| (2 * i, 2)).collect(), false);
+                for (offset, parity) in [
+                    (0, 0),
+                    (large_len / 2, 0),
+                    (large_len - small_len, 0),
+                    (0, 1),
+                    (large_len + 5, 0),
+                ] {
+                    let small = paper_with_grams(
+                        (offset..offset + small_len)
+                            .map(|i| (2 * i + parity, 3))
+                            .collect(),
+                        false,
+                    );
+                    let shared = if parity == 0 && offset < large_len {
+                        2 * small_len
+                    } else {
+                        0
+                    };
+                    let expected = f64::from(shared)
+                        / f64::from((large.gram_total + small.gram_total - shared).min(5000));
+                    assert_gram_parity(&small, &[], &large, &[], expected);
+                    assert_gram_parity(&large, &[], &small, &[], expected);
+                    #[cfg(target_arch = "x86_64")]
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        // SAFETY: AVX2 was detected above.
+                        let (forward, reverse) = unsafe {
+                            (
+                                gram_min_sum_avx2(&small.grams, &large.grams, u64::MAX),
+                                gram_min_sum_avx2(&large.grams, &small.grams, u64::MAX),
+                            )
+                        };
+                        assert_eq!((forward, reverse), (u64::from(shared), u64::from(shared)));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1626,10 +1894,9 @@ mod tests {
             let grams = grams(scale);
             let gram_total = grams.iter().map(|(_, count)| *count).sum();
             PaperCoauthors {
-                names: Vec::new(),
-                blocks: Vec::new(),
                 grams,
                 gram_total,
+                ..PaperCoauthors::default()
             }
         };
         let (paper1, paper2) = (paper(40), paper(55));
@@ -1640,10 +1907,9 @@ mod tests {
             let grams: Vec<(u32, u32)> = grams(scale).into_iter().take(40).collect();
             let gram_total = grams.iter().map(|(_, count)| *count).sum();
             PaperCoauthors {
-                names: Vec::new(),
-                blocks: Vec::new(),
                 grams,
                 gram_total,
+                ..PaperCoauthors::default()
             }
         };
         let (small1, small2) = (small(2), small(3));

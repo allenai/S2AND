@@ -103,8 +103,6 @@ class RawArrowPlanBundle:
     query_views: tuple[QueryView, ...]
     query_authors: tuple[str, ...]
     seed_signature_ids: tuple[str, ...] | None
-    # None when the planner omitted the member lists (``include_component_members``).
-    component_members: Mapping[str, tuple[str, ...]] | None
     telemetry: Mapping[str, Any] | None
     row_count: int
     pair_count: int
@@ -117,8 +115,8 @@ class RawArrowPlanBundle:
     retrieval_scores: np.ndarray
     retrieval_ranks: np.ndarray
     row_signals: Mapping[str, np.ndarray]
-    # (signatures, nonempty components) in the plan's component members, from the planner.
-    component_member_counts: tuple[int, int] | None = None
+    # (member signatures, nonempty components) counted by the planner.
+    component_member_counts: tuple[int, int]
 
     def contiguous_query_slice(self, start: int, stop: int) -> RawArrowPlanBundle:
         """Return the row and pair views for a contiguous query slice."""
@@ -141,7 +139,6 @@ class RawArrowPlanBundle:
             query_views=self.query_views[start:stop],
             query_authors=self.query_authors[start:stop],
             seed_signature_ids=self.seed_signature_ids,
-            component_members=self.component_members,
             telemetry=self.telemetry if start == 0 else None,
             row_count=row_stop - row_start,
             pair_count=pair_stop - pair_start,
@@ -164,7 +161,6 @@ class RawArrowPlanBundle:
         query_views: Sequence[QueryView],
         query_authors: Sequence[Any],
         seed_signature_ids: Sequence[Any] | None,
-        component_members: Mapping[Any, Sequence[Any]] | None,
         telemetry: Mapping[Any, Any] | None,
         row_query_offsets: Any,
         pair_signature_ids: tuple[str, ...],
@@ -175,7 +171,7 @@ class RawArrowPlanBundle:
         retrieval_scores: Any,
         retrieval_ranks: Any,
         normalized_row_signals: Mapping[str, Any],
-        component_member_counts: tuple[int, int] | None = None,
+        component_member_counts: tuple[int, int],
     ) -> RawArrowPlanBundle:
         """Own normalized values and derive the runtime-only views once."""
 
@@ -211,13 +207,6 @@ class RawArrowPlanBundle:
             query_views=owned_query_views,
             query_authors=owned_query_authors,
             seed_signature_ids=None if seed_signature_ids is None else _string_tuple(seed_signature_ids),
-            component_members=(
-                None
-                if component_members is None
-                else MappingProxyType(
-                    {str(component_key): _string_tuple(members) for component_key, members in component_members.items()}
-                )
-            ),
             telemetry=(
                 None
                 if telemetry is None
@@ -253,7 +242,7 @@ class RawArrowPlanBundle:
                 "query_signature_ids",
                 "query_views",
                 "query_authors",
-                "component_members",
+                "component_member_counts",
                 *RAW_CANDIDATE_PLAN_ROW_KEYS,
                 *RAW_CANDIDATE_PLAN_PAIR_KEYS,
             )
@@ -261,13 +250,7 @@ class RawArrowPlanBundle:
         )
         if missing:
             raise KeyError(f"raw candidate plan is missing required keys: {missing}")
-        component_members = _required_raw_plan_value(plan, "component_members")
         component_member_counts = _raw_plan_component_member_counts(plan)
-        if component_members is None:
-            if component_member_counts is None:
-                raise ValueError("raw candidate plan without component_members needs component_member_counts")
-        elif not isinstance(component_members, Mapping):
-            raise ValueError("raw candidate plan component_members must be a mapping")
         telemetry = plan.get("telemetry")
         if telemetry is not None and not isinstance(telemetry, Mapping):
             raise ValueError("raw candidate plan telemetry must be a mapping")
@@ -351,7 +334,6 @@ class RawArrowPlanBundle:
             query_views=query_views,
             query_authors=query_authors,
             seed_signature_ids=plan.get("seed_signature_ids"),
-            component_members=component_members,
             telemetry=telemetry,
             row_query_offsets=row_query_offsets,
             pair_signature_ids=pair_signature_ids,
@@ -366,12 +348,10 @@ class RawArrowPlanBundle:
         )
 
 
-def _raw_plan_component_member_counts(plan: Mapping[str, Any]) -> tuple[int, int] | None:
-    """The plan's (signature, nonempty component) member counts, when present."""
+def _raw_plan_component_member_counts(plan: Mapping[str, Any]) -> tuple[int, int]:
+    """Validate the plan's counts of member signatures and nonempty components."""
 
-    counts = plan.get("component_member_counts")
-    if counts is None:
-        return None
+    counts = plan["component_member_counts"]
     if (
         not isinstance(counts, Sequence)
         or len(counts) != 2

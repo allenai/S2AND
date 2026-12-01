@@ -190,7 +190,7 @@ def _filter_pair_file(source: Path, destination: Path, kept_signature_ids: set[s
                 reader = csv.DictReader(inp)
                 if reader.fieldnames is None:
                     raise ValueError(f"Empty pair CSV: {source}")
-                writer = csv.DictWriter(out, fieldnames=reader.fieldnames)
+                writer = csv.DictWriter(out, fieldnames=reader.fieldnames, lineterminator="\n")
                 writer.writeheader()
                 for row in reader:
                     before += 1
@@ -230,11 +230,11 @@ def gate_public_dataset(
     unknown_signatures_json: Path | None = None,
     pair_files: Sequence[Path] = (),
     scrub_emails: bool = True,
+    write_report: bool = True,
 ) -> dict[str, Any]:
     """Filter non-S2AG papers, redact restricted abstracts to ``"Has Abstract"``, scrub emails, and filter sidecars.
 
-    Writes atomically into a fresh ``output_dir`` and records the gating audit in
-    ``preparation_report.public_gate.json`` (avoiding collision with ``population_corrections.json``).
+    Writes atomically into a fresh ``output_dir`` and optionally saves the returned report.
     """
     output_dir = output_dir.resolve()
     if output_dir.exists():
@@ -482,7 +482,8 @@ def gate_public_dataset(
         "dropped_signature_ids_sample": sorted(dropped_signature_ids)[:20],
         "outputs": outputs,
     }
-    _atomic_write_json(output_dir / "preparation_report.public_gate.json", report)
+    if write_report:
+        _atomic_write_json(output_dir / "preparation_report.public_gate.json", report)
     return report
 
 

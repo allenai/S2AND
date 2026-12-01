@@ -10,11 +10,12 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from pathlib import Path
 from typing import cast
 
 import pandas as pd
 
-from s2and._sha256 import sha256_file
+from s2and._sha256 import is_lowercase_sha256, sha256_file
 from s2and.arrow_inputs import ArrowDataset
 from s2and.arrow_training import build_training_anddata_from_arrow
 from s2and.data import ANDData, _map_fixed_pair_labels
@@ -24,6 +25,24 @@ from scripts.common.unknown_signatures import UnknownSignatures, load_declared_u
 # ANDData defaults; pair counts matter only where pairs are sampled for training.
 _DEFAULT_TRAIN_PAIRS_SIZE = 30_000
 _DEFAULT_VAL_PAIRS_SIZE = 5_000
+POPULATION_CORRECTIONS_NAME = "population_corrections.json"
+_POPULATION_CORRECTION_FIELDS = {"original_block_membership_sha256", "corrected_block_membership_sha256"}
+
+
+def load_population_corrections(directory: Path) -> dict[str, dict[str, str]]:
+    """Read the optional mapping from original to published development populations."""
+    path = directory / POPULATION_CORRECTIONS_NAME
+    if not path.is_file():
+        return {}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or any(
+        not isinstance(entry, dict)
+        or set(entry) != _POPULATION_CORRECTION_FIELDS
+        or not all(is_lowercase_sha256(value) for value in entry.values())
+        for entry in payload.values()
+    ):
+        raise ValueError(f"Invalid population corrections: {path}")
+    return payload
 
 
 def require_arrow_plan(datasets: Mapping[str, ModelDataset]) -> None:

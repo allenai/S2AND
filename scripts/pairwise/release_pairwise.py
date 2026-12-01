@@ -19,7 +19,6 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from s2and._atomic_io import write_fresh_json  # noqa: E402
-from s2and._sha256 import is_lowercase_sha256  # noqa: E402
 from s2and._sha256 import sha256_file as _sha256_file  # noqa: E402
 from s2and.arrow_inputs import ArrowDataset  # noqa: E402
 from s2and.data import ANDData  # noqa: E402
@@ -44,12 +43,14 @@ from s2and.production_training_contract import (  # noqa: E402
     load_packaged_artifact_authority,
     require_recorded_population,
 )
+from scripts.common.plan_datasets import POPULATION_CORRECTIONS_NAME as POPULATION_CORRECTIONS_NAME  # noqa: E402
 from scripts.common.plan_datasets import (  # noqa: E402
     excluded_signature_ids,
     heldout_blocks,
     heldout_signature_ids,
     load_development_dataset,
     load_heldout_dataset,
+    load_population_corrections,
     open_plan_arrow,
     plan_unknown_signatures,
     require_arrow_plan,
@@ -476,10 +477,6 @@ def _recorded_populations(bundle_dir: Path) -> Mapping[str, Any]:
     return splits
 
 
-POPULATION_CORRECTIONS_NAME = "population_corrections.json"
-_POPULATION_CORRECTION_FIELDS = {"original_block_membership_sha256", "corrected_block_membership_sha256"}
-
-
 def _population_corrections(model_plan_path: Path) -> dict[str, dict[str, str]]:
     """Read the population corrections that a dataset bundle publishes beside its model plan.
 
@@ -488,18 +485,7 @@ def _population_corrections(model_plan_path: Path) -> dict[str, dict[str, str]]:
     now holds. The file is optional.
     """
 
-    path = model_plan_path.parent / POPULATION_CORRECTIONS_NAME
-    if not path.is_file():
-        return {}
-    payload = _read_json(path)
-    if not isinstance(payload, dict) or any(
-        not isinstance(entry, dict)
-        or set(entry) != _POPULATION_CORRECTION_FIELDS
-        or not all(is_lowercase_sha256(value) for value in entry.values())
-        for entry in payload.values()
-    ):
-        raise ValueError(f"Invalid population corrections: {path}")
-    return payload
+    return load_population_corrections(model_plan_path.parent)
 
 
 def _is_corrected_population(record: Any, blocks: Mapping[str, Sequence[str]], correction: Any) -> bool:

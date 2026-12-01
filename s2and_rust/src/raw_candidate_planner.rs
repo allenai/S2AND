@@ -2256,7 +2256,7 @@ impl RawBlockQueryCandidatePlanner {
                 "RawBlockQueryCandidatePlanner.from_auto_queries requires explicit plan(query_signature_ids)",
             ));
         }
-        self.plan(py, self.planner_query_signature_ids.clone(), None, true)
+        self.plan(py, self.planner_query_signature_ids.clone(), None)
     }
 
     fn name_counts_index(&self) -> Option<NameCountsIndex> {
@@ -2266,21 +2266,13 @@ impl RawBlockQueryCandidatePlanner {
             .map(NameCountsIndex::from_shared)
     }
 
-    /// Plans the queries. With `include_component_members` false the payload's
-    /// `component_members` is None; every payload carries their signature and
-    /// nonempty-component counts, which is all production reads of them.
-    #[pyo3(signature = (
-        query_signature_ids,
-        additional_cluster_seed_disallows = None,
-        *,
-        include_component_members = true,
-    ))]
+    /// Plan queries and report the counts of member signatures and nonempty components.
+    #[pyo3(signature = (query_signature_ids, additional_cluster_seed_disallows = None))]
     fn plan(
         &mut self,
         py: Python<'_>,
         query_signature_ids: Vec<String>,
         additional_cluster_seed_disallows: Option<Vec<(String, String)>>,
-        include_component_members: bool,
     ) -> PyResult<Py<PyDict>> {
         self.ensure_not_released()?;
         validate_raw_arrow_query_signature_ids(&query_signature_ids)?;
@@ -3056,23 +3048,6 @@ impl RawBlockQueryCandidatePlanner {
             component_member_signature_count += count;
             component_member_component_count += usize::from(count > 0);
         }
-        // Each member list became half a million Python strings per plan, which
-        // production only counted.
-        let component_members = if include_component_members {
-            let component_members = PyDict::new(py);
-            for component_key in component_order.iter() {
-                component_members.set_item(
-                    component_key,
-                    members_by_component
-                        .get(component_key)
-                        .cloned()
-                        .unwrap_or_default(),
-                )?;
-            }
-            Some(component_members)
-        } else {
-            None
-        };
         let component_members_payload_secs =
             component_members_payload_start.elapsed().as_secs_f64();
 
@@ -3256,7 +3231,6 @@ impl RawBlockQueryCandidatePlanner {
         payload.set_item("query_views", query_views)?;
         payload.set_item("query_authors", query_authors)?;
         payload.set_item("seed_signature_ids", Vec::<String>::new())?;
-        payload.set_item("component_members", component_members)?;
         payload.set_item(
             "component_member_counts",
             (
@@ -3739,110 +3713,11 @@ fn require_labeled_row_components(
     Ok(())
 }
 
-#[pyfunction]
-#[pyo3(signature = (
-    dataset,
-    row_query_signature_ids,
-    row_query_views,
-    row_query_group_ids,
-    row_component_keys,
-    stored_retrieval_ranks,
-    component_members,
-    orcid_enabled = false,
-    num_threads = None,
-    max_exemplars = 4
-))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn raw_arrow_labeled_candidate_plan<'py>(
-    py: Python<'py>,
-    dataset: PyRef<'py, ArrowDataset>,
-    row_query_signature_ids: Vec<String>,
-    row_query_views: Vec<String>,
-    row_query_group_ids: Vec<String>,
-    row_component_keys: Vec<String>,
-    stored_retrieval_ranks: Vec<u16>,
-    component_members: &Bound<'py, PyAny>,
-    orcid_enabled: bool,
-    num_threads: Option<usize>,
-    max_exemplars: usize,
-) -> PyResult<Py<PyDict>> {
-    let total_start = Instant::now();
-    let Some((rows, query_signature_ids)) = labeled_rows_and_queries(
-        row_query_signature_ids,
-        row_query_views,
-        row_query_group_ids,
-        row_component_keys,
-        stored_retrieval_ranks,
-    )?
-    else {
-        return raw_arrow_labeled_empty_plan(py);
-    };
-    let dataset = dataset.shared();
-    let (component_order, raw_members_by_component) = labeled_component_table(component_members)?;
-    require_labeled_row_components(&rows, &raw_members_by_component)?;
-
-    let mut needed_signature_ids = Vec::<String>::new();
-    let mut needed_seen = HashSet::<String>::default();
-    for signature_id in query_signature_ids.iter() {
-        if needed_seen.insert(signature_id.clone()) {
-            needed_signature_ids.push(signature_id.clone());
-        }
-    }
-    for component_key in component_order.iter() {
-        let members = raw_members_by_component.get(component_key).ok_or_else(|| {
-            pyo3::exceptions::PyKeyError::new_err(format!(
-                "component_key '{}' disappeared while collecting needed signatures",
-                component_key
-            ))
-        })?;
-        for signature_id in members.iter() {
-            if needed_seen.insert(signature_id.clone()) {
-                needed_signature_ids.push(signature_id.clone());
-            }
-        }
-    }
-
-    let mut inputs = LabeledPlanInputs::new(py)?;
-    let load = inputs.load(
-        py,
-        &dataset,
-        &needed_signature_ids,
-        orcid_enabled,
-        num_threads,
-    )?;
-    let reused_name_counts_index = dataset.name_counts().shared_index().is_some();
-    let mut components = build_labeled_components(
-        py,
-        &component_order,
-        &raw_members_by_component,
-        &HashSet::default(),
-        &inputs,
-        max_exemplars,
-        num_threads,
-    )?;
-    let summary_secs = components.summary_secs;
-    labeled_plan_rows(
-        py,
-        &inputs,
-        &mut components,
-        rows,
-        query_signature_ids,
-        max_exemplars,
-        orcid_enabled,
-        reused_name_counts_index,
-        &load,
-        summary_secs,
-        total_start,
-        num_threads,
-    )
-}
-
 /// Labeled candidate plans over one dataset's fixed component table.
 ///
 /// Training plans many shards of a dataset against the same components. The
 /// planner reads and featurizes their members once; each `plan` reads only
-/// its new query signatures. A plan equals `raw_arrow_labeled_candidate_plan`
-/// with the same rows and the table without `excluded_signature_ids`.
+/// its new query signatures.
 #[pyclass]
 pub(crate) struct RawArrowLabeledCandidatePlanner {
     dataset: ArrowDatasetResources,
@@ -3900,7 +3775,7 @@ impl RawArrowLabeledCandidatePlanner {
         })
     }
 
-    /// Plan `rows` as `raw_arrow_labeled_candidate_plan` would.
+    /// Plan labeled rows against the component table supplied at construction.
     ///
     /// `excluded_signature_ids` leave every component for this plan only, as an
     /// origin query leaves its own candidate cluster.
@@ -4540,7 +4415,7 @@ fn labeled_plan_rows(
         {
             row_retrieval_ranks[row_index] = retrieval_rank_from_zero_based_offset(
                 rank_offset,
-                "raw_arrow_labeled_candidate_plan",
+                "RawArrowLabeledCandidatePlanner.plan",
             )
             .map_err(retrieval_error_to_py)?;
         }

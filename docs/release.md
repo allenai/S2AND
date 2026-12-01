@@ -68,6 +68,8 @@ A historical baseline is not a prerequisite for snapshot preparation or a pairwi
 Before publication, check each paper corpus ID against the production Semantic Scholar Academic Graph (S2AG).
 Use the same production snapshot's abstract-sharing gate for source text.
 Check augmented paper origins and initial-query source mappings too.
+For JSON benchmarks and augmentation, follow the [prepared benchmark gate](../scripts/intake/README.md#prepare-the-next-data-update)
+before converting the release Arrow projections.
 Remove excluded papers, signatures, vectors, cluster memberships, pairs, and task references.
 Refresh batch indexes, manifests, provenance, and split counts after filtering.
 Keep incremental tasks when their queries and usable profile members survive.
@@ -78,6 +80,7 @@ Do not claim that filtered training populations reproduce an earlier model fit.
 When a filter removes records from data that a released model was fit on, publish `pairwise/population_corrections.json` beside the model plan.
 It pairs each benchmark's original development-population fingerprint with the filtered one.
 Check first that every filtered block is a subset of the same original block.
+Verify the original fingerprints against `cluster_test_splits` in the model's `reproducibility/pairwise_training_summary.json`.
 
 Release 1.3 used the maintainers' `s2and_ca_mainline_20261017` snapshot.
 The snapshot passes relocation checks.

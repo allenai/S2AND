@@ -68,6 +68,12 @@ def prepared(_prepared_template: Path, tmp_path: Path) -> Path:
 
 def test_package_rejects_invalid_sources_before_output(prepared: Path, tmp_path: Path) -> None:
     output = tmp_path / "package"
+    corrections = prepared / "population_corrections.json"
+    corrections.write_text('{"qian": {"original_block_membership_sha256": "invalid"}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid population corrections"):
+        package_pairwise_inputs(prepared, output, datasets=("qian",))
+    assert not output.exists()
+    corrections.unlink()
     sidecar = prepared / "populations" / "model_source" / "qian" / "restored_unknown_signature_ids_20261009.json"
     original = sidecar.read_bytes()
     for value in (["duplicate", "duplicate"], {"unknown": []}):
@@ -112,7 +118,10 @@ def test_package_preserves_custom_sidecar_and_opens_after_copy(prepared: Path, t
         convert_release_arrow(current / "populations" / population, "qian", arrow, index)
         convert_release_arrow(current, "augmented", arrow, index)
     output = tmp_path / "package"
+    correction = {"qian": {"original_block_membership_sha256": "a" * 64, "corrected_block_membership_sha256": "b" * 64}}
+    (current / "population_corrections.json").write_text(json.dumps(correction), encoding="utf-8")
     result = package_pairwise_inputs(current, output, datasets=("qian",))
+    assert json.loads((output / "population_corrections.json").read_bytes()) == correction
     inputs_bytes = (output / "inputs.json").read_bytes()
     assert b"\r" not in inputs_bytes
     assert inputs_bytes == (json.dumps(result, indent=2) + "\n").encode("utf-8")

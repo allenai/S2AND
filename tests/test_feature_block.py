@@ -54,7 +54,7 @@ from tests.helpers import (
     write_minimal_arrow_prediction_bundle,
     write_test_arrow_artifact_manifest,
 )
-from tests.raw_arrow_helpers import pair_position_keys
+from tests.raw_arrow_helpers import native_labeled_plan, pair_position_keys
 
 
 def _raw_test_clusterer(
@@ -202,7 +202,7 @@ def _raw_plan() -> dict[str, Any]:
         "row_local_author_window10_overlap_count_max": np.asarray([1, 0], dtype=np.float32),
         "row_best_author_count_log_absdiff": np.asarray([0, 0], dtype=np.float32),
         "query_authors": ["Ada Lovelace"],
-        "component_members": {"c_ada": ["s1"], "c_other": ["s2", "s3"]},
+        "component_member_counts": (3, 2),
         "telemetry": {"timings": {}},
     }
     return plan
@@ -715,8 +715,8 @@ def test_arrow_validation_and_planner_share_one_native_name_count_snapshot(
         retained_native = arrow_dataset.native_name_counts_index
         assert retained_native is not None
 
-        labeled_plan = real_extension.raw_arrow_labeled_candidate_plan(
-            arrow_dataset.native,
+        labeled_plan = native_labeled_plan(
+            arrow_dataset,
             ["q"],
             ["full"],
             ["group-q"],
@@ -758,10 +758,7 @@ def test_arrow_validation_and_planner_share_one_native_name_count_snapshot(
 
 def test_preplanned_raw_arrow_scoring_validates_request_against_plan(tmp_path: Path) -> None:
     featurizer = SimpleNamespace(signature_ids=lambda: ["q", "s1", "s2", "s3"])
-    raw_plan = _raw_plan()
-    bundle = RawArrowPlanBundle.from_native_mapping(raw_plan)
-    raw_plan["component_members"] = {}
-    empty_seed_bundle = RawArrowPlanBundle.from_native_mapping(raw_plan)
+    bundle = RawArrowPlanBundle.from_native_mapping(_raw_plan())
 
     with _open_test_arrow_dataset(tmp_path) as arrow_dataset:
         for overrides, message in (
@@ -769,7 +766,11 @@ def test_preplanned_raw_arrow_scoring_validates_request_against_plan(tmp_path: P
             ({"query_signature_ids": ["s1"]}, "must exactly match requested query_signature_ids"),
             ({"raw_plan_bundle": replace(bundle, query_authors=())}, "query_authors length"),
             (
-                {"raw_plan_bundle": empty_seed_bundle, "partial_supervision": {("q", "s1"): 0}},
+                {
+                    "raw_plan_bundle": replace(bundle, component_member_counts=(0, 0)),
+                    "partial_supervision_seed_signature_to_component": {},
+                    "partial_supervision": {("q", "s1"): 0},
+                },
                 "partial_supervision_require_unknown_seed_signature",
             ),
         ):
@@ -777,6 +778,7 @@ def test_preplanned_raw_arrow_scoring_validates_request_against_plan(tmp_path: P
                 "query_signature_ids": ["q"],
                 "raw_plan_bundle": bundle,
                 "rust_featurizer": featurizer,
+                "partial_supervision_seed_signature_to_component": {"s1": "c_ada", "s2": "c_other", "s3": "c_other"},
             }
             kwargs.update(overrides)
             with pytest.raises(ValueError, match=message):
@@ -786,18 +788,14 @@ def test_preplanned_raw_arrow_scoring_validates_request_against_plan(tmp_path: P
 
 
 @pytest.mark.parametrize(
-    ("component_members", "expected_seed_count", "expected_component_count"),
-    [
-        ({"c_ada": ["s1", "s1"], "c_other": ["s2", "s3"], "empty": []}, 3, 2),
-        ({"empty": []}, 7, 0),
-    ],
+    ("member_counts", "expected_seed_count"),
+    [((3, 2), 3), ((0, 0), 7)],
 )
 def test_preplanned_raw_arrow_scoring_uses_provided_plan_and_featurizer(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    component_members: dict[str, list[str]],
+    member_counts: tuple[int, int],
     expected_seed_count: int,
-    expected_component_count: int,
 ) -> None:
     captured: dict[str, Any] = {}
 
@@ -846,8 +844,9 @@ def test_preplanned_raw_arrow_scoring_uses_provided_plan_and_featurizer(
 
     fake_featurizer = FakeFeaturizer()
     raw_plan = _raw_plan()
-    raw_plan["component_members"] = component_members
+    raw_plan["component_member_counts"] = member_counts
     raw_plan["telemetry"]["seed_signature_count"] = 7
+    seeds = {"s1": "c_ada", "s2": "c_other", "s3": "c_other", "q": "c_query"}
     with _open_test_arrow_dataset(tmp_path) as arrow_dataset:
         result = _predict_incremental_link_or_abstain_from_preplanned_raw_arrow(
             _raw_test_clusterer(),
@@ -856,13 +855,12 @@ def test_preplanned_raw_arrow_scoring_uses_provided_plan_and_featurizer(
             query_signature_ids=["q"],
             raw_plan_bundle=RawArrowPlanBundle.from_native_mapping(raw_plan),
             rust_featurizer=fake_featurizer,
+            partial_supervision_seed_signature_to_component=seeds,
             top_k=2,
             n_jobs=1,
         )
 
-    assert captured["cluster_seeds_require"] == {
-        signature_id: component for component, members in component_members.items() for signature_id in members
-    }
+    assert captured["cluster_seeds_require"] is seeds
     assert captured["featurizer"] is fake_featurizer
     assert captured["retrieval_left_indices"] == [0, 0, 0]
     assert captured["retrieval_right_indices"] == [1, 2, 3]
@@ -873,6 +871,6 @@ def test_preplanned_raw_arrow_scoring_uses_provided_plan_and_featurizer(
     assert result.telemetry["raw_arrow_plan_signature_count"] == 4
     assert result.telemetry["seed_signature_count"] == expected_seed_count
     assert result.telemetry["raw_arrow_seed_signature_count"] == expected_seed_count
-    assert result.telemetry["seed_component_count"] == expected_component_count
-    assert result.telemetry["raw_arrow_seed_component_count"] == expected_component_count
+    assert result.telemetry["seed_component_count"] == member_counts[1]
+    assert result.telemetry["raw_arrow_seed_component_count"] == member_counts[1]
     assert isinstance(result.telemetry["raw_arrow_featurizer_seconds"], float)

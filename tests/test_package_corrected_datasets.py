@@ -95,9 +95,13 @@ def _package(
 
 def test_model_plan_records_the_explicit_precision_tolerance(package_inputs: dict[str, Path]) -> None:
     tolerance = 0.001
+    correction = {"qian": {"original_block_membership_sha256": "a" * 64, "corrected_block_membership_sha256": "b" * 64}}
+    corrections_path = package_inputs["pairwise_inputs_root"] / "population_corrections.json"
+    corrections_path.write_text(json.dumps(correction), encoding="utf-8")
     _package(package_inputs, precision_f1_tolerance=tolerance)
 
     plan_path = package_inputs["output_root"] / "pairwise" / "model_plan.json"
+    assert (plan_path.parent / corrections_path.name).read_bytes() == corrections_path.read_bytes()
     for path in (plan_path, plan_path.with_name("inputs.json")):
         contents = path.read_bytes()
         assert b"\r" not in contents

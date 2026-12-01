@@ -164,9 +164,7 @@ def _freeze_block_rows(
                         for query, excluded in zip(batch, removed, strict=True)
                         for component in sorted(excluded)
                     ]
-                    plan = planner.plan(
-                        batch, additional_cluster_seed_disallows=disallows, include_component_members=False
-                    )
+                    plan = planner.plan(batch, additional_cluster_seed_disallows=disallows)
                     if plan["query_signature_ids"] != batch:
                         raise ValueError(f"Native planner changed query order in {block!r}")
                     windows: dict[int, list[tuple[int, str, float, str]]] = defaultdict(list)

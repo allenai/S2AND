@@ -14,6 +14,9 @@ import pytest
 from threadpoolctl import threadpool_limits
 
 from s2and._sha256 import sha256_file
+from s2and.production_training_contract import block_membership_sha256
+from scripts.common.plan_datasets import POPULATION_CORRECTIONS_NAME, load_population_corrections
+from scripts.intake.gate_prepared_benchmarks import gate_prepared_benchmarks
 from scripts.pairwise._pairwise_augmentation import (
     build_augmentation,
     finalize_augmentation,
@@ -144,6 +147,85 @@ def test_names_order_and_nested_real_split(inputs: tuple[Path, Path, Path]) -> N
     assert not external & model.keys()
     assert external | model.keys() == original.keys()
     assert list(model) == [sid for sid in original if sid not in external]
+
+
+@pytest.mark.parametrize("drop_development", [False, True])
+def test_gate_keeps_prepared_roles_and_checks_augmented_origins(
+    inputs: tuple[Path, Path, Path], tmp_path: Path, drop_development: bool
+) -> None:
+    source, _, prepared = inputs
+    # Reserve one block to exercise the development complement and refresh its counts.
+    baseline = tmp_path / "baseline"
+    prepare((source, source, baseline))
+    identities_path = Path("populations/identities/qian.json")
+    baseline_roles = read(baseline / identities_path)
+    reserved = next(iter(baseline_roles["train"]))
+    report = prepare(inputs, model_exclusions=ModelExclusions(reserved_block_ids=(reserved,)))
+    write(prepared / "population_summary.json", {"datasets": {"qian": report}})
+    roles = read(prepared / identities_path)
+    external = next(iter(roles["external_test"]))
+    development = next(iter(roles["train"]))
+    dropped = {external[1:], reserved[1:]}
+    if drop_development:
+        dropped.add(development[1:])
+    papers = read(source / "qian/qian_papers.json")
+    retained = list(papers.keys() - dropped)
+    restricted, unrestricted = sorted(retained)[:2]
+    write(tmp_path / "papers.json", sorted(retained))
+    write(tmp_path / "abstracts.json", sorted(set(retained) - {restricted}))
+
+    augmented = prepared / "augmented"
+    ids = [
+        (f"qian___{int(pid) * 4}", f"qian___{int(pid) * 4}___{pid}") for pid in (external[1:], restricted, unrestricted)
+    ]
+    write(augmented / "augmented_signatures.json", {sid: {"paper_id": pid} for sid, pid in ids})
+    write(augmented / "augmented_papers.json", {pid: {"paper_id": pid, "abstract": "Full text"} for _, pid in ids})
+    with (augmented / "augmented_specter2.pkl").open("wb") as stream:
+        pickle.dump({pid: [1.0] for _, pid in ids}, stream)
+    pair = {"signature_id_1": ids[0][0], "signature_id_2": ids[1][0], "label": 1}
+    retained_pair = {"signature_id_1": ids[1][0], "signature_id_2": ids[2][0], "label": 0}
+    write(augmented / "test_pairs.json", [pair, retained_pair])
+    with (augmented / "train_pairs.csv").open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(pair))
+        writer.writeheader()
+        writer.writerows([pair, retained_pair])
+
+    gated = tmp_path / "gated"
+    gate_prepared_benchmarks(
+        prepared, gated, allowed_papers=tmp_path / "papers.json", abstract_allowed_papers=tmp_path / "abstracts.json"
+    )
+    expected = {
+        role: {block: ids for block, ids in blocks.items() if block[1:] not in dropped}
+        for role, blocks in roles.items()
+    }
+    assert read(gated / identities_path) == expected
+    assert read(gated / "populations/evaluation_source/qian/test_blocks.json") == expected["external_test"]
+    summary = read(gated / "population_summary.json")["datasets"]["qian"]
+    assert summary["model_exclusions"]["excluded_development_signatures"] == 0
+    assert summary["canonical_names"]["rows"] == summary["signature_count"] == 4 * len(retained)
+    assert not list(gated.rglob("preparation_report.public_gate.json"))
+    corrections = load_population_corrections(gated)
+    if drop_development:
+        original_blocks = roles["train"] | roles["validation"] | roles["unused_internal_test"]
+        gated_blocks = expected["train"] | expected["validation"] | expected["unused_internal_test"]
+        assert corrections == {
+            "qian": {
+                "original_block_membership_sha256": block_membership_sha256(original_blocks),
+                "corrected_block_membership_sha256": block_membership_sha256(gated_blocks),
+            }
+        }
+    else:
+        assert not corrections and not (gated / POPULATION_CORRECTIONS_NAME).exists()
+    assert read(gated / "augmented/test_pairs.json") == [retained_pair]
+    with (gated / "augmented/train_pairs.csv").open(encoding="utf-8", newline="") as stream:
+        assert list(csv.DictReader(stream)) == [{**retained_pair, "label": "0"}]
+    augmented_papers = read(gated / "augmented/augmented_papers.json")
+    assert {pid: row["abstract"] for pid, row in augmented_papers.items()} == {
+        ids[1][1]: "Has Abstract",
+        ids[2][1]: "Full text",
+    }
+    with (gated / "augmented/augmented_specter2.pkl").open("rb") as stream:
+        assert pickle.load(stream).keys() == augmented_papers.keys()
 
 
 def test_unknown_filename_fails_before_output_creation(tmp_path: Path) -> None:

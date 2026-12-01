@@ -547,10 +547,7 @@ def _plan_query_with_excluded_components(
     """Build a singleton plan whose exclusions are applied before retrieval top-k."""
 
     additional_disallows = sorted(_query_seed_disallows_for_rescore(context, signature_id, excluded_components))
-    # Scoring reads the context's seed map, so the plan omits its member lists.
-    return RawArrowPlanBundle.from_native_mapping(
-        context.planner.plan([str(signature_id)], additional_disallows, include_component_members=False)
-    )
+    return RawArrowPlanBundle.from_native_mapping(context.planner.plan([str(signature_id)], additional_disallows))
 
 
 def _rescore_query_disallow_endpoint(
@@ -1615,7 +1612,7 @@ def _predict_incremental_promoted_linker_from_arrow(
                 raise RuntimeError("reusable raw Arrow planner was not initialized")
             planner_start = time.perf_counter()
             # Scoring reads cluster_seeds_require, so the plan omits its member lists.
-            raw_candidate_plan = raw_request_planner.plan(query_window, include_component_members=False)
+            raw_candidate_plan = raw_request_planner.plan(query_window)
             raw_batch_plan_seconds += time.perf_counter() - planner_start
             raw_batch_plan_count += 1
             raw_batch_plan_query_count += len(query_window)

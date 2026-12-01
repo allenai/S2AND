@@ -19,7 +19,8 @@ Follow the [release process](../docs/release.md) for production runs.
 | `release/rebind_name_counts_index.py` | Bind a copy of a complete model to a rebuilt `name_counts_index/` without refitting |
 | `intake/build_identity_evidence.py` | Join and audit Gold ORCID labels against a frozen Arrow snapshot |
 | `intake/assign_block_roles.py` | Deterministically partition production blocks into ORCID-disjoint 1.5 training, tuning, and test pools |
-| `intake/gate_public_snapshot.py` | Intake-once S2AG paper filtering, abstract redaction, email scrubbing, and `population_corrections.json` generation |
+| `intake/gate_public_snapshot.py` | Filter one dataset by S2AG paper availability and abstract rights, and scrub emails |
+| `intake/gate_prepared_benchmarks.py` | Gate prepared benchmark splits and augmentation, and write `population_corrections.json` for changed development populations |
 | `judging/review_packets.py` | Blind review packet builder, embedded ORCID control injector, and pre-launch validator; `judged_bank.py` reuses its renderer |
 | `judging/decision_capture.py` | Record one final linker decision per signature during `sweep_eps_on_linking_gold --capture-dir` |
 | `judging/judged_bank.py` | [Assemble blind author-pair packages, merge frozen verdicts, and check planted controls](../docs/judged_bank.md) |

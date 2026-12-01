@@ -62,19 +62,23 @@ Use the [1.5 refit commands](../../docs/v15_training_design.md#refit-from-the-pu
 
 ## Pairwise model
 
+Save the released `incumbent_parameters` object from the model's
+`reproducibility/pairwise_training_config.json` as `incumbents.json`.
 Set the release root and separate output paths before the fit:
 
 ```powershell
 $Root = '<synced-inference-and-dataset>'
 $RunRoot = '<fresh-fit-output>'
-$PairwiseModel = "$RunRoot/pairwise/production_model_v1.3.1"
+$PairwiseModel = "$RunRoot/pending-pairwise"
+New-Item -ItemType Directory -Path "$RunRoot/matrix-work" -Force | Out-Null
 
 uv run --no-sync python scripts/pairwise/train_pairwise.py `
   --model-plan "$Root/pairwise/model_plan.json" `
   --name-counts-index-root "$Root/name_counts_index" `
-  --incumbent-parameters scripts/pairwise/pairwise_incumbent_h13.json `
+  --incumbent-parameters incumbents.json `
   --output-dir $PairwiseModel `
   --matrix-work-dir "$RunRoot/matrix-work" `
+  --random-seed 1111 --n-iter 50 --train-pairs-size 100000 --validation-pairs-size 10000 `
   --total-ram-bytes 137438953472 `
   --n-jobs 12 `
   --run-full
@@ -126,7 +130,7 @@ uv run --no-sync python scripts/pairwise/release_pairwise.py calibrate-eps `
   --n-jobs 12
 ```
 
-The EPS grid and minimum floors come from the model plan.
+The EPS grid and minimum floors come from the model plan used for training.
 Calibration uses validation B-cubed (B3) partitions and the fixed aggregation and tie-break policy.
 It requires the development blocks that the model recorded at training time.
 It writes a fresh calibrated sibling and preserves the boosters.

@@ -88,8 +88,8 @@ Rebuild features, linker windows, and EPS distances when their package or distan
 ### Refit from the published bundles
 
 Sync `inference/` and `dataset/` into `release-root`. Save the `incumbent_parameters` object from the released
-`reproducibility/pairwise_training_config.json` as `incumbents.json`. The 1.5 pairwise fit used both incumbents
-and benchmark and augmentation pairs.
+`reproducibility/pairwise_training_config.json` as `incumbents.json`. The 1.5 pairwise fit used incumbents
+with benchmark and augmentation pairs. The mining command replays a separate experiment.
 
 ~~~sh
 ROOT=release-root
@@ -139,10 +139,12 @@ git -C "$SEED_CHECKOUT" apply "$PWD/fit-producer.patch"
 )
 ~~~
 
-Keep at least half the scored mentions as seeds. The miner writes an optional review report. Training
-samples directly from the same frozen partitions, excludes query endpoints, fits only pairs with two
-ledger scores, and requires mined validation pairs. Judge-only `merged_unlabeled` pairs have a separate budget.
+Keep at least half the scored mentions as seeds. The miner writes an optional review report. For an
+experimental fit with mining enabled, training samples from the same frozen partitions, excludes query
+endpoints, fits only pairs with two ledger scores, and requires mined validation pairs. Judge-only
+`merged_unlabeled` pairs have a separate budget.
 
+For the released pairwise fit, save the recorded `incumbent_parameters` as `incumbents.json`.
 The trainer requires an existing Arrow-backed model plan. Run `scripts.release.write_release_bundles`
 on the prepared snapshot with `--model` omitted. Copy the contents of the `dataset` bundle and the
 `inference/name_counts_index` directory into one fresh root. The dataset manifests resolve the index
@@ -162,9 +164,8 @@ uv run --offline --no-sync python -m scripts.pairwise.mine_pairwise_pairs \
 uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --model-plan pairwise-fit-root/pairwise/model_plan.json \
   --name-counts-index-root pairwise-fit-root/name_counts_index \
-  --block-inputs "$FIT/mining-inputs/inputs.json" --identity-evidence "$FIT/evidence/manifest.json" \
-  --block-role-assignments "$FIT/freeze/assignments.json" --matrix-work-dir matrix-work \
-  --pairs-per-block 2000 --verified-pair-fraction 0.05 --pairs-per-block-floor 100 \
+  --incumbent-parameters incumbents.json --matrix-work-dir matrix-work \
+  --random-seed 1111 --n-iter 50 --train-pairs-size 100000 --validation-pairs-size 10000 \
   --output-dir pending-pairwise --n-jobs N --run-full
 uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate-eps \
   --source-bundle pending-pairwise --model-plan pairwise-fit-root/pairwise/model_plan.json \
@@ -263,7 +264,7 @@ because the sweep's giant F1 tolerance can reject 0.38. Substitute the reviewed 
 
 ~~~sh
 uv run --offline --no-sync python -m scripts.eps.apply_reviewed_eps \
-  --source-model finalized-1.5 --output-model reviewed-model \
+  --source-model finalized-1.5/pairwise-model --output-model reviewed-model \
   --eps 0.38 --gate-cutoffs T_FULL T_INIT \
   --review-note "Cite the judged merge check and the judged cutoff packages." \
   --output-report eps-review.json

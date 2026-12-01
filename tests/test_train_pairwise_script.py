@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import re
+import shlex
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,6 +23,26 @@ from scripts.pairwise import train_pairwise
 from tests.helpers import pairwise_training_args as _args
 
 pytestmark = pytest.mark.tooling
+
+
+@pytest.mark.parametrize("document", ["docs/v15_training_design.md", "scripts/release/README.md"])
+def test_documented_pairwise_refit_uses_the_released_recipe(document: str) -> None:
+    text = (Path(__file__).resolve().parents[1] / document).read_text(encoding="utf-8")
+    text = text.replace("\\\n", " ").replace("`\n", " ")
+    commands = re.findall(
+        r"python (?:-m scripts\.pairwise\.train_pairwise|scripts/pairwise/train_pairwise\.py) (.+)", text
+    )
+    assert commands
+    for command in commands:
+        args = train_pairwise.build_parser().parse_args(["1" if part == "N" else part for part in shlex.split(command)])
+        assert args.block_inputs is None
+        assert args.incumbent_parameters == Path("incumbents.json")
+        assert (args.random_seed, args.n_iter, args.train_pairs_size, args.validation_pairs_size) == (
+            1111,
+            50,
+            100000,
+            10000,
+        )
 
 
 def _artifact_authority(

@@ -88,6 +88,11 @@ Public refits use `linker/tasks/manifest.json` and the complete model. The origi
 binds the projected tasks to the shipped ranker. Rebuild features or windows when their binding
 changes. A fit with `--max-query-groups-per-table` produces a diagnostic model.
 
+`--tune-ranker` searches linker recipes on `fit_pool` with surname-family grouped cross-validation and a
+whole-author-holdout false-link guard. It writes a candidate target and provisional cutoffs and stops.
+A tuned target changes the score scale, so the finalizer refuses it without judged cutoffs.
+See [Retune the linker](v15_next_steps.md#2-retune-the-linker).
+
 ## Review production EPS
 
 Start at 0.38, the EPS shipped in 1.4. With new heads, keep 0.38 if the cluster count is within ±2% of

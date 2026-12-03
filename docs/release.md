@@ -54,6 +54,10 @@ uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate
   --name-counts-index-root "$WORK/name_counts_index" --n-jobs "$N"
 ~~~
 
+Each head's search fits forests of at most 500 trees and 64 leaves and keeps each trial's best tree count.
+The top eight distinct trials and the incumbent are refit at seed 101 and ranked by mean per-dataset validation ROC AUC.
+A challenger replaces the incumbent only if it gains at least 0.0001 AUC and passes the native speed checks.
+
 Use the calibrated heads to cluster the fitting seeds. Reuse production seeds for `gate_thresh`.
 Freeze the fitting and gate candidate windows, then materialize the fitting features and train the linker.
 Set `T_FULL` and `T_INIT` to provisional values for this fit. The complete candidate inherits the calibrated
@@ -79,6 +83,12 @@ uv run --offline --no-sync python -m scripts.linker.train_linker_and_finalize \
   --name-counts-index-root "$WORK/name_counts_index" --output-dir "$RUN/finalized" \
   --gate-cutoffs "$T_FULL" "$T_INIT" --n-jobs "$N"
 ~~~
+
+To search for a new linker recipe, replace `--gate-cutoffs` with `--tune-ranker`. It writes
+`candidate_target.json` and provisional cutoffs, not a bundle. Fit that target with
+`--allow-provisional-cutoffs` for cutoff judging; release packaging rejects the resulting
+`PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json` until `apply_reviewed_eps --gate-cutoffs` stamps reviewed cutoffs.
+A `--cutoff-calibration-json` receipt with `status: "calibrated"` and the target's `params_digest` also works.
 
 Set `GATE_REQUESTS` to a directory containing only selected gate archives. Set `ARRIVALS` to
 the arrivals Parquet, `ARRIVAL_CUTOFF` to the inclusive UTC start, and `LINKER_TARGET` to the

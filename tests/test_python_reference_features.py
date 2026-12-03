@@ -3,7 +3,7 @@
 The retired Python featurizer computed ``tests/fixtures/python_reference/expected.npz`` on public
 benchmark records plus hand-built name-rule edge cases. This test converts the same records with
 the production converter and requires the Rust featurizer to match: floats within 1e-6, exact NaN
-masks, exact constraint values.
+masks and exact constraints. Apply frozen overrides for intentional contract changes.
 """
 
 from __future__ import annotations
@@ -82,7 +82,7 @@ def _signature_inputs() -> dict[str, dict[str, Any]]:
 def _current_contract_expected(
     pairs: list[tuple[str, str]], info: FeaturizationInfo, expected: np.ndarray
 ) -> np.ndarray:
-    """Return the frozen `expected` with the current contract's missing values set to NaN."""
+    """Apply frozen missingness and affiliation overrides to the Python reference."""
 
     inputs = _signature_inputs()
     adjusted = expected.copy()
@@ -102,7 +102,15 @@ def _current_contract_expected(
         # A single-character first name still decides 1.0; otherwise a missing one could be an initial.
         column = names.index("single_char_first")
         adjusted[either(lambda side: not side["first"]) & (expected[:, column] == 0.0), column] = np.nan
-    # Every adjusted column keeps present values, so a featurizer that lost one entirely still fails.
+    if "affiliation_overlap" in names:
+        frozen = json.loads((REFERENCE_DIR / "current_contract_affiliation.json").read_text(encoding="utf-8"))
+        by_pair = {(left, right): value for left, right, value in frozen}
+        column = names.index("affiliation_overlap")
+        for row, pair in enumerate(pairs):
+            if tuple(pair) in by_pair:
+                value = by_pair[tuple(pair)]
+                adjusted[row, column] = np.nan if value is None else value
+    # Keep present values in every adjusted column to catch a lost feature.
     for name in (*_COUNT_KEY_BY_COLUMN, *_LANGUAGE_COLUMNS, "single_char_first"):
         if name in names:
             assert (~np.isnan(adjusted[:, names.index(name)])).any(), name

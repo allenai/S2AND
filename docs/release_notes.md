@@ -6,6 +6,12 @@
   ("Jaeha" and "Jaehak") and each spelling has its own repeated ORCID. On 59 production-route
   blocks it split 25 clusters; blind judges found different people across the spellings in all 25. Set `Clusterer.orcid_spelling_split = False` to turn
   it off. [Corrections](production_inference.md#orcid-spelling-split)
+- The affiliation stop list adds 13 words to its 138: korea, republic, engineering, center,
+  centre, biology, science, sciences, medicine, medical, division, china, and hospital.
+  Affiliation overlap, subblocking evidence, and linker retrieval all use the list. An
+  affiliation with no other words, such as "Korea University", now has no affiliation
+  overlap (NaN). On four Korean and Chinese giant blocks, ORCID false joins fell 10% and
+  B-cubed F1 rose 0.33 points. Feature contract 4 now includes this list.
 - The 1.5 release prepares gated Arrow and frozen roles, trains and stamps the
   reviewed model, then writes and verifies the bundles in one pass. The Minimal
   dataset contains the benchmark plan and frozen linker fit pool for a public

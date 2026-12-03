@@ -603,3 +603,58 @@ def test_featurize_end_to_end_with_fixed_pairs(
 def test_constructor_requires_arrow_dataset() -> None:
     with pytest.raises(TypeError, match="open ArrowDataset"):
         build_training_anddata_from_arrow({}, "not_open")  # type: ignore[arg-type]
+
+
+def test_native_affiliation_stop_words_preserve_missingness(tmp_path: Path) -> None:
+    """Keep institution overlap and propagate missingness after filtering."""
+    signatures = tmp_path / "signatures.arrow"
+    papers = tmp_path / "papers.arrow"
+    authors = tmp_path / "paper_authors.arrow"
+    institutions = (
+        "Seoul National University",
+        "University of Tokyo",
+        "Indian Institute of Technology Delhi",
+        "University of Science and Technology of China",
+        "Russian Academy of Sciences",
+        "Beijing Institute of Technology",
+        "Indian Institute of Science",
+        "Korea University",
+    )
+    # Give each institution an identical partner to distinguish self-overlap from missingness.
+    institution_pairs = [(f"aff-{index}-a", f"aff-{index}-b") for index in range(len(institutions))]
+    signature_ids = ["a", "b", "c", "d"] + [sid for pair in institution_pairs for sid in pair]
+    paper_ids = [f"p{index}" for index in range(len(signature_ids))]
+    _write_minimal_signatures_table(signatures, signature_ids)
+    _write_minimal_papers_table(papers, paper_ids)
+    _write_minimal_paper_authors_table(authors, paper_ids)
+    _replace_arrow_column(
+        signatures,
+        "author_affiliations",
+        pa.array(
+            [
+                ["Chína, engineering, 12345"],
+                ["Tsinghua Tsinghua China engineering 12345"],
+                ["Tsinghua China"],
+                ["Fermilab China"],
+            ]
+            + [[name] for name in institutions for _ in range(2)],
+            type=pa.list_(pa.string()),
+        ),
+    )
+    inputs, _ = write_raw_arrow_batch_lookup_indexes(
+        {"signatures": signatures, "papers": papers, "paper_authors": authors},
+        tmp_path,
+    )
+    write_test_arrow_artifact_manifest(tmp_path, inputs)
+    with ArrowDataset.open(tmp_path, require_specter=False, require_name_counts_index=False) as source:
+        engine = feature_port.build_rust_featurizer_from_arrow_dataset(source, num_threads=1)
+        info = FeaturizationInfo(features_to_use=["affiliation_similarity"])
+        values, _, _ = feature_port.featurize_pairs_with_rust(
+            engine,
+            [("a", "b", 0), ("b", "c", 1), ("b", "d", 0)] + [(left, right, 1) for left, right in institution_pairs],
+            info,
+            nameless_featurizer_info=None,
+            n_jobs=1,
+            total_ram_bytes=None,
+        )
+    np.testing.assert_array_equal(values[:, 0], [np.nan, 1 / 3, 0.0, *([1.0] * (len(institutions) - 1)), np.nan])

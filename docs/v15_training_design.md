@@ -150,6 +150,12 @@ eligible signature with `orcid_b3`. Report B-cubed (B3) with and without singlet
 ≥ −0.30 points, every size band ≥ −1.0 F1 points, B3 precision ≥ −0.10 points, and cluster count within
 ±2% of 1.4. Deltas are candidate minus shipped.
 
+Keep the reviewed EPS at or below 0.38. The 13-word affiliation stop list makes the refit trust
+small affiliation overlaps more. Same-name people at one institution then merge sooner above
+0.38. Count distinct-ORCID false joins on the `t takeuchi`, `j oliveira`, and `m rossi` new
+blocks at the reviewed EPS. Compare them with a legacy-list refit. One of five refit seeds raised
+them by 1,935 pairs (about 80%) at EPS 0.38.
+
 Apply the paired-cost rule (internal report `step6_compare/PASS_BAR.md`) to final runtime
 disagreements in both views. Match linked targets by shared decision-time seed members. Weight cost by
 volume and report paired block-bootstrap intervals and the undecided sensitivities. The 28-block replay

@@ -162,19 +162,33 @@ STOPWORDS = set(
 )
 
 
+# Filter low-evidence shared words before counting affiliation tokens.
 AFFILIATIONS_STOP_WORDS = STOPWORDS.union(
     {
-        "university",
-        "college",
-        "lab",
-        "organization",
-        "department",
-        "research",
-        "institute",
-        "school",
         "academy",
-        "national",
+        "biology",
+        "center",
+        "centre",
+        "china",
+        "college",
+        "department",
+        "division",
+        "engineering",
+        "hospital",
+        "institute",
+        "korea",
+        "lab",
         "laboratory",
+        "medical",
+        "medicine",
+        "national",
+        "organization",
+        "republic",
+        "research",
+        "school",
+        "science",
+        "sciences",
+        "university",
     }
 )
 

@@ -140,6 +140,8 @@ def _place_pairwise(data: Path, dataset: Path, plan: ModelPlan) -> None:
 def _place_model(source: Path, target: Path) -> None:
     if (source / "SMOKE_MODE_DO_NOT_SHIP.json").exists():
         raise ValueError("Cannot publish a model marked SMOKE_MODE_DO_NOT_SHIP")
+    if (source / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").exists():
+        raise ValueError("Cannot publish a model marked PROVISIONAL_CUTOFFS_DO_NOT_SHIP")
     manifest = source / "manifest.json"
     hashes = read_json_object(manifest)["sha256"]
     if infer_bundle_kind(hashes) != COMPLETE_BUNDLE_KIND:

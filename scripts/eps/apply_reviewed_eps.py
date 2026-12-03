@@ -67,12 +67,18 @@ def apply_reviewed_eps(
             manifest["release_version"] = release_version
         _write_json(staging / "clusterer.json", config)
         manifest["sha256"]["clusterer.json"] = sha256_file(staging / "clusterer.json")
+        cleared_provisional_cutoffs = False
         if gate_config is not None:
             gate_path = COMPLETE_MANIFEST_FILES["incremental_linker_metadata"]
             metadata = read_json_object(staging / gate_path)
             metadata["gate_config"] = gate_config
             _write_json(staging / gate_path, metadata)
             manifest["sha256"][gate_path] = sha256_file(staging / gate_path)
+            # Reviewed cutoffs replace provisional ones, so the bundle becomes publishable.
+            provisional_marker = staging / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json"
+            if provisional_marker.exists():
+                provisional_marker.unlink()
+                cleared_provisional_cutoffs = True
         _write_json(staging / "manifest.json", manifest)
         for relative, expected in manifest["sha256"].items():
             if sha256_file(staging / relative) != expected:
@@ -87,6 +93,7 @@ def apply_reviewed_eps(
         "release_version": manifest["release_version"],
         "review_note": review_note,
         "gate_cutoffs": list(gate_cutoffs) if gate_cutoffs is not None else None,
+        "cleared_provisional_cutoffs_marker": cleared_provisional_cutoffs,
         "model_output": str(output),
         "unchanged_artifacts": sorted(
             set(manifest["sha256"])

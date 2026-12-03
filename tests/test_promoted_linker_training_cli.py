@@ -163,3 +163,25 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
     assert reloaded.incremental_linker_artifact is not None
     gate = reloaded.incremental_linker_artifact.gate_model
     np.testing.assert_array_equal(gate.predict_link(np.array([[0.7, 0], [0.7, 1]])), [True, False])
+
+    # A tuned candidate target needs a cutoff receipt; without one the trainer stops before featurizing.
+    candidate = target | {"status": "candidate_requires_cutoff_recalibration", "variant": "tuned_linker_search_1"}
+    candidate_path = tmp_path / "candidate_target.json"
+    candidate_path.write_text(json.dumps(candidate), encoding="utf-8")
+    candidate_args = Namespace(**(vars(args) | {"target_json": candidate_path, "output_dir": tmp_path / "provisional"}))
+    with pytest.raises(ValueError, match="requires calibrated cutoffs"):
+        train_linker_and_finalize.run(candidate_args)
+    assert not (tmp_path / "provisional").exists()
+
+    # A judging-only bundle carries the marker that release packaging refuses.
+    provisional = train_linker_and_finalize.run(
+        Namespace(**(vars(candidate_args) | {"allow_provisional_cutoffs": True}))
+    )
+    assert provisional["provisional_cutoffs"] is True
+    marker = json.loads(
+        (Path(provisional["complete_model_path"]) / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").read_bytes()
+    )
+    assert marker["booster_sha256"] == provisional["ranker_booster_sha256"]
+    assert (marker["t_full"], marker["t_init"]) == (0.63, 0.81)
+    assert report["provisional_cutoffs"] is False
+    assert not (model / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").exists()

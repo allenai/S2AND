@@ -246,9 +246,13 @@ def test_manual_curve_reader_rejects_hash_valid_old_distance_policy(curve: Path)
 
 def test_internal_review_stamps_gate_cutoffs_and_keeps_the_ranker(tmp_path: Path, complete_model: Path) -> None:
     output = tmp_path / "output"
+    # Reviewed cutoffs replace provisional ones, so the stamped bundle must drop the do-not-ship marker.
+    (complete_model / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").write_text("{}", encoding="utf-8")
     apply_reviewed_eps_module.main(
         _review_args(tmp_path, complete_model, "--gate-cutoffs", "0.702", "0.792", eps="0.38")
     )
+    assert not (output / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").exists()
+    (complete_model / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").unlink()
     assert _changed_files(complete_model, output) == {
         "clusterer.json",
         "incremental_linker/metadata.json",
@@ -258,6 +262,7 @@ def test_internal_review_stamps_gate_cutoffs_and_keeps_the_ranker(tmp_path: Path
     assert gate["training_summary"] == {"t_full": 0.702, "t_init": 0.792}
     assert load_production_model(output).cluster_model.eps == 0.38
     assert _read_json(tmp_path / "review.json")["gate_cutoffs"] == [0.702, 0.792]
+    assert _read_json(tmp_path / "review.json")["cleared_provisional_cutoffs_marker"] is True
 
 
 @pytest.mark.parametrize("eps", [-0.01, 1.01, float("nan")])

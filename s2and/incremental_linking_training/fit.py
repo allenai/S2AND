@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from time import perf_counter
 from typing import Any
 
@@ -9,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from s2and.incremental_linking.contracts import DEFAULT_RETRIEVAL_TOP_K
-from s2and.model_pairwise import _validate_native_lightgbm_model
+from s2and.model_pairwise import _fitted_forest_stats, _validate_native_lightgbm_model
 
 from .gate import _summarize_training_gate_buckets
 from .ranker import (
@@ -21,6 +22,7 @@ from .ranker import (
     _drop_unlabeled_singleton_orcid_rows,
     _filter_candidate_rows_to_retrieval_top_k,
     _resolve_classic_monotone_constraints,
+    validate_linker_fast_plan_budgets,
 )
 
 
@@ -34,7 +36,7 @@ def fit_linker(
     """Fit the booster on judged candidates from the frozen fit pool.
 
     Args:
-        spec: Ordered features and LightGBM parameters.
+        spec: Ordered features, LightGBM parameters, and an optional ``random_state`` (default 13).
         fit_pool_rows: Featureized fit-pool candidate windows.
         gate_config: Cutoff gate to package with the ranker.
         n_jobs: Number of classifier workers.
@@ -78,6 +80,7 @@ def fit_linker(
         spec["best_params"],
         monotone_constraints=monotone_constraints,
         n_jobs=n_jobs,
+        random_state=int(spec.get("random_state", 13)),
     )
     started = perf_counter()
     model.fit(train_matrix, train_labels, sample_weight=sample_weight)
@@ -97,6 +100,16 @@ def fit_linker(
     }
 
     _validate_native_lightgbm_model(model, "linker ranker")
+    # Record the forest shape so a slow linker shows up in the report; the native scorer still accepts it.
+    try:
+        training_summary["forest_structure"] = validate_linker_fast_plan_budgets(model)
+        training_summary["fast_plan_budgets_ok"] = True
+    except ValueError as exc:
+        logging.getLogger("s2and").warning("Linker booster exceeded native BatchPlan speed budget: %s", exc)
+        stats = _fitted_forest_stats(model)
+        keys = ("num_trees", "total_leaves", "max_leaves", "distinct_thresholds", "max_thresholds_per_feature")
+        training_summary["forest_structure"] = dict(zip(keys, stats, strict=True))
+        training_summary["fast_plan_budgets_ok"] = False
     return CalibratedClassicModel(
         model=model,
         gate_config=gate_config,

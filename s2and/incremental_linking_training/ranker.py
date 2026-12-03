@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,9 +11,15 @@ import pandas as pd
 from lightgbm import Booster, LGBMClassifier
 
 from s2and.consts import MAX_FAST_PLAN_LEAVES
+from s2and.incremental_linking.contracts import DEFAULT_RETRIEVAL_TOP_K, canonical_json_digest
 from s2and.incremental_linking.features import PROMOTED_NON_PAIRWISE_FEATURE_COLUMNS
 from s2and.incremental_linking.linker_pairwise import promoted_pairwise_aggregate_columns
 from s2and.incremental_linking.logistic_gate import _RankedGateRows
+from s2and.model_pairwise import (
+    MAX_BATCH_PLAN_TOTAL_THRESHOLDS,
+    MAX_FAST_PLAN_THRESHOLDS_PER_FEATURE,
+    _fitted_forest_stats,
+)
 from s2and.thread_config import resolve_n_jobs
 
 from .gate import (
@@ -165,11 +172,117 @@ def _resolve_classic_monotone_constraints(
     return constraints if any(value != 0 for value in constraints) else None
 
 
+def _canonicalize_param_value(value: Any) -> Any:
+    """Canonicalize numeric values so integer-valued floats hash identically to ints."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        value = float(value)
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, list | tuple):
+        return [_canonicalize_param_value(item) for item in value]
+    if isinstance(value, Mapping):
+        return {str(key): _canonicalize_param_value(val) for key, val in sorted(value.items())}
+    return value
+
+
+def resolved_classic_classifier_params(
+    params: Mapping[str, Any],
+    *,
+    monotone_constraints: Sequence[int] | None = None,
+    random_state: int = 13,
+) -> dict[str, Any]:
+    """Return the canonical resolved LightGBM parameter mapping (excluding thread count)."""
+    resolved: dict[str, Any] = {
+        "objective": "binary",
+        "metric": "binary_logloss",
+        "random_state": int(random_state),
+        "data_random_seed": int(random_state),
+        "feature_fraction_seed": int(random_state),
+        "bagging_seed": int(random_state),
+        "class_weight": None,
+    }
+    for key, value in params.items():
+        if key in {"n_jobs", "num_threads", "nthread", "verbosity", "verbose"}:
+            continue
+        resolved[str(key)] = _canonicalize_param_value(value)
+    if monotone_constraints is not None:
+        resolved["monotone_constraints"] = [int(value) for value in monotone_constraints]
+    return {key: resolved[key] for key in sorted(resolved)}
+
+
+def canonical_linker_params_digest(
+    params: Mapping[str, Any],
+    *,
+    features: Sequence[str],
+    retrieval_top_k: int = DEFAULT_RETRIEVAL_TOP_K,
+    monotone_constraints: Sequence[int] | None = None,
+    random_state: int = 13,
+    pairwise_bundle_binding_digest: str | None = None,
+    linker_task_manifest_sha256: str | None = None,
+) -> str:
+    """Return the canonical SHA-256 digest binding a linker ranker recipe to calibrated cutoffs."""
+    payload: dict[str, Any] = {
+        "features": [str(name) for name in features],
+        "params": resolved_classic_classifier_params(
+            params,
+            monotone_constraints=monotone_constraints,
+            random_state=random_state,
+        ),
+        "retrieval_top_k": int(retrieval_top_k),
+    }
+    if pairwise_bundle_binding_digest is not None:
+        payload["pairwise_bundle_binding_digest"] = str(pairwise_bundle_binding_digest)
+    if linker_task_manifest_sha256 is not None:
+        payload["linker_task_manifest_sha256"] = str(linker_task_manifest_sha256)
+    return canonical_json_digest(payload)
+
+
+def validate_linker_fast_plan_budgets(model: Any, *, min_trees: int = 1, min_max_leaves: int = 1) -> dict[str, int]:
+    """Validate that a fitted linker booster satisfies native FastPlan and BatchPlan budgets."""
+    trees, total_leaves, max_leaves, distinct_thresholds, max_thresholds_per_feature = _fitted_forest_stats(model)
+    if (
+        trees is None
+        or total_leaves is None
+        or max_leaves is None
+        or distinct_thresholds is None
+        or max_thresholds_per_feature is None
+    ):
+        raise ValueError("Unable to inspect fitted linker booster structure for FastPlan validation")
+    if trees < min_trees:
+        raise ValueError(f"Linker booster tree count {trees} is below required minimum {min_trees}")
+    if max_leaves < min_max_leaves:
+        raise ValueError(f"Linker booster max_leaves={max_leaves} is below required minimum {min_max_leaves}")
+    if max_leaves > MAX_FAST_PLAN_LEAVES:
+        raise ValueError(f"Linker booster max_leaves={max_leaves} exceeds native FastPlan limit {MAX_FAST_PLAN_LEAVES}")
+    if max_thresholds_per_feature > MAX_FAST_PLAN_THRESHOLDS_PER_FEATURE:
+        raise ValueError(
+            f"Linker booster max_thresholds_per_feature={max_thresholds_per_feature} exceeds native FastPlan limit "
+            f"{MAX_FAST_PLAN_THRESHOLDS_PER_FEATURE}"
+        )
+    if distinct_thresholds > MAX_BATCH_PLAN_TOTAL_THRESHOLDS:
+        raise ValueError(
+            f"Linker booster distinct_thresholds={distinct_thresholds} exceeds native BatchPlan limit "
+            f"{MAX_BATCH_PLAN_TOTAL_THRESHOLDS}"
+        )
+    return {
+        "num_trees": trees,
+        "total_leaves": total_leaves,
+        "max_leaves": max_leaves,
+        "distinct_thresholds": distinct_thresholds,
+        "max_thresholds_per_feature": max_thresholds_per_feature,
+    }
+
+
 def _build_classic_classifier(
     params: dict[str, Any],
     *,
     monotone_constraints: list[int] | None = None,
     n_jobs: int = DEFAULT_CLASSIC_N_JOBS,
+    random_state: int = 13,
 ) -> LGBMClassifier:
     classifier_params = {key: value for key, value in params.items()}
     num_leaves = classifier_params.get("num_leaves", 31)
@@ -180,17 +293,18 @@ def _build_classic_classifier(
         )
     if monotone_constraints is not None:
         classifier_params["monotone_constraints"] = list(monotone_constraints)
-    return LGBMClassifier(
-        objective="binary",
-        metric="binary_logloss",
-        random_state=13,
-        data_random_seed=13,
-        feature_fraction_seed=13,
-        verbosity=-1,
-        n_jobs=resolve_n_jobs(n_jobs),
-        class_weight=None,
-        **classifier_params,
-    )
+    defaults: dict[str, Any] = {
+        "objective": "binary",
+        "metric": "binary_logloss",
+        "random_state": int(random_state),
+        "data_random_seed": int(random_state),
+        "feature_fraction_seed": int(random_state),
+        "bagging_seed": int(random_state),
+        "verbosity": -1,
+        "class_weight": None,
+    }
+    merged: dict[str, Any] = {**defaults, **classifier_params, "n_jobs": resolve_n_jobs(n_jobs)}
+    return LGBMClassifier(**merged)
 
 
 def _classic_feature_matrix(df: pd.DataFrame, feature_columns: tuple[str, ...]) -> pd.DataFrame:

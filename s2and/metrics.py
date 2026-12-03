@@ -306,8 +306,13 @@ def author_b3_sums(gold: Mapping[Hashable, Hashable], predicted: Mapping[Hashabl
     covers every author, so absorbing a one-paper author costs precision. Recall covers only
     authors with two or more signatures, so all-singleton output cannot inflate it.
 
+    The sums also score each author's main profile, the predicted cluster that holds most of
+    the author's signatures. ``author_mixed`` adds the share of that profile that belongs to
+    other authors. ``author_split`` adds the share of the author's signatures outside it.
+    Merging two whole authors adds 1.0 of mixed in total, mostly to the smaller author.
+
     A single-number score at a fixed EPS confuses better ranking with a shifted score scale.
-    Compare models at matched cluster count, or read precision and recall with the cluster count.
+    Compare models at matched cluster count or matched split, or read both parts with the cluster count.
 
     Args:
         gold: Signature ID to true author ID.
@@ -335,6 +340,8 @@ def author_b3_sums(gold: Mapping[Hashable, Hashable], predicted: Mapping[Hashabl
             "author_precision",
             "multi_authors",
             "author_recall",
+            "author_mixed",
+            "author_split",
             "clean_authors",
             "swallowed_authors",
         ),
@@ -356,22 +363,29 @@ def author_b3_sums(gold: Mapping[Hashable, Hashable], predicted: Mapping[Hashabl
         if size >= 2:
             sums["multi_authors"] += 1
             sums["author_recall"] += recall
+        sums["author_mixed"] += (pred_sizes[main_cluster] - main_count) / pred_sizes[main_cluster]
+        sums["author_split"] += (size - main_count) / size
         sums["clean_authors"] += purity >= 0.9 and main_count / size >= 0.8
         sums["swallowed_authors"] += purity < 0.5
     return sums
 
 
-def author_b3_metrics(sums: Mapping[str, float]) -> dict[str, float]:
+def author_b3_metrics(sums: Mapping[str, float], *, mixed_weight: float = 2.0) -> dict[str, float]:
     """Turn pooled ``author_b3_sums`` into rates.
 
     Args:
         sums: Output of ``author_b3_sums``, summed key by key across blocks.
+        mixed_weight: How much worse a mixed profile is than a split one for one author. A false
+            join mixes two authors and a missed join splits one, so the default 2 charges a false
+            join about four times a missed join.
 
     Returns:
         Mention-weighted B3, author-weighted B3, clean and swallowed author rates, and counts.
         ``clean_author_rate`` counts authors whose main cluster is at least 90% theirs and holds
         at least 80% of their signatures. ``swallowed_author_rate`` counts authors whose main
-        cluster is mostly someone else's.
+        cluster is mostly someone else's. ``author_mixed`` and ``author_split`` average the main
+        profile's foreign share and the author's share outside it, one vote per author.
+        ``author_unhappiness`` is ``mixed_weight * author_mixed + author_split``; lower is better.
     """
     if not sums.get("authors"):
         raise ValueError("No gold-labeled signatures to score")
@@ -379,6 +393,8 @@ def author_b3_metrics(sums: Mapping[str, float]) -> dict[str, float]:
     mention_r = sums["mention_recall"] / sums["mentions"]
     author_p = sums["author_precision"] / sums["authors"]
     author_r = sums["author_recall"] / sums["multi_authors"] if sums["multi_authors"] else 1.0
+    author_mixed = sums["author_mixed"] / sums["authors"]
+    author_split = sums["author_split"] / sums["authors"]
     return {
         "mentions": sums["mentions"],
         "authors": sums["authors"],
@@ -390,6 +406,9 @@ def author_b3_metrics(sums: Mapping[str, float]) -> dict[str, float]:
         "author_precision": author_p,
         "author_recall": author_r,
         "author_f1": f1_score(author_p, author_r),
+        "author_mixed": author_mixed,
+        "author_split": author_split,
+        "author_unhappiness": mixed_weight * author_mixed + author_split,
         "clean_author_rate": sums["clean_authors"] / sums["authors"],
         "swallowed_author_rate": sums["swallowed_authors"] / sums["authors"],
     }

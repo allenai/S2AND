@@ -25,7 +25,9 @@
   LightGBM's `bagging_seed` to the fit seed, so the booster file differs from an earlier
   refit of the same recipe. [1.5 next steps](v15_next_steps.md#2-retune-the-linker)
 - `s2and.metrics.author_b3_sums` and `author_b3_metrics` report author-weighted B-cubed
-  next to standard B-cubed. [1.5 next steps](v15_next_steps.md#3-compare-models-beyond-standard-b3)
+  next to standard B-cubed. They also report `author_mixed`, `author_split`, and
+  `author_unhappiness`, which give each author one vote and weigh a mixed profile above a
+  split one (`mixed_weight`, default 2). [1.5 next steps](v15_next_steps.md#3-compare-models-beyond-standard-b3)
 - The 1.5 release prepares gated Arrow and frozen roles, trains and stamps the
   reviewed model, then writes and verifies the bundles in one pass. The Minimal
   dataset contains the benchmark plan and frozen linker fit pool for a public

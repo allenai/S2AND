@@ -24,6 +24,13 @@ def test_swallowed_one_paper_author_costs_author_precision_but_barely_moves_b3()
     assert metrics["swallowed_author_rate"] == 0.5
     assert metrics["clean_author_rate"] == 0.5
     assert metrics["clusters"] == 1
+    # The false join adds 1.0 of mixed in total: 1/201 for the professor, 200/201 for the student.
+    assert metrics["author_mixed"] == pytest.approx(0.5)
+    assert metrics["author_split"] == 0.0
+    assert metrics["author_unhappiness"] == pytest.approx(1.0)
+    assert author_b3_metrics(author_b3_sums(gold, predicted), mixed_weight=4)["author_unhappiness"] == pytest.approx(
+        2.0
+    )
 
 
 def test_all_singletons_keep_precision_but_fail_recall() -> None:
@@ -34,6 +41,27 @@ def test_all_singletons_keep_precision_but_fail_recall() -> None:
     assert metrics["author_recall"] == pytest.approx(0.25)
     assert metrics["clean_author_rate"] == 0.5
     assert metrics["swallowed_author_rate"] == 0.0
+
+
+def test_split_author_counts_once_whatever_its_size() -> None:
+    for papers in (4, 400):
+        gold = {f"a{i}": "a" for i in range(papers)} | {"b0": "b"}
+        predicted = {signature: "half1" if index < papers // 2 else "half2" for index, signature in enumerate(gold)}
+        predicted["b0"] = "own"
+        metrics = author_b3_metrics(author_b3_sums(gold, predicted))
+        # One of two authors lost half its papers; the other is whole.
+        assert (metrics["author_mixed"], metrics["author_split"]) == (0.0, 0.25)
+        assert metrics["author_unhappiness"] == 0.25
+
+
+def test_merging_two_mixed_profiles_raises_mixed_and_removes_split() -> None:
+    gold = {f"a{i}": "a" for i in range(8)} | {f"b{i}": "b" for i in range(6)}
+    apart = {f"a{i}": "p" if i < 5 else "q" for i in range(8)} | {f"b{i}": "p" if i < 2 else "q" for i in range(6)}
+    before = author_b3_metrics(author_b3_sums(gold, apart))
+    after = author_b3_metrics(author_b3_sums(gold, dict.fromkeys(gold, "p")))
+    assert before["author_mixed"] == pytest.approx((2 / 7 + 3 / 7) / 2)
+    assert before["author_split"] == pytest.approx((3 / 8 + 2 / 6) / 2)
+    assert (after["author_mixed"], after["author_split"]) == (pytest.approx(0.5), 0.0)
 
 
 def test_block_sums_pool_exactly_and_mention_weighting_matches_standard_b3() -> None:

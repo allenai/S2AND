@@ -373,6 +373,8 @@ def author_b3_metrics(sums: Mapping[str, float]) -> dict[str, float]:
         at least 80% of their signatures. ``swallowed_author_rate`` counts authors whose main
         cluster is mostly someone else's.
     """
+    if not sums.get("authors"):
+        raise ValueError("No gold-labeled signatures to score")
     mention_p = sums["mention_precision"] / sums["mentions"]
     mention_r = sums["mention_recall"] / sums["mentions"]
     author_p = sums["author_precision"] / sums["authors"]

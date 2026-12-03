@@ -25,12 +25,12 @@ See the [1.5 runbook](v15_training_design.md) for commands and [negative results
   - `c3`: `c2` plus unlabeled top-25 candidates as negatives, only for queries whose gold identity has a verified-pure seed among the candidates. Never use them for new-author or whole-author holdout queries. Watch for the same author split into an unlabeled cluster at EPS 0.38.
 - Search recipes with `train_linker_and_finalize.py --tune-ranker`. It runs surname-family grouped cross-validation, a whole-author-holdout false-link guard, and a confirmation gate against the incumbent. It writes a candidate target and provisional cutoffs, never a bundle.
 - A tuned target needs new cutoffs. Judge them on a bundle built with `--allow-provisional-cutoffs`, then stamp them with `apply_reviewed_eps.py --gate-cutoffs`.
-- When `c2` or `c3` lands, recheck the tuner's confirmation guards against the new labels and weights. The tuner does not drop unlabeled single-ORCID rows or apply the training row cap that `fit_linker` applies.
+- When `c2` or `c3` lands, recheck the tuner's confirmation guards against the new labels and weights. Also give the tuner any row filter or cap that `fit_linker` starts applying; today both train on the same rows.
 
 ## 3. Compare models beyond standard B3
 
 - Standard B3 weights authors by mention count. `s2and.metrics.author_b3_sums` and `author_b3_metrics` give each author one vote, and report clean and swallowed author rates next to standard B3 and the cluster count.
-- Compare two models at matched cluster count. On giants, 3.5% more clusters alone raised author F0.5 by 0.20 points at a fixed cut, so splitting looks like a gain.
+- Compare two models at matched cluster count. On giants, 3.5% more clusters alone raised author F0.5 (precision-weighted F) by 0.20 points at a fixed cut, so splitting looks like a gain. The helper reports precision, recall, and F1; compute F0.5 from them if needed.
 - At matched cluster count, the pairwise challengers kept about 70% of their giant gain, but every interval crossed zero once model-seed variation was counted. None beat the 1.4 recipes reliably.
 - Use at least three model seeds. Seed variation dominated the intervals, so more seeds help more than more blocks.
 - The holdout and giant gold misses merges between homonyms without ORCIDs. Pair these metrics with cluster-count drift and blind judging.

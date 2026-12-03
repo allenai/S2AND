@@ -222,7 +222,7 @@ def canonical_linker_params_digest(
     monotone_constraints: Sequence[int] | None = None,
     random_state: int = 13,
     pairwise_bundle_binding_digest: str | None = None,
-    linker_task_manifest_sha256: str | None = None,
+    fit_pool_task_content_sha256: str | None = None,
 ) -> str:
     """Return the canonical SHA-256 digest binding a linker ranker recipe to calibrated cutoffs."""
     payload: dict[str, Any] = {
@@ -236,8 +236,8 @@ def canonical_linker_params_digest(
     }
     if pairwise_bundle_binding_digest is not None:
         payload["pairwise_bundle_binding_digest"] = str(pairwise_bundle_binding_digest)
-    if linker_task_manifest_sha256 is not None:
-        payload["linker_task_manifest_sha256"] = str(linker_task_manifest_sha256)
+    if fit_pool_task_content_sha256 is not None:
+        payload["fit_pool_task_content_sha256"] = str(fit_pool_task_content_sha256)
     return canonical_json_digest(payload)
 
 

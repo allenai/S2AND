@@ -88,7 +88,8 @@ To search for a new linker recipe, replace `--gate-cutoffs` with `--tune-ranker`
 `candidate_target.json` and provisional cutoffs, not a bundle. Fit that target with
 `--allow-provisional-cutoffs` for cutoff judging; release packaging rejects the resulting
 `PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json` until `apply_reviewed_eps --gate-cutoffs` stamps reviewed cutoffs.
-A `--cutoff-calibration-json` receipt with `status: "calibrated"` and the target's `params_digest` also works.
+A `--cutoff-calibration-json` receipt also works. It needs `status: "calibrated"`, the target's
+`params_digest`, and `t_full` and `t_init` equal to `--gate-cutoffs`.
 
 Set `GATE_REQUESTS` to a directory containing only selected gate archives. Set `ARRIVALS` to
 the arrivals Parquet, `ARRIVAL_CUTOFF` to the inclusive UTC start, and `LINKER_TARGET` to the

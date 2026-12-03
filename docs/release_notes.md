@@ -12,6 +12,20 @@
   affiliation with no other words, such as "Korea University", now has no affiliation
   overlap (NaN). On four Korean and Chinese giant blocks, ORCID false joins fell 10% and
   B-cubed F1 rose 0.33 points. Feature contract 4 now includes this list.
+- Pairwise search fits each trial up to 500 trees and 64 leaves and keeps the trial's
+  best tree count. The top eight distinct trials and the incumbent are refit at seed 101.
+  A challenger replaces the incumbent only if it gains at least 0.0001 mean per-dataset
+  AUC and passes the native speed checks. New `train_pairwise.py` flags: `--max-leaves`,
+  `--max-trees`, `--confirm-seeds`, `--confirm-top-k`, `--search-seed`. [Release runbook](release.md)
+- `train_linker_and_finalize.py --tune-ranker` searches linker recipes on the frozen fit
+  pool and writes a candidate target with provisional cutoffs. A tuned target needs
+  judged cutoffs: `--allow-provisional-cutoffs` builds a bundle marked
+  `PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json` that release packaging rejects until
+  `apply_reviewed_eps --gate-cutoffs` stamps reviewed cutoffs. Linker fits now pin
+  LightGBM's `bagging_seed` to the fit seed, so the booster file differs from an earlier
+  refit of the same recipe. [1.5 next steps](v15_next_steps.md#2-retune-the-linker)
+- `s2and.metrics.author_b3_sums` and `author_b3_metrics` report author-weighted B-cubed
+  next to standard B-cubed. [1.5 next steps](v15_next_steps.md#3-compare-models-beyond-standard-b3)
 - The 1.5 release prepares gated Arrow and frozen roles, trains and stamps the
   reviewed model, then writes and verifies the bundles in one pass. The Minimal
   dataset contains the benchmark plan and frozen linker fit pool for a public

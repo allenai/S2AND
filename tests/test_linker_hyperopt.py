@@ -276,7 +276,7 @@ def test_tune_linker_ranker_end_to_end_synthetic_and_fallback_preserves_recalibr
         min_max_leaves_for_fastplan=2,
         search_space={"num_leaves": 8, "learning_rate": 0.1, "min_child_samples": 10, "subsample": 0.8},
         pairwise_bundle_binding_digest="a" * 64,
-        linker_task_manifest_sha256="b" * 64,
+        fit_pool_task_content_sha256="b" * 64,
         incumbent_requires_recalibration=True,
         incumbent_primary_seed=13,
     )
@@ -301,7 +301,7 @@ def test_cutoff_calibration_binding_safety_rail(tmp_path: Path) -> None:
         params,
         features=features,
         pairwise_bundle_binding_digest=pw_digest,
-        linker_task_manifest_sha256=manifest_sha,
+        fit_pool_task_content_sha256=manifest_sha,
     )
     candidate_target = {
         "feature_count": len(features),
@@ -324,7 +324,7 @@ def test_cutoff_calibration_binding_safety_rail(tmp_path: Path) -> None:
             gate_cutoffs=(0.91, 0.81),
             calibration_path=None,
             pairwise_bundle_binding_digest=pw_digest,
-            linker_task_manifest_sha256=manifest_sha,
+            fit_pool_task_content_sha256=manifest_sha,
         )
 
     # 2. Provisional cutoffs JSON -> refused!
@@ -339,7 +339,7 @@ def test_cutoff_calibration_binding_safety_rail(tmp_path: Path) -> None:
             gate_cutoffs=(0.91, 0.81),
             calibration_path=prov_path,
             pairwise_bundle_binding_digest=pw_digest,
-            linker_task_manifest_sha256=manifest_sha,
+            fit_pool_task_content_sha256=manifest_sha,
         )
 
     # 3. Stale params_digest -> refused!
@@ -354,7 +354,7 @@ def test_cutoff_calibration_binding_safety_rail(tmp_path: Path) -> None:
             gate_cutoffs=(0.91, 0.81),
             calibration_path=stale_path,
             pairwise_bundle_binding_digest=pw_digest,
-            linker_task_manifest_sha256=manifest_sha,
+            fit_pool_task_content_sha256=manifest_sha,
         )
 
     # 4. Cutoff value mismatch vs --gate-cutoffs (including sub-1e-12 drift) -> refused!
@@ -368,7 +368,7 @@ def test_cutoff_calibration_binding_safety_rail(tmp_path: Path) -> None:
                 "params_digest": digest,
                 "booster_sha256": "e" * 64,
                 "pairwise_bundle_binding_digest": pw_digest,
-                "linker_task_manifest_sha256": manifest_sha,
+                "fit_pool_task_content_sha256": manifest_sha,
             }
         ),
         encoding="utf-8",
@@ -379,7 +379,7 @@ def test_cutoff_calibration_binding_safety_rail(tmp_path: Path) -> None:
             gate_cutoffs=(0.4999999999995, 0.81),
             calibration_path=good_path,
             pairwise_bundle_binding_digest=pw_digest,
-            linker_task_manifest_sha256=manifest_sha,
+            fit_pool_task_content_sha256=manifest_sha,
         )
 
     # 5. Tampered params against recorded tuning_metadata.params_digest -> refused!
@@ -391,7 +391,7 @@ def test_cutoff_calibration_binding_safety_rail(tmp_path: Path) -> None:
             gate_cutoffs=(0.5, 0.81),
             calibration_path=good_path,
             pairwise_bundle_binding_digest=pw_digest,
-            linker_task_manifest_sha256=manifest_sha,
+            fit_pool_task_content_sha256=manifest_sha,
         )
 
     # 6. Matching calibrated JSON -> accepted!
@@ -400,7 +400,7 @@ def test_cutoff_calibration_binding_safety_rail(tmp_path: Path) -> None:
         gate_cutoffs=(0.5, 0.81),
         calibration_path=good_path,
         pairwise_bundle_binding_digest=pw_digest,
-        linker_task_manifest_sha256=manifest_sha,
+        fit_pool_task_content_sha256=manifest_sha,
     )
     assert bound is not None and bound["status"] == "calibrated"
     assert resolved_digest == digest
@@ -412,7 +412,7 @@ def test_cutoff_calibration_binding_safety_rail(tmp_path: Path) -> None:
         gate_cutoffs=(0.91, 0.81),
         calibration_path=None,
         pairwise_bundle_binding_digest=pw_digest,
-        linker_task_manifest_sha256=manifest_sha,
+        fit_pool_task_content_sha256=manifest_sha,
         allow_provisional_cutoffs=True,
     )
     assert prov_bound is None and prov_flag is True
@@ -439,7 +439,7 @@ def test_cutoff_calibration_binding_safety_rail(tmp_path: Path) -> None:
         gate_cutoffs=(0.868, 0.792),
         calibration_path=None,
         pairwise_bundle_binding_digest=pw_digest,
-        linker_task_manifest_sha256=manifest_sha,
+        fit_pool_task_content_sha256=manifest_sha,
     )
     assert legacy_bound is None and legacy_prov is False
 

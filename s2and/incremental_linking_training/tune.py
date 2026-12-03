@@ -839,7 +839,7 @@ def tune_linker_ranker(
     min_confirm_seeds: int = DEFAULT_MIN_CONFIRM_SEEDS,
     search_space: Mapping[str, Any] | None = None,
     pairwise_bundle_binding_digest: str | None = None,
-    linker_task_manifest_sha256: str | None = None,
+    fit_pool_task_content_sha256: str | None = None,
     incumbent_variant: str = "incumbent",
     incumbent_requires_recalibration: bool = False,
     incumbent_primary_seed: int = 13,
@@ -1045,7 +1045,7 @@ def tune_linker_ranker(
         retrieval_top_k=retrieval_top_k,
         random_state=selected_primary_seed,
         pairwise_bundle_binding_digest=pairwise_bundle_binding_digest,
-        linker_task_manifest_sha256=linker_task_manifest_sha256,
+        fit_pool_task_content_sha256=fit_pool_task_content_sha256,
     )
     resolved_params = resolved_classic_classifier_params(selected_params, random_state=selected_primary_seed)
 
@@ -1059,7 +1059,7 @@ def tune_linker_ranker(
         "replaced_incumbent": replaced,
         "params_digest": params_digest,
         "pairwise_bundle_binding_digest": pairwise_bundle_binding_digest,
-        "linker_task_manifest_sha256": linker_task_manifest_sha256,
+        "fit_pool_task_content_sha256": fit_pool_task_content_sha256,
         "t_full": provisional_t_full,
         "t_init": provisional_t_init,
         "by_seed": provisional_by_seed,
@@ -1080,7 +1080,7 @@ def tune_linker_ranker(
             "resolved_params": resolved_params,
             "primary_seed": selected_primary_seed,
             "pairwise_bundle_binding_digest": pairwise_bundle_binding_digest,
-            "linker_task_manifest_sha256": linker_task_manifest_sha256,
+            "fit_pool_task_content_sha256": fit_pool_task_content_sha256,
             "provisional_matched_cutoffs": {"t_full": provisional_t_full, "t_init": provisional_t_init},
         },
     }

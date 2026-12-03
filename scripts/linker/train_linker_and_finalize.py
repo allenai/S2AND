@@ -816,7 +816,7 @@ def _validate_cutoff_calibration_binding(
     gate_cutoffs: Sequence[float],
     calibration_path: Path | None,
     pairwise_bundle_binding_digest: str,
-    linker_task_manifest_sha256: str,
+    fit_pool_task_content_sha256: str,
     allow_provisional_cutoffs: bool = False,
 ) -> tuple[dict[str, Any] | None, str, bool]:
     """Check that gate cutoffs were calibrated for this exact ranker recipe.
@@ -829,7 +829,7 @@ def _validate_cutoff_calibration_binding(
         gate_cutoffs: ``(t_full, t_init)`` from the command line.
         calibration_path: Calibration receipt JSON, if any.
         pairwise_bundle_binding_digest: Digest of the pairwise bundle the ranker reads.
-        linker_task_manifest_sha256: SHA-256 of the frozen task manifest bytes.
+        fit_pool_task_content_sha256: Fit-pool content digest, shared by the private and projected task layouts.
         allow_provisional_cutoffs: Build a judging-only bundle without a receipt.
 
     Returns:
@@ -845,7 +845,7 @@ def _validate_cutoff_calibration_binding(
         retrieval_top_k=DEFAULT_RETRIEVAL_TOP_K,
         random_state=int(tuning_meta.get("primary_seed", 13)),
         pairwise_bundle_binding_digest=pairwise_bundle_binding_digest,
-        linker_task_manifest_sha256=linker_task_manifest_sha256,
+        fit_pool_task_content_sha256=fit_pool_task_content_sha256,
     )
     recorded_digest = tuning_meta.get("params_digest")
     if recorded_digest is not None and recorded_digest != expected_digest:
@@ -887,7 +887,7 @@ def _validate_cutoff_calibration_binding(
         )
     for key, expected in (
         ("pairwise_bundle_binding_digest", pairwise_bundle_binding_digest),
-        ("linker_task_manifest_sha256", linker_task_manifest_sha256),
+        ("fit_pool_task_content_sha256", fit_pool_task_content_sha256),
     ):
         if payload.get(key) is not None and payload[key] != expected:
             raise ValueError(
@@ -921,6 +921,7 @@ def _run_tune_ranker(
     pairwise_binding: Mapping[str, Any],
     binding_digest: str,
     task_digest: str,
+    content_digest: str,
     roles_sha256: str,
 ) -> dict[str, Any]:
     """Search linker recipes on the fit pool and write a candidate target with provisional cutoffs."""
@@ -937,7 +938,7 @@ def _run_tune_ranker(
         search_seed=args.tune_search_seed,
         n_jobs=args.n_jobs,
         pairwise_bundle_binding_digest=binding_digest,
-        linker_task_manifest_sha256=task_digest,
+        fit_pool_task_content_sha256=content_digest,
         incumbent_variant=str(target.get("variant", "incumbent")),
         incumbent_requires_recalibration=_target_requires_cutoff_recalibration(target),
         incumbent_primary_seed=int(_tuning_metadata(target).get("primary_seed", 13)),
@@ -956,6 +957,7 @@ def _run_tune_ranker(
         "pairwise_bundle_binding_digest": binding_digest,
         "block_role_assignments_sha256": roles_sha256,
         "linker_task_manifest_sha256": task_digest,
+        "fit_pool_task_content_sha256": content_digest,
         "feature_materialization_summaries": featureization_summaries,
         "feature_nan_policy": _feature_nan_policy_summary(),
         **tuning_report,
@@ -996,7 +998,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             gate_cutoffs=args.gate_cutoffs,
             calibration_path=args.cutoff_calibration_json,
             pairwise_bundle_binding_digest=binding_digest,
-            linker_task_manifest_sha256=hashlib.sha256(args.linker_task_manifest.read_bytes()).hexdigest(),
+            fit_pool_task_content_sha256=fit_pool_task_content_digest(
+                read_json_object(args.linker_task_manifest), manifest_dir=args.linker_task_manifest.parent
+            ),
             allow_provisional_cutoffs=args.allow_provisional_cutoffs,
         )
     clusterer = load_clusterer(pairwise_path, n_jobs=args.n_jobs, expected_artifact_hashes=authority.hashes)
@@ -1022,6 +1026,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             pairwise_binding=pairwise_binding,
             binding_digest=binding_digest,
             task_digest=task_digest,
+            content_digest=content_digest,
             roles_sha256=roles.sha256,
         )
     calibrated = fit_linker(

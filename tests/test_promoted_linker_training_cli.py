@@ -14,6 +14,7 @@ import pytest
 from s2and._sha256 import sha256_file
 from s2and.incremental_linking.contracts import canonical_json_digest
 from s2and.incremental_linking.features import promoted_linker_feature_columns
+from s2and.incremental_linking_training.ranker import canonical_linker_params_digest
 from s2and.production_bundle import finalize_production_bundle
 from s2and.production_bundle_contract import COMPLETE_MANIFEST_FILES
 from s2and.production_model import load_production_model, pairwise_bundle_binding
@@ -165,7 +166,19 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
     np.testing.assert_array_equal(gate.predict_link(np.array([[0.7, 0], [0.7, 1]])), [True, False])
 
     # A tuned candidate target needs a cutoff receipt; without one the trainer stops before featurizing.
-    candidate = target | {"status": "candidate_requires_cutoff_recalibration", "variant": "tuned_linker_search_1"}
+    # Bind the recipe to fit-pool content, so a byte-level manifest rewrite (or the projected layout) still matches.
+    params_digest = canonical_linker_params_digest(
+        target["params"],
+        features=features,
+        pairwise_bundle_binding_digest=canonical_json_digest(source_binding),
+        fit_pool_task_content_sha256=content_digest,
+    )
+    candidate = target | {
+        "status": "candidate_requires_cutoff_recalibration",
+        "variant": "tuned_linker_search_1",
+        "tuning_metadata": {"params_digest": params_digest, "primary_seed": 13},
+    }
+    manifest_path.write_text(json.dumps(tasks, indent=1), encoding="utf-8")
     candidate_path = tmp_path / "candidate_target.json"
     candidate_path.write_text(json.dumps(candidate), encoding="utf-8")
     candidate_args = Namespace(**(vars(args) | {"target_json": candidate_path, "output_dir": tmp_path / "provisional"}))

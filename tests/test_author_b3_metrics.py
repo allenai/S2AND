@@ -60,3 +60,5 @@ def test_unlabeled_predictions_are_ignored_and_missing_gold_is_rejected() -> Non
     assert with_extra == author_b3_sums(gold, {"a1": "c", "a2": "c"})
     with pytest.raises(ValueError, match="do not cover 1 gold"):
         author_b3_sums(gold, {"a1": "c"})
+    with pytest.raises(ValueError, match="No gold-labeled"):
+        author_b3_metrics(author_b3_sums({}, {}))

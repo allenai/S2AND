@@ -1,21 +1,33 @@
 from __future__ import annotations
 
 import inspect
+import math
 import re
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from _fastcluster import linkage_wrap as _fastcluster_linkage_wrap
 
-from s2and.consts import HARD_LINKAGE_DISTANCE, LARGE_DISTANCE, MAX_FAST_PLAN_LEAVES
+from s2and.consts import HARD_LINKAGE_DISTANCE, LARGE_DISTANCE, MAX_FAST_PLAN_LEAVES, MAX_QUICKSCORER_LEAVES
+
+# Default upper bound on num_leaves in the pairwise hyperopt search space.
+DEFAULT_PAIRWISE_SEARCH_MAX_LEAVES = 64
+# Empirical small-batch (<128 rows) per-tree slowdown when crossing from QuickScorer (<=32 leaves)
+# to Lockstep (>32 leaves) in the native Rust scorer.
+LOCKSTEP_TREE_COST_MULTIPLIER = 1.6
+# Structural threshold limits for native FastPlan / AVX2 BatchPlan dispatch in s2and_rust.
+MAX_FAST_PLAN_THRESHOLDS_PER_FEATURE = 255
+MAX_BATCH_PLAN_TOTAL_THRESHOLDS = 8192
+# Minimum paired validation ROC AUC gain (0.01 pp) required to replace an incumbent.
+DEFAULT_MIN_INCUMBENT_AUC_DELTA = 1e-4
 
 # Prediction needs none of scikit-learn, LightGBM, or pandas. Training code imports them where it uses
 # them, because together they add about 1.5 s to every new prediction process.
 if TYPE_CHECKING:
     from hyperopt import Trials
-    from lightgbm import Booster
+    from lightgbm import Booster, LGBMClassifier
 
 # The bonus is subtracted from every merge height, the hard-negative barrier included.
 # Under this cap the barrier keeps two clusters apart up to about ten billion cross pairs.
@@ -270,18 +282,46 @@ def native_pairwise_scorers(classifier: Any, nameless_classifier: Any | None) ->
     return main_scorer, _native_pairwise_scorer(nameless_classifier, "nameless")
 
 
-_NUM_LEAVES_RE = re.compile(r"^num_leaves=(\d+)$", re.MULTILINE)
+_TREE_STRUCTURE_RE = re.compile(
+    r"^num_leaves=(\d+)\nnum_cat=\d+\nsplit_feature=([^\n]*)\nsplit_gain=[^\n]*\nthreshold=([^\n]*)$",
+    re.MULTILINE,
+)
+
+
+def _fitted_forest_stats(
+    estimator: Any, *, num_iteration: int = -1
+) -> tuple[int | None, int | None, int | None, int | None, int | None]:
+    """Return trees, total leaves, max leaves, total distinct thresholds, and max distinct thresholds per feature."""
+    try:
+        booster = lightgbm_booster(estimator)
+    except TypeError:
+        return None, None, None, None, None
+
+    num_trees = int(booster.num_trees())
+    if num_iteration > 0:
+        num_trees = min(num_trees, num_iteration)
+    trees = _TREE_STRUCTURE_RE.findall(booster.model_to_string(num_iteration=num_iteration))
+    if len(trees) != num_trees:
+        return num_trees, None, None, None, None
+    leaf_counts = [int(leaves) for leaves, _, _ in trees]
+    thresholds: dict[int, set[float]] = {}
+    for _, features, values in trees:
+        for feature, threshold in zip(features.split(), values.split(), strict=True):
+            # Float equality merges signed zeros, matching the native scoring plan.
+            thresholds.setdefault(int(feature), set()).add(float(threshold))
+    per_feature_counts = [len(values) for values in thresholds.values()]
+    return (
+        num_trees,
+        sum(leaf_counts),
+        max(leaf_counts, default=0),
+        sum(per_feature_counts),
+        max(per_feature_counts, default=0),
+    )
 
 
 def _fitted_forest_size(estimator: Any) -> tuple[int | None, int | None]:
     """Return ``(num_trees, total_leaves)`` for a fitted LightGBM estimator, or ``(None, None)``."""
-    try:
-        booster = lightgbm_booster(estimator)
-    except TypeError:
-        return None, None
-    num_trees = int(booster.num_trees())
-    leaf_counts = [int(match) for match in _NUM_LEAVES_RE.findall(booster.model_to_string())]
-    total_leaves = sum(leaf_counts) if len(leaf_counts) == num_trees else None
+    num_trees, total_leaves, _, _, _ = _fitted_forest_stats(estimator)
     return num_trees, total_leaves
 
 
@@ -305,6 +345,349 @@ def validation_roc_auc_scores(
     return sum(aucs.values()) / len(aucs), aucs
 
 
+def validation_macro_log_loss(
+    y_true: np.ndarray,
+    y_score: np.ndarray,
+    groups: np.ndarray | None,
+    *,
+    eps: float = 1e-15,
+) -> tuple[float, dict[str, float]]:
+    """Return mean and per-group binary log loss, or pooled log loss without groups."""
+    labels = np.asarray(y_true, dtype=np.float64)
+    raw_probs = np.asarray(y_score, dtype=np.float64)
+    if raw_probs.shape != labels.shape or not labels.size:
+        raise ValueError("y_score must match y_true shape and cannot be empty")
+    if not (np.isfinite(labels).all() and np.isin(labels, (0.0, 1.0)).all()):
+        raise ValueError("y_true must contain only binary 0/1 labels")
+    if not (np.isfinite(raw_probs).all() and ((raw_probs >= 0.0) & (raw_probs <= 1.0)).all()):
+        raise ValueError("y_score must contain finite probabilities in [0, 1]")
+    probs = np.clip(raw_probs, eps, 1.0 - eps)
+    row_losses = -(labels * np.log(probs) + (1.0 - labels) * np.log(1.0 - probs))
+    if groups is None:
+        return float(np.mean(row_losses)), {}
+    if groups.shape != labels.shape or not groups.size:
+        raise ValueError("validation_groups must contain one name per validation row and cannot be empty")
+    losses = {str(name): float(np.mean(row_losses[groups == name])) for name in np.unique(groups)}
+    return math.fsum(losses.values()) / len(losses), losses
+
+
+def _median_optional_int(values: Sequence[int | None]) -> float | None:
+    if not values or any(value is None for value in values):
+        return None
+    return float(np.median([int(value) for value in values if value is not None]))
+
+
+def _effective_small_batch_trees(trees: float | None, max_leaves: float | None) -> float | None:
+    if trees is None or max_leaves is None:
+        return None
+    multiplier = LOCKSTEP_TREE_COST_MULTIPLIER if max_leaves > MAX_QUICKSCORER_LEAVES else 1.0
+    return trees * multiplier
+
+
+def _fast_plan_thresholds_eligible(
+    max_leaves: int | None,
+    distinct_thresholds: int | None,
+    max_thresholds_per_feature: int | None,
+) -> bool:
+    if max_leaves is None or distinct_thresholds is None or max_thresholds_per_feature is None:
+        return False
+    return (
+        max_leaves <= MAX_FAST_PLAN_LEAVES
+        and max_thresholds_per_feature <= MAX_FAST_PLAN_THRESHOLDS_PER_FEATURE
+        and distinct_thresholds <= MAX_BATCH_PLAN_TOTAL_THRESHOLDS
+    )
+
+
+def _paired_auc_guard(
+    cand_aucs: Sequence[float],
+    ref_aucs: Sequence[float],
+    *,
+    min_delta: float = DEFAULT_MIN_INCUMBENT_AUC_DELTA,
+) -> dict[str, Any]:
+    deltas = [cand - ref for cand, ref in zip(cand_aucs, ref_aucs, strict=True)]
+    count = len(deltas)
+    mean_delta = math.fsum(deltas) / count
+    wins = sum(delta > 0.0 for delta in deltas)
+    required_wins = math.ceil(0.8 * count)
+    if count >= 2:
+        variance = math.fsum((delta - mean_delta) ** 2 for delta in deltas) / (count - 1)
+        paired_se = math.sqrt(variance / count)
+    else:
+        paired_se = 0.0
+    # Keep the minimum gain at every seed count so one noisy seed cannot replace the incumbent.
+    effective_min_delta = min_delta
+    eligible = (
+        mean_delta > 0.0
+        and mean_delta >= effective_min_delta
+        and wins >= required_wins
+        and (count < 3 or mean_delta > paired_se)
+    )
+    return {
+        "mean_delta": mean_delta,
+        "paired_se": paired_se,
+        "wins": wins,
+        "required_wins": required_wins,
+        "min_delta": effective_min_delta,
+        "eligible": eligible,
+    }
+
+
+def _speed_guard_vs_incumbent(
+    *,
+    median_trees: float | None,
+    median_max_leaves: float | None,
+    median_distinct_thresholds: float | None,
+    median_max_thresholds_per_feature: float | None,
+    effective_small_batch_trees: float | None,
+    primary_trees: int | None,
+    primary_max_leaves: int | None,
+    primary_distinct_thresholds: int | None,
+    primary_max_thresholds_per_feature: int | None,
+    inc_median_trees: float | None,
+    inc_effective_small_batch_trees: float | None,
+    inc_primary_trees: int | None,
+    inc_primary_max_leaves: int | None,
+) -> tuple[bool, bool, bool]:
+    """Fail-closed native forest-size and threshold-budget speed guard.
+
+    Returns ``(median_ok, primary_ok, thresholds_ok)``.
+    """
+    primary_thresholds_ok = _fast_plan_thresholds_eligible(
+        primary_max_leaves,
+        primary_distinct_thresholds,
+        primary_max_thresholds_per_feature,
+    )
+    median_thresholds_ok = (
+        median_max_leaves is not None
+        and median_distinct_thresholds is not None
+        and median_max_thresholds_per_feature is not None
+        and median_max_leaves <= MAX_FAST_PLAN_LEAVES
+        and median_max_thresholds_per_feature <= MAX_FAST_PLAN_THRESHOLDS_PER_FEATURE
+        and median_distinct_thresholds <= MAX_BATCH_PLAN_TOTAL_THRESHOLDS
+    )
+    thresholds_ok = primary_thresholds_ok and median_thresholds_ok
+    if (
+        median_trees is None
+        or effective_small_batch_trees is None
+        or inc_median_trees is None
+        or inc_effective_small_batch_trees is None
+    ):
+        median_ok = False
+    else:
+        median_ok = median_trees <= inc_median_trees and effective_small_batch_trees <= inc_effective_small_batch_trees
+
+    cand_primary_eff = _effective_small_batch_trees(
+        None if primary_trees is None else float(primary_trees),
+        None if primary_max_leaves is None else float(primary_max_leaves),
+    )
+    inc_primary_eff = _effective_small_batch_trees(
+        None if inc_primary_trees is None else float(inc_primary_trees),
+        None if inc_primary_max_leaves is None else float(inc_primary_max_leaves),
+    )
+    if primary_trees is None or inc_primary_trees is None or cand_primary_eff is None or inc_primary_eff is None:
+        primary_ok = False
+    else:
+        primary_ok = primary_trees <= inc_primary_trees and cand_primary_eff <= inc_primary_eff
+
+    return median_ok, primary_ok, thresholds_ok
+
+
+def _prefix_probabilities(
+    booster: Booster, X_val: np.ndarray, *, checkpoints: int, n_jobs: int
+) -> Iterator[tuple[int, np.ndarray]]:
+    """Yield positive-class probabilities at evenly spaced realized tree prefixes."""
+    num_trees = int(booster.num_trees())
+    count = min(checkpoints, num_trees)
+    raw = np.zeros(len(X_val), dtype=np.float64)
+    sigmoid = float(booster.params.get("sigmoid", 1.0))
+    start = 0
+    for step in range(1, count + 1):
+        end = (step * num_trees + count - 1) // count
+        raw += np.asarray(
+            booster.predict(X_val, start_iteration=start, num_iteration=end - start, raw_score=True, num_threads=n_jobs)
+        )
+        # Match LightGBM's sigmoid rounding, including probabilities saturated to 0 or 1.
+        with np.errstate(over="ignore"):
+            probabilities = 1.0 / (1.0 + np.exp(-sigmoid * raw))
+        yield end, probabilities
+        start = end
+
+
+def _fit_classifier(
+    classifier: Any, X_train: np.ndarray, y_train: np.ndarray, feature_names: Sequence[str] | None
+) -> Any:
+    """Fit on training rows and retain feature names for LightGBM serialization."""
+    from lightgbm import LGBMClassifier
+
+    if feature_names is None or not isinstance(classifier, LGBMClassifier):
+        return classifier.fit(X_train, y_train)
+    return classifier.fit(X_train, y_train, feature_name=[str(name) for name in feature_names])
+
+
+def confirm_pairwise_candidates(
+    estimator: LGBMClassifier,
+    candidates: Mapping[str, dict[str, Any]],
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    *,
+    seeds: Sequence[int],
+    n_jobs: int,
+    feature_names: Sequence[str] | None = None,
+    validation_groups: np.ndarray | None = None,
+    guard_incumbent: bool = True,
+    enforce_speed_guard: bool = True,
+) -> tuple[LGBMClassifier, dict[str, Any]]:
+    """Return the winning primary-seed fit and diagnostics across all candidates and seeds.
+
+    Rank eligible candidates by the mean of their per-seed validation AUCs. Within a seed,
+    weight validation groups equally. When ``"incumbent"`` is present and ``guard_incumbent``
+    is enabled, a challenger must beat the incumbent on at least ``ceil(0.8 * len(seeds))``
+    paired seeds, gain at least the minimum AUC delta, exceed one paired standard error when
+    at least three seeds are evaluated,
+    and satisfy the native forest-size speed guard when ``enforce_speed_guard`` is enabled.
+    Resolve exact ties in favor of the incumbent when present, then by candidate order.
+    """
+    from lightgbm import LGBMClassifier
+    from sklearn.metrics import roc_auc_score
+
+    results: dict[str, Any] = {}
+    primary_classifiers: dict[str, LGBMClassifier] = {}
+    for name, params in candidates.items():
+        # Let LightGBM derive its subordinate seeds from the confirmation seed.
+        recipe: dict[str, Any] = {
+            key: value
+            for key, value in (estimator.get_params() | params).items()
+            if key not in {"seed", "random_state", "n_jobs"} and not key.endswith("_seed")
+        }
+        seed_results: list[dict[str, Any]] = []
+        primary = None
+        for seed in seeds:
+            fitted = _fit_classifier(
+                LGBMClassifier(**recipe, random_state=seed, n_jobs=n_jobs), X_train, y_train, feature_names
+            )
+            features = _validated_classifier_features(fitted, X_val)
+            probabilities = np.asarray(fitted.predict_proba(features), dtype=np.float64)[:, 1]
+            mean_auc, by_dataset = validation_roc_auc_scores(y_val, probabilities, validation_groups)
+            pooled_auc = mean_auc if validation_groups is None else float(roc_auc_score(y_val, probabilities))
+            mean_log_loss, log_loss_by_dataset = validation_macro_log_loss(y_val, probabilities, validation_groups)
+            trees, leaves, max_leaves, thresholds, max_thresholds_per_feature = _fitted_forest_stats(fitted)
+            seed_results.append(
+                {
+                    "seed": seed,
+                    "validation_dataset_mean_roc_auc": mean_auc,
+                    "validation_roc_auc_by_dataset": by_dataset,
+                    "validation_roc_auc": pooled_auc,
+                    "validation_dataset_mean_log_loss": mean_log_loss,
+                    "validation_log_loss_by_dataset": log_loss_by_dataset,
+                    "num_trees": trees,
+                    "total_leaves": leaves,
+                    "max_leaves": max_leaves,
+                    "distinct_thresholds": thresholds,
+                    "max_thresholds_per_feature": max_thresholds_per_feature,
+                }
+            )
+            if primary is None:
+                primary = fitted
+        assert primary is not None
+        primary_classifiers[name] = primary
+        aucs = [row["validation_dataset_mean_roc_auc"] for row in seed_results]
+        log_losses = [row["validation_dataset_mean_log_loss"] for row in seed_results]
+        median_trees = _median_optional_int([row["num_trees"] for row in seed_results])
+        median_max_leaves = _median_optional_int([row["max_leaves"] for row in seed_results])
+        median_distinct_thresholds = _median_optional_int([row["distinct_thresholds"] for row in seed_results])
+        median_max_thresholds_per_feature = _median_optional_int(
+            [row["max_thresholds_per_feature"] for row in seed_results]
+        )
+        results[name] = {
+            "params": params,
+            "mean_auc": math.fsum(aucs) / len(aucs),
+            "min_auc": min(aucs),
+            "max_auc": max(aucs),
+            "mean_log_loss": math.fsum(log_losses) / len(log_losses),
+            "median_trees": median_trees,
+            "median_max_leaves": median_max_leaves,
+            "median_distinct_thresholds": median_distinct_thresholds,
+            "median_max_thresholds_per_feature": median_max_thresholds_per_feature,
+            "effective_small_batch_trees": _effective_small_batch_trees(median_trees, median_max_leaves),
+            "seeds": seed_results,
+        }
+
+    if "incumbent" in results:
+        incumbent = results["incumbent"]
+        inc_aucs = [row["validation_dataset_mean_roc_auc"] for row in incumbent["seeds"]]
+        inc_median_trees = incumbent["median_trees"]
+        inc_eff_trees = incumbent["effective_small_batch_trees"]
+        inc_primary = incumbent["seeds"][0]
+        incumbent.update(
+            auc_eligible_vs_incumbent=True,
+            median_speed_eligible_vs_incumbent=True,
+            primary_speed_eligible_vs_incumbent=True,
+            fast_plan_thresholds_eligible=_fast_plan_thresholds_eligible(
+                inc_primary["max_leaves"],
+                inc_primary["distinct_thresholds"],
+                inc_primary["max_thresholds_per_feature"],
+            ),
+            speed_eligible_vs_incumbent=True,
+            eligible_vs_incumbent=True,
+        )
+        for name, candidate in results.items():
+            if name == "incumbent":
+                continue
+            cand_aucs = [row["validation_dataset_mean_roc_auc"] for row in candidate["seeds"]]
+            auc_guard = _paired_auc_guard(cand_aucs, inc_aucs)
+            cand_primary = candidate["seeds"][0]
+            median_ok, primary_ok, thresholds_ok = _speed_guard_vs_incumbent(
+                median_trees=candidate["median_trees"],
+                median_max_leaves=candidate["median_max_leaves"],
+                median_distinct_thresholds=candidate["median_distinct_thresholds"],
+                median_max_thresholds_per_feature=candidate["median_max_thresholds_per_feature"],
+                effective_small_batch_trees=candidate["effective_small_batch_trees"],
+                primary_trees=cand_primary["num_trees"],
+                primary_max_leaves=cand_primary["max_leaves"],
+                primary_distinct_thresholds=cand_primary["distinct_thresholds"],
+                primary_max_thresholds_per_feature=cand_primary["max_thresholds_per_feature"],
+                inc_median_trees=inc_median_trees,
+                inc_effective_small_batch_trees=inc_eff_trees,
+                inc_primary_trees=inc_primary["num_trees"],
+                inc_primary_max_leaves=inc_primary["max_leaves"],
+            )
+            speed_ok = (median_ok and primary_ok and thresholds_ok) if enforce_speed_guard else True
+            candidate.update(
+                paired_auc_delta_vs_incumbent=auc_guard["mean_delta"],
+                paired_auc_se_vs_incumbent=auc_guard["paired_se"],
+                paired_auc_wins_vs_incumbent=auc_guard["wins"],
+                required_auc_wins_vs_incumbent=auc_guard["required_wins"],
+                min_auc_delta_vs_incumbent=auc_guard["min_delta"],
+                auc_eligible_vs_incumbent=auc_guard["eligible"],
+                median_speed_eligible_vs_incumbent=median_ok,
+                primary_speed_eligible_vs_incumbent=primary_ok,
+                fast_plan_thresholds_eligible=thresholds_ok,
+                speed_eligible_vs_incumbent=speed_ok,
+                eligible_vs_incumbent=(auc_guard["eligible"] and speed_ok) if guard_incumbent else True,
+            )
+
+    eligible_names = (
+        [name for name in candidates if results[name]["eligible_vs_incumbent"]]
+        if guard_incumbent and "incumbent" in results
+        else list(candidates)
+    )
+    winner = ""
+    winner_auc = -math.inf
+    for name in eligible_names:
+        mean_auc = results[name]["mean_auc"]
+        if mean_auc > winner_auc or (mean_auc == winner_auc and name == "incumbent"):
+            winner, winner_auc = name, mean_auc
+    return primary_classifiers[winner], {
+        "selected_candidate": winner,
+        "confirm_seeds": list(seeds),
+        "guard_incumbent": guard_incumbent,
+        "enforce_speed_guard": enforce_speed_guard,
+        "candidates": results,
+    }
+
+
 class PairwiseModeler:
     """
     Wrapper to learn the pairwise model + hyperparameter optimization
@@ -326,11 +709,23 @@ class PairwiseModeler:
         Parallelization for the classifier.
         Note: the hyperopt is serial, but can be made semi-parallel with batch search.
     random_state: int
-        Random state for classifier and hyperopt.
+        Classifier seed during search and the default Hyperopt seed.
     max_leaves: int
         Upper bound on ``num_leaves`` in the default hyperopt search space.
-        Defaults to ``MAX_FAST_PLAN_LEAVES``; pass ``MAX_QUICKSCORER_LEAVES`` to
-        keep every fitted tree inside the QuickScorer kernel.
+        Defaults to ``DEFAULT_PAIRWISE_SEARCH_MAX_LEAVES`` (64); pass
+        ``MAX_QUICKSCORER_LEAVES`` (32) to stay inside QuickScorer or
+        ``MAX_FAST_PLAN_LEAVES`` (256) to search the full native fast-plan range.
+    max_trees: int
+        Training ceiling for each LightGBM prefix search trial.
+    prefix_checkpoints: int
+        Maximum number of evenly spaced prefixes to score per trial.
+    search_seed: int or None
+        Hyperopt seed, defaulting to random_state.
+    confirm_seeds: sequence of int or None
+        Refit finalists at these distinct seeds when more than one is supplied.
+        Keep the winning candidate's fit at the first seed.
+    confirm_top_k: int
+        Maximum number of distinct search candidates to confirm.
     """
 
     def __init__(
@@ -342,7 +737,12 @@ class PairwiseModeler:
         n_jobs: int = 16,  # for the model, not the hyperopt
         random_state: int = 42,
         *,
-        max_leaves: int = MAX_FAST_PLAN_LEAVES,
+        max_leaves: int = DEFAULT_PAIRWISE_SEARCH_MAX_LEAVES,
+        max_trees: int = 500,
+        prefix_checkpoints: int = 40,
+        search_seed: int | None = None,
+        confirm_seeds: Sequence[int] | None = None,
+        confirm_top_k: int = 8,
     ):
         from hyperopt import hp
         from hyperopt.pyll import scope
@@ -355,7 +755,30 @@ class PairwiseModeler:
             or not 2 <= max_leaves <= MAX_FAST_PLAN_LEAVES
         ):
             raise ValueError(f"max_leaves must be an int in [2, {MAX_FAST_PLAN_LEAVES}], got {max_leaves!r}")
+        for name, value in (
+            ("max_trees", max_trees),
+            ("prefix_checkpoints", prefix_checkpoints),
+            ("confirm_top_k", confirm_top_k),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive int, got {value!r}")
+        if search_seed is not None and (
+            isinstance(search_seed, bool) or not isinstance(search_seed, int) or search_seed < 0
+        ):
+            raise ValueError(f"search_seed must be a non-negative int, got {search_seed!r}")
+        seeds = tuple(confirm_seeds) if confirm_seeds is not None else ()
+        if confirm_seeds is not None and (
+            not seeds
+            or any(isinstance(seed, bool) or not isinstance(seed, int) for seed in seeds)
+            or len(set(seeds)) != len(seeds)
+        ):
+            raise ValueError("confirm_seeds must contain one or more distinct ints")
         self.max_leaves = max_leaves
+        self.max_trees = max_trees
+        self.prefix_checkpoints = prefix_checkpoints
+        self.search_seed = random_state if search_seed is None else search_seed
+        self.confirm_seeds = seeds
+        self.confirm_top_k = confirm_top_k
 
         if estimator is None:
             self.estimator = LGBMClassifier(
@@ -369,38 +792,42 @@ class PairwiseModeler:
         else:
             self.estimator = clone(estimator)
 
-        if search_space is None:
-            log_upper = float(np.log(max_leaves))
-            log_lower = min(2.0, log_upper)
-            self.search_space = {
-                "learning_rate": hp.loguniform("learning_rate", -7, 0),
-                "num_leaves": scope.int(hp.qloguniform("num_leaves", log_lower, log_upper, 1)),
-                "colsample_bytree": hp.uniform("colsample_bytree", 0.5, 1),
-                "subsample": hp.uniform("subsample", 0.5, 1),
-                "min_child_samples": scope.int(hp.qloguniform("min_child_samples", 3, 9, 1)),
-                "min_child_weight": hp.loguniform("min_child_weight", -16, 5),
-                "reg_alpha": hp.loguniform("reg_alpha", -16, 2),
-                "reg_lambda": hp.loguniform("reg_lambda", -16, 2),
-                "n_estimators": scope.int(hp.quniform("n_estimators", 1000, 2500, 1)),
-                "max_depth": scope.int(hp.quniform("max_depth", 1, 100, 1)),
-                "min_split_gain": hp.uniform("min_split_gain", 0, 2),
-            }
-        else:
-            self.search_space = search_space
-
         self.monotone_constraints = monotone_constraints
-        if self.monotone_constraints is not None and isinstance(self.estimator, LGBMClassifier):
-            self.estimator.set_params(
-                monotone_constraints=self.monotone_constraints, monotone_constraints_method="advanced"
+        if monotone_constraints is not None and isinstance(self.estimator, LGBMClassifier):
+            self.estimator.set_params(monotone_constraints=monotone_constraints, monotone_constraints_method="advanced")
+
+        if search_space is None and isinstance(self.estimator, LGBMClassifier):
+            self.estimator.set_params(n_estimators=max_trees, max_depth=-1)
+            num_leaves_space = (
+                hp.choice("num_leaves", [max_leaves])
+                if max_leaves <= 8
+                else scope.int(hp.qloguniform("num_leaves", float(np.log(8)), float(np.log(max_leaves)), 1))
             )
-            self.search_space["monotone_penalty"] = hp.uniform("monotone_penalty", 0, 5)
+            self.search_space = {
+                "learning_rate": hp.loguniform("learning_rate", float(np.log(0.02)), float(np.log(0.25))),
+                "num_leaves": num_leaves_space,
+                "colsample_bytree": hp.uniform("colsample_bytree", 0.2, 1.0),
+                "min_child_samples": scope.int(hp.qloguniform("min_child_samples", float(np.log(10)), 9, 1)),
+                "min_child_weight": hp.loguniform("min_child_weight", float(np.log(1e-3)), float(np.log(150.0))),
+                "reg_alpha": hp.loguniform("reg_alpha", float(np.log(1e-6)), float(np.log(30.0))),
+                "reg_lambda": hp.loguniform("reg_lambda", float(np.log(1e-6)), float(np.log(30.0))),
+                "min_split_gain": hp.uniform("min_split_gain", 0.0, 2.0),
+            }
+            if monotone_constraints is not None:
+                self.search_space["monotone_penalty"] = hp.uniform("monotone_penalty", 0.0, 5.0)
+        else:
+            self.search_space = {} if search_space is None else search_space
 
         self.n_iter = n_iter
         self.n_jobs = n_jobs
         self.random_state = random_state
-        self.best_params: dict | None = None
+        self.best_params: dict[str, Any] | None = None
         self.fitted_num_trees: int | None = None
         self.fitted_total_leaves: int | None = None
+        self.fitted_max_leaves: int | None = None
+        self.fitted_distinct_thresholds: int | None = None
+        self.fitted_max_thresholds_per_feature: int | None = None
+        self.confirmation_summary: dict[str, Any] | None = None
         self.hyperopt_trials_store: Trials | dict[Any, Any] | None = None
         self.classifier: Any | None = None
 
@@ -413,6 +840,7 @@ class PairwiseModeler:
         *,
         feature_names: Sequence[str] | None = None,
         validation_groups: np.ndarray | None = None,
+        extra_candidates: Mapping[str, dict[str, Any]] | None = None,
     ) -> Trials | dict[Any, Any]:
         """
         Fits the classifier
@@ -434,26 +862,97 @@ class PairwiseModeler:
         validation_groups: optional one-dimensional array of str
             one name per validation row, with both classes per group. Search maximizes
             the unweighted mean of group ROC AUCs, or pooled AUC when omitted.
+        extra_candidates: optional mapping from name to LightGBM parameters
+            additional recipes to compare against the search finalists.
 
         Returns
         -------
         Trials: the Trials object from hyperparameter optimization
         """
-        if len(self.search_space) > 0:
+        from lightgbm import LGBMClassifier
+        from sklearn.base import clone
+
+        self.confirmation_summary = None
+        classifier = self.estimator
+        if self.search_space:
             from hyperopt import STATUS_OK, Trials, fmin, space_eval, tpe
 
-            def obj(params):
+            is_lightgbm = isinstance(self.estimator, LGBMClassifier)
+            select_prefix = is_lightgbm and "n_estimators" not in self.search_space
+            # Refit the top finalists at a passed seed even with one seed and no incumbent.
+            confirm = is_lightgbm and (
+                len(self.confirm_seeds) > 1
+                or (bool(self.confirm_seeds) and self.confirm_top_k > 1)
+                or bool(extra_candidates)
+            )
+            prefix_fit_params = {
+                "n_estimators": self.max_trees,
+                "random_state": self.random_state,
+                "n_jobs": self.n_jobs,
+            }
+
+            def obj(params: dict[str, Any]) -> dict[str, Any]:
                 params = {k: intify(v) for k, v in params.items()}
-                self.estimator.set_params(**params)
-                self.estimator.fit(X_train, y_train)
-                y_pred_proba = np.asarray(self.estimator.predict_proba(X_val), dtype=np.float64)[:, 1]
-                num_trees, total_leaves = _fitted_forest_size(self.estimator)
-                return {
+                trial = clone(self.estimator)
+                if select_prefix:
+                    trial.set_params(**(params | prefix_fit_params))
+                    iteration_for_tree: dict[int, int] = {}
+
+                    def _record_tree_iteration(env: Any) -> None:
+                        trees = int(env.model.num_trees())
+                        if trees > 0:
+                            iteration_for_tree.setdefault(trees, int(env.iteration) + 1)
+
+                    trial.fit(X_train, y_train, callbacks=[_record_tree_iteration])
+                    booster = trial.booster_
+                    aucs = [
+                        (trees, validation_roc_auc_scores(y_val, probabilities, validation_groups)[0])
+                        for trees, probabilities in _prefix_probabilities(
+                            booster, X_val, checkpoints=self.prefix_checkpoints, n_jobs=self.n_jobs
+                        )
+                    ]
+                    peak_trees, peak_auc = max(aucs, key=lambda item: item[1])
+                    selected_trees, selected_auc = peak_trees, peak_auc
+                    selected_iteration = iteration_for_tree.get(selected_trees, selected_trees)
+                    _, leaves, max_leaves, thresholds, max_thresholds_per_feature = _fitted_forest_stats(
+                        booster, num_iteration=selected_trees
+                    )
+                    fitted_trees, full_auc = aucs[-1]
+                    prefix_curve = [(trees, iteration_for_tree.get(trees, trees), auc) for trees, auc in aucs]
+                    return {
+                        "loss": -selected_auc,
+                        "status": STATUS_OK,
+                        "selected_n_estimators": selected_iteration,
+                        "selected_num_trees": selected_trees,
+                        "fitted_num_trees": fitted_trees,
+                        "num_trees": selected_trees,
+                        "total_leaves": leaves,
+                        "max_leaves": max_leaves,
+                        "distinct_thresholds": thresholds,
+                        "max_thresholds_per_feature": max_thresholds_per_feature,
+                        "selected_auc": selected_auc,
+                        "peak_prefix_auc": peak_auc,
+                        "full_length_auc": full_auc,
+                        "selected_at_last_checkpoint": selected_trees == fitted_trees,
+                        "peak_at_last_checkpoint": peak_trees == fitted_trees,
+                        "full_fit_saturated_trees": fitted_trees >= self.max_trees,
+                        "hit_tree_ceiling": selected_iteration >= self.max_trees,
+                        "prefix_curve": prefix_curve,
+                        "params": params | {"n_estimators": selected_iteration},
+                    }
+                trial.set_params(**params)
+                trial.fit(X_train, y_train)
+                y_pred_proba = np.asarray(trial.predict_proba(X_val), dtype=np.float64)[:, 1]
+                num_trees, total_leaves = _fitted_forest_size(trial)
+                result = {
                     "loss": -validation_roc_auc_scores(y_val, y_pred_proba, validation_groups)[0],
                     "status": STATUS_OK,
                     "num_trees": num_trees,
                     "total_leaves": total_leaves,
                 }
+                if confirm:
+                    result["params"] = params
+                return result
 
             self.hyperopt_trials_store = Trials()
             chosen_vals = fmin(
@@ -462,23 +961,101 @@ class PairwiseModeler:
                 algo=tpe.suggest,
                 max_evals=self.n_iter,
                 trials=self.hyperopt_trials_store,
-                rstate=np.random.default_rng(self.random_state),
+                rstate=np.random.default_rng(self.search_seed),
             )
             assert isinstance(self.hyperopt_trials_store, Trials)
-            best_params = space_eval(self.search_space, chosen_vals)
-            self.best_params = {k: intify(v) for k, v in best_params.items()}
-            self.estimator.set_params(**self.best_params)
+            if confirm:
+                finalists: dict[str, dict[str, Any]] = {}
+                finalist_ceiling: dict[str, dict[str, bool]] = {}
+                for result in sorted(self.hyperopt_trials_store.results, key=lambda result: result["loss"]):
+                    params = result["params"]
+                    if params in finalists.values():
+                        continue
+                    name = f"search_{len(finalists) + 1}"
+                    finalists[name] = params
+                    finalist_ceiling[name] = {
+                        "hit_tree_ceiling": bool(result.get("hit_tree_ceiling", False)),
+                        "selected_at_last_checkpoint": bool(result.get("selected_at_last_checkpoint", False)),
+                        "peak_at_last_checkpoint": bool(result.get("peak_at_last_checkpoint", False)),
+                        "full_fit_saturated_trees": bool(result.get("full_fit_saturated_trees", False)),
+                    }
+                    if len(finalists) == self.confirm_top_k:
+                        break
+                extras = dict(extra_candidates or {})
+                if finalists.keys() & extras.keys():
+                    raise ValueError("Extra candidate names must be distinct from search finalist names")
+                effective_seeds = tuple(self.confirm_seeds or (self.random_state,))
+                classifier, summary = confirm_pairwise_candidates(
+                    classifier,
+                    finalists | extras,
+                    X_train,
+                    y_train,
+                    X_val,
+                    y_val,
+                    seeds=effective_seeds,
+                    n_jobs=self.n_jobs,
+                    feature_names=feature_names,
+                    validation_groups=validation_groups,
+                )
+                trial_results = self.hyperopt_trials_store.results
+                summary["trial_ceiling_stats"] = {
+                    "total_trials": len(trial_results),
+                    "hit_tree_ceiling_count": sum(bool(r.get("hit_tree_ceiling", False)) for r in trial_results),
+                    "selected_at_last_checkpoint_count": sum(
+                        bool(r.get("selected_at_last_checkpoint", False)) for r in trial_results
+                    ),
+                    "peak_at_last_checkpoint_count": sum(
+                        bool(r.get("peak_at_last_checkpoint", False)) for r in trial_results
+                    ),
+                    "full_fit_saturated_trees_count": sum(
+                        bool(r.get("full_fit_saturated_trees", False)) for r in trial_results
+                    ),
+                }
+                summary["any_search_finalist_hit_tree_ceiling"] = any(
+                    flags["hit_tree_ceiling"] for flags in finalist_ceiling.values()
+                )
+                for name, flags in finalist_ceiling.items():
+                    summary["candidates"][name].update(flags)
+                self.confirmation_summary = summary
+                selected = summary["selected_candidate"]
+                if selected in finalists:
+                    self.best_params = finalists[selected] | {"random_state": effective_seeds[0]}
+                else:
+                    self.best_params = classifier.get_params()
+            elif select_prefix:
+                final_seed = self.confirm_seeds[0] if self.confirm_seeds else self.random_state
+                self.best_params = self.hyperopt_trials_store.best_trial["result"]["params"] | {
+                    "random_state": final_seed
+                }
+                classifier = clone(self.estimator).set_params(
+                    **(
+                        self.best_params
+                        | prefix_fit_params
+                        | {"n_estimators": self.best_params["n_estimators"], "random_state": final_seed}
+                    )
+                )
+            else:
+                best_params = space_eval(self.search_space, chosen_vals)
+                self.best_params = {k: intify(v) for k, v in best_params.items()}
+                classifier.set_params(**self.best_params)
         else:
             self.best_params = {}
             self.hyperopt_trials_store = {}
 
-        # refitting but only on training data so as not to leak anything
-        # Only this fit is kept, so only it needs names; the trials score unnamed arrays.
-        if feature_names is None:
-            self.classifier = self.estimator.fit(X_train, y_train)
-        else:
-            self.classifier = self.estimator.fit(X_train, y_train, feature_name=[str(name) for name in feature_names])
-        self.fitted_num_trees, self.fitted_total_leaves = _fitted_forest_size(self.classifier)
+        # Confirmation already fit the winner on training rows with the shipped feature names.
+        self.classifier = (
+            _fit_classifier(classifier, X_train, y_train, feature_names)
+            if self.confirmation_summary is None
+            else classifier
+        )
+        self.estimator = self.classifier
+        (
+            self.fitted_num_trees,
+            self.fitted_total_leaves,
+            self.fitted_max_leaves,
+            self.fitted_distinct_thresholds,
+            self.fitted_max_thresholds_per_feature,
+        ) = _fitted_forest_stats(self.classifier)
 
         assert self.hyperopt_trials_store is not None
         return self.hyperopt_trials_store

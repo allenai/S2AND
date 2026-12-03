@@ -16,14 +16,13 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 import pandas as pd
-from lightgbm import LGBMClassifier
 from sklearn.metrics import roc_auc_score
 from tqdm import tqdm
 
@@ -34,7 +33,7 @@ if str(REPO_ROOT) not in sys.path:
 from s2and import model_pairwise  # noqa: E402
 from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.arrow_inputs import ArrowDataset  # noqa: E402
-from s2and.consts import MAX_FAST_PLAN_LEAVES, MAX_QUICKSCORER_LEAVES  # noqa: E402
+from s2and.consts import MAX_FAST_PLAN_LEAVES  # noqa: E402
 from s2and.data import ANDData, _map_fixed_pair_labels  # noqa: E402
 from s2and.feature_port import (  # noqa: E402
     build_rust_featurizer_from_arrow_dataset,
@@ -49,7 +48,7 @@ from s2and.featurizer import (  # noqa: E402
     resolve_selection_pairs,
 )
 from s2and.model import Clusterer, FastCluster, PairwiseModeler  # noqa: E402
-from s2and.model_pairwise import _validate_native_lightgbm_model, _validated_classifier_features  # noqa: E402
+from s2and.model_pairwise import _validate_native_lightgbm_model  # noqa: E402
 from s2and.production_bundle import write_pairwise_production_bundle  # noqa: E402
 from s2and.production_bundle_contract import PENDING_EPS_CALIBRATION, PENDING_PAIRWISE_EPS  # noqa: E402
 from s2and.production_training_contract import (  # noqa: E402
@@ -95,8 +94,67 @@ DEFAULT_TRAIN_PAIRS_SIZE = 100_000
 DEFAULT_VALIDATION_PAIRS_SIZE = 10_000
 DEFAULT_N_ITER = 50
 DEFAULT_RANDOM_SEED = 1111
-# Keep fresh production searches inside the QuickScorer kernel (<= 32 leaves).
-DEFAULT_SEARCH_MAX_LEAVES = MAX_QUICKSCORER_LEAVES
+DEFAULT_SEARCH_SEED = 42
+DEFAULT_SEARCH_FIT_SEED = 42
+NAMELESS_SEARCH_SEED_OFFSET = 1000
+# Fresh confirmation seeds disjoint from DEFAULT_SEARCH_FIT_SEED so search finalists
+# do not reuse their selection seed when competing against the incumbent.
+# One fresh seed: saved searches showed extra seeds did not change which finalist won.
+DEFAULT_CONFIRM_SEEDS = (101,)
+DEFAULT_CONFIRM_TOP_K = 8
+DEFAULT_MAX_TREES = 500
+DEFAULT_SEARCH_MAX_LEAVES = model_pairwise.DEFAULT_PAIRWISE_SEARCH_MAX_LEAVES
+INCUMBENT_ALLOWED_PARAMS = frozenset(
+    {
+        "boosting_type",
+        "class_weight",
+        "colsample_bytree",
+        "colsample_bynode",
+        "extra_trees",
+        "learning_rate",
+        "max_bin",
+        "max_depth",
+        "min_child_samples",
+        "min_child_weight",
+        "min_data_in_bin",
+        "min_split_gain",
+        "monotone_constraints_method",
+        "monotone_penalty",
+        "n_estimators",
+        "num_leaves",
+        "path_smooth",
+        "reg_alpha",
+        "reg_lambda",
+        "subsample",
+        "subsample_for_bin",
+        "subsample_freq",
+    }
+)
+INCUMBENT_IGNORED_RUNTIME_KEYS = frozenset(
+    {
+        "bagging_seed",
+        "data_random_seed",
+        "deterministic",
+        "drop_seed",
+        "extra_seed",
+        "feature_fraction_seed",
+        "force_col_wise",
+        "force_row_wise",
+        "importance_type",
+        "metric",
+        "monotone_constraints",
+        "n_jobs",
+        "nthread",
+        "num_threads",
+        "objective",
+        "objective_seed",
+        "random_state",
+        "seed",
+        "tree_learner",
+        "verbose",
+        "verbosity",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +220,17 @@ def _preflight_pairwise(args: argparse.Namespace) -> PairwisePreflightPlan:
         _positive_int_arg(args, numeric_arg)
     if int(args.random_seed) < 0:
         raise SystemExit(f"--random-seed must be non-negative, got {args.random_seed}")
+    for name, default in (("max_trees", DEFAULT_MAX_TREES), ("confirm_top_k", DEFAULT_CONFIRM_TOP_K)):
+        if getattr(args, name, default) <= 0:
+            raise SystemExit(f"--{name.replace('_', '-')} must be positive")
+    max_leaves = getattr(args, "max_leaves", DEFAULT_SEARCH_MAX_LEAVES)
+    if isinstance(max_leaves, bool) or not isinstance(max_leaves, int) or not 2 <= max_leaves <= MAX_FAST_PLAN_LEAVES:
+        raise SystemExit(f"--max-leaves must be an integer in [2, {MAX_FAST_PLAN_LEAVES}], got {max_leaves!r}")
+    if getattr(args, "search_seed", DEFAULT_SEARCH_SEED) < 0:
+        raise SystemExit("--search-seed must be non-negative")
+    confirm_seeds = getattr(args, "confirm_seeds", DEFAULT_CONFIRM_SEEDS)
+    if not confirm_seeds or len(set(confirm_seeds)) != len(confirm_seeds):
+        raise SystemExit("--confirm-seeds must specify one or more distinct integers")
 
     if not bool(args.run_full):
         raise SystemExit("production training requires --run-full")
@@ -212,12 +281,27 @@ def _preflight_pairwise(args: argparse.Namespace) -> PairwisePreflightPlan:
     )
 
 
+def _search_seeds(args: argparse.Namespace) -> dict[str, int]:
+    main = getattr(args, "search_seed", DEFAULT_SEARCH_SEED)
+    return {"main": main, "nameless": main + NAMELESS_SEARCH_SEED_OFFSET}
+
+
 def _training_config(
     args: argparse.Namespace,
     plan: PairwisePreflightPlan,
     *,
     artifact_hashes: Mapping[str, str],
+    fixed_parameters: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    confirm_seeds = getattr(args, "confirm_seeds", DEFAULT_CONFIRM_SEEDS)
+    model_seed = confirm_seeds[0]
+    model_seed_by_head = {}
+    if fixed_parameters:
+        model_seed_by_head = {
+            head: parameters.get("random_state", DEFAULT_SEARCH_FIT_SEED)
+            for head, parameters in fixed_parameters.items()
+        }
+        model_seed = model_seed_by_head["main"]
     return {
         "dataset_inputs": {
             name: {
@@ -240,8 +324,13 @@ def _training_config(
         "nameless_features_to_use": list(DEFAULT_NAMELESS_FEATURE_GROUPS),
         "model_plan_content_sha256": plan.model_plan_content_sha256,
         "data_random_seed": int(args.random_seed),
-        "model_random_seed": 42,
-        "search_max_leaves": DEFAULT_SEARCH_MAX_LEAVES,
+        "model_random_seed": model_seed,
+        **({"model_random_seeds_by_head": model_seed_by_head} if model_seed_by_head else {}),
+        "search_seeds": _search_seeds(args),
+        "confirm_seeds": list(confirm_seeds),
+        "confirm_top_k": getattr(args, "confirm_top_k", DEFAULT_CONFIRM_TOP_K),
+        "max_trees": getattr(args, "max_trees", DEFAULT_MAX_TREES),
+        "search_max_leaves": getattr(args, "max_leaves", DEFAULT_SEARCH_MAX_LEAVES),
         "source_dataset_names": list(plan.dataset_names),
         "train_pairs_size": int(args.train_pairs_size),
         "uses_monotone_constraints": True,
@@ -441,15 +530,67 @@ def _load_head_parameters(path: Path | None, *, option: str, require_both: bool)
 
 
 def _load_incumbent_parameters(path: Path | None) -> dict[str, dict[str, Any]]:
-    """Read optional LightGBM parameters that compete with each head's search winner."""
-
-    return _load_head_parameters(path, option="--incumbent-parameters", require_both=False)
+    """Read optional incumbent recipes using only model hyperparameters."""
+    payload = _load_head_parameters(path, option="--incumbent-parameters", require_both=False)
+    for head, parameters in payload.items():
+        unknown = parameters.keys() - INCUMBENT_ALLOWED_PARAMS - INCUMBENT_IGNORED_RUNTIME_KEYS
+        if unknown:
+            raise SystemExit(
+                f"--incumbent-parameters {head} in {path} contains unrecognized LightGBM keys: "
+                f"{', '.join(sorted(unknown))}"
+            )
+        ignored = parameters.keys() & INCUMBENT_IGNORED_RUNTIME_KEYS
+        if ignored:
+            logger.info("Ignoring --incumbent-parameters keys for %s in %s: %s", head, path, ", ".join(sorted(ignored)))
+        payload[head] = {key: value for key, value in parameters.items() if key in INCUMBENT_ALLOWED_PARAMS}
+    return payload
 
 
 def _load_fixed_parameters(path: Path | None) -> dict[str, dict[str, Any]]:
     """Read the parameters that replace the search for both heads."""
 
     return _load_head_parameters(path, option="--fixed-parameters", require_both=True)
+
+
+def _selection_from_confirmation(
+    model: PairwiseModeler,
+    summary: dict[str, Any],
+) -> tuple[float, dict[str, Any]]:
+    """Build per-head selection diagnostics from a confirmation summary."""
+    candidates = summary["candidates"]
+    winner = summary["selected_candidate"]
+    winner_candidate = candidates[winner]
+    primary = winner_candidate["seeds"][0]
+    best_search_candidate = max(
+        (candidate for name, candidate in candidates.items() if name != "incumbent"),
+        key=lambda candidate: candidate["mean_auc"],
+    )
+    best_search = best_search_candidate["seeds"][0]
+    mean_auc = primary["validation_dataset_mean_roc_auc"]
+    aucs_by_dataset = primary["validation_roc_auc_by_dataset"]
+    pooled_auc = primary["validation_roc_auc"]
+    selection: dict[str, Any] = {
+        "selected_source": "incumbent" if winner == "incumbent" else "search",
+        "selected_confirmation_mean_roc_auc": winner_candidate["mean_auc"],
+        "confirmation_summary": summary,
+        "search_confirmation_mean_roc_auc": best_search_candidate["mean_auc"],
+        "search_validation_dataset_mean_roc_auc": best_search["validation_dataset_mean_roc_auc"],
+        "search_num_trees": best_search["num_trees"],
+        "search_total_leaves": best_search["total_leaves"],
+        "selected_num_trees": model.fitted_num_trees,
+        "selected_total_leaves": model.fitted_total_leaves,
+        "selected_max_leaves": model.fitted_max_leaves,
+        "selected_distinct_thresholds": model.fitted_distinct_thresholds,
+        "selected_max_thresholds_per_feature": model.fitted_max_thresholds_per_feature,
+        "validation_dataset_mean_roc_auc": mean_auc,
+        "validation_roc_auc_by_dataset": aucs_by_dataset,
+    }
+    if "incumbent" in candidates:
+        selection["incumbent_confirmation_mean_roc_auc"] = candidates["incumbent"]["mean_auc"]
+        selection["incumbent_validation_dataset_mean_roc_auc"] = candidates["incumbent"]["seeds"][0][
+            "validation_dataset_mean_roc_auc"
+        ]
+    return _finite_validation_roc_auc(pooled_auc), selection
 
 
 def _fit_pairwise_model(
@@ -463,12 +604,25 @@ def _fit_pairwise_model(
     incumbent: Mapping[str, Any] | None = None,
     fixed: Mapping[str, Any] | None = None,
 ) -> tuple[PairwiseModeler, float, dict[str, Any]]:
-    role = "nameless pairwise head" if feature_prefix else "main pairwise head"
+    head = "nameless" if feature_prefix else "main"
+    role = f"{head} pairwise head"
+    confirm_seeds = getattr(args, "confirm_seeds", DEFAULT_CONFIRM_SEEDS)
+    fixed_seed = (
+        int(fixed["random_state"])
+        if fixed is not None and fixed.get("random_state") is not None
+        else DEFAULT_SEARCH_FIT_SEED
+    )
     model = PairwiseModeler(
+        search_space={} if fixed is not None else None,
         n_iter=int(args.n_iter),
         n_jobs=int(args.n_jobs),
         monotone_constraints=monotone_constraints,
-        max_leaves=DEFAULT_SEARCH_MAX_LEAVES,
+        random_state=DEFAULT_SEARCH_FIT_SEED if fixed is None else fixed_seed,
+        max_leaves=getattr(args, "max_leaves", DEFAULT_SEARCH_MAX_LEAVES),
+        max_trees=getattr(args, "max_trees", DEFAULT_MAX_TREES),
+        search_seed=_search_seeds(args)[head],
+        confirm_seeds=confirm_seeds,
+        confirm_top_k=getattr(args, "confirm_top_k", DEFAULT_CONFIRM_TOP_K),
     )
     X_train = _load_staged_array(arrays[f"{feature_prefix}X_train"])
     y_train = _load_staged_array(arrays["y_train"])
@@ -478,61 +632,64 @@ def _fit_pairwise_model(
     if fixed is not None:
         # Fit the search's own estimator with known parameters and skip the search, so a
         # refit on corrected data repeats the chosen recipe exactly.
-        model.search_space = {}
         # The run's thread budget and the featurizer's constraint string override the file.
         applied = {**fixed, "n_jobs": int(args.n_jobs)}
         if monotone_constraints is not None:
             applied["monotone_constraints"] = monotone_constraints
         model.estimator.set_params(**applied)
-    # Capture the shared settings before the search adds trial parameters.
-    search_defaults = model.estimator.get_params() if incumbent is not None else {}
     # Named fits write feature names into the saved boosters, as in the released 1.3 model.
-    model.fit(X_train, y_train, X_val, y_val, feature_names=feature_names, validation_groups=validation_groups)
-    _validate_native_lightgbm_model(model, role)
-    selected_probabilities = model.predict_proba(X_val)[:, 1]
-    mean_auc, aucs_by_dataset = model_pairwise.validation_roc_auc_scores(
-        y_val, selected_probabilities, validation_groups
+    model.fit(
+        X_train,
+        y_train,
+        X_val,
+        y_val,
+        feature_names=feature_names,
+        validation_groups=validation_groups,
+        extra_candidates={"incumbent": dict(incumbent)} if incumbent is not None and fixed is None else None,
     )
-    source = "search" if fixed is None else "fixed"
-    selection: dict[str, Any] = {"selected_source": source, f"{source}_validation_dataset_mean_roc_auc": mean_auc}
-    if fixed is not None:
+    _validate_native_lightgbm_model(model, role)
+    summary = model.confirmation_summary
+    if summary is not None:
+        pooled_auc, selection = _selection_from_confirmation(model, summary)
+        gc.collect()
+        return model, pooled_auc, selection
+    selection: dict[str, Any] = {}
+    probabilities = model.predict_proba(X_val)[:, 1]
+    mean_auc, aucs_by_dataset = model_pairwise.validation_roc_auc_scores(y_val, probabilities, validation_groups)
+    pooled_auc = roc_auc_score(y_val, probabilities)
+    if fixed is None:
+        selection.update(
+            selected_source="search",
+            search_validation_dataset_mean_roc_auc=mean_auc,
+            search_num_trees=model.fitted_num_trees,
+            search_total_leaves=model.fitted_total_leaves,
+        )
+    else:
         # Record the applied parameters so the summary can seed a later refit.
         model.best_params = applied
-    fitted_num_trees = model.fitted_num_trees if fixed is None else None
-    if fitted_num_trees is not None:
-        selection["search_num_trees"] = fitted_num_trees
-    fitted_total_leaves = model.fitted_total_leaves if fixed is None else None
-    if fitted_total_leaves is not None:
-        selection["search_total_leaves"] = fitted_total_leaves
-    if incumbent is not None and fixed is None:
-        # A known configuration competes on the same train and validation rows; it wins ties,
-        # so the search must improve on it to replace it.
-        # Use the run's thread budget, random state, and feature constraints for both candidates.
-        overrides = {
-            key: value
-            for key, value in incumbent.items()
-            if key not in {"n_jobs", "random_state", "monotone_constraints"}
-        }
-        applied = search_defaults | overrides
-        classifier = LGBMClassifier(**applied).fit(X_train, y_train, feature_name=feature_names)
-        _validate_native_lightgbm_model(classifier, role)
-        # A named classifier warns on bare arrays; the checked path names the columns.
-        probabilities = np.asarray(
-            classifier.predict_proba(_validated_classifier_features(classifier, X_val)), dtype=np.float64
-        )[:, 1]
-        incumbent_mean_auc, incumbent_aucs = model_pairwise.validation_roc_auc_scores(
-            y_val, probabilities, validation_groups
-        )
-        selection["incumbent_validation_dataset_mean_roc_auc"] = incumbent_mean_auc
-        if incumbent_mean_auc >= mean_auc:
-            model.classifier = classifier
-            model.best_params = applied
-            selected_probabilities, mean_auc, aucs_by_dataset = probabilities, incumbent_mean_auc, incumbent_aucs
-            selection["selected_source"] = "incumbent"
+        selection.update(selected_source="fixed", fixed_validation_dataset_mean_roc_auc=mean_auc)
     gc.collect()
-    validation_roc_auc = _finite_validation_roc_auc(roc_auc_score(y_val, selected_probabilities))
     selection.update(validation_dataset_mean_roc_auc=mean_auc, validation_roc_auc_by_dataset=aucs_by_dataset)
-    return model, validation_roc_auc, selection
+    return model, _finite_validation_roc_auc(pooled_auc), selection
+
+
+def _require_mined_validation_classes(mined_blocks: Mapping[str, TrainingBlock]) -> None:
+    """Check the pooled mined validation labels before any pairs are featurized."""
+    labels = {pair.label for spec in mined_blocks.values() if spec.fold == "val" for pair in spec.fit}
+    if labels != {0, 1}:
+        raise ValueError("Mined validation pairs must contain both classes for ROC AUC")
+
+
+def _validation_group_counts(validation_labels: Sequence[tuple[str, Path]]) -> dict[str, dict[str, int]]:
+    """Count rows and labels across all partitions of each validation group."""
+    counts: dict[str, dict[str, int]] = {}
+    for name, path in validation_labels:
+        labels = _load_staged_array(path)
+        group = counts.setdefault(name, {"rows": 0, "positives": 0, "negatives": 0})
+        group["rows"] += len(labels)
+        group["positives"] += int(np.count_nonzero(labels == 1))
+        group["negatives"] += int(np.count_nonzero(labels == 0))
+    return counts
 
 
 def _publish_result(
@@ -622,11 +779,13 @@ def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
             name_counts_sha256=artifact_hashes["name_counts_manifest_sha256"],
             min_mined_validation_pairs=getattr(args, "min_mined_validation_pairs", DEFAULT_MIN_MINED_VALIDATION_PAIRS),
         )
+        _require_mined_validation_classes(mined.blocks)
     mined_blocks = mined.blocks if mined is not None else {}
     training_config = _training_config(
         args,
         plan,
         artifact_hashes=artifact_hashes,
+        fixed_parameters=fixed_parameters,
     )
     training_config["unknown_signature_inputs"] = {
         name: {
@@ -816,6 +975,7 @@ def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
             "nameless_train_rows": int(_load_staged_array(union_arrays["nameless_X_train"]).shape[0]),
             "nameless_val_rows": int(_load_staged_array(union_arrays["nameless_X_val"]).shape[0]),
             "nameless_validation_roc_auc": nameless_validation_roc_auc,
+            "validation_group_counts": _validation_group_counts(validation_labels),
             **{f"main_{key}": value for key, value in main_selection.items()},
             **{f"nameless_{key}": value for key, value in nameless_selection.items()},
         }
@@ -842,6 +1002,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicit manifest-backed name-count index directory.",
     )
     parser.add_argument("--n-iter", type=int, default=DEFAULT_N_ITER)
+    parser.add_argument(
+        "--search-seed", type=int, default=DEFAULT_SEARCH_SEED, help="Main Hyperopt seed. Add 1000 for nameless."
+    )
+    parser.add_argument(
+        "--max-leaves",
+        type=int,
+        default=DEFAULT_SEARCH_MAX_LEAVES,
+        help=f"Upper bound on num_leaves in the search space (2..{MAX_FAST_PLAN_LEAVES}).",
+    )
+    parser.add_argument("--max-trees", type=int, default=DEFAULT_MAX_TREES, help="Tree ceiling for each search trial.")
+    parser.add_argument(
+        "--confirm-seeds",
+        nargs="+",
+        type=int,
+        default=DEFAULT_CONFIRM_SEEDS,
+        help="Distinct finalist fit seeds. The first seed is used for the shipped fit.",
+    )
+    parser.add_argument(
+        "--confirm-top-k",
+        type=int,
+        default=DEFAULT_CONFIRM_TOP_K,
+        help="Maximum number of distinct search finalists to confirm per head.",
+    )
     # Require an explicit allocation; a fixed default can exceed the shared CPU budget.
     parser.add_argument("--n-jobs", type=int, required=True)
     parser.add_argument("--train-pairs-size", type=int, default=DEFAULT_TRAIN_PAIRS_SIZE)
@@ -855,7 +1038,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--incumbent-parameters",
         type=Path,
         default=None,
-        help="Optional JSON of LightGBM parameters per head that compete with each search winner.",
+        help="Optional JSON of LightGBM parameters per head that compete in the finalist confirmation round.",
     )
     parser.add_argument(
         "--fixed-parameters",

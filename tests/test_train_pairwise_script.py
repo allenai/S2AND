@@ -355,7 +355,7 @@ def test_incumbent_parameters_compete_with_the_search_winner(
     monkeypatch.setattr(train_pairwise, "PairwiseModeler", one_trial)
     monkeypatch.setattr(LGBMClassifier, "predict_proba", predict)
     monkeypatch.setattr(LGBMClassifier, "fit", record_fit)
-    args = _args(tmp_path, n_iter=1, n_jobs=1)
+    args = _args(tmp_path, n_iter=1, n_jobs=1, confirm_seeds=(42,))
 
     model, auc, selection = train_pairwise._fit_pairwise_model(
         args,
@@ -400,7 +400,7 @@ def test_incumbent_parameters_compete_with_the_search_winner(
         assert model.best_params == incumbent_params
     else:
         assert model.classifier is refit
-        assert model.best_params == searched
+        assert model.best_params == {**searched, "random_state": 42}
 
 
 def test_incumbent_parameters_require_named_heads(tmp_path: Path) -> None:
@@ -416,3 +416,109 @@ def test_incumbent_parameters_accept_shipped_and_absent_inputs() -> None:
     shipped = Path(train_pairwise.__file__).with_name("pairwise_incumbent_h13.json")
     assert set(train_pairwise._load_incumbent_parameters(shipped)) == {"main", "nameless"}
     assert train_pairwise._load_incumbent_parameters(None) == {}
+
+
+def test_pairwise_trainer_max_leaves_flag_and_preflight(tmp_path: Path, model_plan: Path) -> None:
+    parser = train_pairwise.build_parser()
+    base_argv = [
+        "--output-dir",
+        "output",
+        "--name-counts-index-root",
+        "name-counts",
+        "--matrix-work-dir",
+        "matrix-work",
+        "--model-plan",
+        "model-plan.json",
+        "--n-jobs",
+        "2",
+        "--run-full",
+    ]
+    default_args = parser.parse_args(base_argv)
+    assert default_args.max_leaves == 64
+    assert default_args.confirm_top_k == 8
+    override_args = parser.parse_args([*base_argv, "--max-leaves", "32"])
+    assert override_args.max_leaves == 32
+
+    plan_path = _select_datasets(model_plan, "qian")
+    for bad_leaves in (1, 257):
+        args = _args(tmp_path, model_plan=plan_path, max_leaves=bad_leaves)
+        with pytest.raises(SystemExit, match="--max-leaves"):
+            train_pairwise._preflight_pairwise(args)
+
+
+def test_train_pairwise_bundle_end_to_end_selects_each_head_by_auc(
+    tmp_path: Path, model_plan: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan_path = _select_datasets(model_plan, "qian")
+    incumbent_file = tmp_path / "incumbents.json"
+    incumbent_recipe = {"num_leaves": 8, "n_estimators": 6, "learning_rate": 0.1, "min_child_samples": 10}
+    incumbent_file.write_text(
+        json.dumps({"main": incumbent_recipe, "nameless": incumbent_recipe}), encoding="utf-8", newline="\n"
+    )
+    args = _args(
+        tmp_path,
+        model_plan=plan_path,
+        incumbent_parameters=incumbent_file,
+        n_iter=1,
+        n_jobs=1,
+        max_trees=6,
+        confirm_seeds=(101, 202),
+        confirm_top_k=1,
+    )
+    rng = np.random.default_rng(21)
+    n_main = len(
+        train_pairwise.FeaturizationInfo(
+            features_to_use=list(train_pairwise.DEFAULT_FEATURE_GROUPS)
+        ).get_feature_names()
+    )
+    n_nameless = len(
+        train_pairwise.FeaturizationInfo(
+            features_to_use=list(train_pairwise.DEFAULT_NAMELESS_FEATURE_GROUPS)
+        ).get_feature_names()
+    )
+    X_tr_m = rng.normal(size=(160, n_main)).astype(np.float32)
+    X_tr_n = rng.normal(size=(160, n_nameless)).astype(np.float32)
+    y_tr = (X_tr_m[:, 0] + 0.2 * rng.normal(size=160) > 0).astype(np.int8)
+    X_va_m = rng.normal(size=(60, n_main)).astype(np.float32)
+    X_va_n = rng.normal(size=(60, n_nameless)).astype(np.float32)
+    y_va = (X_va_m[:, 0] + 0.2 * rng.normal(size=60) > 0).astype(np.int8)
+
+    authority = _artifact_authority()
+    fake_dataset = SimpleNamespace(
+        name="qian",
+        name_tuples=authority.name_tuples.pairs,
+        split_cluster_signatures=lambda: ({"b1": ["s1"]}, {"b2": ["s2"]}, ["b3"]),
+        get_blocks=lambda: {"b1": ["s1"], "b2": ["s2"], "b3": ["s3"]},
+    )
+
+    @contextmanager
+    def fake_open_arrow(_dataset: Any) -> Iterator[object]:
+        yield object()
+
+    published: dict[str, Any] = {}
+
+    def fake_publish(plan: Any, clusterer: Any, config: Any, summary: Any) -> dict[str, Any]:
+        published["clusterer"] = clusterer
+        published["config"] = config
+        published["summary"] = summary
+        return {"bundle_dir": str(plan.output_dir), "training_summary": summary}
+
+    monkeypatch.setattr(train_pairwise, "load_packaged_artifact_authority", lambda **_kw: authority)
+    monkeypatch.setattr(train_pairwise, "open_plan_arrow", fake_open_arrow)
+    monkeypatch.setattr(train_pairwise, "load_development_dataset", lambda *_a, **_kw: fake_dataset)
+    monkeypatch.setattr(
+        train_pairwise,
+        "_featurize_selection",
+        lambda *_a, **_kw: ((X_tr_m, y_tr, X_tr_n), (X_va_m, y_va, X_va_n)),
+    )
+    monkeypatch.setattr(train_pairwise, "_publish_result", fake_publish)
+
+    result = train_pairwise.train_pairwise_bundle(args)
+    summary = result["training_summary"]
+    # Each head keeps its own AUC-confirmed winner; no joint blend gate overrides it.
+    assert "joint_blend_selection" not in summary
+    for head in ("main", "nameless"):
+        confirmation = summary[f"{head}_confirmation_summary"]
+        assert confirmation["selected_candidate"] in confirmation["candidates"]
+        assert "incumbent" in confirmation["candidates"]
+    assert published["summary"] is summary

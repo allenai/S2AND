@@ -16,6 +16,7 @@ from sklearn.base import BaseEstimator
 from s2and.consts import MAX_FAST_PLAN_LEAVES, MAX_QUICKSCORER_LEAVES
 from s2and.incremental_linking_training.ranker import _build_classic_classifier
 from s2and.model import PairwiseModeler
+from s2and.model_pairwise import DEFAULT_PAIRWISE_SEARCH_MAX_LEAVES
 from scripts.pairwise import train_pairwise
 from tests.helpers import pairwise_training_args
 
@@ -29,12 +30,17 @@ def test_leaf_cap_matches_native_lockstep_limit() -> None:
     match = re.search(r"const MAX_LOCKSTEP_LEAVES: usize = (\d+);", source)
     assert match is not None
     assert int(match.group(1)) == MAX_FAST_PLAN_LEAVES
-    space = PairwiseModeler(n_iter=1).search_space
+    default_space = PairwiseModeler(n_iter=1).search_space
     rng = np.random.default_rng(0)
-    samples = [int(stochastic.sample(space["num_leaves"], rng=rng)) for _ in range(128)]
+    default_samples = [int(stochastic.sample(default_space["num_leaves"], rng=rng)) for _ in range(128)]
+    assert max(default_samples) <= DEFAULT_PAIRWISE_SEARCH_MAX_LEAVES
+    assert min(default_samples) >= 8
+    assert max(default_samples) > DEFAULT_PAIRWISE_SEARCH_MAX_LEAVES // 2
+    full_space = PairwiseModeler(n_iter=1, max_leaves=MAX_FAST_PLAN_LEAVES).search_space
+    samples = [int(stochastic.sample(full_space["num_leaves"], rng=rng)) for _ in range(128)]
     assert max(samples) <= MAX_FAST_PLAN_LEAVES
-    assert min(samples) >= 7
-    # The cap is reachable, so the search still covers the full fast range.
+    assert min(samples) >= 8
+    # The cap is reachable when explicitly requested, so the search can still cover the full fast range.
     assert max(samples) > MAX_FAST_PLAN_LEAVES // 2
 
 
@@ -185,7 +191,7 @@ def test_pairwise_modeler_rejects_invalid_max_leaves(max_leaves: object) -> None
         PairwiseModeler(n_iter=1, max_leaves=max_leaves)  # type: ignore[arg-type]
 
 
-def test_train_pairwise_search_uses_quickscorer_leaf_cap_and_records_forest_size(tmp_path: Path) -> None:
+def test_train_pairwise_search_uses_default_leaf_cap_and_records_forest_size(tmp_path: Path) -> None:
     rng = np.random.default_rng(7)
     arrays: dict[str, Path] = {}
     for role, rows in (("X_train", 200), ("X_val", 80)):
@@ -206,14 +212,26 @@ def test_train_pairwise_search_uses_quickscorer_leaf_cap_and_records_forest_size
         validation_groups=np.repeat("toy", 80),
     )
 
-    assert model.max_leaves == MAX_QUICKSCORER_LEAVES
-    assert model.best_params["num_leaves"] <= MAX_QUICKSCORER_LEAVES
+    assert model.max_leaves == DEFAULT_PAIRWISE_SEARCH_MAX_LEAVES
+    assert model.best_params["num_leaves"] <= DEFAULT_PAIRWISE_SEARCH_MAX_LEAVES
     assert selection["selected_source"] == "search"
     assert selection["search_validation_dataset_mean_roc_auc"] == auc
     assert isinstance(selection["search_num_trees"], int)
     assert selection["search_num_trees"] > 0
     assert isinstance(selection["search_total_leaves"], int)
     assert selection["search_total_leaves"] >= selection["search_num_trees"]
+
+    qs_args = argparse.Namespace(n_iter=2, n_jobs=1, max_leaves=MAX_QUICKSCORER_LEAVES)
+    qs_model, _, _ = train_pairwise._fit_pairwise_model(
+        qs_args,
+        arrays,
+        feature_prefix="",
+        monotone_constraints="1,0,0",
+        feature_names=["a", "b", "c"],
+        validation_groups=np.repeat("toy", 80),
+    )
+    assert qs_model.max_leaves == MAX_QUICKSCORER_LEAVES
+    assert qs_model.best_params["num_leaves"] <= MAX_QUICKSCORER_LEAVES
 
 
 class _PrecomputedScores(BaseEstimator):

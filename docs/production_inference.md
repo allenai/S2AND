@@ -275,7 +275,8 @@ one-byte-per-pair copy of the distances. The memory guard accounts for that copy
 use it. Prediction with supplied `dists=` skips these corrections because an
 impossible distance can express caller supervision. The dedicated
 `predict_eps_grid` and `predict_eps_grid_from_rust_featurizer` methods apply them
-when eligible; they read correction facts from an Arrow-backed dataset or a Rust featurizer. Pass them matrices built from the same dataset or
+when eligible; they read correction facts from an Arrow-backed dataset or a Rust featurizer.
+A JSON-built dataset skips the ORCID spelling split when the other corrections are off. Pass them matrices built from the same dataset or
 featurizer, free of caller supervision. See the correction order in
 [`s2and/corrections/block_corrections.py`](../s2and/corrections/block_corrections.py).
 
@@ -350,7 +351,9 @@ name canonicalization (which folds accents), only words of two or more ASCII let
 "Jae-Ha" counts as "jaeha", while "Jae Ha" with a space reads as a middle name and is
 left to placement. Mentions of a split spelling without an ORCID stay with that
 spelling: on 25 reviewed splits that was right 6 times out of 7 where distance
-pointed elsewhere. Other mentions
+pointed elsewhere. Same-name variants such as "Sara" and "Sarah" cross spellings more
+often, but ORCID holders still use their other spelling on only 0.15% of their papers.
+Other mentions
 follow a part that shares an ORCID or required seed group with them, else the
 part whose three closest mentions have the lowest average distance. A required seed group across both
 spellings keeps the cluster whole. `suppress_orcid` also disables the split. See

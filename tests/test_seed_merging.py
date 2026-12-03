@@ -279,8 +279,8 @@ def test_predict_eps_grid_matches_predict_at_each_eps(close_pair: tuple[float, f
     )
     # predict(..., dists=...) skips the corrections; the grid runs them, and the year-gap split
     # now reaches the six-mention block. A JSON-built dataset has no featurizer for their facts.
+    # The default-on ORCID spelling split skips such a dataset, so it stays on here.
     clusterer.year_gap_split = False
-    clusterer.orcid_spelling_split = False
     grid = [0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 1.0]
 
     signatures, ids_by_eps = clusterer.predict_eps_grid(blocks, dataset, dists, grid)

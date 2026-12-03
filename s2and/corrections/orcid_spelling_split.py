@@ -11,9 +11,10 @@ spelling that has one, seen on at least two of them.
 Evidence (2026-12-02): on the production route (contract-4 model, subblocks of 15,000), 59
 blocks with 1.6M mentions gave 25 splits, 18 of them in ``j lee``. Blind judges, shown papers
 but not ORCIDs, found different people across the spellings in every one. Of 34,000 judged
-same-person pairs, the split cut 672 (four initial-only papers placed by whole-part means,
-fixed by the closest-mentions rule below) and 38 in one cluster that pooled 11 people. The
-labeled benchmarks carry no ORCIDs, so they cannot test it.
+same-person pairs, the split cuts 171 in one Klein cluster (one initial-only 1994 paper; 672
+under whole-part-mean placement, before the closest-mentions rule below) and 36 in one Ren
+cluster (a duplicate record). The labeled benchmarks carry no ORCIDs, so they cannot test it.
+No reviewed split was a same-name variant such as Sara/Sarah.
 
 A plain given name has no middle name and only words of two or more ASCII letters, joined:
 "Jae-Ha" and "Jaeha" are both "jaeha" (``RustFeaturizer.plain_given_names``). Each spelling

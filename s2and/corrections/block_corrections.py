@@ -529,12 +529,17 @@ def corrections_from_dataset(
     if wanted is None:
         return None
     rust_featurizer = getattr(dataset, "rust_featurizer", None)
+    repair_settings, split_close_code, _ = wanted
+    json_built = rust_featurizer is None and getattr(dataset, "arrow_dataset", None) is None
+    if json_built and repair_settings is None and split_close_code is None:
+        # Only the default-on spelling split remains. A JSON-built dataset is for development,
+        # so skip it there rather than demand an Arrow conversion.
+        return None
     if rust_featurizer is None:
         # A JSON-built ANDData has no featurizer; say how to convert it.
         require_arrow_backed_dataset(dataset, "Cluster corrections")
         # Prediction that built its own distances has already built and cached this featurizer.
         rust_featurizer = _get_rust_featurizer(dataset)
-    _, split_close_code, _ = wanted
     if small_block_signatures is None and split_close_code is not None:
         small_block_signatures = dataset_small_block_signatures(block_dict, dataset)
     return corrections_from_rust_featurizer(clusterer, block_dict, rust_featurizer, small_block_signatures)

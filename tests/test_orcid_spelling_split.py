@@ -15,6 +15,7 @@ from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer
 from s2and.model_pairwise import FastCluster
 from s2and.pair_codes import quantize_distances
+from s2and.runtime import build_runtime_context
 from tests.helpers import build_arrow_training_dataset, condensed_from_square
 from tests.incremental_test_helpers import _dataset
 from tests.model_helpers import constant_distance_classifier
@@ -166,6 +167,31 @@ def test_block_clustering_splits_hyphenated_and_joined_spellings(tmp_path: Path)
     clusters = _cluster(_model(), dataset)
     assert len(clusters) == 2
     assert {cluster - {"8"} for cluster in clusters} == {SHORT, LONG}
+
+
+def test_altered_profile_pre_split_separates_the_spellings(tmp_path: Path) -> None:
+    """A claimed profile that pools both spellings is split before incremental linking."""
+    dataset = _lee_dataset(tmp_path)
+    dataset.cluster_seeds_require = dict.fromkeys(SIGNATURES, "claimed")
+    dataset.cluster_seeds_disallow = set()
+    dataset.altered_cluster_signatures = ["0"]
+
+    setup = _model()._build_incremental_seed_setup(
+        dataset, {}, runtime_context=build_runtime_context("altered_spelling"), arrow_dataset=dataset.arrow_dataset
+    )
+
+    parts = {frozenset(setup.split_members[split]) for split in setup.recluster_map}
+    assert set(setup.recluster_map.values()) == {"claimed"}
+    assert {part - {"8"} for part in parts} == {SHORT, LONG}
+
+
+def test_json_dataset_skips_the_spelling_split_alone() -> None:
+    """With the repair and the year-gap split off, a JSON-built dataset needs no Arrow facts."""
+    model = _model()
+    model.name_conflict_repair_max_distance = None
+    model.year_gap_split = False
+    dataset = _dataset([("Jae-Ha", "", "Lee")] * 4 + [("Jaehak", "", "Lee")] * 4 + [("J.", "", "Lee")], {})
+    assert block_corrections.corrections_from_dataset(model, {"b": SIGNATURES}, dataset) is None
 
 
 @pytest.mark.parametrize("setting", ["orcid_spelling_split", "suppress_orcid"])

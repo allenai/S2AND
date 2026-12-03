@@ -2,6 +2,7 @@
 
 import itertools
 from collections import Counter
+from collections.abc import Hashable, Mapping
 
 import numpy as np
 
@@ -292,3 +293,101 @@ def pairwise_precision_recall_fscore(true_clus, pred_clus, test_block, strategy=
         return np.round(mprecision, 3), np.round(mrecall, 3), np.round(mf1, 3)
     else:
         raise ValueError(f"Unknown strategy: {strategy!r}")
+
+
+def author_b3_sums(gold: Mapping[Hashable, Hashable], predicted: Mapping[Hashable, Hashable]) -> dict[str, float]:
+    """Return additive per-author B3 sums for one block.
+
+    Standard B3 weights each author by mention count, so one 200-paper author can outweigh
+    dozens of small profiles. These sums give each true author one vote instead. They add
+    across blocks; pass the pooled sums to ``author_b3_metrics``.
+
+    Only gold-labeled signatures count, including when sizing predicted clusters. Precision
+    covers every author, so absorbing a one-paper author costs precision. Recall covers only
+    authors with two or more signatures, so all-singleton output cannot inflate it.
+
+    A single-number score at a fixed EPS confuses better ranking with a shifted score scale.
+    Compare models at matched cluster count, or read precision and recall with the cluster count.
+
+    Args:
+        gold: Signature ID to true author ID.
+        predicted: Signature ID to predicted cluster ID; must cover every gold signature.
+
+    Returns:
+        Additive sums keyed by name.
+
+    Raises:
+        ValueError: If a gold signature has no predicted cluster.
+    """
+    missing = [signature for signature in gold if signature not in predicted]
+    if missing:
+        raise ValueError(f"Predictions do not cover {len(missing)} gold signatures, e.g. {missing[:3]}")
+    pred_sizes = Counter(predicted[signature] for signature in gold)
+    by_author: dict[Hashable, Counter] = {}
+    for signature, author in gold.items():
+        by_author.setdefault(author, Counter())[predicted[signature]] += 1
+    sums = dict.fromkeys(
+        (
+            "mentions",
+            "mention_precision",
+            "mention_recall",
+            "authors",
+            "author_precision",
+            "multi_authors",
+            "author_recall",
+            "clean_authors",
+            "swallowed_authors",
+        ),
+        0.0,
+    )
+    sums["clusters"] = float(len(pred_sizes))
+    for counts in by_author.values():
+        size = sum(counts.values())
+        precision = sum(count * count / pred_sizes[cluster] for cluster, count in counts.items()) / size
+        recall = sum(count * count for count in counts.values()) / (size * size)
+        # The author's main cluster is where most of its signatures land; ties go to the purer cluster.
+        main_cluster, main_count = max(counts.items(), key=lambda item: (item[1], -pred_sizes[item[0]]))
+        purity = main_count / pred_sizes[main_cluster]
+        sums["mentions"] += size
+        sums["mention_precision"] += size * precision
+        sums["mention_recall"] += size * recall
+        sums["authors"] += 1
+        sums["author_precision"] += precision
+        if size >= 2:
+            sums["multi_authors"] += 1
+            sums["author_recall"] += recall
+        sums["clean_authors"] += purity >= 0.9 and main_count / size >= 0.8
+        sums["swallowed_authors"] += purity < 0.5
+    return sums
+
+
+def author_b3_metrics(sums: Mapping[str, float]) -> dict[str, float]:
+    """Turn pooled ``author_b3_sums`` into rates.
+
+    Args:
+        sums: Output of ``author_b3_sums``, summed key by key across blocks.
+
+    Returns:
+        Mention-weighted B3, author-weighted B3, clean and swallowed author rates, and counts.
+        ``clean_author_rate`` counts authors whose main cluster is at least 90% theirs and holds
+        at least 80% of their signatures. ``swallowed_author_rate`` counts authors whose main
+        cluster is mostly someone else's.
+    """
+    mention_p = sums["mention_precision"] / sums["mentions"]
+    mention_r = sums["mention_recall"] / sums["mentions"]
+    author_p = sums["author_precision"] / sums["authors"]
+    author_r = sums["author_recall"] / sums["multi_authors"] if sums["multi_authors"] else 1.0
+    return {
+        "mentions": sums["mentions"],
+        "authors": sums["authors"],
+        "multi_authors": sums["multi_authors"],
+        "clusters": sums["clusters"],
+        "b3_precision": mention_p,
+        "b3_recall": mention_r,
+        "b3_f1": f1_score(mention_p, mention_r),
+        "author_precision": author_p,
+        "author_recall": author_r,
+        "author_f1": f1_score(author_p, author_r),
+        "clean_author_rate": sums["clean_authors"] / sums["authors"],
+        "swallowed_author_rate": sums["swallowed_authors"] / sums["authors"],
+    }

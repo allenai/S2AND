@@ -41,6 +41,7 @@ def test_fastcluster_matrix_budget_uses_float64(monkeypatch, tmp_path):
     clusterer.name_conflict_repair_max_distance = None
     clusterer.year_gap_split = False
     clusterer.orcid_join = False
+    clusterer.orcid_spelling_split = False
     block = {"a sattar": ["0", "1", "2"]}
     monkeypatch.setattr(
         model_module.memory_budget,

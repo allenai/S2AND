@@ -2,6 +2,10 @@
 
 ## Unreleased (data release 1.5)
 
+- Prediction splits a cluster where two full given names differ by one trailing letter
+  ("Jaeha" and "Jaehak") and each spelling has its own repeated ORCID. On 59 production-route
+  blocks it split 25 clusters; blind judges found different people across the spellings in all 25. Set `Clusterer.orcid_spelling_split = False` to turn
+  it off. [Corrections](production_inference.md#orcid-spelling-split)
 - The 1.5 release prepares gated Arrow and frozen roles, trains and stamps the
   reviewed model, then writes and verifies the bundles in one pass. The Minimal
   dataset contains the benchmark plan and frozen linker fit pool for a public

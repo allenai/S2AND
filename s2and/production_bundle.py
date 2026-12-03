@@ -121,6 +121,7 @@ _UNRECORDED_CORRECTION_SETTINGS: dict[str, object] = {
     "name_conflict_repair_max_distance": DEFAULT_MAX_AVERAGE_DISTANCE,
     "year_gap_split": True,
     "orcid_join": True,
+    "orcid_spelling_split": True,
 }
 
 

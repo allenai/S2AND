@@ -6,9 +6,9 @@ Every route that clusters a block from a distance matrix runs the same sequence:
 2. the contracts, which are exact and never weighed: required seed groups restored, then
    profile exclusions evicted (``Clusterer._cluster_one_block``);
 3. the corrections in this module, which are heuristics shipped on judged evidence:
-   name-conflict repair, then the year-gap split. The merge comes first, so it cannot undo a
-   split. Subblocked Arrow prediction then joins final clusters that share an ORCID across
-   subblocks (``s2and.corrections.orcid_join``).
+   name-conflict repair, then the year-gap split, then the ORCID spelling split. The merge
+   comes first, so it cannot undo a split. Subblocked Arrow prediction then joins final
+   clusters that share an ORCID across subblocks (``s2and.corrections.orcid_join``).
 
 The corrections read the same evidence, a one-byte copy of the block's model distances
 (``s2and.pair_codes``) taken before linkage overwrites the matrix, and the same facts per
@@ -17,6 +17,7 @@ Arrow-backed ``ANDData`` reads its cached one).
 ``Clusterer.name_conflict_repair_max_distance`` turns the repair on and sets its limit.
 ``Clusterer.orcid_join`` turns on the join across subblocks.
 ``Clusterer.year_gap_split`` turns the split on.
+``Clusterer.orcid_spelling_split`` turns the ORCID spelling split on.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ from s2and.corrections.name_conflict_repair import (
     NameConflictRepair,
     repair_name_conflicts_in_block,
 )
+from s2and.corrections.orcid_spelling_split import might_split, split_orcid_spellings
 from s2and.corrections.year_gap_split import SMALL_SURNAME_BLOCK, split_year_gaps, split_years
 from s2and.feature_port import _get_rust_featurizer
 from s2and.model_pairwise import FastCluster
@@ -60,6 +62,7 @@ class BlockCodes:
     codes: np.ndarray
     repair: bool
     split: bool
+    spelling: bool = False
 
 
 @dataclass(frozen=True)
@@ -75,6 +78,8 @@ class BlockCorrections:
         first_names: First word of a full first name per signature id, only for signatures of
             small surname blocks whose name count does not mark a common surname. The split
             bridges parts that share one.
+        given_names: Plain given name per signature id (``RustFeaturizer.plain_given_names``);
+            empty when the ORCID spelling split is off or no signature has an ORCID.
     """
 
     repair: NameConflictRepair | None
@@ -82,6 +87,7 @@ class BlockCorrections:
     orcids: Mapping[str, str] = field(default_factory=dict)
     years: Mapping[str, int] = field(default_factory=dict)
     first_names: Mapping[str, str] = field(default_factory=dict)
+    given_names: Mapping[str, str] = field(default_factory=dict)
 
     def codes_for(self, block_signatures: Sequence[str], distances: np.ndarray, num_threads: int) -> BlockCodes | None:
         """Copy a block's distances to codes before linkage, when a correction will read them.
@@ -94,21 +100,23 @@ class BlockCorrections:
 
         Returns:
             None when no correction applies: the repair needs ``MIN_BLOCK_SIZE`` mentions and an
-            impossible pair, the split a span of dated years over ``YEAR_DIFF_CAP``, and both a
+            impossible pair, the split a span of dated years over ``YEAR_DIFF_CAP``, the
+            spelling split two ORCID-bearing spellings one trailing letter apart, and all a
             plain condensed matrix of model distances.
         """
         repair = self.repair is not None and len(block_signatures) >= MIN_BLOCK_SIZE
         split = self.split_close_code is not None and _spans_a_year_gap(block_signatures, self.years)
-        if not (repair or split):
+        spelling = might_split(self.given_names, self.orcids, block_signatures)
+        if not (repair or split or spelling):
             return None
-        require_hard = not split
+        require_hard = not (split or spelling)
         codes = quantize_distances(distances, num_threads=num_threads, require_hard=require_hard)
         if codes is None:
             return None
         # Codes quantized with require_hard hold an impossible pair. Without one, the repair skips the block.
         if not require_hard:
             repair = repair and bool(len(codes)) and int(codes.max()) == HARD_CODE
-        return BlockCodes(codes, repair, split) if repair or split else None
+        return BlockCodes(codes, repair, split, spelling) if repair or split or spelling else None
 
     def apply(
         self,
@@ -122,7 +130,7 @@ class BlockCorrections:
         split_seed_groups: Mapping[str, Any] | None,
         block_key: str = "",
     ) -> np.ndarray | Sequence[int]:
-        """Apply the name-conflict repair, then split at year gaps.
+        """Apply the name-conflict repair, split at year gaps, then split ORCID-anchored spellings.
 
         Args:
             block_signatures: Signature ids in matrix order.
@@ -133,7 +141,7 @@ class BlockCorrections:
             forbidden: Signature ids that may not share a cluster with each key: seed
                 disallows and profile exclusions, both ways.
             repair_seed_groups: Required seed groups the repair may not join, or None.
-            split_seed_groups: Required seed groups the split never separates, or None.
+            split_seed_groups: Required seed groups the splits never separate, or None.
             block_key: Block name for logs.
         """
         if block_codes is None:
@@ -159,6 +167,16 @@ class BlockCorrections:
                 orcids=self.orcids,
                 seed_groups=split_seed_groups,
                 first_names=self.first_names,
+                block_key=block_key,
+            )
+        if block_codes.spelling:
+            labels = split_orcid_spellings(
+                block_signatures,
+                labels,
+                block_codes.codes,
+                self.given_names,
+                self.orcids,
+                seed_groups=split_seed_groups,
                 block_key=block_key,
             )
         return labels
@@ -212,6 +230,11 @@ def _split_close_code(clusterer: Any) -> int | None:
     if not getattr(clusterer, "year_gap_split", True) or bonus <= 0:
         return None
     return certain_close_code(distance)
+
+
+def orcid_spelling_split_enabled(clusterer: Any) -> bool:
+    """Return whether prediction with ``clusterer`` runs the ORCID spelling split; it reads ORCIDs."""
+    return bool(getattr(clusterer, "orcid_spelling_split", True)) and not getattr(clusterer, "suppress_orcid", False)
 
 
 def year_gap_split_enabled(clusterer: Any) -> bool:
@@ -413,16 +436,22 @@ def arrow_small_block_signatures(arrow_lease: Any, block_dict: Mapping[str, Sequ
     return _count_small_blocks(candidates, sizes, request_small)
 
 
-def _wanted(clusterer: Any, block_dict: Mapping[str, Sequence[str]]) -> tuple[dict[str, Any] | None, int | None] | None:
-    """Return the repair settings and the split's close code, or None when no block can be corrected."""
+def _wanted(
+    clusterer: Any, block_dict: Mapping[str, Sequence[str]]
+) -> tuple[dict[str, Any] | None, int | None, bool] | None:
+    """Return the repair settings, the split's close code and the spelling switch.
+
+    None when no block can be corrected.
+    """
     repair = _repair_settings(clusterer)
     split = _split_close_code(clusterer)
+    spelling = orcid_spelling_split_enabled(clusterer)
     largest = max(map(len, block_dict.values()), default=0)
     if largest < MIN_BLOCK_SIZE:
         repair = None
-    if largest < 2 or (repair is None and split is None):
+    if largest < 2 or (repair is None and split is None and not spelling):
         return None
-    return repair, split
+    return repair, split, spelling
 
 
 def corrections_from_rust_featurizer(
@@ -446,7 +475,7 @@ def corrections_from_rust_featurizer(
     wanted = _wanted(clusterer, block_dict)
     if wanted is None:
         return None
-    repair_settings, split_close_code = wanted
+    repair_settings, split_close_code, spelling = wanted
     featurizer = cast(Any, rust_featurizer)
     full_first_names, orcid_pairs = featurizer.name_conflict_facts()
     # A clusterer that hides ORCIDs from its constraints hides them from the corrections too.
@@ -475,7 +504,11 @@ def corrections_from_rust_featurizer(
                 for s, name, count in featurizer.signature_first_names()
                 if s in small and not _common_surname(count)
             }
-    return BlockCorrections(repair, split_close_code, orcids, years, first_names)
+    # Only a spelling with ORCIDs can split, so a request without ORCIDs skips the names.
+    given_names = dict(featurizer.plain_given_names()) if spelling and orcids else {}
+    if repair is None and split_close_code is None and not given_names:
+        return None
+    return BlockCorrections(repair, split_close_code, orcids, years, first_names, given_names)
 
 
 def corrections_from_dataset(
@@ -501,7 +534,7 @@ def corrections_from_dataset(
         require_arrow_backed_dataset(dataset, "Cluster corrections")
         # Prediction that built its own distances has already built and cached this featurizer.
         rust_featurizer = _get_rust_featurizer(dataset)
-    _, split_close_code = wanted
+    _, split_close_code, _ = wanted
     if small_block_signatures is None and split_close_code is not None:
         small_block_signatures = dataset_small_block_signatures(block_dict, dataset)
     return corrections_from_rust_featurizer(clusterer, block_dict, rust_featurizer, small_block_signatures)
@@ -517,9 +550,18 @@ def _reading_fields(readings: Sequence[tuple[str, str]], spellers: Sequence[tupl
 
 def corrections_copy_codes(clusterer: Any) -> bool:
     """Return whether a block clustered by ``clusterer`` may keep a one-byte copy of its distances."""
-    return _repair_settings(clusterer) is not None or _split_close_code(clusterer) is not None
+    return (
+        _repair_settings(clusterer) is not None
+        or _split_close_code(clusterer) is not None
+        or orcid_spelling_split_enabled(clusterer)
+    )
 
 
 def correction_fingerprint(clusterer: Any) -> tuple[Any, ...]:
     """Return the settings that change what the corrections do, for caches keyed on a clusterer."""
-    return (_repair_settings(clusterer), _split_close_code(clusterer), orcid_join_enabled(clusterer))
+    return (
+        _repair_settings(clusterer),
+        _split_close_code(clusterer),
+        orcid_join_enabled(clusterer),
+        orcid_spelling_split_enabled(clusterer),
+    )

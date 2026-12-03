@@ -145,6 +145,12 @@ class Clusterer:
     # attribute, like the repair distance. See s2and.corrections.year_gap_split and s2and.corrections.block_corrections.
     year_gap_split: bool = True
 
+    # Whether a block's clusters are split, after the year-gap split, where two plain full
+    # given names differ by one trailing letter and each carries its own repeated ORCID
+    # ("Jaeha" with one ORCID, "Jaehak" with another). Suppressed ORCIDs turn it off. A class
+    # attribute, like the repair distance. See s2and.corrections.orcid_spelling_split.
+    orcid_spelling_split: bool = True
+
     # Join same-ORCID clusters with enough evidence after bulk linkage.
     # Previously exported model bundles use this package default.
     orcid_join: bool = True

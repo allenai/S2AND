@@ -1619,7 +1619,7 @@ def _cluster_one_block(
             # unless the caller turned seeds off, as the altered-profile pre-split does.
             split_seed_groups=(
                 self._seeds_in_sight(dataset, prediction_state)
-                if block_codes.split and not incremental_dont_use_cluster_seeds
+                if (block_codes.split or block_codes.spelling) and not incremental_dont_use_cluster_seeds
                 else None
             ),
             block_key=block_key,

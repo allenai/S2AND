@@ -597,6 +597,7 @@ def _facts_featurizer(name_rule_conflicts: bool = True) -> SimpleNamespace:
     return SimpleNamespace(
         name_conflict_facts=lambda: (list(SIGNATURES), {"a0": "0000000218250097"}),
         joined_reading_facts=lambda: ([], []),
+        plain_given_names=lambda: [],
         cluster_seeds_require=lambda: [],
         signature_ids=lambda: list(SIGNATURES),
         get_constraints_matrix_indexed=lambda pairs, *_args, **_kwargs: [constraint] * len(pairs),

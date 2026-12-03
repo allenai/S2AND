@@ -268,13 +268,14 @@ at the package default.
 | `name_conflict_repair_max_distance` | `0.2` | `None` | In-block repair after linkage | Requires the default |
 | `orcid_join` | `True` | `False` | Final clusters across Arrow subblocks | Requires the default |
 | `year_gap_split` | `True` | `False` | In-block split after repair | Requires the default |
+| `orcid_spelling_split` | `True` | `False` | In-block split after the year-gap split | Requires the default |
 
-Name-conflict repair and year-gap splitting share a one-byte-per-pair copy of
-the distances. The memory guard accounts for that copy when a correction can
-use it. Prediction with supplied `dists=` skips both corrections because an
+Name-conflict repair, year-gap splitting and the ORCID spelling split share a
+one-byte-per-pair copy of the distances. The memory guard accounts for that copy when a correction can
+use it. Prediction with supplied `dists=` skips these corrections because an
 impossible distance can express caller supervision. The dedicated
-`predict_eps_grid` and `predict_eps_grid_from_rust_featurizer` methods apply both
-corrections when eligible. Pass them matrices built from the same dataset or
+`predict_eps_grid` and `predict_eps_grid_from_rust_featurizer` methods apply them
+when eligible; they read correction facts from an Arrow-backed dataset or a Rust featurizer. Pass them matrices built from the same dataset or
 featurizer, free of caller supervision. See the correction order in
 [`s2and/corrections/block_corrections.py`](../s2and/corrections/block_corrections.py).
 
@@ -338,6 +339,22 @@ independently of name-conflict repair. During altered-profile pre-splitting,
 `incremental_dont_use_cluster_seeds=True` permits temporary cuts within a seed
 group. Incremental linking restores the original profile in its result. See
 [`s2and/corrections/year_gap_split.py`](../s2and/corrections/year_gap_split.py) for undated mentions and bridges.
+
+### ORCID spelling split
+
+After the year-gap split, a cluster splits where two plain full given names differ
+by one trailing letter, such as "Jaeha" and "Jaehak", and each spelling carries
+its own ORCID. That ORCID must be the only one on the spelling's mentions and
+appear on at least two of them. A plain given name has no middle name and, after
+name canonicalization (which folds accents), only words of two or more ASCII letters;
+"Jae-Ha" counts as "jaeha", while "Jae Ha" with a space reads as a middle name and is
+left to placement. Mentions of a split spelling without an ORCID stay with that
+spelling: on 25 reviewed splits that was right 6 times out of 7 where distance
+pointed elsewhere. Other mentions
+follow a part that shares an ORCID or required seed group with them, else the
+part whose three closest mentions have the lowest average distance. A required seed group across both
+spellings keeps the cluster whole. `suppress_orcid` also disables the split. See
+[`s2and/corrections/orcid_spelling_split.py`](../s2and/corrections/orcid_spelling_split.py) for the evidence.
 
 ### Close-pair bonus
 

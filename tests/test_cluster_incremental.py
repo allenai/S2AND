@@ -356,8 +356,14 @@ def test_model_presplit_cache_fingerprint_hashes_complete_fitted_state(kind: str
         ("name_conflict_repair_max_distance", None),
         ("year_gap_split", False),
         ("orcid_join", False),
+        ("orcid_spelling_split", False),
     ],
-    ids=["disable-name-conflict-threshold", "disable-year-gap-split", "disable-orcid-join"],
+    ids=[
+        "disable-name-conflict-threshold",
+        "disable-year-gap-split",
+        "disable-orcid-join",
+        "disable-orcid-spelling-split",
+    ],
 )
 def test_model_presplit_cache_fingerprint_follows_the_correction_settings(setting: str, value: bool | None) -> None:
     clusterer = SimpleNamespace(

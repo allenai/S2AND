@@ -3281,6 +3281,34 @@ impl RustFeaturizer {
             .collect()
     }
 
+    /// Joined full given name per signature, for the ORCID spelling split.
+    ///
+    /// Only names without a middle name whose words are all ASCII letters, two or more per
+    /// word, three or more in all: "Jae-Ha" gives "jaeha". Initials, middle names and
+    /// other scripts give nothing, so the split leaves such mentions to the pair codes.
+    fn plain_given_names(&self) -> Vec<(String, String)> {
+        self.signature_id_order()
+            .iter()
+            .filter_map(|signature_id| {
+                let signature = self.signatures.get(signature_id)?;
+                if signature
+                    .middle
+                    .as_deref()
+                    .is_some_and(|middle| !middle.trim().is_empty())
+                {
+                    return None;
+                }
+                let words: Vec<&str> = signature.first_normalized()?.split_whitespace().collect();
+                let plain = !words.is_empty()
+                    && words.iter().all(|word| {
+                        word.len() >= 2 && word.bytes().all(|byte| byte.is_ascii_alphabetic())
+                    });
+                let joined = words.concat();
+                (plain && joined.len() >= 3).then(|| (signature_id.clone(), joined))
+            })
+            .collect()
+    }
+
     /// Facts for the repair's reading step: `(signature_id, reading)` for signatures whose
     /// given name has a joined-initials reading (tag J or W), and `(signature_id, reading)`
     /// for signatures without one whose name spells a reading that some signature has

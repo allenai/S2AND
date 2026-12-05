@@ -332,6 +332,8 @@ def validation_roc_auc_scores(
     from sklearn.metrics import roc_auc_score
 
     if groups is None:
+        if np.unique(y_true).size < 2:
+            raise ValueError("Validation labels must contain both classes for ROC AUC")
         return float(roc_auc_score(y_true, y_score)), {}
     if groups.shape != y_true.shape or not groups.size:
         raise ValueError("validation_groups must contain one name per validation row and cannot be empty")
@@ -418,7 +420,7 @@ def _paired_auc_guard(
     effective_min_delta = min_delta
     eligible = (
         mean_delta > 0.0
-        and mean_delta >= effective_min_delta
+        and mean_delta >= effective_min_delta - 1e-12
         and wins >= required_wins
         and (count < 3 or mean_delta > paired_se)
     )
@@ -688,6 +690,40 @@ def confirm_pairwise_candidates(
     }
 
 
+_LGBM_ITERATION_ALIASES = frozenset(
+    {
+        "n_estimators",
+        "num_iterations",
+        "num_iteration",
+        "n_iter",
+        "max_iter",
+        "num_tree",
+        "num_trees",
+        "num_round",
+        "num_rounds",
+        "nrounds",
+        "num_boost_round",
+    }
+)
+_LGBM_BOOSTING_KEYS = frozenset({"boosting_type", "boosting", "boost"})
+_LGBM_ADDITIVE_BOOSTING_TYPES = frozenset({"gbdt", "goss"})
+
+
+def _supports_prefix_selection(estimator: Any, search_space: Mapping[str, Any]) -> bool:
+    """Return True when LightGBM prefix scoring matches a standalone refit at each checkpoint."""
+    if _LGBM_ITERATION_ALIASES & search_space.keys():
+        return False
+    if _LGBM_BOOSTING_KEYS & search_space.keys():
+        return False
+    base_params = estimator.get_params()
+    if (_LGBM_ITERATION_ALIASES - {"n_estimators"}) & base_params.keys():
+        return False
+    if (_LGBM_BOOSTING_KEYS - {"boosting_type"}) & base_params.keys():
+        return False
+    boosting_type = str(base_params.get("boosting_type", "gbdt")).lower()
+    return boosting_type in _LGBM_ADDITIVE_BOOSTING_TYPES
+
+
 class PairwiseModeler:
     """
     Wrapper to learn the pairwise model + hyperparameter optimization
@@ -878,13 +914,9 @@ class PairwiseModeler:
             from hyperopt import STATUS_OK, Trials, fmin, space_eval, tpe
 
             is_lightgbm = isinstance(self.estimator, LGBMClassifier)
-            select_prefix = is_lightgbm and "n_estimators" not in self.search_space
-            # Refit the top finalists at a passed seed even with one seed and no incumbent.
-            confirm = is_lightgbm and (
-                len(self.confirm_seeds) > 1
-                or (bool(self.confirm_seeds) and self.confirm_top_k > 1)
-                or bool(extra_candidates)
-            )
+            select_prefix = is_lightgbm and _supports_prefix_selection(self.estimator, self.search_space)
+            # Route any explicit confirmation seeds or extra candidates through confirmation.
+            confirm = is_lightgbm and (bool(self.confirm_seeds) or bool(extra_candidates))
             prefix_fit_params = {
                 "n_estimators": self.max_trees,
                 "random_state": self.random_state,
@@ -1019,20 +1051,16 @@ class PairwiseModeler:
                     summary["candidates"][name].update(flags)
                 self.confirmation_summary = summary
                 selected = summary["selected_candidate"]
-                if selected in confirmed_candidates:
-                    self.best_params = confirmed_candidates[selected] | {"random_state": effective_seeds[0]}
-                else:
-                    self.best_params = classifier.get_params()
+                self.best_params = confirmed_candidates[selected] | {"random_state": effective_seeds[0]}
             elif select_prefix:
-                final_seed = self.confirm_seeds[0] if self.confirm_seeds else self.random_state
                 self.best_params = self.hyperopt_trials_store.best_trial["result"]["params"] | {
-                    "random_state": final_seed
+                    "random_state": self.random_state
                 }
                 classifier = clone(self.estimator).set_params(
                     **(
                         self.best_params
                         | prefix_fit_params
-                        | {"n_estimators": self.best_params["n_estimators"], "random_state": final_seed}
+                        | {"n_estimators": self.best_params["n_estimators"], "random_state": self.random_state}
                     )
                 )
             else:

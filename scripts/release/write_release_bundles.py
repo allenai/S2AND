@@ -94,13 +94,19 @@ def _field_has_local_path(field: pa.Field) -> bool:
 def _check_artifact_paths(path: Path) -> None:
     raw_suffix = path.suffix.lower()
     if raw_suffix in {".arrow", ".parquet"}:
+        footer_metadata = None
         if raw_suffix == ".arrow":
             with pa.memory_map(str(path), "r") as source:
                 schema = pa.ipc.open_file(source).schema
         else:
             schema = pq.read_schema(path)
+            raw_footer = pq.read_metadata(path).metadata
+            if raw_footer:
+                footer_metadata = {key: value for key, value in raw_footer.items() if key != b"ARROW:schema"}
         if _metadata_has_local_path(schema.metadata) or any(map(_field_has_local_path, schema)):
             raise ValueError(f"Machine-local path in {path.name} schema metadata")
+        if _metadata_has_local_path(footer_metadata):
+            raise ValueError(f"Machine-local path in {path.name} file metadata")
         return
     compressed = path.suffix.lower() == ".gz"
     suffix = (path.with_suffix("") if compressed else path).suffix.lower()

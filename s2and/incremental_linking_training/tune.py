@@ -1,10 +1,14 @@
 """Guarded hyperparameter optimization for the incremental linker ranker.
 
 Search runs over balanced surname-family cross-validation folds on frozen
-``fit_pool`` candidate windows using production-exact ranking and strict
-``p > t`` cutoffs. Replacement of the incumbent requires passing a paired
-surname-family and fit-seed confirmation gate on a second, distinct family
-partition, plus native FastPlan/BatchPlan budget and prefix-refit parity checks.
+``fit_pool`` candidate windows using production-exact ranking, serving disallow
+vetoes, and strict ``p > t`` cutoffs. Replacement of the incumbent requires passing
+a paired surname-family and fit-seed repeated-CV gate on a second, distinct family
+partition over the same ``fit_pool`` families (with Bonferroni adjustment on the
+Top-1 lower bound for selecting among ``confirm_top_k`` finalists; this adjusts for
+best-of-K confirmation on Partition B, not the Partition-A search — independent
+validation comes from ``gate_thresh`` judging and fresh blocks), plus native
+FastPlan/BatchPlan budget and prefix-refit parity checks.
 
 Tuning never finalizes a production bundle: it emits only a candidate target
 JSON marked ``candidate_requires_cutoff_recalibration``, an out-of-fold report,
@@ -26,7 +30,7 @@ from sklearn.metrics import adjusted_rand_score
 
 from s2and.consts import MAX_FAST_PLAN_LEAVES
 from s2and.incremental_linking.contracts import DEFAULT_RETRIEVAL_TOP_K
-from s2and.incremental_linking.logistic_gate import rank_linker_candidates
+from s2and.incremental_linking.logistic_gate import LinkerDecisionStatus, rank_linker_candidates
 from s2and.model_pairwise import (
     MAX_BATCH_PLAN_TOTAL_THRESHOLDS,
     MAX_FAST_PLAN_THRESHOLDS_PER_FEATURE,
@@ -39,6 +43,7 @@ from .ranker import (
     _build_classic_classifier,
     _classic_feature_matrix,
     _drop_unlabeled_singleton_orcid_rows,
+    _filter_candidate_rows_to_retrieval_top_k,
     canonical_linker_params_digest,
     resolved_classic_classifier_params,
     validate_linker_fast_plan_budgets,
@@ -56,6 +61,7 @@ CANDIDATE_RECALIBRATION_STATUS = "candidate_requires_cutoff_recalibration"
 MIN_BATCH_PLAN_TREES = 16
 MIN_BATCH_PLAN_LEAVES = 8
 DEFAULT_MIN_CONFIRM_SEEDS = 3
+CONSTRAINT_DISALLOW_VETOED_COLUMN = "constraint_disallow_vetoed"
 
 
 def default_linker_search_space(*, max_leaves: int = 128) -> dict[str, Any]:
@@ -229,6 +235,7 @@ class LinkerFitPool:
     families: tuple[str, ...]
     family_balance: np.ndarray
     feature_columns: tuple[str, ...]
+    vetoed: np.ndarray | None = None
 
     @classmethod
     def from_dataframe(
@@ -253,9 +260,7 @@ class LinkerFitPool:
             raise ValueError(f"fit_pool dataframe missing required columns for tuning: {missing}")
         df, _ = _drop_unlabeled_singleton_orcid_rows(df, context="linker_tune")
         features = tuple(str(col) for col in feature_columns)
-        ranks = pd.to_numeric(df["retrieval_rank"], errors="coerce")
-        keep = ranks.notna() & ranks.ge(1) & ranks.le(retrieval_top_k)
-        frame = df.loc[keep].reset_index(drop=True)
+        frame = _filter_candidate_rows_to_retrieval_top_k(df, retrieval_top_k=retrieval_top_k, context="linker_tune")
         if frame.empty:
             raise ValueError("fit_pool dataframe has no rows inside retrieval_top_k")
 
@@ -287,8 +292,12 @@ class LinkerFitPool:
         wah = frame["whole_author_holdout"].astype(bool).to_numpy()[first_row]
         safe = frame["gold_safe_target"].astype(bool).to_numpy()[first_row]
 
+        vetoed: np.ndarray | None = None
+        if CONSTRAINT_DISALLOW_VETOED_COLUMN in frame.columns:
+            vetoed = frame[CONSTRAINT_DISALLOW_VETOED_COLUMN].astype(bool).to_numpy()
+        eligible_positive = (labels == 1) & ~vetoed if vetoed is not None else labels == 1
         has_pos = np.zeros(n_queries, dtype=bool)
-        np.logical_or.at(has_pos, query_codes, labels == 1)
+        np.logical_or.at(has_pos, query_codes, eligible_positive)
 
         family_per_query = np.array([_surname_family(block) for block in blocks], dtype=object)
         family_codes, unique_families = pd.factorize(family_per_query, sort=True)
@@ -317,6 +326,7 @@ class LinkerFitPool:
             families=tuple(str(fam) for fam in unique_families),
             family_balance=balance,
             feature_columns=features,
+            vetoed=vetoed,
         )
 
     @property
@@ -355,12 +365,16 @@ def evaluate_oof_linker_predictions(
         probs,
         retrieval_ranks=pool.retrieval_ranks,
         component_keys=pool.component_keys,
+        vetoed=pool.vetoed,
     )
     best_rows = np.asarray(ranked.best_rows, dtype=np.int64)
     best_qids = pool.query_index_per_row[best_rows]
-    # Align best_rows into canonical query index order 0..n_queries-1.
+    # Align best_rows and statuses into canonical query index order 0..n_queries-1.
     aligned_best = np.empty(pool.n_queries, dtype=np.int64)
     aligned_best[best_qids] = best_rows
+    aligned_status = np.empty(pool.n_queries, dtype=np.int64)
+    aligned_status[best_qids] = ranked.statuses
+    gate_eligible = aligned_status == int(LinkerDecisionStatus.GATE)
 
     chosen_prob = probs[aligned_best]
     chosen_label = pool.labels[aligned_best]
@@ -387,7 +401,9 @@ def evaluate_oof_linker_predictions(
     archived_by_view = {"full_name": float(archived_cutoffs[0]), "initial_only": float(archived_cutoffs[1])}
     archived_counts: dict[str, int] = {}
     for view, mask in view_masks.items():
-        archived_counts[view] = int(np.count_nonzero(chosen_prob[mask] > archived_by_view[view]))
+        archived_counts[view] = int(
+            np.count_nonzero(gate_eligible[mask] & (chosen_prob[mask] > archived_by_view[view]))
+        )
 
     ref_counts = (
         dict(archived_counts) if target_link_counts is None else {k: int(v) for k, v in target_link_counts.items()}
@@ -433,9 +449,11 @@ def evaluate_oof_linker_predictions(
         per_view_out: dict[str, Any] = {}
         for view, mask in view_masks.items():
             v_queries = int(mask.sum())
-            target = max(0.0, min(float(v_queries), ref_counts[view] + float(offset) * v_queries / 100.0))
-            threshold, matched_links = match_strict_cutoff(chosen_prob[mask], target)
-            view_linked = chosen_prob > threshold
+            eligible_mask = mask & gate_eligible
+            eligible_count = int(eligible_mask.sum())
+            target = max(0.0, min(float(eligible_count), ref_counts[view] + float(offset) * v_queries / 100.0))
+            threshold, matched_links = match_strict_cutoff(chosen_prob[eligible_mask], target)
+            view_linked = gate_eligible & (chosen_prob > threshold)
             linked_all[mask] = view_linked[mask]
             scope = _scope_metrics(mask, linked_all)
             scope.update(
@@ -496,6 +514,7 @@ def paired_family_seed_bootstrap(
     *,
     draws: int = DEFAULT_LINKER_BOOTSTRAP_DRAWS,
     seed: int = DEFAULT_LINKER_BOOTSTRAP_SEED,
+    lower_quantile: float = 0.025,
 ) -> dict[str, Any]:
     """Crossed paired multinomial bootstrap over surname families and fit seeds.
 
@@ -524,9 +543,12 @@ def paired_family_seed_bootstrap(
         total_den = float(den.sum())
         by_seed = diff.sum(axis=1) / total_den if total_den > 0.0 else np.zeros(n_seeds)
     ci_low, ci_high = np.quantile(resampled, [0.025, 0.975]).tolist()
+    lower_bound = ci_low if lower_quantile == 0.025 else float(np.quantile(resampled, lower_quantile))
     return {
         "mean_delta": float(np.mean(by_seed)),
         "ci_95": [float(ci_low), float(ci_high)],
+        "lower_quantile": float(lower_quantile),
+        "lower_bound": float(lower_bound),
         "improved_seeds": int(np.sum(by_seed > 0.0)),
         "by_seed": [float(v) for v in by_seed],
     }
@@ -541,8 +563,11 @@ def evaluate_replacement_gate(
     prefix_refit_parity: bool,
     bootstrap_draws: int = DEFAULT_LINKER_BOOTSTRAP_DRAWS,
     bootstrap_seed: int = DEFAULT_LINKER_BOOTSTRAP_SEED,
+    n_finalists: int = 1,
 ) -> dict[str, Any]:
-    """Evaluate the Partition-B replacement gate for one confirmed challenger."""
+    """Evaluate the Partition-B repeated-CV replacement gate for one confirmed challenger."""
+    if n_finalists <= 0:
+        raise ValueError(f"n_finalists must be positive, got {n_finalists!r}")
     n_seeds = len(candidate_seeds)
     required_wins = math.ceil(0.8 * n_seeds)
 
@@ -553,6 +578,7 @@ def evaluate_replacement_gate(
         ret_denom,
         draws=bootstrap_draws,
         seed=bootstrap_seed,
+        lower_quantile=0.025 / float(n_finalists),
     )
 
     def _pooled_le(offset_key: str, scope: str, metric: str) -> bool:
@@ -578,7 +604,7 @@ def evaluate_replacement_gate(
 
     checks: dict[str, bool] = {
         "top1_improved_seeds": top1_boot["improved_seeds"] >= required_wins,
-        "top1_ci_lower_above_zero": top1_boot["ci_95"][0] > 0.0,
+        "top1_ci_lower_above_zero": top1_boot["lower_bound"] > 0.0,
         "exact_count_match_full_name": all(
             bool(row["operating_points"]["0"]["full_name"].get("exact_count_match")) for row in candidate_seeds
         ),
@@ -990,6 +1016,7 @@ def tune_linker_ranker(
             fastplan_eligible=refit_check["fastplan_eligible"],
             prefix_refit_parity=refit_check["prefix_refit_parity"],
             bootstrap_draws=bootstrap_draws,
+            n_finalists=len(finalists),
         )
         full_cuts = [float(row["operating_points"]["0"]["full_name"]["threshold"]) for row in cand_b_evals]
         init_cuts = [float(row["operating_points"]["0"]["initial_only"]["threshold"]) for row in cand_b_evals]

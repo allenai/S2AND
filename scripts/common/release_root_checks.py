@@ -302,13 +302,19 @@ def _validate_model(
     }
     if task_binding and any(task_binding[key] != value for key, value in expected.items()):
         raise ValueError("Published linker task binding differs from the production model")
+    if content_digest is not None:
+        recorded_content_digest = artifact.fit_pool_task_content_sha256
+        require_v15 = Version(manifest["release_version"]).release >= (1, 5)
+        if (require_v15 and recorded_content_digest != content_digest) or (
+            recorded_content_digest is not None and recorded_content_digest != content_digest
+        ):
+            raise ValueError("Published linker fit_pool_task_content_sha256 does not match the production model")
     if training_report is not None:
         report = read_json_object(training_report)
         if report.get("smoke_mode") is not False or report.get("max_query_groups_per_table") is not None:
             raise ValueError("Cannot publish a model with a smoke-mode or query-limited linker training report")
         for key, value in {
             **expected,
-            "fit_pool_task_content_sha256": content_digest,
             "ranker_booster_sha256": manifest["sha256"][LINKER_BOOSTER],
             "target_spec_digest": artifact.target_spec_digest,
         }.items():

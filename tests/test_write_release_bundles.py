@@ -719,3 +719,78 @@ def test_publish_checks_gated_sources_even_with_bound_permissions(
     with pytest.raises(ValueError, match=message):
         write_release_bundles(work, bundles)
     _nothing_published(bundles)
+
+
+def test_public_release_validation_rejects_mismatched_fit_pool_without_report(work: Path, tmp_path: Path) -> None:
+    options = _options(work)
+    bundles = tmp_path / "release"
+    write_release_bundles(work, bundles, **options)
+
+    merged = tmp_path / "merged"
+    shutil.copytree(bundles / "inference", merged)
+    shutil.copytree(bundles / "dataset", merged, dirs_exist_ok=True)
+    # Public validation succeeds without any private training report.
+    validate_release_root(merged)
+
+    # Alter a published seed file and re-sync the dataset manifest + checksums.json.
+    manifest_path = merged / "linker/tasks/manifest.json"
+    manifest = _read(manifest_path)
+    block, spec = next(iter(manifest["tables"]["fit_pool"]["blocks"].items()))
+    seed_path = manifest_path.parent / spec["seeds"]
+    seed_table = pq.read_table(seed_path)
+    mutated = seed_table.set_column(
+        1,
+        "component_key",
+        pa.array([f"mutated_{value}" for value in seed_table.column("component_key").to_pylist()]),
+    )
+    pq.write_table(mutated, seed_path)
+    spec["seeds_sha256"] = sha256_file(seed_path)
+    _write(manifest_path, manifest)
+
+    checksums_path = merged / "checksums.json"
+    checksums = _read(checksums_path)
+    for rel in (
+        manifest_path.relative_to(merged).as_posix(),
+        seed_path.relative_to(merged).as_posix(),
+    ):
+        checksums[rel] = sha256_file(merged / rel)
+    _write(checksums_path, checksums)
+
+    with pytest.raises(ValueError, match="fit_pool_task_content_sha256 does not match"):
+        validate_release_root(merged)
+
+
+def test_full_role_task_validation_requires_input_receipts(work: Path) -> None:
+    from scripts.common.block_roles import load_block_roles
+    from scripts.linker.train_linker_and_finalize import _validate_frozen_task_bindings
+
+    options = _options(work)
+    manifest_path = options["linker_tasks"]
+    roles = load_block_roles(options["block_role_assignments"], allow_fit_pool_projection=False)
+    manifest = _read(manifest_path)
+
+    no_binding = {key: value for key, value in manifest.items() if key != "linker_input_binding"}
+    with pytest.raises(ValueError, match="linker_input_binding"):
+        _validate_frozen_task_bindings(no_binding, roles, task_role="fit_pool", manifest_dir=manifest_path.parent)
+
+    stripped_block = json.loads(json.dumps(manifest))
+    first_spec = next(iter(stripped_block["tables"]["fit_pool"]["blocks"].values()))
+    first_spec.pop("input_manifest")
+    with pytest.raises(ValueError, match="Incomplete frozen linker input receipt"):
+        _validate_frozen_task_bindings(stripped_block, roles, task_role="fit_pool", manifest_dir=manifest_path.parent)
+
+
+def test_parquet_footer_metadata_path_rejected_while_arrow_schema_passes(tmp_path: Path) -> None:
+    from scripts.release.write_release_bundles import _check_artifact_paths
+
+    table = pa.table({"a": [1, 2, 3], "b": ["x", "y", "z"]})
+    clean = tmp_path / "clean.parquet"
+    pq.write_table(table, clean)
+    _check_artifact_paths(clean)
+
+    leaked = tmp_path / "leaked.parquet"
+    with pq.ParquetWriter(leaked, table.schema) as writer:
+        writer.write_table(table)
+        writer.add_key_value_metadata({b"build_dir": b"/home/user/private_model"})
+    with pytest.raises(ValueError, match="Machine-local path in leaked.parquet file metadata"):
+        _check_artifact_paths(leaked)

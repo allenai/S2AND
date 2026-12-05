@@ -1889,7 +1889,15 @@ mod tests {
         };
         let big = DENSE_GRAM_SUM_MIN_OCCURRENCES as u32;
         let eligible = build(true, big, 65_535);
-        assert_eq!(eligible.dense_prefix.as_ref().unwrap()[255], 65_535);
+        #[cfg(target_arch = "x86_64")]
+        let expects_dense_prefix = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let expects_dense_prefix = false;
+        if expects_dense_prefix {
+            assert_eq!(eligible.dense_prefix.as_ref().unwrap()[255], 65_535);
+        } else {
+            assert!(eligible.dense_prefix.is_none());
+        }
         assert_eq!(eligible.grams[256], (256, 65_536));
         let overflow = build(true, big, 65_536);
         assert!(overflow.dense_prefix.is_none());

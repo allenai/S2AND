@@ -41,7 +41,11 @@ from s2and.incremental_linking.policy import (  # noqa: E402
 )
 from s2and.incremental_linking.retrieval import build_linker_retrieval_batch_from_labeled_plan  # noqa: E402
 from s2and.incremental_linking.row_features import build_promoted_non_pairwise_row_features  # noqa: E402
-from s2and.incremental_linking.runtime import compute_candidate_batch_pairwise_model_and_aggregate_stats  # noqa: E402
+from s2and.incremental_linking.runtime import (  # noqa: E402
+    _constraint_disallow_veto_signal,
+    _constraint_row_signals,
+    compute_candidate_batch_pairwise_model_and_aggregate_stats,
+)
 from s2and.incremental_linking_training.data_loading import load_clusterer  # noqa: E402
 from s2and.incremental_linking_training.fit import fit_linker  # noqa: E402
 from s2and.incremental_linking_training.gate import WEIGHTED_ERROR_WEIGHTS, cutoff_gate_config  # noqa: E402
@@ -53,6 +57,7 @@ from s2and.incremental_linking_training.ranker import (  # noqa: E402
 )
 from s2and.incremental_linking_training.tune import (  # noqa: E402
     CANDIDATE_RECALIBRATION_STATUS,
+    CONSTRAINT_DISALLOW_VETOED_COLUMN,
     DEFAULT_LINKER_ARCHIVED_CUTOFFS,
     DEFAULT_LINKER_CONFIRM_SEEDS,
     DEFAULT_LINKER_MAX_TREES,
@@ -60,6 +65,7 @@ from s2and.incremental_linking_training.tune import (  # noqa: E402
 )
 from s2and.model import Clusterer  # noqa: E402
 from s2and.production_bundle import finalize_production_bundle  # noqa: E402
+from s2and.production_bundle_contract import COMPLETE_MANIFEST_FILES  # noqa: E402
 from s2and.production_model import load_production_model, pairwise_bundle_binding  # noqa: E402
 from s2and.production_training_contract import (  # noqa: E402
     INTEGER_OFFICIAL_METRIC_KEYS,
@@ -412,6 +418,8 @@ def _rows_with_materialized_target_features(
     output = rows.reset_index(drop=True).copy()
     for column in target_features:
         output[str(column)] = dataset_features[str(column)]
+    if CONSTRAINT_DISALLOW_VETOED_COLUMN in dataset_features:
+        output[CONSTRAINT_DISALLOW_VETOED_COLUMN] = dataset_features[CONSTRAINT_DISALLOW_VETOED_COLUMN]
     return output
 
 
@@ -564,6 +572,9 @@ def _materialize_arrow_rust_dataset_rows(
         non_pairwise_features=non_pairwise_features,
         pairwise_stats=fused_pairwise.pairwise_stats,
     )
+    vetoed = _constraint_disallow_veto_signal(_constraint_row_signals(batch, pair_labels), row_count)
+    if vetoed is not None:
+        feature_values[CONSTRAINT_DISALLOW_VETOED_COLUMN] = np.asarray(vetoed, dtype=bool)
     raw_plan_telemetry = dict(raw_plan.get("telemetry", {}) or {})
     summary = {
         "dataset": dataset_name,
@@ -672,17 +683,13 @@ def _validate_frozen_task_bindings(
     if task_role is not None and isinstance(bindings, dict):
         bindings = {block: bindings.get(block) for block in bound_blocks}
     roles.require_bindings({BLOCK_BINDINGS_FIELD: bindings}, bound_blocks, context="Frozen linker tasks")
-    common = None
-    if "linker_input_binding" in manifest:
-        common = require_linker_input_binding(roles, manifest["linker_input_binding"], index_sha256=index_sha256)
-        if task_binding is not None:
-            common.update(task_binding)
+    common = require_linker_input_binding(roles, manifest.get("linker_input_binding"), index_sha256=index_sha256)
+    if task_binding is not None:
+        common.update(task_binding)
     for table in tables.values():
         for block, spec in table["blocks"].items():
-            if common is None and "input_manifest" not in spec:
-                continue
             path = spec.get("input_manifest")
-            if common is None or not isinstance(path, str) or not path:
+            if not isinstance(path, str) or not path:
                 raise ValueError(f"Incomplete frozen linker input receipt for {block!r}. Rebuild frozen linker tasks.")
             require_linker_input_receipt(
                 roles,
@@ -810,6 +817,32 @@ def _target_requires_cutoff_recalibration(target: Mapping[str, Any]) -> bool:
     )
 
 
+def _matches_published_tuned_bundle(
+    source_bundle_dir: Path | None,
+    *,
+    target: Mapping[str, Any],
+    gate_cutoffs: Sequence[float],
+) -> bool:
+    """Return True when ``source_bundle_dir`` is a published bundle bound to ``target`` and ``gate_cutoffs``."""
+    if source_bundle_dir is None:
+        return False
+    if (source_bundle_dir / PROVISIONAL_CUTOFFS_MARKER).exists() or (
+        source_bundle_dir / "SMOKE_MODE_DO_NOT_SHIP.json"
+    ).exists():
+        return False
+    manifest_path = source_bundle_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return False
+    manifest = read_json_object(manifest_path)
+    metadata_relpath = COMPLETE_MANIFEST_FILES["incremental_linker_metadata"]
+    if metadata_relpath not in manifest.get("sha256", {}):
+        return False
+    metadata = read_json_object(source_bundle_dir / metadata_relpath)
+    return metadata.get("target_spec_digest") == canonical_json_digest(dict(target)) and metadata.get(
+        "gate_config"
+    ) == cutoff_gate_config(float(gate_cutoffs[0]), float(gate_cutoffs[1]))
+
+
 def _validate_cutoff_calibration_binding(
     target: Mapping[str, Any],
     *,
@@ -818,6 +851,7 @@ def _validate_cutoff_calibration_binding(
     pairwise_bundle_binding_digest: str,
     fit_pool_task_content_sha256: str,
     allow_provisional_cutoffs: bool = False,
+    source_bundle_dir: Path | None = None,
 ) -> tuple[dict[str, Any] | None, str, bool]:
     """Check that gate cutoffs were calibrated for this exact ranker recipe.
 
@@ -856,7 +890,11 @@ def _validate_cutoff_calibration_binding(
     if allow_provisional_cutoffs and calibration_path is not None:
         raise ValueError("Do not combine --allow-provisional-cutoffs with --cutoff-calibration-json")
     if calibration_path is None:
-        if _target_requires_cutoff_recalibration(target) and not allow_provisional_cutoffs:
+        if (
+            _target_requires_cutoff_recalibration(target)
+            and not allow_provisional_cutoffs
+            and not _matches_published_tuned_bundle(source_bundle_dir, target=target, gate_cutoffs=gate_cutoffs)
+        ):
             raise ValueError(
                 "Tuned linker candidate target requires calibrated cutoffs via --cutoff-calibration-json "
                 "before finalizing a production bundle (or pass --allow-provisional-cutoffs to build a "
@@ -991,17 +1029,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     calibration_receipt: dict[str, Any] | None = None
     params_digest: str | None = None
     provisional = False
+    early_content_digest: str | None = None
     if gate_config is not None:
         # Check the cutoff receipt before the expensive featurization.
+        early_content_digest = fit_pool_task_content_digest(
+            read_json_object(args.linker_task_manifest), manifest_dir=args.linker_task_manifest.parent
+        )
         calibration_receipt, params_digest, provisional = _validate_cutoff_calibration_binding(
             target,
             gate_cutoffs=args.gate_cutoffs,
             calibration_path=args.cutoff_calibration_json,
             pairwise_bundle_binding_digest=binding_digest,
-            fit_pool_task_content_sha256=fit_pool_task_content_digest(
-                read_json_object(args.linker_task_manifest), manifest_dir=args.linker_task_manifest.parent
-            ),
+            fit_pool_task_content_sha256=early_content_digest,
             allow_provisional_cutoffs=args.allow_provisional_cutoffs,
+            source_bundle_dir=pairwise_path,
         )
     clusterer = load_clusterer(pairwise_path, n_jobs=args.n_jobs, expected_artifact_hashes=authority.hashes)
     started = time.perf_counter()
@@ -1016,6 +1057,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         total_ram_bytes=args.total_ram_bytes,
         max_query_groups=smoke_limit,
     )
+    if early_content_digest is not None and content_digest != early_content_digest:
+        raise ValueError("Frozen linker task manifest or fit_pool content changed during materialization")
     if gate_config is None:
         return _run_tune_ranker(
             args,
@@ -1050,30 +1093,30 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             gate_config=calibrated.gate_config,
             target_spec=target,
             pairwise_bundle_binding=pairwise_binding,
+            fit_pool_task_content_sha256=content_digest,
         )
+        extra_markers: dict[str, dict[str, Any]] = {}
+        if smoke_limit is not None:
+            extra_markers["SMOKE_MODE_DO_NOT_SHIP.json"] = {
+                "smoke_mode": True,
+                "max_query_groups_per_table": smoke_limit,
+            }
+        if provisional:
+            # Release packaging refuses this marker until apply_reviewed_eps.py stamps reviewed cutoffs.
+            extra_markers[PROVISIONAL_CUTOFFS_MARKER] = {
+                "provisional_cutoffs": True,
+                "params_digest": params_digest,
+                "booster_sha256": artifact_metadata["booster_sha256"],
+                "t_full": float(args.gate_cutoffs[0]),
+                "t_init": float(args.gate_cutoffs[1]),
+            }
         finalized = finalize_production_bundle(
             pairwise_bundle_dir=pairwise_path,
             output_bundle_dir=complete_model_dir,
             incremental_linker_artifact_dir=artifact_dir,
             target_json=args.target_json,
             expected_artifact_hashes=authority.hashes,
-        )
-    if smoke_limit is not None:
-        _write_json(
-            complete_model_dir / "SMOKE_MODE_DO_NOT_SHIP.json",
-            {"smoke_mode": True, "max_query_groups_per_table": smoke_limit},
-        )
-    if provisional:
-        # Release packaging refuses this marker until apply_reviewed_eps.py stamps reviewed cutoffs.
-        _write_json(
-            complete_model_dir / PROVISIONAL_CUTOFFS_MARKER,
-            {
-                "provisional_cutoffs": True,
-                "params_digest": params_digest,
-                "booster_sha256": artifact_metadata["booster_sha256"],
-                "t_full": float(args.gate_cutoffs[0]),
-                "t_init": float(args.gate_cutoffs[1]),
-            },
+            extra_markers=extra_markers or None,
         )
     complete_model = load_production_model(complete_model_dir, expected_artifact_hashes=authority.hashes)
     if complete_model.incremental_linker_artifact is None:

@@ -3283,9 +3283,11 @@ impl RustFeaturizer {
 
     /// Joined full given name per signature, for the ORCID spelling split.
     ///
-    /// Only names without a middle name whose words are all ASCII letters, two or more per
-    /// word, three or more in all: "Jae-Ha" gives "jaeha". Initials, middle names and
-    /// other scripts give nothing, so the split leaves such mentions to the pair codes.
+    /// Inspects the canonicalized (transliterated) `first_normalized()` tokens, matching
+    /// `docs/production_inference.md`: only names without a middle name whose canonical words
+    /// are all ASCII letters, two or more per word, three or more in all ("Jae-Ha" -> "jaeha";
+    /// transliterated Cyrillic "Иван" -> "ivan"). Initials, middle names, and untransliterated
+    /// scripts give nothing, so the split leaves such mentions to the pair codes.
     fn plain_given_names(&self) -> Vec<(String, String)> {
         self.signature_id_order()
             .iter()

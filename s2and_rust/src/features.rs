@@ -294,7 +294,6 @@ mod char_ngram_tests {
     #[cfg(target_arch = "x86_64")]
     use super::intersection_min_sum_avx2;
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn char_ngram_counter_discards_large_short_token_input() {
         assert!(
@@ -303,6 +302,7 @@ mod char_ngram_tests {
         );
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn avx2_intersection_matches_the_scalar_merge() {
         if !std::arch::is_x86_feature_detected!("avx2") {

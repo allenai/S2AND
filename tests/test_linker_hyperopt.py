@@ -514,3 +514,177 @@ def test_cli_tune_ranker_flag_exclusivity(tmp_path: Path) -> None:
     no_cutoffs_finalize = SimpleNamespace(**(vars(base) | {"tune_ranker": False, "gate_cutoffs": None}))
     with pytest.raises(ValueError, match="--gate-cutoffs is required"):
         train_linker_and_finalize.run(no_cutoffs_finalize)
+
+
+def test_published_tuned_bundle_allows_public_refit_and_rejects_mismatches(tmp_path: Path) -> None:
+    from s2and.incremental_linking.contracts import canonical_json_digest
+    from s2and.incremental_linking_training.gate import cutoff_gate_config
+
+    features = ["f0", "f1"]
+    params = {"n_estimators": 80, "num_leaves": 16}
+    pw_digest = "a" * 64
+    content_sha = "b" * 64
+    digest = canonical_linker_params_digest(
+        params,
+        features=features,
+        random_state=13,
+        pairwise_bundle_binding_digest=pw_digest,
+        fit_pool_task_content_sha256=content_sha,
+    )
+    target = {
+        "feature_count": len(features),
+        "features": features,
+        "metrics": {},
+        "params": params,
+        "status": CANDIDATE_RECALIBRATION_STATUS,
+        "variant": "tuned_linker_search_1",
+        "tuning_metadata": {
+            "cutoffs_recalibration_required": True,
+            "params_digest": digest,
+            "primary_seed": 13,
+        },
+    }
+
+    bundle = tmp_path / "published_tuned"
+    (bundle / "incremental_linker").mkdir(parents=True)
+    metadata_path = bundle / "incremental_linker" / "metadata.json"
+    metadata_payload = {
+        "target_spec_digest": canonical_json_digest(target),
+        "gate_config": cutoff_gate_config(0.868, 0.792),
+    }
+    metadata_path.write_text(json.dumps(metadata_payload), encoding="utf-8")
+    (bundle / "manifest.json").write_text(
+        json.dumps({"sha256": {"incremental_linker/metadata.json": "0" * 64}}),
+        encoding="utf-8",
+    )
+
+    # Matching non-provisional complete bundle accepts public refit with no receipt.
+    bound, resolved, provisional = train_linker_and_finalize._validate_cutoff_calibration_binding(
+        target,
+        gate_cutoffs=(0.868, 0.792),
+        calibration_path=None,
+        pairwise_bundle_binding_digest=pw_digest,
+        fit_pool_task_content_sha256=content_sha,
+        source_bundle_dir=bundle,
+    )
+    assert bound is None and resolved == digest and provisional is False
+
+    # Mismatched cutoffs fail.
+    with pytest.raises(ValueError, match="--cutoff-calibration-json"):
+        train_linker_and_finalize._validate_cutoff_calibration_binding(
+            target,
+            gate_cutoffs=(0.90, 0.792),
+            calibration_path=None,
+            pairwise_bundle_binding_digest=pw_digest,
+            fit_pool_task_content_sha256=content_sha,
+            source_bundle_dir=bundle,
+        )
+
+    # Spoofed training_summary with wrong weights/bias fails full gate_config check.
+    spoofed = cutoff_gate_config(0.10, 0.10)
+    spoofed["training_summary"] = {"t_full": 0.868, "t_init": 0.792}
+    metadata_path.write_text(
+        json.dumps({"target_spec_digest": canonical_json_digest(target), "gate_config": spoofed}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="--cutoff-calibration-json"):
+        train_linker_and_finalize._validate_cutoff_calibration_binding(
+            target,
+            gate_cutoffs=(0.868, 0.792),
+            calibration_path=None,
+            pairwise_bundle_binding_digest=pw_digest,
+            fit_pool_task_content_sha256=content_sha,
+            source_bundle_dir=bundle,
+        )
+
+    # Restore valid gate_config, then add provisional marker -> rejected.
+    metadata_path.write_text(json.dumps(metadata_payload), encoding="utf-8")
+    (bundle / train_linker_and_finalize.PROVISIONAL_CUTOFFS_MARKER).write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="--cutoff-calibration-json"):
+        train_linker_and_finalize._validate_cutoff_calibration_binding(
+            target,
+            gate_cutoffs=(0.868, 0.792),
+            calibration_path=None,
+            pairwise_bundle_binding_digest=pw_digest,
+            fit_pool_task_content_sha256=content_sha,
+            source_bundle_dir=bundle,
+        )
+
+
+def test_evaluate_oof_respects_serving_disallow_veto_and_clamps_targets() -> None:
+    df, features = _synthetic_fit_pool(n_families=1, queries_per_family=2, k=2)
+    df["query_view"] = "full_name"
+    df["whole_author_holdout"] = False
+    df["gold_safe_target"] = True
+    df["label"] = [1, 0, 1, 0]
+    df["candidate_gold_scored"] = True
+    # Query 0: both candidates vetoed (including its positive). Query 1: unvetoed positive.
+    df["constraint_disallow_vetoed"] = [True, True, False, False]
+    pool = LinkerFitPool.from_dataframe(df, features)
+
+    assert pool.query_has_retrieved_positive.tolist() == [False, True]
+    probs = np.array([0.99, 0.95, 0.90, 0.10], dtype=np.float64)
+    ev = evaluate_oof_linker_predictions(pool, probs, archived_cutoffs=(0.80, 0.80), offsets_pp=(0, 50))
+    # Query 0 is ALL_VETOED so serving abstains despite 0.99 probability.
+    assert ev["archived_links"]["full_name"] == 1
+    assert ev["retrieved_positive_queries"] == 1
+    assert ev["verified_top1_hits"] == 1
+    assert ev["operating_points"]["0"]["full_name"]["links"] == 1
+    # +50 pp target clamps to the 1 gate-eligible query, not 2 total queries.
+    assert ev["operating_points"]["50"]["full_name"]["target_links"] == 1.0
+    assert ev["operating_points"]["50"]["full_name"]["links"] == 1
+
+
+def test_replacement_gate_applies_bonferroni_to_top1_lower_bound() -> None:
+    df, features = _synthetic_fit_pool(n_families=6, queries_per_family=10, k=3)
+    pool = LinkerFitPool.from_dataframe(df, features)
+    probs = np.where(pool.labels == 1, 0.85, 0.15)
+    ev = evaluate_oof_linker_predictions(pool, probs, archived_cutoffs=(0.5, 0.5))
+    gate_one = evaluate_replacement_gate(
+        candidate_seeds=[ev, ev, ev],
+        incumbent_seeds=[ev, ev, ev],
+        pool=pool,
+        fastplan_eligible=True,
+        prefix_refit_parity=True,
+        bootstrap_draws=200,
+        n_finalists=1,
+    )
+    gate_six = evaluate_replacement_gate(
+        candidate_seeds=[ev, ev, ev],
+        incumbent_seeds=[ev, ev, ev],
+        pool=pool,
+        fastplan_eligible=True,
+        prefix_refit_parity=True,
+        bootstrap_draws=200,
+        n_finalists=6,
+    )
+    assert gate_one["diagnostics"]["top1_bootstrap"]["lower_quantile"] == pytest.approx(0.025)
+    assert gate_six["diagnostics"]["top1_bootstrap"]["lower_quantile"] == pytest.approx(0.025 / 6)
+
+
+def test_classic_classifier_strips_all_thread_aliases_and_pool_rejects_fractional_rank() -> None:
+    from s2and.incremental_linking_training.ranker import _build_classic_classifier
+
+    aliased = {
+        "n_estimators": 10,
+        "num_leaves": 8,
+        "num_threads": 16,
+        "num_thread": 16,
+        "nthread": 16,
+        "nthreads": 16,
+        "verbose": 2,
+    }
+    clean = {"n_estimators": 10, "num_leaves": 8}
+    assert canonical_linker_params_digest(aliased, features=["f0"]) == canonical_linker_params_digest(
+        clean, features=["f0"]
+    )
+    clf = _build_classic_classifier(aliased, n_jobs=2, random_state=13)
+    params = clf.get_params()
+    assert params["n_jobs"] == 2
+    for alias in ("num_threads", "num_thread", "nthread", "nthreads", "verbose"):
+        assert alias not in params
+
+    df, features = _synthetic_fit_pool(n_families=1, queries_per_family=2, k=2)
+    df["retrieval_rank"] = df["retrieval_rank"].astype(float) + 0.5
+    with pytest.raises(ValueError, match="positive integers"):
+        LinkerFitPool.from_dataframe(df, features)

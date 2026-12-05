@@ -3,8 +3,11 @@
 import itertools
 from collections import Counter
 from collections.abc import Hashable, Mapping
+from typing import TypeVar
 
 import numpy as np
+
+_SignatureId = TypeVar("_SignatureId", bound=Hashable)
 
 
 def f1_score(precision: float, recall: float) -> float:
@@ -295,12 +298,16 @@ def pairwise_precision_recall_fscore(true_clus, pred_clus, test_block, strategy=
         raise ValueError(f"Unknown strategy: {strategy!r}")
 
 
-def author_b3_sums(gold: Mapping[Hashable, Hashable], predicted: Mapping[Hashable, Hashable]) -> dict[str, float]:
+def author_b3_sums(
+    gold: Mapping[_SignatureId, Hashable], predicted: Mapping[_SignatureId, Hashable]
+) -> dict[str, float]:
     """Return additive per-author B3 sums for one block.
 
     Standard B3 weights each author by mention count, so one 200-paper author can outweigh
     dozens of small profiles. These sums give each true author one vote instead. They add
-    across blocks; pass the pooled sums to ``author_b3_metrics``.
+    across blocks when each true author lives in a single block; combine mappings across
+    blocks before scoring if true authors span blocks. Pass the pooled sums to
+    ``author_b3_metrics``.
 
     Only gold-labeled signatures count, including when sizing predicted clusters. Precision
     covers every author, so absorbing a one-paper author costs precision. Recall covers only

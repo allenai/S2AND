@@ -199,3 +199,15 @@ def test_block_clustering_keeps_the_cluster_with_the_split_off(setting: str, tmp
     model = _model()
     setattr(model, setting, setting == "suppress_orcid")
     assert _cluster(model, _lee_dataset(tmp_path)) == WHOLE
+
+
+def test_transliterated_cyrillic_given_names_follow_canonical_plain_name_contract(tmp_path: Path) -> None:
+    """Transliterated multi-letter names (docs/production_inference.md) anchor the spelling split."""
+    sids = ["0", "1", "2", "3"]
+    dataset = _dataset([("Иван", "", "Petrov")] * 2 + [("Ивана", "", "Petrov")] * 2, {})
+    for sid, orcid in (("0", ORCID_A), ("1", ORCID_A), ("2", ORCID_B), ("3", ORCID_B)):
+        dataset.signatures[sid] = dataset.signatures[sid]._replace(author_info_orcid=orcid)
+    arrow_dataset = build_arrow_training_dataset(dataset, tmp_path / "arrow")
+    corrections = block_corrections.corrections_from_dataset(_model(), {"b": sids}, arrow_dataset)
+    assert corrections is not None
+    assert dict(corrections.given_names) == {"0": "ivan", "1": "ivan", "2": "ivana", "3": "ivana"}

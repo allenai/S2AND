@@ -189,6 +189,19 @@ def _canonicalize_param_value(value: Any) -> Any:
     return value
 
 
+_IGNORED_CLASSIFIER_PARAMS = frozenset(
+    {
+        "n_jobs",
+        "nthread",
+        "nthreads",
+        "num_thread",
+        "num_threads",
+        "verbosity",
+        "verbose",
+    }
+)
+
+
 def resolved_classic_classifier_params(
     params: Mapping[str, Any],
     *,
@@ -206,7 +219,7 @@ def resolved_classic_classifier_params(
         "class_weight": None,
     }
     for key, value in params.items():
-        if key in {"n_jobs", "num_threads", "nthread", "verbosity", "verbose"}:
+        if key in _IGNORED_CLASSIFIER_PARAMS:
             continue
         resolved[str(key)] = _canonicalize_param_value(value)
     if monotone_constraints is not None:
@@ -284,7 +297,7 @@ def _build_classic_classifier(
     n_jobs: int = DEFAULT_CLASSIC_N_JOBS,
     random_state: int = 13,
 ) -> LGBMClassifier:
-    classifier_params = {key: value for key, value in params.items()}
+    classifier_params = {key: value for key, value in params.items() if key not in _IGNORED_CLASSIFIER_PARAMS}
     num_leaves = classifier_params.get("num_leaves", 31)
     # Larger trees lose the native fast scoring plan, which makes every linker request slow.
     if isinstance(num_leaves, bool) or not isinstance(num_leaves, int) or not 2 <= num_leaves <= MAX_FAST_PLAN_LEAVES:

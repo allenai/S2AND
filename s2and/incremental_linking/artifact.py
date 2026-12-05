@@ -81,6 +81,8 @@ def _validated_metadata(payload: Any) -> tuple[dict[str, Any], NumpyLogisticGate
         "target_spec_digest",
     ):
         _require_sha256(payload[field_name], field_name=field_name)
+    if payload.get("fit_pool_task_content_sha256") is not None:
+        _require_sha256(payload["fit_pool_task_content_sha256"], field_name="fit_pool_task_content_sha256")
 
     gate_config = payload["gate_config"]
     if not isinstance(gate_config, Mapping) or not gate_config:
@@ -106,6 +108,7 @@ class IncrementalLinkingArtifact:
     pairwise_bundle_binding_digest: str
     target_spec_digest: str
     feature_contract_version: int = INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION
+    fit_pool_task_content_sha256: str | None = None
 
     @property
     def feature_columns(self) -> tuple[str, ...]:
@@ -190,6 +193,7 @@ def save_incremental_linking_artifact(
     gate_config: Mapping[str, Any],
     target_spec: Mapping[str, Any],
     pairwise_bundle_binding: Mapping[str, Any],
+    fit_pool_task_content_sha256: str | None = None,
     fixed_booster: tuple[Path, str] | None = None,
 ) -> dict[str, Any]:
     """Write `booster.lgb` and the minimal current runtime metadata."""
@@ -221,6 +225,11 @@ def save_incremental_linking_artifact(
             "retrieval_top_k": retrieval_top_k,
             "target_spec_digest": canonical_json_digest(dict(target_spec)),
         }
+        if fit_pool_task_content_sha256 is not None:
+            metadata["fit_pool_task_content_sha256"] = _require_sha256(
+                fit_pool_task_content_sha256,
+                field_name="fit_pool_task_content_sha256",
+            )
         _validated_metadata(metadata)
         (staging_dir / METADATA_FILENAME).write_text(
             json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False) + "\n",
@@ -263,6 +272,11 @@ def _load_incremental_linking_artifact(
         pairwise_bundle_binding_digest=str(metadata["pairwise_bundle_binding_digest"]),
         target_spec_digest=str(metadata["target_spec_digest"]),
         feature_contract_version=int(metadata["feature_contract_version"]),
+        fit_pool_task_content_sha256=(
+            None
+            if metadata.get("fit_pool_task_content_sha256") is None
+            else str(metadata["fit_pool_task_content_sha256"])
+        ),
     )
 
 

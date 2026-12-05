@@ -510,6 +510,7 @@ def finalize_production_bundle(
     incremental_linker_artifact_dir: Path,
     target_json: Path,
     expected_artifact_hashes: Mapping[str, Any] | None = None,
+    extra_markers: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> ProductionBundleSummary:
     """Finalize a calibrated pairwise-only or complete bundle with the supplied linker."""
 
@@ -560,6 +561,8 @@ def finalize_production_bundle(
             bundle_kind=COMPLETE_BUNDLE_KIND,
             eps_calibration=CALIBRATED_EPS_CALIBRATION,
         )
+        for marker_name, marker_payload in (extra_markers or {}).items():
+            _write_json(staging_dir / marker_name, marker_payload)
         load_production_model(
             staging_dir,
             expected_artifact_hashes=expected_artifact_hashes,

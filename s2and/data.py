@@ -1318,9 +1318,17 @@ class ANDData:
                     test_block_dict[block_id] = signature
         elif self.arrow_dataset is not None:
             # Prepared folds record the block order used by the seeded pair sampler.
-            train_block_dict = {block: blocks[block] for block in self.train_blocks if block in blocks}
-            val_block_dict = {block: blocks[block] for block in self.val_blocks if block in blocks}
-            test_block_dict = {block: blocks[block] for block in self.test_blocks if block in blocks}
+            assigned = set(self.train_blocks) | set(self.val_blocks) | set(self.test_blocks)
+            if assigned != blocks.keys():
+                missing = sorted(blocks.keys() - assigned)
+                unexpected = sorted(assigned - blocks.keys())
+                raise ValueError(
+                    f"Arrow fixed block splits do not match dataset blocks: "
+                    f"missing={missing[:5]}, unexpected={unexpected[:5]}"
+                )
+            train_block_dict = {block: blocks[block] for block in self.train_blocks}
+            val_block_dict = {block: blocks[block] for block in self.val_blocks}
+            test_block_dict = {block: blocks[block] for block in self.test_blocks}
         else:
             train_blocks = set(self.train_blocks)
             val_blocks = set(self.val_blocks)

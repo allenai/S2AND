@@ -658,3 +658,22 @@ def test_native_affiliation_stop_words_preserve_missingness(tmp_path: Path) -> N
             total_ram_bytes=None,
         )
     np.testing.assert_array_equal(values[:, 0], [np.nan, 1 / 3, 0.0, *([1.0] * (len(institutions) - 1)), np.nan])
+
+
+def test_arrow_fixed_block_splits_reject_omitted_population_block(training_bundle: dict[str, Any]) -> None:
+    arrow_dataset = build_training_anddata_from_arrow(
+        training_bundle["arrow_source"],
+        "arnetminer_missing_block",
+        clusters=str(DUMMY_DIR / "clusters.json"),
+        train_blocks=["b1"],
+        val_blocks=[],
+        test_blocks=[],
+        n_jobs=1,
+    )
+    all_blocks = sorted(arrow_dataset.get_blocks())
+    assert len(all_blocks) >= 2
+    arrow_dataset.train_blocks = all_blocks[:-1]
+    arrow_dataset.val_blocks = []
+    arrow_dataset.test_blocks = []
+    with pytest.raises(ValueError, match="Arrow fixed block splits do not match dataset blocks"):
+        arrow_dataset.split_cluster_signatures_fixed()

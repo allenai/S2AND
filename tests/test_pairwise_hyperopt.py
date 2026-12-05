@@ -619,3 +619,47 @@ def test_single_confirm_seed_is_honored_without_incumbent(splits: tuple[np.ndarr
     # One seed still refits the finalists at that seed.
     assert model.confirmation_summary is not None
     assert model.confirmation_summary["confirm_seeds"] == [101]
+
+
+def test_prefix_selection_falls_back_for_iteration_aliases_and_non_additive_boosting(
+    splits: tuple[np.ndarray, ...],
+) -> None:
+    from lightgbm import LGBMClassifier
+
+    from s2and.model_pairwise import _supports_prefix_selection
+
+    assert _supports_prefix_selection(LGBMClassifier(), {"learning_rate": 0.1}) is True
+    assert _supports_prefix_selection(LGBMClassifier(boosting_type="goss"), {"learning_rate": 0.1}) is True
+    assert _supports_prefix_selection(LGBMClassifier(), {"num_iterations": 10}) is False
+    assert _supports_prefix_selection(LGBMClassifier(), {"max_iter": 10}) is False
+    assert _supports_prefix_selection(LGBMClassifier(num_iterations=10), {"learning_rate": 0.1}) is False
+    assert _supports_prefix_selection(LGBMClassifier(boosting_type="dart"), {"learning_rate": 0.1}) is False
+    assert _supports_prefix_selection(LGBMClassifier(boosting_type="rf"), {"learning_rate": 0.1}) is False
+    assert _supports_prefix_selection(LGBMClassifier(boosting="dart"), {"learning_rate": 0.1}) is False
+    assert _supports_prefix_selection(LGBMClassifier(), {"boosting_type": "dart"}) is False
+
+    # Explicit n_estimators with confirm_top_k=1 and one confirm seed still runs confirmation at that seed.
+    X_train, y_train, X_val, y_val, groups = splits
+    model = PairwiseModeler(
+        search_space={"n_estimators": hp.choice("n_estimators", [4]), "learning_rate": hp.choice("lr", [0.1])},
+        n_iter=1,
+        n_jobs=1,
+        random_state=42,
+        confirm_seeds=(101,),
+        confirm_top_k=1,
+    )
+    model.fit(X_train, y_train, X_val, y_val, validation_groups=groups)
+    assert model.confirmation_summary is not None
+    assert model.best_params is not None and model.best_params["random_state"] == 101
+    assert model.classifier.get_params()["random_state"] == 101
+
+
+def test_paired_auc_guard_roundoff_and_one_class_pooled_validation() -> None:
+    from s2and.model_pairwise import _paired_auc_guard, validation_roc_auc_scores
+
+    # 1.0 - 0.9999 rounds slightly below 1e-4 in float64; inclusive floor still accepts it.
+    assert _paired_auc_guard([1.0], [0.9999])["eligible"] is True
+    assert _paired_auc_guard([0.9999], [0.9999])["eligible"] is False
+
+    with pytest.raises(ValueError, match="both classes"):
+        validation_roc_auc_scores(np.zeros(4, dtype=int), np.linspace(0.1, 0.9, 4), None)

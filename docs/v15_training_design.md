@@ -89,7 +89,10 @@ binds the projected tasks to the shipped ranker. Rebuild features or windows whe
 changes. A fit with `--max-query-groups-per-table` produces a diagnostic model.
 
 `--tune-ranker` searches linker recipes on `fit_pool` with surname-family grouped cross-validation and a
-whole-author-holdout false-link guard. It writes a candidate target and provisional cutoffs and stops.
+whole-author-holdout false-link guard. Partition B confirmation is repeated cross-validation over the same
+`fit_pool` families with Bonferroni adjustment on the Top-1 lower bound for selecting among finalists (it
+corrects best-of-K confirmation, not the Partition-A search; independent validation comes from `gate_thresh`
+judging and fresh blocks). It writes a candidate target and provisional cutoffs and stops.
 A tuned target changes the score scale, so the finalizer refuses it without judged cutoffs.
 See [Retune the linker](v15_next_steps.md#2-retune-the-linker).
 

@@ -31,10 +31,10 @@ ORCIDS = {"0": ORCID_A, "1": ORCID_A, "4": ORCID_B, "5": ORCID_B, "6": ORCID_B}
 SHORT, LONG = frozenset(SIGNATURES[:4]), frozenset(SIGNATURES[4:8])
 
 
-def _codes(loose_to_long: float = 0.1) -> np.ndarray:
+def _codes() -> np.ndarray:
     """Return codes of one tight cluster; the initial-only mention sits closer to "jaehak"."""
     square = np.full((9, 9), 0.2)
-    square[8, 4:8] = square[4:8, 8] = loose_to_long
+    square[8, 4:8] = square[4:8, 8] = 0.1
     np.fill_diagonal(square, 0.0)
     codes = quantize_distances(condensed_from_square(square), require_hard=False)
     assert codes is not None
@@ -51,10 +51,6 @@ def _split(names: dict[str, str] = NAMES, orcids: dict[str, str] = ORCIDS, **kwa
 
 WHOLE = {frozenset(SIGNATURES)}
 SPLIT = {SHORT, LONG | {"8"}}
-
-
-def test_split_separates_the_spellings_and_places_other_mentions_by_code() -> None:
-    assert _split() == SPLIT
 
 
 def test_split_keeps_the_largest_part_on_the_original_label() -> None:

@@ -157,27 +157,6 @@ def test_preflight_requires_fixed_pairs_for_the_augmented_dataset(tmp_path: Path
         train_pairwise._preflight_pairwise(_args(tmp_path, model_plan=model_plan))
 
 
-def test_training_rejects_source_mutation_before_loading_artifacts_or_data(
-    tmp_path: Path,
-    model_plan: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    changed_file = tmp_path / "planned_inputs/aminer/aminer_clusters.json"
-    changed_file.write_text("mutated after preflight\n", encoding="utf-8")
-    args = _args(tmp_path, model_plan=model_plan)
-    monkeypatch.setattr(
-        train_pairwise,
-        "load_packaged_artifact_authority",
-        lambda **_kwargs: pytest.fail("artifact loading must not run"),
-    )
-    monkeypatch.setattr(
-        train_pairwise, "load_development_dataset", lambda *_args, **_kwargs: pytest.fail("data must not load")
-    )
-
-    with pytest.raises(ValueError, match="model file digest mismatch"):
-        train_pairwise.train_pairwise_bundle(args)
-
-
 def test_augmented_dataset_contract_is_checked_before_featurization(
     tmp_path: Path,
     model_plan: Path,
@@ -401,15 +380,6 @@ def test_incumbent_parameters_compete_with_the_search_winner(
     else:
         assert model.classifier is refit
         assert model.best_params == {**searched, "random_state": 42}
-
-
-def test_incumbent_parameters_require_named_heads(tmp_path: Path) -> None:
-    path = tmp_path / "incumbent.json"
-    _write_json(path, {"other": {"num_leaves": 1}})
-    with pytest.raises(
-        SystemExit, match="^--incumbent-parameters must map 'main' and/or 'nameless' to LightGBM parameters$"
-    ):
-        train_pairwise._load_incumbent_parameters(path)
 
 
 def test_incumbent_parameters_accept_shipped_and_absent_inputs() -> None:

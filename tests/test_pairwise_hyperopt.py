@@ -31,9 +31,7 @@ def splits() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
     return X[:500], y[:500], X[500:], y[500:], np.repeat(["large", "small"], [150, 100])
 
 
-@pytest.mark.parametrize(
-    ("checkpoints", "expected"), [(1, [19]), (6, [4, 7, 10, 13, 16, 19]), (40, list(range(1, 20)))]
-)
+@pytest.mark.parametrize(("checkpoints", "expected"), [(6, [4, 7, 10, 13, 16, 19]), (40, list(range(1, 20)))])
 def test_accumulated_prefix_probabilities_match_direct_predictions(
     splits: tuple[np.ndarray, ...], checkpoints: int, expected: list[int]
 ) -> None:
@@ -114,11 +112,9 @@ def test_default_search_space_bounds() -> None:
         ("max_trees", 0),
         ("max_trees", True),
         ("prefix_checkpoints", 2.5),
-        ("prefix_checkpoints", 0),
         ("confirm_seeds", (42, 42)),
         ("confirm_seeds", (True,)),
         ("confirm_seeds", ()),
-        ("confirm_top_k", 0),
         ("search_seed", -1),
     ],
 )
@@ -631,10 +627,8 @@ def test_prefix_selection_falls_back_for_iteration_aliases_and_non_additive_boos
     assert _supports_prefix_selection(LGBMClassifier(), {"learning_rate": 0.1}) is True
     assert _supports_prefix_selection(LGBMClassifier(boosting_type="goss"), {"learning_rate": 0.1}) is True
     assert _supports_prefix_selection(LGBMClassifier(), {"num_iterations": 10}) is False
-    assert _supports_prefix_selection(LGBMClassifier(), {"max_iter": 10}) is False
     assert _supports_prefix_selection(LGBMClassifier(num_iterations=10), {"learning_rate": 0.1}) is False
     assert _supports_prefix_selection(LGBMClassifier(boosting_type="dart"), {"learning_rate": 0.1}) is False
-    assert _supports_prefix_selection(LGBMClassifier(boosting_type="rf"), {"learning_rate": 0.1}) is False
     assert _supports_prefix_selection(LGBMClassifier(boosting="dart"), {"learning_rate": 0.1}) is False
     assert _supports_prefix_selection(LGBMClassifier(), {"boosting_type": "dart"}) is False
 

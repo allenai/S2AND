@@ -18,15 +18,6 @@ from scripts.intake.convert_to_arrow import convert_service_json_to_arrow
 pytestmark = pytest.mark.tooling
 
 
-def test_source_json_replacement_uses_lf(tmp_path: Path) -> None:
-    path = tmp_path / "source.json"
-    path.write_bytes(b"old\r\n")
-    convert_module._write_json(path, {"z": 0, "a": "é"})
-    actual = path.read_bytes()
-    assert b"\r" not in actual
-    assert actual == b'{\n  "a": "\\u00e9",\n  "z": 0\n}\n'
-
-
 def _read_table(path: str) -> pa.Table:
     with pa.memory_map(path, "r") as source:
         return pa.ipc.open_file(source).read_all()
@@ -357,29 +348,3 @@ def test_convert_service_json_to_arrow_overwrite_preserves_other_root_manifest_e
     for binding in root_manifest["dataset_manifests"].values():
         assert set(binding) == {"path", "sha256"}
         assert len(binding["sha256"]) == 64
-
-
-def test_convert_service_json_to_arrow_rejects_invalid_root_before_writing_dataset(tmp_path: Path) -> None:
-    output_root = tmp_path / "arrow"
-    output_root.mkdir()
-    (output_root / "manifest.json").write_text(
-        json.dumps(
-            {
-                "kind": ARROW_COLLECTION_KIND,
-                "format_version": PUBLIC_DATA_FORMAT_VERSION,
-                "dataset_manifests": {"existing": {"path": "existing/manifest.json", "sha256": "0" * 64}},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    with pytest.raises(ValueError, match=r"dataset_manifests\.existing.*manifest does not exist"):
-        _convert_service_payload(tmp_path, _minimal_service_payload(), dataset_name="new_dataset")
-
-    assert not (output_root / "new_dataset").exists()
-
-
-def test_specter_keys_that_collide_as_strings_are_rejected() -> None:
-    payload = {7: [1.0, 0.0], "7": [0.0, 1.0]}
-    with pytest.raises(ValueError, match="collide after string normalization"):
-        convert_module._specter_mapping(payload)

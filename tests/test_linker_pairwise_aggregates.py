@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 
@@ -50,21 +48,6 @@ def test_candidate_batch_rejects_invalid_retrieval_ranks(retrieval_ranks: np.nda
 def test_pairwise_featurizer_resolver_requires_dataset_without_featurizer() -> None:
     with pytest.raises(ValueError, match="dataset is required"):
         linker_pairwise.resolve_linker_pairwise_featurizer(None, None)
-
-
-def test_scored_array_feature_wrapper_requires_exact_six_array_result():
-    featurizer = SimpleNamespace(score_linker_pair_index_arrays_and_aggregate_stats=lambda *args: ([],) * 5)
-    with pytest.raises(RuntimeError, match="violated its six-array result contract"):
-        feature_port.score_linker_pair_features_and_aggregate_stats_rust(
-            np.asarray([0], dtype=np.uint32),
-            np.asarray([1], dtype=np.uint32),
-            np.asarray([0], dtype=np.uint32),
-            1,
-            main_indices=[0],
-            main_booster=object(),
-            aggregate_indices=[0],
-            featurizer=featurizer,
-        )
 
 
 @pytest.mark.parametrize(

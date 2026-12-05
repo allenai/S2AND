@@ -132,45 +132,27 @@ def test_restored_profile_name_check_applies_the_cjk_rule():
 
 
 def test_restored_profile_name_check_applies_the_joined_initials_reading():
-    names = {
-        "full_seed": ("Kristan", "Allan"),
-        "short_seed": ("Ka", ""),
-        "expansion": ("Kristan", "Allan"),
-        "joined": ("Ka", ""),
-        "incompatible": ("Kristian", ""),
-        "three_initials_seed": ("Marco Aurelio Lisboa", ""),
-        "middle_initials_seed": ("Jip", ""),
-        "full_middle_seed": ("Mohammad", "Arfan"),
-        "three_initials": ("Mal", ""),
-        "middle_initials": ("Johanna", "IP"),
-        "full_middle": ("MArfan", ""),
-    }
+    matching_pairs = [
+        (("Ka", ""), ("Kristan", "Allan")),
+        (("Kristan", "Allan"), ("Ka", "")),
+        (("Marco Aurelio Lisboa", ""), ("Mal", "")),
+        (("Jip", ""), ("Johanna", "IP")),
+        (("Mohammad", "Arfan"), ("MArfan", "")),
+    ]
+    names = {"incompatible": ("Kristian", "")}
+    links = {"incompatible": 10}
+    seed_members = {}
+    for index, (seed, query) in enumerate(matching_pairs, start=1):
+        seed_id, query_id = f"seed{index}", f"query{index}"
+        names[seed_id], names[query_id] = seed, query
+        links[query_id] = 10 * index
+        seed_members[index] = [seed_id]
     parts = {key: canonicalize_name_parts(first, middle, "Leite") for key, (first, middle) in names.items()}
     result = apply_seed_links(
-        unassigned_signature_ids=[
-            "expansion",
-            "joined",
-            "incompatible",
-            "three_initials",
-            "middle_initials",
-            "full_middle",
-        ],
-        linked_signature_to_cluster={
-            "expansion": 10,
-            "joined": 20,
-            "incompatible": 10,
-            "three_initials": 30,
-            "middle_initials": 40,
-            "full_middle": 50,
-        },
-        recluster_map={10: 1, 20: 2, 30: 3, 40: 4, 50: 5},
-        cluster_seeds_require_inverse={
-            1: ["short_seed"],
-            2: ["full_seed"],
-            3: ["three_initials_seed"],
-            4: ["middle_initials_seed"],
-            5: ["full_middle_seed"],
-        },
+        unassigned_signature_ids=["query1", "query2", "incompatible", "query3", "query4", "query5"],
+        linked_signature_to_cluster=links,
+        recluster_map={10 * index: index for index in seed_members},
+        cluster_seeds_require_inverse=seed_members,
         prevent_new_incompatibilities=True,
         first_names={key: value.first for key, value in parts.items()},
         name_tuples=set(),
@@ -178,11 +160,5 @@ def test_restored_profile_name_check_applies_the_joined_initials_reading():
         name_parts=parts.__getitem__,
     )
 
-    assert result.clusters == {
-        "1": ["short_seed", "expansion"],
-        "2": ["full_seed", "joined"],
-        "3": ["three_initials_seed", "three_initials"],
-        "4": ["middle_initials_seed", "middle_initials"],
-        "5": ["full_middle_seed", "full_middle"],
-    }
+    assert result.clusters == {str(index): [f"seed{index}", f"query{index}"] for index in seed_members}
     assert result.rejected_signature_ids == ["incompatible"]

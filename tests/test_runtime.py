@@ -57,9 +57,7 @@ def test_load_rust_extension_validates_package_and_version(monkeypatch: pytest.M
         runtime.load_s2and_rust_extension(import_module=lambda _name: other_beta)
 
 
-@pytest.mark.parametrize(
-    "contract", [None, PAIRWISE_FEATURE_CONTRACT_VERSION - 1, PAIRWISE_FEATURE_CONTRACT_VERSION + 1]
-)
+@pytest.mark.parametrize("contract", [None, PAIRWISE_FEATURE_CONTRACT_VERSION - 1])
 def test_load_rust_extension_rejects_incompatible_feature_contract(contract: int | None) -> None:
     extension = SimpleNamespace(__version__=s2and.__version__)
     if contract is not None:

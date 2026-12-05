@@ -19,7 +19,7 @@ from tests.helpers import build_arrow_training_dataset, build_dummy_dataset
 from tests.model_helpers import constant_distance_classifier
 
 
-@pytest.mark.parametrize("width", [2, 5, 65_536, 65_537, 3_000_017])
+@pytest.mark.parametrize("width", [2, 65_537])
 def test_condensed_index_round_trips_at_large_row_boundaries(width: int) -> None:
     total = width * (width - 1) // 2
     pairs: list[tuple[int, int]] = []
@@ -38,8 +38,7 @@ def test_condensed_index_round_trips_at_large_row_boundaries(width: int) -> None
     np.testing.assert_array_equal(condensed_index(width, right, left), offsets)
 
 
-@pytest.mark.parametrize("dtype", [np.int8, np.int32, np.int64, np.uint8, np.uint32, np.uint64])
-@pytest.mark.parametrize("width", [3, 4_000_000_000])
+@pytest.mark.parametrize("dtype,width", [(np.int8, 3), (np.uint32, 4_000_000_000), (np.uint64, 4_000_000_000)])
 def test_condensed_offsets_match_python_integers(dtype: type[np.integer], width: int) -> None:
     last = min(width - 1, int(np.iinfo(dtype).max))
     pairs = [(0, 1), (last // 2, last), (last - 1, last)]

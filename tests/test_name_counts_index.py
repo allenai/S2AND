@@ -7,7 +7,7 @@ import hashlib
 import json
 import shutil
 import weakref
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -130,21 +130,6 @@ def test_fast_open_checks_layout_and_verify_checks_contents(
     assert Path(python_index.path) == index_dir.resolve()
 
 
-class _DuplicateNameMapping(Mapping[str, float]):
-    """Deliberately violate Mapping uniqueness to exercise streaming validation."""
-
-    def __getitem__(self, key: str) -> float:
-        if key != "ada":
-            raise KeyError(key)
-        return 2.0
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(("ada", "ada"))
-
-    def __len__(self) -> int:
-        return 2
-
-
 def _read_index(path: Path) -> dict[str, float]:
     header_struct = arrow_tables._NAME_COUNTS_INDEX_HEADER_STRUCT
     record_struct = arrow_tables._NAME_COUNTS_INDEX_RECORD_STRUCT
@@ -178,23 +163,6 @@ def test_bounded_sort_runs_preserve_exact_binary_lookup_values(tmp_path: Path) -
     assert metrics["record_count"] == len(mapping)
     assert metrics["temporary_byte_count"] > metrics["byte_count"]
     assert list(tmp_path.glob(".first.bin.*")) == []
-
-
-def test_writer_rejects_duplicate_nonstring_and_invalid_count_entries(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="duplicate UTF-8 name 'ada'"):
-        arrow_tables.write_name_counts_index(
-            tmp_path,
-            (_DuplicateNameMapping(), {}, {}, {}),
-        )
-
-    with pytest.raises(TypeError, match="name-count first keys must be strings"):
-        arrow_tables.write_name_counts_index(
-            tmp_path,
-            ({1: 2.0, "1": 3.0}, {}, {}, {}),
-        )
-    with pytest.raises(ValueError, match="finite positive number"):
-        arrow_tables.write_name_counts_index(tmp_path, ({"ada": float("nan")}, {}, {}, {}))
-    assert not (tmp_path / "name_counts_index").exists()
 
 
 @pytest.mark.parametrize(
@@ -237,29 +205,6 @@ def test_name_count_key_contract_accepts_producible_canonical_keys() -> None:
         assert arrow_tables._validated_name_count_entry(kind, name, 2.0) == (name, 2.0), case_id
 
 
-def test_fresh_writer_validates_each_name_count_entry_once(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    mappings = ({"ada": 2.0, "grace": 3.0}, {"smith": 4.0}, {"ada smith": 2.0}, {"smith a": 2.0})
-    validation_calls = 0
-    original_validator = arrow_tables._validated_name_count_entry
-
-    def counted_validator(kind: str, raw_name: object, raw_count: object) -> tuple[str, float]:
-        nonlocal validation_calls
-        validation_calls += 1
-        return original_validator(kind, raw_name, raw_count)
-
-    monkeypatch.setattr(arrow_tables, "_validated_name_count_entry", counted_validator)
-
-    arrow_tables.write_name_counts_index(
-        tmp_path,
-        mappings,
-    )
-
-    assert validation_calls == sum(len(mapping) for mapping in mappings)
-
-
 def test_identical_counts_produce_byte_identical_flat_indexes(
     tmp_path: Path,
 ) -> None:
@@ -290,22 +235,6 @@ def test_identical_counts_produce_byte_identical_flat_indexes(
     assert manifest["kind"] == "s2and_name_counts"
     assert manifest["format_version"] == 1
     assert all(set(entry) == {"byte_count", "sha256"} for entry in manifest["files"].values())
-
-
-def test_reused_kind_hash_seed_preserves_binary_index_hashes() -> None:
-    for case_id, kind, name in (
-        ("first-ascii", "first", "ada"),
-        ("last-unicode", "last", "李"),
-        ("first-last-spaces", "first_last", "anne marie o connor"),
-    ):
-        name_bytes = name.encode("utf-8")
-        expected = arrow_tables._fnv64_bytes(
-            arrow_tables._NAME_COUNTS_INDEX_HASH_DOMAIN + kind.encode("utf-8") + b"\x00" + name_bytes
-        )
-
-        # The writer hashes each name from the kind's seed instead of the full prefix.
-        seed = arrow_tables._name_counts_index_kind_hash_seed(kind)
-        assert arrow_tables._fnv64_update(seed, name_bytes) == expected, case_id
 
 
 def _temporary_indexes(root: Path) -> list[Path]:

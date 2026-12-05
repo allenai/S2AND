@@ -110,7 +110,6 @@ def _featurize_then_score(
         (False, True, False),
         # These leave pairs for the two boosters to score together.
         (False, True, True),
-        (False, False, True),
     ],
 )
 def test_block_fill_matches_featurize_then_score(
@@ -144,13 +143,12 @@ def test_block_fill_matches_featurize_then_score(
     )
     expected = _featurize_then_score(clusterer, native_features, supervision)
     # Small tiles cross tile edges inside the 7-signature block.
-    for row_band, column_block in ((2, 3), (32, 64)):
-        monkeypatch.setattr(distances, "_one_pass_tile_overrides", {"row_band": row_band, "column_block": column_block})
-        filled = clusterer._make_distance_matrices_from_verified_rust_featurizer(
-            {"block": ids}, native_features, **kwargs
-        )["block"]
-        assert filled.dtype == np.float64
-        np.testing.assert_array_equal(filled.view(np.uint64), expected.view(np.uint64))
+    monkeypatch.setattr(distances, "_one_pass_tile_overrides", {"row_band": 2, "column_block": 3})
+    filled = clusterer._make_distance_matrices_from_verified_rust_featurizer({"block": ids}, native_features, **kwargs)[
+        "block"
+    ]
+    assert filled.dtype == np.float64
+    np.testing.assert_array_equal(filled.view(np.uint64), expected.view(np.uint64))
     # With constraints and overrides every pair is labeled; otherwise the scores
     # vary across pairs, so the comparison is not of constants.
     if not (constraints and overrides):

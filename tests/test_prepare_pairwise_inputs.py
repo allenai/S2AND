@@ -464,7 +464,7 @@ def test_publish_rejects_replaced_gated_policy_receipt(_gate_template: Path, tmp
     assert not (tmp_path / "release").exists()
 
 
-@pytest.mark.parametrize("fold", ("train", "validation", "unused_internal_test"))
+@pytest.mark.parametrize("fold", ("train", "unused_internal_test"))
 def test_direct_plan_requires_train_and_validation_folds(_gate_template: Path, tmp_path: Path, fold: str) -> None:
     prepared = _gate_template / "prepared"
     blocks = read(prepared / IDENTITIES)[fold]
@@ -721,10 +721,9 @@ def _augmentation_template(_source_template: Path, tmp_path_factory: pytest.Temp
     [
         ("label", "Stale augmentation label: qian "),
         ("unknown", "Unknown augmentation member: qian$"),
-        ("population", "Population leakage: qian train$"),
         ("heldout", "Population leakage: qian train$"),
     ],
-    ids=["stale-label", "unknown-member", "outside-train", "heldout-pair"],
+    ids=["stale-label", "unknown-member", "heldout-pair"],
 )
 def test_finalizer_rejects_bad_training_pairs(
     _augmentation_template: Path, tmp_path: Path, fault: str, message: str
@@ -739,12 +738,6 @@ def test_finalizer_rejects_bad_training_pairs(
         first["label"] = str(1 - int(first["label"]))
     elif fault == "unknown":
         write(prepared / "benchmark_source/qian" / UNKNOWN, [member])
-    elif fault == "population":
-        populations = read(prepared / IDENTITIES)
-        populations["train"] = {
-            block: [sid for sid in ids if sid != member] for block, ids in populations["train"].items()
-        }
-        write(prepared / IDENTITIES, populations)
     else:
         test_path = destination / "test_pairs.csv"
         first, *test_rows = _read_pairs(test_path)

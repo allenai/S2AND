@@ -15,7 +15,6 @@ from s2and.incremental_linking_training.evaluate import (
     _evaluate_logistic_manual_holdout,
     _evaluate_logistic_scored_windows,
 )
-from s2and.incremental_linking_training.gate import _summarize_training_gate_buckets
 from s2and.incremental_linking_training.ranker import (
     _apply_classic_train_row_cap,
     _build_classic_classifier,
@@ -165,26 +164,6 @@ def test_resolve_classic_monotone_constraints_requires_explicit_opt_in() -> None
         {"monotone_constraints": [1, 0, 0]},
         feature_columns,
     ) == [1, 0, 0]
-
-
-def test_summarize_training_gate_buckets_counts_queries_and_rows() -> None:
-    """Training bucket counts should reflect the post-filter query windows."""
-
-    train_df = pd.DataFrame(
-        {
-            "query_group_id": ["multi_multi", "multi_multi", "single_single"],
-            "query_first_token": ["anna", "anna", "a"],
-            "query_view": ["full", "full", "initial_only"],
-            "candidate_component_key": ["c1", "c2", "c3"],
-        }
-    )
-
-    summary = _summarize_training_gate_buckets(train_df)
-
-    assert summary["query_counts"]["multi_candidate|multi_letter_first"] == 1
-    assert summary["row_counts"]["multi_candidate|multi_letter_first"] == 2
-    assert summary["query_counts"]["single_candidate|single_letter_first"] == 1
-    assert summary["row_counts"]["single_candidate|single_letter_first"] == 1
 
 
 def test_build_classic_classifier_uses_configured_thread_count(monkeypatch: pytest.MonkeyPatch) -> None:

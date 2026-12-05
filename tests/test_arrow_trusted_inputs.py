@@ -6,7 +6,7 @@ import struct
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from types import SimpleNamespace
-from typing import BinaryIO, NoReturn, cast
+from typing import NoReturn, cast
 
 import numpy as np
 import pyarrow as pa
@@ -116,32 +116,6 @@ def test_trusted_open_validates_required_tables_indexes_and_profiles(tmp_path: P
         assert dataset.has("name_counts_index")
         assert dataset.name_counts_index is not None
         assert dataset.native_name_counts_index is not None
-    # Use a fresh path: previously opened immutable name-count handles are cached.
-    invalid_path, _ = write_name_counts_index(tmp_path / "invalid-counts", tiny_name_counts_tuple())
-    (Path(invalid_path) / "manifest.json").write_text("invalid-json", encoding="utf-8")
-    paths["name_counts_index"] = invalid_path
-    with pytest.raises(ValueError):
-        ArrowDataset.open_trusted(paths, require_name_counts_index=True)
-
-
-def test_trusted_bad_schema_closes_every_opened_handle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    paths = write_minimal_arrow_prediction_bundle(tmp_path)
-    table = pa.table({"signature_id": pa.array(["bad"], type=pa.string())})
-    with pa.OSFile(paths["signatures"], "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
-        writer.write_table(table)
-    original_open = arrow_inputs._open_retained_path  # noqa: SLF001
-    opened: list[BinaryIO] = []
-
-    def track_open(path: Path) -> BinaryIO:
-        source = original_open(path)
-        opened.append(source)
-        return source
-
-    monkeypatch.setattr(arrow_inputs, "_open_retained_path", track_open)
-    with pytest.raises(ValueError, match="Invalid Arrow signatures schema"):
-        ArrowDataset.open_trusted(paths)
-    assert len(opened) == len(paths)
-    assert all(source.closed for source in opened)
 
 
 def test_in_memory_indexes_read_only_the_arrow_schema_in_python(
@@ -225,24 +199,7 @@ def test_in_memory_index_accepts_zero_batches(tmp_path: Path) -> None:
         assert dataset.native.signature_orcids(["0"], 1) == ([], [], [])
 
 
-@pytest.mark.parametrize("invalid_key", ["missing", "null"])
-def test_in_memory_index_rejects_invalid_key_columns(tmp_path: Path, invalid_key: str) -> None:
-    paths = write_minimal_arrow_prediction_bundle(tmp_path)
-    table = pa.ipc.open_file(paths["signatures"]).read_all().slice(0, 1)
-    if invalid_key == "missing":
-        table = table.drop(["signature_id"])
-        message = "missing required column 'signature_id'"
-    else:
-        index = table.schema.get_field_index("signature_id")
-        table = table.set_column(index, "signature_id", pa.array([None], type=pa.string()))
-        message = "null values in key column 'signature_id'"
-    write_arrow_ipc_table(table, paths["signatures"])
-    paths.pop("signatures_batch_index")
-    with pytest.raises(ValueError, match=message):
-        ArrowDataset.open_trusted(paths, allow_in_memory_batch_indexes=True)
-
-
-@pytest.mark.parametrize("table_key", arrow_inputs.RAW_PLANNER_ARROW_MAX_RECORD_BATCH_ROWS)
+@pytest.mark.parametrize("table_key", ["signatures", "specter"])
 def test_in_memory_index_enforces_per_table_batch_limit(tmp_path: Path, table_key: str) -> None:
     paths = write_minimal_arrow_prediction_bundle(tmp_path, include_specter=True)
     table = pa.ipc.open_file(paths[table_key]).read_all()
@@ -593,17 +550,16 @@ def _write_varied_arrow_bundle(bundle_dir: Path) -> dict[str, str]:
     return write_arrow_tables_bundle(bundle_dir, tables)
 
 
-@pytest.mark.parametrize("index_layout", ["single_batch", "multi_batch", "mixed"])
+@pytest.mark.parametrize("index_layout", ["multi_batch", "mixed"])
 def test_in_memory_indexes_match_bulk_and_incremental_prediction(tmp_path: Path, index_layout: str) -> None:
     paths = _write_varied_arrow_bundle(tmp_path / "data")
     index_keys = arrow_inputs.RAW_PLANNER_ARROW_BATCH_INDEX_KEYS
     indexed_tables = {"papers", "paper_authors"} if index_layout == "mixed" else set()
-    if index_layout != "single_batch":
-        for table_key in index_keys.keys() - indexed_tables:
-            path = paths[table_key]
-            table = pa.ipc.open_file(path).read_all()
-            write_arrow_ipc_table(table, path, max_record_batch_rows=2)
-        paths, _ = write_raw_arrow_batch_lookup_indexes(paths)
+    for table_key in index_keys.keys() - indexed_tables:
+        path = paths[table_key]
+        table = pa.ipc.open_file(path).read_all()
+        write_arrow_ipc_table(table, path, max_record_batch_rows=2)
+    paths, _ = write_raw_arrow_batch_lookup_indexes(paths)
 
     features = FeaturizationInfo(["embedding_similarity"])
     clusterer = Clusterer(

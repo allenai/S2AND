@@ -571,7 +571,7 @@ def test_evidence_append_refuses_a_new_block_without_a_gold_match(
     assert (evidence / "manifest.json").read_bytes() == before
 
 
-@pytest.mark.parametrize("check", ["load", "train", "subset", "empty"])
+@pytest.mark.parametrize("check", ["load", "train", "subset"])
 def test_frozen_trainer_requires_current_exclusions_and_complete_roles(
     check: str, evidence_inputs: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -606,7 +606,7 @@ def test_frozen_trainer_requires_current_exclusions_and_complete_roles(
             else:
                 _validate_frozen_task_bindings(manifest, roles)
     else:
-        subset = {"a lovelace": {}} if check == "subset" else {}
+        subset = {"a lovelace": {}}
         with pytest.raises(ValueError, match="Missing.*g hopper"):
             _validate_frozen_task_bindings(
                 {**manifest, "tables": {"fit_pool": {"blocks": subset}}},

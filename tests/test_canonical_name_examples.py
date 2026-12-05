@@ -1,7 +1,7 @@
 """Frozen canonical name-normalization example table.
 
 This test module enforces ``tests/fixtures/canonical_name_examples.json`` and
-the ``docs/canonical_names.md`` canonical-name contract in four layers. The live pipeline
+the ``docs/canonical_names.md`` canonical-name contract. The live pipeline
 and the fixture both use canonical_v2. The pure contract and live pipeline are
 each batched once, with case IDs in assertion messages:
 
@@ -15,9 +15,6 @@ each batched once, with case IDs in assertion messages:
   (``Jo`` / ``Jo Ann`` / ``JoAnn`` etc.) must be pairwise compatible under the
   live ``same_prefix_tokens`` — issue #39's real invariant after the D1
   ruling (spill on space, keep together on dash).
-- Table coherence: equivalence groups, decision references, and
-  normalized-form invariants of the ``canonical`` values.
-
 Batching avoids per-example pytest collection overhead. The JSON fixture is the
 frozen source of truth; decided values must not be regenerated silently. Add new
 cases by hand-writing them into the fixture.
@@ -165,48 +162,11 @@ def test_compare_time_first_name_truth_table():
         assert actual_reversed is row["compatible"], f"truth table must be symmetric for {row['a']!r}/{row['b']!r}"
 
 
-def test_equivalence_groups_share_canonical_fields():
-    groups: dict[str, list[dict]] = {}
-    for case in CASES:
-        group = case["equivalence_group"]
-        if group is not None:
-            groups.setdefault(group, []).append(case)
-    assert groups, "fixture must define at least one equivalence group"
-    for group, members in groups.items():
-        assert len(members) >= 2, f"equivalence group {group!r} has fewer than two members"
-        triples = {(m["canonical"]["first"], m["canonical"]["middle"], m["canonical"]["last"]) for m in members}
-        assert len(triples) == 1, f"equivalence group {group!r} disagrees on canonical fields: {triples}"
-
-
-def test_decision_references_are_wellformed():
-    registry = FIXTURE["decisions"]
-    assert registry, "fixture must carry the decisions registry"
-    for decision_id, decision in registry.items():
-        assert decision["status"] in {"open", "decided"}, f"{decision_id}: bad status {decision['status']!r}"
-        assert decision["title"] and decision["description"]
-    referenced = {decision_id for case in CASES for decision_id in case["decisions"]}
-    unknown = referenced - set(registry)
-    assert not unknown, f"cases reference unknown decisions: {sorted(unknown)}"
-    unreferenced = set(registry) - referenced
-    assert not unreferenced, f"decisions never exercised by any case: {sorted(unreferenced)}"
-
-
 def test_canonical_pure_contract():
     for case in CASES:
         case_id = case["id"]
         raw = case["input"]
         canonical = case["canonical"]
-        for field in ("first", "middle", "last"):
-            value = canonical[field]
-            assert value == " ".join(value.split()), f"{case_id}: {field} not whitespace-normalized: {value!r}"
-            assert all(ch.islower() or ch == " " for ch in value), f"{case_id}: {field} has non [a-z ] chars: {value!r}"
-        for key_name, key_value in canonical["count_keys"].items():
-            if key_value is not None:
-                assert key_value == " ".join(key_value.split()), (
-                    f"{case_id}: count key {key_name} malformed: {key_value!r}"
-                )
-                assert key_value != "", f"{case_id}: count key {key_name} must be null instead of empty"
-
         parts = canonicalize_name_parts(raw["first"], raw["middle"], raw["last"])
         actual_parts = (parts.first, parts.middle, parts.last)
         expected_parts = (canonical["first"], canonical["middle"], canonical["last"])

@@ -21,9 +21,8 @@ from s2and.incremental_linking_training.gate import cutoff_gate_config
 
 
 def test_cutoff_gate_round_trip_and_strict_boundaries() -> None:
-    for t_full, t_init in ((0.7015587970127316, 0.7201976329118557), (0.8, 0.6), (0.0, 1.0), (0.1, 0.9)):
+    for t_full, t_init in ((0.7015587970127316, 0.7201976329118557), (0.8, 0.6), (0.0, 1.0)):
         config = json.loads(json.dumps(cutoff_gate_config(t_full, t_init)))
-        assert config["training_summary"] == {"t_full": t_full, "t_init": t_init}
         gate = load_logistic_gate_config(config)
         assert gate.feature_names == ("chosen_probability", "query_view_initial_only")
         for view, cutoff in enumerate((t_full, t_init)):

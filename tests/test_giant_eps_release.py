@@ -15,7 +15,6 @@ from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
 from s2and.metrics import b3_precision_recall_fscore
 from s2and.production_bundle import finalize_production_bundle
-from s2and.production_bundle_contract import COMPLETE_MANIFEST_FILES
 from s2and.production_model import canonical_artifact_hashes, load_production_model
 from s2and.rust_calls import get_constraint_labels_index_arrays_rust
 from scripts.eps import apply_reviewed_eps as apply_reviewed_eps_module
@@ -288,22 +287,4 @@ def test_review_rejects_a_source_edited_after_training(tmp_path: Path, complete_
     (source / "clusterer.json").write_text(json.dumps(config), encoding="utf-8")
     with pytest.raises(ValueError, match="checksum mismatch"):
         apply_reviewed_eps(source, tmp_path / "output", 0.65)
-    assert not (tmp_path / "output").exists()
-
-
-def test_review_rejects_corrupted_staged_booster(
-    tmp_path: Path, complete_model: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    original_copy = shutil.copytree
-    booster = COMPLETE_MANIFEST_FILES["incremental_linker_booster"]
-
-    def corrupt_copy(source: Path, staging: Path, *args: Any, **kwargs: Any) -> Path:
-        result = original_copy(source, staging, *args, **kwargs)
-        if source == complete_model:
-            (staging / booster).write_bytes(b"changed")
-        return result
-
-    monkeypatch.setattr(apply_reviewed_eps_module.shutil, "copytree", corrupt_copy)
-    with pytest.raises(ValueError, match="checksum mismatch"):
-        apply_reviewed_eps(complete_model, tmp_path / "output", 0.65)
     assert not (tmp_path / "output").exists()

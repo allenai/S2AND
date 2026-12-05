@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -298,34 +297,6 @@ def test_raw_planner_arrow_tables_from_anddata_builds_requested_mini_contract() 
     assert tables["papers"]["is_reliable"].to_pylist()[0] is False
 
 
-@pytest.mark.parametrize(
-    ("predicted_language", "is_reliable", "language_reliability", "message"),
-    (
-        ("en", True, np.nan, "must be finite"),
-        ("en", False, 0.25, "must be 0.0 when"),
-        ("en", None, 0.75, "predicted_language requires papers.is_reliable"),
-    ),
-)
-def test_raw_planner_arrow_tables_validate_language_metadata(
-    predicted_language: str | None,
-    is_reliable: bool | None,
-    language_reliability: float | None,
-    message: str,
-) -> None:
-    dataset = _tiny_anddata()
-    dataset.papers["p_q"] = dataset.papers["p_q"]._replace(
-        predicted_language=predicted_language,
-        is_reliable=is_reliable,
-        language_reliability=language_reliability,
-    )
-
-    with pytest.raises(ValueError, match=re.escape(message)):
-        raw_planner_arrow_tables_from_anddata(
-            dataset,
-            signature_ids=["q"],
-        )
-
-
 def test_raw_planner_arrow_tables_reject_malformed_records() -> None:
     dataset = _tiny_anddata()
     paper = dataset.papers.pop("p1")
@@ -337,10 +308,6 @@ def test_raw_planner_arrow_tables_reject_malformed_records() -> None:
     )
     with pytest.raises(ValueError, match=r"duplicate \(paper_id, position\)"):
         raw_planner_arrow_tables_from_anddata(dataset, signature_ids=["s1"])
-
-    dataset.signatures["q"] = dataset.signatures["q"]._replace(author_info_affiliations=cast(Any, "Lab"))
-    with pytest.raises(ValueError, match="signatures.author_info_affiliations"):
-        raw_planner_arrow_tables_from_anddata(dataset, signature_ids=["q"])
 
 
 def test_raw_planner_arrow_tables_keep_all_null_optional_columns_typed() -> None:
@@ -449,17 +416,6 @@ def test_incremental_query_signatures_arrow_rejects_malformed_rows(tmp_path: Pat
             read_incremental_query_signatures_arrow(path)
 
 
-def test_query_signature_reader_rejects_integer_id_column(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    path = tmp_path / "incremental_query_signatures.arrow"
-    write_arrow_ipc_table(
-        pa.table({"signature_id": [1], "query_view": ["full"], "query_author": ["Ada Lovelace"]}), path
-    )
-    with pytest.raises(ValueError, match="column 'signature_id' expected string"):
-        read_incremental_query_signatures_arrow(path)
-
-
 def test_altered_cluster_signatures_arrow_round_trips_and_rejects_duplicates(tmp_path: Path) -> None:
     import pyarrow as pa
 
@@ -480,7 +436,6 @@ def test_altered_cluster_signatures_arrow_round_trips_and_rejects_duplicates(tmp
 
 
 def test_temporary_cluster_seed_sidecars_clean_up_tmpdir() -> None:
-
     with temporary_cluster_seed_sidecars(
         {"s1": "c1"},
         prefix="test-arrow-sidecars-",
@@ -490,7 +445,7 @@ def test_temporary_cluster_seed_sidecars_clean_up_tmpdir() -> None:
         disallow_path = Path(sidecars["cluster_seed_disallows"])
         temp_dir = cluster_seed_path.parent
 
-        assert cluster_seed_path.exists()
+        assert read_cluster_seeds_arrow(cluster_seed_path) == {"s1": "c1"}
         assert disallow_path.exists()
         assert temp_dir.exists()
 

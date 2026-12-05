@@ -11,10 +11,6 @@ from s2and.model import (
 from tests.incremental_test_helpers import _dataset, _predict
 from tests.incremental_test_helpers import empty_orcid_priors as empty_orcid_priors
 
-ROUTES = ["arrow"]
-ATTACH_METHODS = {
-    "arrow": "_predict_subblocked_single_letter_groups_from_arrow",
-}
 WEI = ("Wei", "", "Wang")
 WEI_MIN = ("Wei", "Min", "Wang")
 WEN = ("Wen", "", "Wang")
@@ -41,11 +37,10 @@ def _without_reunite(monkeypatch):
     monkeypatch.setattr(Clusterer, "_reunite_no_middle_dead_ends", lambda self, pred_clusters, **kwargs: pred_clusters)
 
 
-def _record_attach_calls(monkeypatch, route):
+def _record_attach_calls(monkeypatch):
     """Record each sequential attachment pass: its query groups, visible clusters and result."""
     calls = []
-    method_name = ATTACH_METHODS[route]
-    original = getattr(Clusterer, method_name)
+    original = Clusterer._predict_subblocked_single_letter_groups_from_arrow
 
     def record(self, groups, *, pred_clusters, **kwargs):
         call = {
@@ -58,41 +53,39 @@ def _record_attach_calls(monkeypatch, route):
             calls.append(call)
         return call["result"]
 
-    monkeypatch.setattr(Clusterer, method_name, record)
+    monkeypatch.setattr(Clusterer, "_predict_subblocked_single_letter_groups_from_arrow", record)
     return calls
 
 
-def _record_incremental_seeds(monkeypatch, route):
+def _record_incremental_seeds(monkeypatch):
     """Record the seed map and attach context that each incremental call receives."""
     seen = []
-    if route == "arrow":
-        original = Clusterer.predict_incremental_from_arrow
+    original = Clusterer.predict_incremental_from_arrow
 
-        def record_arrow(self, block_signatures, arrow_dataset, **kwargs):
-            seen.append(
-                {
-                    "queries": [str(signature_id) for signature_id in block_signatures],
-                    "seeds": {str(key) for key in kwargs["cluster_seeds_require"]},
-                    "name_check_exempt": _ARROW_ATTACH_NAME_CHECK_EXEMPT.get(),
-                    "bulk_distance_overrides": _ARROW_BULK_DISTANCE_OVERRIDES.get(),
-                    "attachment_state": _ARROW_ATTACH_BLOCK_STATE.get(),
-                }
-            )
-            return original(self, block_signatures, arrow_dataset, **kwargs)
+    def record(self, block_signatures, arrow_dataset, **kwargs):
+        seen.append(
+            {
+                "queries": [str(signature_id) for signature_id in block_signatures],
+                "seeds": {str(key) for key in kwargs["cluster_seeds_require"]},
+                "name_check_exempt": _ARROW_ATTACH_NAME_CHECK_EXEMPT.get(),
+                "bulk_distance_overrides": _ARROW_BULK_DISTANCE_OVERRIDES.get(),
+                "attachment_state": _ARROW_ATTACH_BLOCK_STATE.get(),
+            }
+        )
+        return original(self, block_signatures, arrow_dataset, **kwargs)
 
-        monkeypatch.setattr(Clusterer, "predict_incremental_from_arrow", record_arrow)
+    monkeypatch.setattr(Clusterer, "predict_incremental_from_arrow", record)
     return seen
 
 
-@pytest.mark.parametrize("route", ROUTES)
-def test_reunite_never_shows_clusters_with_unmarked_records(tmp_path, monkeypatch, route):
+def test_reunite_never_shows_clusters_with_unmarked_records(tmp_path, monkeypatch):
     """Required members are not marked, so their bulk cluster stays hidden and unchanged."""
     dataset = _dataset(NAMES, {"3": "claimed", "4": "claimed"})
     blocks = {"w wang": list(dataset.signatures)}
-    calls = _record_attach_calls(monkeypatch, route)
-    seen = _record_incremental_seeds(monkeypatch, route)
+    calls = _record_attach_calls(monkeypatch)
+    seen = _record_incremental_seeds(monkeypatch)
 
-    clusters = _predict(tmp_path / "reunite", dataset, blocks, route)
+    clusters = _predict(tmp_path / "reunite", dataset, blocks, "arrow")
 
     _assert_partition(clusters, blocks["w wang"])
     marked = NO_MIDDLE - {"3", "4"}
@@ -113,21 +106,20 @@ def test_reunite_never_shows_clusters_with_unmarked_records(tmp_path, monkeypatc
     }
 
 
-@pytest.mark.parametrize("route", ROUTES)
-def test_required_group_across_pieces_is_never_marked_or_split(tmp_path, monkeypatch, route):
+def test_required_group_across_pieces_is_never_marked_or_split(tmp_path, monkeypatch):
     """Packing moves the required pair into the first piece; its repair parts are the pieces."""
     dataset = _dataset(NAMES, {"0": "claimed", "6": "claimed"})
     blocks = {"w wang": list(dataset.signatures)}
-    calls = _record_attach_calls(monkeypatch, route)
+    calls = _record_attach_calls(monkeypatch)
 
-    clusters = _predict(tmp_path, dataset, blocks, route)
+    clusters = _predict(tmp_path, dataset, blocks, "arrow")
 
     _assert_partition(clusters, blocks["w wang"])
     [call] = calls
     # The largest piece (3-5) keeps its bulk cluster as the seed, although the part with 2 sorts first.
     assert _partition(call["visible"]) == {frozenset({"3", "4", "5"})}
     assert [set(members) for members in call["groups"].values()] == [{"2"}, {"7", "8"}]
-    assert _predict(tmp_path / "repeat", dataset, blocks, route) == clusters
+    assert _predict(tmp_path / "repeat", dataset, blocks, "arrow") == clusters
     assert _partition(clusters) == {
         frozenset({"0", "1", "6"}),
         frozenset({"2", "3", "4", "5", "7", "8"}),
@@ -137,16 +129,15 @@ def test_required_group_across_pieces_is_never_marked_or_split(tmp_path, monkeyp
     }
 
 
-@pytest.mark.parametrize("route", ROUTES)
-def test_reunite_works_on_each_dead_end_alone(tmp_path, monkeypatch, route):
-    hao_count = 6
+def test_reunite_works_on_each_dead_end_alone(tmp_path, monkeypatch):
     """A second dead end ("hao") neither sees nor joins the "wei" clusters, and an uncut bucket stays."""
+    hao_count = 6
     dataset = _dataset([WEI] * 9 + [WEI_MIN] * 4 + [HAO] * hao_count + [HAO_XU], {})
     blocks = {"w wang": list(dataset.signatures)}
     hao = {str(index) for index in range(13, 13 + hao_count)}
-    calls = _record_attach_calls(monkeypatch, route)
+    calls = _record_attach_calls(monkeypatch)
 
-    clusters = _predict(tmp_path / "reunite", dataset, blocks, route)
+    clusters = _predict(tmp_path / "reunite", dataset, blocks, "arrow")
 
     _assert_partition(clusters, blocks["w wang"])
     assert _partition(clusters) == {
@@ -165,9 +156,8 @@ def test_reunite_works_on_each_dead_end_alone(tmp_path, monkeypatch, route):
     ] == [hao_call, wei_call]
 
 
-@pytest.mark.parametrize("route", ROUTES)
 @pytest.mark.parametrize("constraint_source", ["dataset_disallow", "partial_supervision"])
-def test_reunite_keeps_disallows(tmp_path, route, constraint_source):
+def test_reunite_keeps_disallows(tmp_path, constraint_source):
     dataset = _dataset(NAMES, {})
     kwargs = {}
     if constraint_source == "dataset_disallow":
@@ -176,18 +166,14 @@ def test_reunite_keeps_disallows(tmp_path, route, constraint_source):
         kwargs["partial_supervision"] = {("0", "6"): 10000.0}
     blocks = {"w wang": list(dataset.signatures)}
 
-    clusters = _predict(tmp_path, dataset, blocks, route, **kwargs)
+    clusters = _predict(tmp_path, dataset, blocks, "arrow", **kwargs)
 
     _assert_partition(clusters, blocks["w wang"])
     assert not any({"0", "6"} <= set(members) for members in clusters.values())
-    # The step reuses each route's attachment. The promoted Arrow linker decides each query alone,
-    # while classic attachment first clusters a piece's queries and decides for the whole group.
-    piece_6 = (
-        [{"0", "1", "2", "3", "4", "5", "7", "8"}, {"6"}]
-        if route == "arrow"
-        else [NO_MIDDLE - {"6", "7", "8"}, {"6", "7", "8"}]
-    )
-    assert _partition(clusters) == {frozenset(members) for members in piece_6} | {
+    # The promoted linker decides each query alone.
+    assert _partition(clusters) == {
+        frozenset(NO_MIDDLE - {"6"}),
+        frozenset({"6"}),
         frozenset({"10", "11", "12"}),
         frozenset({"9"}),
         frozenset({"13"}),
@@ -198,7 +184,7 @@ def test_arrow_reunite_runs_with_the_attach_name_checks(tmp_path, monkeypatch):
     """The reunite pass uses the same name checks and bulk distance semantics as initial-only attachment."""
     dataset = _dataset(NAMES + [("W", "", "Wang")], {"9": "claimed", "10": "claimed"})
     blocks = {"w wang": list(dataset.signatures)}
-    seen = _record_incremental_seeds(monkeypatch, "arrow")
+    seen = _record_incremental_seeds(monkeypatch)
 
     _predict(tmp_path, dataset, blocks, "arrow")
 
@@ -211,14 +197,13 @@ def test_arrow_reunite_runs_with_the_attach_name_checks(tmp_path, monkeypatch):
     assert all(call["bulk_distance_overrides"] is True for call in seen)
 
 
-@pytest.mark.parametrize("route", ROUTES)
-def test_reunite_joins_only_marked_pieces_before_initial_attachment(tmp_path, monkeypatch, route):
+def test_reunite_joins_only_marked_pieces_before_initial_attachment(tmp_path, monkeypatch):
     dataset = _dataset(NAMES + [("W", "", "Wang")], {})
     blocks = {"w wang": list(dataset.signatures)}
-    calls = _record_attach_calls(monkeypatch, route)
-    seen = _record_incremental_seeds(monkeypatch, route)
+    calls = _record_attach_calls(monkeypatch)
+    seen = _record_incremental_seeds(monkeypatch)
 
-    clusters = _predict(tmp_path, dataset, blocks, route)
+    clusters = _predict(tmp_path, dataset, blocks, "arrow")
 
     _assert_partition(clusters, blocks["w wang"])
     reunite_call, initial_call = calls
@@ -237,7 +222,6 @@ def test_reunite_joins_only_marked_pieces_before_initial_attachment(tmp_path, mo
     }
 
 
-@pytest.mark.parametrize("route", ROUTES)
 @pytest.mark.parametrize(
     "names",
     [
@@ -245,14 +229,14 @@ def test_reunite_joins_only_marked_pieces_before_initial_attachment(tmp_path, mo
         pytest.param([WEI] * 3 + [WEI_MIN] + [HAO] * 3 + [HAO_XU], id="two-dead-ends-each-in-one-piece"),
     ],
 )
-def test_reunite_is_a_no_op_without_marked_clusters_in_two_pieces(tmp_path, monkeypatch, route, names):
+def test_reunite_is_a_no_op_without_marked_clusters_in_two_pieces(tmp_path, monkeypatch, names):
     dataset = _dataset(names, {})
     blocks = {"w wang": list(dataset.signatures)}
-    calls = _record_attach_calls(monkeypatch, route)
+    calls = _record_attach_calls(monkeypatch)
 
-    clusters = _predict(tmp_path / "reunite", dataset, blocks, route)
+    clusters = _predict(tmp_path / "reunite", dataset, blocks, "arrow")
     assert calls == []
 
     _without_reunite(monkeypatch)
-    before = _predict(tmp_path / "before", dataset, blocks, route)
+    before = _predict(tmp_path / "before", dataset, blocks, "arrow")
     assert clusters == before

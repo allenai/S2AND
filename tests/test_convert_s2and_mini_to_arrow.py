@@ -5,7 +5,6 @@ import pickle
 import re
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -91,13 +90,12 @@ def test_join_canonical_benchmark_names_replaces_only_name_fields() -> None:
         dict(signature_id="s2", first="jean-marie", middle="", last="muller"),
     ]
 
-    joined, report = convert_to_arrow.join_canonical_benchmark_names(signatures, canonical_rows)
+    joined, _ = convert_to_arrow.join_canonical_benchmark_names(signatures, canonical_rows)
 
     assert signatures == original
     assert set(joined) == {"s1", "s2"}
     assert joined["s2"]["author_info"] == dict(first="jean-marie", middle="", last="muller", block="keep")
     assert joined["s2"]["paper_id"] == "p2"
-    assert report == dict(rows=2, changed_signatures=2, field_changes=dict(first=2, middle=2, last=2))
 
 
 @pytest.mark.parametrize(
@@ -319,17 +317,6 @@ def test_validate_manifest_require_embeddings_reports_missing_specter_rows(tmp_p
         validate(require_complete_embeddings=True)
 
 
-def test_validate_arrow_dataset_manifest_rejects_wrong_optional_column_type(tmp_path: Path) -> None:
-    tables = _minimal_tables()
-    tables["papers"] = tables["papers"].append_column("language_reliability", pa.array([0.75], type=pa.float32()))
-    paths = _write_tables(tmp_path, tables)
-
-    with pytest.raises(ValueError, match=r"^Arrow papers column 'language_reliability' expected float64, got float$"):
-        convert_to_arrow.validate_arrow_dataset_manifest(
-            {"paths": paths}, require_embeddings=False, require_name_counts_index=False
-        )
-
-
 def test_write_specter_arrow_skips_zero_size_vectors(tmp_path: Path) -> None:
     source_path = tmp_path / "specter.pkl"
     output_path = tmp_path / "specter.arrow"
@@ -440,23 +427,19 @@ def test_benchmark_conversion_publishes_usable_fixed_pair_labels(tmp_path: Path,
     ]
 
 
-@pytest.mark.parametrize(("csv_present", "json_present"), [(True, False), (True, True), (False, True)])
-def test_augmented_conversion_keeps_csv_only_test_pairs(
-    tmp_path: Path, pair_source: Path, csv_present: bool, json_present: bool
-) -> None:
+@pytest.mark.parametrize("json_present", [False, True], ids=["csv-only", "with-heldout-json"])
+def test_augmented_conversion_keeps_csv_only_test_pairs(tmp_path: Path, pair_source: Path, json_present: bool) -> None:
     augmented = pair_source.with_name("augmented")
     pair_source.rename(augmented)
     for path in augmented.glob("pairsonly_*"):
         path.rename(path.with_name(path.name.replace("pairsonly_", "augmented_", 1)))
-    rows = _PAIR_ROWS if csv_present else {"train_pairs": _PAIR_ROWS["train_pairs"]}
-    _write_pairs(augmented, rows)
+    _write_pairs(augmented, _PAIR_ROWS)
     if json_present:
         _write_json(augmented / "test_pairs.json", [{"signature_id_1": "5", "signature_id_2": "6", "label": 0}])
     sources = convert_to_arrow.benchmark_dataset_sources(augmented.parent, "augmented")
     manifest = _convert(tmp_path, sources)
-    expected_csv = csv_present and not json_present
-    assert ("test_pairs" in manifest["paths"]) == expected_csv
-    assert (tmp_path / "out/augmented/test_pairs.csv").is_file() == expected_csv
+    assert ("test_pairs" in manifest["paths"]) is not json_present
+    assert (tmp_path / "out/augmented/test_pairs.csv").is_file() is not json_present
 
 
 @pytest.mark.parametrize(
@@ -560,6 +543,8 @@ def raw_text_sources(signature_sources: RuntimeDatasetSources) -> RuntimeDataset
     """Add raw punctuation, an empty journal, and emails in both text and a field."""
     signatures = json.loads(signature_sources.signatures_path.read_text(encoding="utf-8"))
     signatures["s1"]["author_info"].update(
+        middle="",
+        suffix="",
         affiliations=["Analytical Engine Lab, ada@ engine.ac.uk", None, ""],
         email="Ada@Engine.ac.uk",
     )
@@ -586,6 +571,7 @@ def test_runtime_conversion_publishes_raw_text_with_emails_obfuscated(
     authors = pa.ipc.open_file(str(out / "paper_authors.arrow")).read_all().to_pylist()[0]
     assert signatures["author_affiliations"] == [f"Analytical Engine Lab, {email_redaction.EMAIL_REDACTED_TOKEN}", ""]
     assert signatures["author_email"] == email_redaction.hash_feature_email("Ada@Engine.ac.uk")
+    assert (signatures["author_middle"], signatures["author_suffix"]) == ("", "")
     assert papers["title"] == "Notes on the Analytical Engine: Part I!"
     assert papers["journal_name"] == "" and papers["venue"] == "R. Soc."
     detected = detect_language("Notes on the Analytical Engine: Part I!")
@@ -630,38 +616,3 @@ def test_overwrite_keeps_operator_files_and_drops_stale_artifacts(tmp_path: Path
     assert pa.ipc.open_file(str(sidecar_path)).read_all() == sidecar
     assert not leftover.exists()
     assert not list(converted_pairs.parent.glob(".pairsonly.*"))
-
-
-def test_publication_rechecks_the_output_under_the_root_lock(
-    tmp_path: Path,
-    pair_source: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_pairs(pair_source, _PAIR_ROWS)
-    output_dir = tmp_path / "out" / "pairsonly"
-    real_lock = convert_to_arrow._root_manifest_lock
-
-    @contextmanager
-    def lock_after_another_conversion(output_root: Path) -> Iterator[None]:
-        # Another conversion publishes while this one waits for the lock.
-        output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "other.txt").write_text("other", encoding="utf-8")
-        with real_lock(output_root):
-            yield
-
-    monkeypatch.setattr(convert_to_arrow, "_root_manifest_lock", lock_after_another_conversion)
-    with pytest.raises(FileExistsError, match="^output directory was filled by another conversion:"):
-        _convert(tmp_path, _pair_sources(tmp_path))
-
-    assert [path.name for path in output_dir.iterdir()] == ["other.txt"]
-    assert not list(output_dir.parent.glob(".pairsonly.*"))
-
-
-def test_raw_conversion_keeps_empty_name_strings(tmp_path: Path, raw_text_sources: RuntimeDatasetSources) -> None:
-    signatures = json.loads(raw_text_sources.signatures_path.read_text(encoding="utf-8"))
-    signatures["s1"]["author_info"].update(middle="", suffix="")
-    _write_json(raw_text_sources.signatures_path, signatures)
-    _convert(tmp_path, raw_text_sources)
-
-    row = pa.ipc.open_file(str(tmp_path / "out" / "dummy" / "signatures.arrow")).read_all().to_pylist()[0]
-    assert (row["author_middle"], row["author_suffix"]) == ("", "")

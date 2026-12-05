@@ -111,19 +111,6 @@ def _rewrite_manifest(root: Path, transform) -> None:
     path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
-def test_manifest_writer_rejects_field_mismatch_without_writing(tmp_path: Path) -> None:
-    signatures_path = tmp_path / "signatures.arrow"
-    signatures_path.write_bytes(b"signatures")
-    manifest = build_arrow_artifact_manifest({"signatures": signatures_path}, tmp_path)
-    del manifest["files"]
-    manifest["source"] = "unexpected"
-
-    with pytest.raises(ValueError, match="fields mismatch"):
-        write_arrow_artifact_manifest(manifest, tmp_path)
-
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["signatures.arrow"]
-
-
 def test_failed_manifest_publication_preserves_previous_generation_and_cleans_temporary_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

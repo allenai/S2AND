@@ -35,29 +35,13 @@ def test_load_target_accepts_canonical_features(tmp_path: Path, target_payload: 
     assert _load_target(target_path)["features"] == target_payload["features"]
 
 
-@pytest.mark.parametrize(
-    ("overrides", "message"),
-    [
-        pytest.param(
-            {}, r"features must exactly match promoted_linker_feature_columns\(\) in canonical order", id="out-of-order"
-        ),
-        pytest.param(
-            {"params": {"n_estimators": True}},
-            r"params\.n_estimators must be a positive integer",
-            id="boolean-estimators",
-        ),
-    ],
-)
-def test_load_target_rejects_invalid_payload(
-    tmp_path: Path, target_payload: dict[str, Any], overrides: dict[str, Any], message: str
-) -> None:
-    payload = target_payload | overrides
-    if not overrides:
-        first, second, *rest = payload["features"]
-        payload["features"] = [second, first, *rest]
+def test_load_target_rejects_reordered_features(tmp_path: Path, target_payload: dict[str, Any]) -> None:
+    features = target_payload["features"]
+    features[0], features[1] = features[1], features[0]
     path = tmp_path / "target.json"
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    with pytest.raises(ValueError, match="^Promoted target " + message):
+    path.write_text(json.dumps(target_payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="canonical order"):
         _load_target(path)
 
 

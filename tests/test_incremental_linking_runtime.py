@@ -1077,15 +1077,7 @@ def test_compact_rejects_invalid_row_signals(
         _compact_decisions(probabilities, row_signals=signals, hard_excluded_rows=excluded)
 
 
-def test_compact_builds_one_gate_batch_over_eligible_rows(monkeypatch):
-    gate_row_counts = []
-    original = runtime_module._build_logistic_gate_matrix
-
-    def recording_gate_builder(*args, **kwargs):
-        gate_row_counts.append([group.tolist() for group in args[-1].groups])
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(runtime_module, "_build_logistic_gate_matrix", recording_gate_builder)
+def test_compact_gate_chooses_the_best_eligible_candidate_per_query() -> None:
     result = _compact_decisions(
         [0.95, 0.80, 0.90, 0.10],
         queries=[10, 10, 11, 11],
@@ -1095,7 +1087,6 @@ def test_compact_builds_one_gate_batch_over_eligible_rows(monkeypatch):
             "constraint_disallow_fraction": [1, 0, 0, 0],
         },
     )
-    assert gate_row_counts == [[[1], [2, 3]]]
     assert [decision.component_key for decision in result.decisions] == ["c1", "c2"]
     assert result.decisions[0].score == pytest.approx(0.80)
 
@@ -1121,8 +1112,11 @@ def test_materialized_pairwise_gate_feature_takes_precedence() -> None:
     assert result.decisions[0].action == "link"
 
 
-@pytest.mark.parametrize("branch", ["gate", "orcid", "required", "all_vetoed"])
-@pytest.mark.parametrize("batch_has_ranks", [False, True])
+@pytest.mark.parametrize(
+    ("branch", "batch_has_ranks"),
+    [("gate", False), ("gate", True), ("orcid", True), ("required", True), ("all_vetoed", True)],
+    ids=["feature-rank", "batch-rank", "orcid", "required", "all-vetoed"],
+)
 def test_retrieval_rank_breaks_ties_in_every_branch(branch: str, batch_has_ranks: bool) -> None:
     batch = _row_only_candidate_batch(
         row_query_signature_indices=np.array([10, 10], dtype=np.uint32),

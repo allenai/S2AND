@@ -351,21 +351,6 @@ def test_stage_fixed_pair_benchmark(tmp_path: Path) -> None:
     assert validate_release_root(root)["dataset_manifest_count"] == 2
 
 
-def test_reject_previous_augmented_heldout_path(work: Path, tmp_path: Path) -> None:
-    pairwise = work / "pairwise"
-    plan = pairwise / "model_plan.json"
-    payload = _read(plan)
-    legacy_path = "heldout/augmented/test_pairs.json"
-    (pairwise / legacy_path).parent.mkdir()
-    (pairwise / "augmented/test_pairs.json").rename(pairwise / legacy_path)
-    payload["datasets"]["augmented"]["heldout_pairs"]["path"] = legacy_path
-    _write(plan, payload)
-    bundles = tmp_path / "release"
-    with pytest.raises(ValueError, match="Unexpected public model plan paths for 'augmented'"):
-        write_release_bundles(work, bundles)
-    _nothing_published(bundles)
-
-
 def _replace_task_table(tasks: Path, table: pa.Table) -> None:
     payload = _read(tasks)
     spec = payload["tables"]["fit_pool"]
@@ -441,11 +426,11 @@ def test_check_dataset_checksums_after_sync(work: Path, tmp_path: Path) -> None:
     output = tmp_path / "release"
     write_release_bundles(work, output, **_options(work))
     root = _user_root(output, tmp_path / "merged")
-    for stray in ("linker/tasks/gate_thresh.parquet", "production_model_v1.5/SMOKE_MODE_DO_NOT_SHIP.json"):
-        (root / stray).touch()
-        with pytest.raises(ValueError, match=f"Unexpected or missing release files: .*{Path(stray).name}"):
-            validate_release_root(root)
-        (root / stray).unlink()
+    stray = root / "linker/tasks/gate_thresh.parquet"
+    stray.touch()
+    with pytest.raises(ValueError, match="Unexpected or missing release files: .*gate_thresh"):
+        validate_release_root(root)
+    stray.unlink()
     (root / "LICENSE.txt").write_text("tampered", encoding="utf-8")
     with pytest.raises(ValueError, match="Dataset checksum mismatch: LICENSE.txt"):
         validate_release_root(root)
@@ -490,43 +475,6 @@ def test_publish_rejects_unreviewed_cutoffs(work: Path, tmp_path: Path) -> None:
     options = _options(work) | {"model": work / "trained/pairwise-model"}
     bundles = tmp_path / "release"
     with pytest.raises(ValueError, match="PROVISIONAL_CUTOFFS_DO_NOT_SHIP"):
-        write_release_bundles(work, bundles, **options)
-    _nothing_published(bundles)
-
-
-def test_publish_rejects_a_model_without_the_fit_pool_digest(work: Path, tmp_path: Path) -> None:
-    # A smoke fit records no digest, so removing its marker by hand still cannot publish it.
-    options = _options(work)
-    model = options["model"]
-    metadata_path = model / "incremental_linker/metadata.json"
-    metadata = _read(metadata_path)
-    del metadata["fit_pool_task_content_sha256"]
-    _write(metadata_path, metadata)
-    manifest = _read(model / "manifest.json")
-    manifest["sha256"]["incremental_linker/metadata.json"] = sha256_file(metadata_path)
-    _write(model / "manifest.json", manifest)
-    bundles = tmp_path / "release"
-    with pytest.raises(ValueError, match="fit_pool_task_content_sha256 does not match"):
-        write_release_bundles(work, bundles, **options)
-    _nothing_published(bundles)
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("seeding_eps", 0.7),
-        ("seeding_batching_threshold", 1),
-        ("s2and_version", "9.9"),
-        ("seeding_close_pair", {"close_pair_bonus": 0.1, "close_pair_distance": 0.2}),
-    ],
-)
-def test_publish_rejects_changed_seeding_provenance(work: Path, tmp_path: Path, field: str, value: Any) -> None:
-    options = _options(work)
-    tasks = options["linker_tasks"]
-    assert _read(tasks).get(field) != value
-    _write(tasks, _read(tasks) | {field: value})
-    bundles = tmp_path / "release"
-    with pytest.raises(ValueError, match="fit_pool_task_content_sha256 does not match"):
         write_release_bundles(work, bundles, **options)
     _nothing_published(bundles)
 

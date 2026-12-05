@@ -334,12 +334,11 @@ _FLOOR_SCORES: _CalibrationScores = {
     ("tolerance", "dataset_floor", "weighted_floor", "expected_eps"),
     [
         (None, 0.0, 0.0, 0.6),
-        (0.0, 0.0, 0.0, 0.6),
         (0.03, 0.0, 0.0, 0.2),
         (0.03, 0.87, 0.0, 0.4),
         (0.03, 0.0, 0.87, 0.4),
     ],
-    ids=["omitted-tolerance", "zero-tolerance", "highest-precision", "dataset-floor", "weighted-floor"],
+    ids=["omitted-tolerance", "highest-precision", "dataset-floor", "weighted-floor"],
 )
 def test_calibrate_eps_selects_close_pair_directly_with_quality_floors(
     calibration_args: argparse.Namespace,

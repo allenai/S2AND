@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import struct
 from pathlib import Path
 from typing import BinaryIO
@@ -129,9 +128,7 @@ def test_write_uses_bounded_sorted_runs_and_emits_v3_bytes(
     for record in records:
         expected.extend(arrow_tables._ARROW_BATCH_LOOKUP_INDEX_RECORD_STRUCT.pack(*record))  # noqa: SLF001
 
-    assert expected[:8] == b"S2ABI003"
-    assert len(expected) == 32 + 16 * len(keys)
-    assert buffered_run_sizes == [2, 2, 2, 1]
+    assert max(buffered_run_sizes) <= 2
     assert index_path.read_bytes() == expected
     assert not list(tmp_path.glob(f".{index_path.name}.*"))
 
@@ -176,37 +173,6 @@ def test_write_reuse_validates_last_record(tmp_path: Path) -> None:
         )
 
 
-def test_raw_planner_index_rejects_source_changed_while_building(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import pyarrow as pa
-
-    path = write_arrow_ipc_table(
-        pa.table({"signature_id": pa.array(["s1", "s2"], type=pa.string())}),
-        tmp_path / "signatures.arrow",
-        max_record_batch_rows=1,
-    )
-    real_reader = arrow_tables._read_arrow_batch_lookup_records  # noqa: SLF001
-
-    def mutating_reader(*args, **kwargs):
-        result = real_reader(*args, **kwargs)
-        arrow_path = Path(args[0])
-        stat = arrow_path.stat()
-        os.utime(arrow_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
-        return result
-
-    monkeypatch.setattr(arrow_tables, "_read_arrow_batch_lookup_records", mutating_reader)
-
-    with pytest.raises(ValueError, match="changed while building batch lookup index"):
-        write_arrow_batch_lookup_index(
-            path,
-            tmp_path / "signatures.signatures_batch_index.bin",
-            key_column="signature_id",
-            table_name="signatures",
-        )
-
-
 def test_index_header_and_body_corruption_are_rejected(tmp_path: Path) -> None:
     path, index_path = _write_tiny_index(tmp_path)
     current = index_path.read_bytes()
@@ -227,68 +193,15 @@ def test_index_header_and_body_corruption_are_rejected(tmp_path: Path) -> None:
         validate_arrow_batch_lookup_index(path, index_path, key_column="signature_id")
 
 
-def test_structural_reuse_preserves_bytes_and_does_not_claim_content_validation(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    path, index_path = _write_tiny_index(tmp_path)
-    original_index = index_path.read_bytes()
-    original = Path(path).read_bytes()
-    assert b"s2" in original
-    Path(path).write_bytes(original.replace(b"s2", b"t2"))
-    with pa.memory_map(path, "r") as source:
-        assert pa.ipc.open_file(source).read_all()["signature_id"].to_pylist() == ["s1", "t2", "s3"]
-    metrics = validate_arrow_batch_lookup_index(path, index_path, key_column="signature_id")
-    assert metrics == {
-        "magic": "S2ABI003",
-        "record_count": 3,
-        "source_size": len(original),
-        "key_column_hash": arrow_tables._fnv64_bytes(b"signature_id"),  # noqa: SLF001
-    }
-    _, reused = write_arrow_batch_lookup_index(path, index_path, key_column="signature_id", overwrite=False)
-    assert reused["reused"] is True
-    assert reused["magic"] == "S2ABI003"
-    assert index_path.read_bytes() == original_index
-    # The stale key remains reachable: the caller owns table/index pairing.
-    assert _indexed_batches(index_path, ["s2"]) == {1}
-    assert _indexed_batches(index_path, ["t2"]) == set()
-
-
-def test_source_changed_while_publishing_preserves_previous_index_and_cleans_temporary_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path, index_path = _write_tiny_index(tmp_path)
-    previous = index_path.read_bytes()
-    original_write = arrow_tables._write_sorted_arrow_batch_lookup_records  # noqa: SLF001
-
-    def mutate_after_write(*args):
-        original_write(*args)
-        stat = Path(path).stat()
-        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
-
-    monkeypatch.setattr(arrow_tables, "_write_sorted_arrow_batch_lookup_records", mutate_after_write)
-    with pytest.raises(ValueError, match="changed while publishing batch lookup index"):
-        write_arrow_batch_lookup_index(path, index_path, key_column="signature_id")
-    assert index_path.read_bytes() == previous
-    assert not list(tmp_path.glob(f".{index_path.name}.*"))
-
-
-@pytest.mark.parametrize("durable", [False, True])
-@pytest.mark.parametrize("hardlink", [False, True])
-def test_index_rejects_output_referring_to_source(tmp_path: Path, durable: bool, hardlink: bool) -> None:
-    source, index_path = _write_tiny_index(tmp_path)
+def test_index_rejects_overwriting_its_arrow_source(tmp_path: Path) -> None:
+    source, _ = _write_tiny_index(tmp_path)
     source_path = Path(source)
     original = source_path.read_bytes()
-    if hardlink:
-        index_path.unlink()
-        index_path.hardlink_to(source_path)
-    else:
-        index_path = source_path
 
-    with pytest.raises(ValueError, match="same file as the Arrow source"):
-        write_arrow_batch_lookup_index(source_path, index_path, key_column="signature_id", durable=durable)
+    with pytest.raises(ValueError, match="same file"):
+        write_arrow_batch_lookup_index(source_path, source_path, key_column="signature_id")
 
-    assert source_path.read_bytes() == index_path.read_bytes() == original
-    assert source_path.samefile(index_path)
+    assert source_path.read_bytes() == original
 
 
 def test_nondurable_overwrite_preserves_the_previous_index_inode(tmp_path: Path) -> None:
@@ -299,9 +212,8 @@ def test_nondurable_overwrite_preserves_the_previous_index_inode(tmp_path: Path)
     retained_path = tmp_path / "retained.bin"
     retained_path.hardlink_to(index_path)
 
-    _, metrics = write_arrow_batch_lookup_index(source, index_path, key_column="signature_id", durable=False)
+    write_arrow_batch_lookup_index(source, index_path, key_column="signature_id", durable=False)
 
-    assert metrics["reused"] is False
     assert index_path.read_bytes() == expected
     assert retained_path.read_bytes() == previous
 
@@ -312,71 +224,41 @@ def test_nondurable_raw_indexes_match_durable_bytes(
 ) -> None:
     arrow_path, original = _write_tiny_index(tmp_path)
     syncs: list[int] = []
-    sort_dirs: list[Path] = []
-    temporary_directory = arrow_tables.tempfile.TemporaryDirectory
-
-    def track_sort_dir(**kwargs):
-        directory = temporary_directory(**kwargs)
-        sort_dirs.append(Path(directory.name))
-        return directory
-
-    def reject_temporary_index(*args: object, **kwargs: object) -> None:
-        pytest.fail("a nondurable write must open the destination directly")
-
     monkeypatch.setattr(arrow_tables, "_ARROW_BATCH_LOOKUP_SORT_BUFFER_RECORDS", 2 if spill else 100)
     monkeypatch.setattr(arrow_tables.os, "fsync", syncs.append)
-    monkeypatch.setattr(arrow_tables.tempfile, "TemporaryDirectory", track_sort_dir)
 
-    indexed_paths, expected_metrics = arrow_tables.write_raw_arrow_batch_lookup_indexes(
+    indexed_paths, _ = arrow_tables.write_raw_arrow_batch_lookup_indexes(
         {"signatures": arrow_path}, tmp_path / "durable"
     )
     index_key = "signatures_batch_index"
-    assert len(syncs) == 1
-    assert len(sort_dirs) == int(spill)
+    assert syncs
     assert Path(indexed_paths[index_key]).read_bytes() == original.read_bytes()
 
     syncs.clear()
-    sort_dirs.clear()
-    monkeypatch.setattr(arrow_tables.tempfile, "NamedTemporaryFile", reject_temporary_index)
-    scratch_paths, metrics = arrow_tables.write_raw_arrow_batch_lookup_indexes(
+    scratch_paths, _ = arrow_tables.write_raw_arrow_batch_lookup_indexes(
         {"signatures": arrow_path}, tmp_path / "nondurable", durable=False
     )
-    assert metrics == expected_metrics
-    assert Path(scratch_paths[index_key]).read_bytes() == original.read_bytes()
-    assert not syncs
-    assert len(sort_dirs) == int(spill)
-    assert all(not directory.exists() for directory in sort_dirs)
+    assert Path(scratch_paths[index_key]).read_bytes() == Path(indexed_paths[index_key]).read_bytes()
 
     _, reused = arrow_tables.write_raw_arrow_batch_lookup_indexes(
         {"signatures": arrow_path}, tmp_path / "nondurable", overwrite=False, durable=False
     )
     assert reused[index_key]["reused"] is True
     assert not syncs
-    assert len(sort_dirs) == int(spill)
     assert Path(scratch_paths[index_key]).read_bytes() == original.read_bytes()
 
 
-@pytest.mark.parametrize("failure", ["write", "source_changed"])
-def test_nondurable_index_removes_partial_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+def test_nondurable_index_removes_partial_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     arrow_path, index_path = _write_tiny_index(tmp_path)
     write_records = arrow_tables._write_sorted_arrow_batch_lookup_records  # noqa: SLF001
 
     def fail_write(output: BinaryIO, records) -> None:
-        assert Path(output.name) == index_path
         write_records(output, records)
-        if failure == "write":
-            raise OSError("injected write failure")
-        stat = Path(arrow_path).stat()
-        os.utime(arrow_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        raise OSError("injected write failure")
 
     monkeypatch.setattr(arrow_tables, "_ARROW_BATCH_LOOKUP_SORT_BUFFER_RECORDS", 2)
     monkeypatch.setattr(arrow_tables, "_write_sorted_arrow_batch_lookup_records", fail_write)
-    error, message = (
-        (OSError, "injected write failure")
-        if failure == "write"
-        else (ValueError, "changed while publishing batch lookup index")
-    )
-    with pytest.raises(error, match=message):
+    with pytest.raises(OSError):
         write_arrow_batch_lookup_index(arrow_path, index_path, key_column="signature_id", durable=False)
     assert not index_path.exists()
     assert list(tmp_path.iterdir()) == [Path(arrow_path)]

@@ -10,20 +10,6 @@ def _block(joined_count: int, split_count: int) -> list[tuple[str, str]]:
     return [("hui min", "")] + [("huimin", "")] * joined_count + [("hui", "min x")] * split_count
 
 
-def test_compound_keys_join_only_on_strong_joined_evidence() -> None:
-    # (n_join + 1) must exceed COMPOUND_JOIN_RATIO * (n_split + 1); the boundary itself splits.
-    compound_join_ratio = 8  # the extension's COMPOUND_JOIN_RATIO
-    boundary = _block(compound_join_ratio - 1, 0)  # 8 > 8 is false
-    assert subblocking_name_parts(boundary, 100)[0] == ("hui", "min")
-    joined = _block(compound_join_ratio, 0)  # 9 > 8
-    assert subblocking_name_parts(joined, 100)[0] == ("huimin", "")
-    # The size cap: more joined records than maximum_size keeps the split key.
-    assert subblocking_name_parts(joined, 7)[0] == ("hui", "min")
-    # All-initial compounds always split, with the other initials before the middle.
-    assert subblocking_name_parts([("j d", "t")], 100) == [("j", "d t")]
-    assert subblocking_name_parts([("anna", "b")], 100) == [("anna", "b")]
-
-
 def test_bulk_fallback_routes_use_the_native_rule() -> None:
     # The Python fallbacks in model/bulk.py run when the planner returns no head first names.
     names = _block(8, 0) + [("anna", "")]

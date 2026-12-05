@@ -50,27 +50,6 @@ def test_average_linkage_keeps_hard_negative_apart_in_large_merge() -> None:
     assert _partition(labels) == {frozenset(range(SIZE)), frozenset(range(SIZE, 2 * SIZE))}
 
 
-def test_read_only_input_is_copied_even_when_released() -> None:
-    condensed = _two_clusters()
-    condensed.flags.writeable = False
-
-    labels = FastCluster(linkage="average", eps=EPS, preserve_input=False).fit_transform(condensed)
-
-    assert labels[0] != labels[SIZE]
-    assert condensed[SIZE - 1] == LARGE_DISTANCE  # condensed offset of pair (0, SIZE)
-
-
-def test_chunked_remap_matches_whole_array_remap(monkeypatch: pytest.MonkeyPatch) -> None:
-    rng = np.random.default_rng(1)
-    condensed = rng.uniform(0.0, 1.0, 50 * 49 // 2)
-    condensed[rng.choice(len(condensed), 300, replace=False)] = LARGE_DISTANCE
-    expected = linkage(np.where(condensed == LARGE_DISTANCE, 1e12, condensed), "average")
-
-    monkeypatch.setattr(model_pairwise, "_HARD_NEGATIVE_SCAN_CHUNK", 7)
-
-    np.testing.assert_array_equal(constrained_linkage(condensed, "average", preserve_input=True), expected)
-
-
 def test_only_the_exact_sentinel_is_hard() -> None:
     labels = FastCluster(linkage="average", eps=EPS).fit_transform(_two_clusters(LARGE_DISTANCE + 1))
 

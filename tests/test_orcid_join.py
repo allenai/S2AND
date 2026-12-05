@@ -99,21 +99,10 @@ def test_native_cross_subblock_join_stays_in_original_block(tmp_path: Path) -> N
 
 @pytest.mark.parametrize(("size", "joined"), [(40, True), (41, False)])
 def test_cross_subblock_join_requires_orcid_coverage(size: int, joined: bool) -> None:
-    from s2and.corrections.orcid_join import join_orcids_across_subblocks
-
     clusters = {"left": [f"l{i}" for i in range(size)], "right": ["r0", "r1", "r2"]}
     orcids = dict.fromkeys(("l0", "l1", "r0", "r1"), ORCID)
-    actual = join_orcids_across_subblocks(
-        clusters,
-        orcids,
-        dict.fromkeys(orcids, "original"),
-        {sid: sid[0] for sid in orcids},
-        lambda signature_ids: [("ada", "")] * len(signature_ids),
-        forbidden={},
-        seed_groups=None,
-    )
-
-    assert (len(actual) == 1) == joined
+    names = dict.fromkeys(clusters["left"] + clusters["right"], ("ada", ""))
+    assert (len(_join(clusters, orcids, names)) == 1) == joined
 
 
 @pytest.mark.parametrize(
@@ -126,24 +115,12 @@ def test_cross_subblock_join_requires_orcid_coverage(size: int, joined: bool) ->
 def test_cross_subblock_join_refuses_clusters_the_name_rule_keeps_apart(
     left_name: tuple[str, str], right_name: tuple[str, str]
 ) -> None:
-    from s2and.corrections.orcid_join import join_orcids_across_subblocks
-
     clusters = {"left": ["l0", "l1", "l2"], "right": ["r0", "r1", "r2"]}
     orcids = dict.fromkeys(("l0", "l1", "r0", "r1"), ORCID)
     names = {
         sid: (left_name if sid.startswith("l") else right_name) for members in clusters.values() for sid in members
     }
-    actual = join_orcids_across_subblocks(
-        clusters,
-        orcids,
-        dict.fromkeys(orcids, "original"),
-        {sid: sid[0] for sid in orcids},
-        lambda signature_ids: [names[sid] for sid in signature_ids],
-        forbidden={},
-        seed_groups=None,
-    )
-
-    assert _partition(actual) == _partition(clusters)
+    assert _partition(_join(clusters, orcids, names)) == _partition(clusters)
 
 
 @pytest.mark.parametrize(("bonus", "scans"), [(0.0, 0), (8.0, 1)])

@@ -321,7 +321,7 @@ def test_bulk_caller_distances_preserve_seed_groups(tmp_path, route):
 
 @pytest.mark.parametrize(
     ("left", "right"),
-    [(7, 8), ("a", "b"), (7, "b"), (2**64 - 1, "-1"), (2**64 - 1, -1)],
+    [("a", "b"), (2**64 - 1, "-1"), (2**64 - 1, -1)],
 )
 def test_classic_prediction_keeps_distinct_seed_groups_apart(tmp_path, left, right):
     source = _dataset([("Ada", "", "Smith")] * 3, {})

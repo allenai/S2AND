@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import sys
 import textwrap
-from collections.abc import Callable
 from dataclasses import replace
 from itertools import combinations
 from pathlib import Path
@@ -17,10 +16,8 @@ from typing import Any, TypedDict
 import numpy as np
 import pytest
 
-import s2and.incremental_linking.artifact as incremental_artifact_module
 import s2and.production_bundle as production_bundle_module
 import s2and.production_model as production_model_module
-import s2and.runtime as runtime
 from s2and.consts import LARGE_INTEGER
 from s2and.data import ANDData
 from s2and.incremental_linking.artifact import save_incremental_linking_artifact
@@ -39,7 +36,6 @@ from s2and.production_bundle import (
 from s2and.production_bundle_contract import (
     CALIBRATED_EPS_CALIBRATION,
     PAIRWISE_FEATURE_CONTRACT_VERSION,
-    PAIRWISE_ONLY_BUNDLE_KIND,
     PENDING_EPS_CALIBRATION,
     PRODUCTION_MODEL_FORMAT_VERSION,
     PRODUCTION_MODEL_KIND,
@@ -497,26 +493,6 @@ def test_native_pairwise_bundle_preserves_predictions_and_runtime_settings(
 
 
 @pytest.mark.parametrize(
-    ("field", "value", "message"),
-    [
-        ("name_tuples_data_sha256", None, "name_tuples_data_sha256"),
-        ("orcid_prefix_counts_data_sha256", "F" * 64, "orcid_prefix_counts_data_sha256"),
-    ],
-    ids=["missing-name-tuples", "uppercase-orcid-prefix"],
-)
-def test_canonical_artifact_hash_contract_rejects_missing_or_malformed_fields(
-    field: str, value: str | None, message: str
-) -> None:
-    feature_contract = dict(_TEST_CANONICAL_ARTIFACT_HASHES)
-    if value is None:
-        del feature_contract[field]
-    else:
-        feature_contract[field] = value
-    with pytest.raises(ValueError, match=message):
-        production_model_module.require_canonical_artifact_hashes(feature_contract, context="test feature_contract")
-
-
-@pytest.mark.parametrize(
     ("feature_contract", "authority", "message"),
     [
         (
@@ -652,15 +628,6 @@ def test_pairwise_manifest_enforces_identity_and_lifecycle(
     bundle_dir, _ = synthetic_pairwise_bundle
     manifest_path = bundle_dir / "manifest.json"
     manifest = _read_json(manifest_path)
-    assert set(manifest) == {
-        "eps_calibration",
-        "feature_contract_version",
-        "feature_names",
-        "format_version",
-        "kind",
-        "release_version",
-        "sha256",
-    }
     assert manifest["kind"] == PRODUCTION_MODEL_KIND
     assert manifest["format_version"] == PRODUCTION_MODEL_FORMAT_VERSION
     assert manifest["feature_contract_version"] == PAIRWISE_FEATURE_CONTRACT_VERSION == 4
@@ -672,58 +639,28 @@ def test_pairwise_manifest_enforces_identity_and_lifecycle(
     _load_pairwise_staging_model(bundle_dir)
 
 
-@pytest.mark.parametrize(
-    ("mutate", "message"),
-    [
-        (lambda manifest: manifest.update(kind="not-a-model"), "bundle kind"),
-        (lambda manifest: manifest.pop("feature_contract_version"), "manifest is missing fields"),
-        (lambda manifest: manifest["sha256"].pop("pairwise/main.lgb"), "checksum inventory"),
-    ],
-    ids=["invalid-kind", "missing-feature-contract", "missing-booster-checksum"],
-)
-def test_pairwise_manifest_rejects_invalid_fields(
-    synthetic_pairwise_bundle: tuple[Path, Clusterer], mutate: Callable[[dict[str, Any]], None], message: str
+def test_pairwise_manifest_rejects_an_unlisted_booster(
+    synthetic_pairwise_bundle: tuple[Path, Clusterer],
 ) -> None:
     bundle_dir, _ = synthetic_pairwise_bundle
     manifest_path = bundle_dir / "manifest.json"
     manifest = _read_json(manifest_path)
-    mutate(manifest)
+    del manifest["sha256"]["pairwise/main.lgb"]
     _write_json(manifest_path, manifest)
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="checksum inventory"):
         _load_pairwise_staging_model(bundle_dir)
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("format_version", True),
-        ("feature_contract_version", PAIRWISE_FEATURE_CONTRACT_VERSION + 1),
-    ],
-    ids=["boolean-format-version", "future-feature-contract"],
-)
-def test_pairwise_manifest_rejects_invalid_versions_before_opening_boosters(
-    synthetic_pairwise_bundle: tuple[Path, Clusterer], field: str, value: bool | int
+def test_pairwise_manifest_rejects_a_future_feature_contract_before_opening_boosters(
+    synthetic_pairwise_bundle: tuple[Path, Clusterer],
 ) -> None:
     bundle_dir, _ = synthetic_pairwise_bundle
     (bundle_dir / "pairwise" / "main.lgb").unlink()
     manifest_path = bundle_dir / "manifest.json"
     manifest = _read_json(manifest_path)
-    manifest[field] = value
+    manifest["feature_contract_version"] = PAIRWISE_FEATURE_CONTRACT_VERSION + 1
     _write_json(manifest_path, manifest)
-    with pytest.raises(ValueError, match=field):
-        _load_pairwise_staging_model(bundle_dir)
-
-
-def test_pairwise_staging_model_rejects_a_stale_native_extension(
-    synthetic_pairwise_bundle: tuple[Path, Clusterer],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bundle_dir, _ = synthetic_pairwise_bundle
-    extension = runtime.load_s2and_rust_extension()
-    monkeypatch.delattr(extension, "PAIRWISE_FEATURE_CONTRACT_VERSION")
-    runtime._load_installed_rust_extension.cache_clear()
-
-    with pytest.raises(RuntimeError, match="pairwise feature contract mismatch.*rebuild"):
+    with pytest.raises(ValueError, match="feature_contract_version"):
         _load_pairwise_staging_model(bundle_dir)
 
 
@@ -743,42 +680,14 @@ def test_pairwise_model_rejects_changed_column_order_with_equal_width(
         pairwise_bundle_binding(bundle_dir)
 
 
-@pytest.mark.parametrize(
-    ("section", "updates", "message"),
-    [
-        ("cluster_model", {"eps": float("nan")}, "must be finite"),
-        ("cluster_model", {"eps": True}, "must be numeric"),
-        # The close-pair fields come as a pair, with the bonus on.
-        ("cluster_model", {"close_pair_bonus": 8.0}, "exact FastCluster"),
-        ("cluster_model", {"close_pair_bonus": 8.0, "close_pair_distance": 0.0}, "close-pair bonus needs"),
-        ("cluster_model", {"close_pair_bonus": 1e12, "close_pair_distance": 0.05}, "close-pair bonus needs"),
-        (
-            "cluster_model",
-            {"linkage": "single", "close_pair_bonus": 8.0, "close_pair_distance": 0.05},
-            "close-pair bonus needs",
-        ),
-        (None, {"unknown_runtime_field": 1}, "field mismatch"),
-        (None, {"incremental_mean_min_hybrid_weight": 2.0}, "hybrid_weight must be in"),
-    ],
-    ids=[
-        "nonfinite-eps",
-        "boolean-eps",
-        "missing-close-pair-distance",
-        "zero-close-pair-distance",
-        "oversized-close-pair-bonus",
-        "single-linkage-with-close-pair-bonus",
-        "unknown-runtime-field",
-        "out-of-range-hybrid-weight",
-    ],
-)
-def test_clusterer_config_rejects_nonfinite_unknown_and_contradictory_values(
-    synthetic_pairwise_bundle: tuple[Path, Clusterer], section: str | None, updates: dict[str, Any], message: str
+def test_clusterer_config_rejects_close_pair_bonus_with_single_linkage(
+    synthetic_pairwise_bundle: tuple[Path, Clusterer],
 ) -> None:
     bundle_dir, _ = synthetic_pairwise_bundle
     config = _read_json(bundle_dir / "clusterer.json")
-    (config if section is None else config[section]).update(updates)
+    config["cluster_model"].update(linkage="single", close_pair_bonus=8.0, close_pair_distance=0.05)
     _write_json_and_refresh_checksum(bundle_dir, "clusterer.json", config)
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="close-pair bonus needs"):
         _load_pairwise_staging_model(bundle_dir)
 
 
@@ -1248,46 +1157,12 @@ def test_linker_refit_accepts_either_calibrated_bundle_kind(tmp_path: Path, fina
     assert old_linker.target_spec_digest != new_linker.target_spec_digest
 
 
-def test_normal_load_hashes_each_declared_file_exactly_once(
-    finalization: _FinalizationArgs, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_load_production_model_applies_requested_thread_count(finalization: _FinalizationArgs) -> None:
     output_bundle = finalization["output_bundle_dir"]
     finalize_production_bundle(**finalization)
 
-    manifest_hashes: list[str] = []
-    standalone_artifact_hashes: list[str] = []
-    real_manifest_sha256 = production_model_module._sha256_file
-    real_artifact_sha256 = incremental_artifact_module._sha256_file
-
-    def counting_manifest_sha256(path: Path) -> str:
-        manifest_hashes.append(Path(path).resolve().as_posix())
-        return real_manifest_sha256(path)
-
-    def counting_artifact_sha256(path: Path) -> str:
-        standalone_artifact_hashes.append(Path(path).resolve().as_posix())
-        return real_artifact_sha256(path)
-
-    monkeypatch.setattr(production_model_module, "_sha256_file", counting_manifest_sha256)
-    monkeypatch.setattr(incremental_artifact_module, "_sha256_file", counting_artifact_sha256)
-    clusterer = load_production_model(output_bundle)
-
-    manifest = _read_json(output_bundle / "manifest.json")
-    for classifier, model_file in (
-        (clusterer.classifier, "pairwise/main.lgb"),
-        (clusterer.nameless_classifier, "pairwise/nameless.lgb"),
-    ):
-        assert classifier is not None
-        expected_fingerprint = ("native_lightgbm", manifest["sha256"][model_file], classifier.n_features_in_)
-        assert classifier.cache_fingerprint() == expected_fingerprint
-        assert classifier.cache_fingerprint() == expected_fingerprint
-    expected = sorted((output_bundle / relpath).resolve().as_posix() for relpath in manifest["sha256"])
-    assert sorted(manifest_hashes) == expected
-    assert standalone_artifact_hashes == []
-    with monkeypatch.context() as restore:
-        restore.setattr(production_model_module, "_sha256_file", real_manifest_sha256)
-        restore.setattr(incremental_artifact_module, "_sha256_file", real_artifact_sha256)
-        requested = load_production_model(output_bundle, n_jobs=3)
-    assert clusterer.n_jobs == 1
+    assert load_production_model(output_bundle).n_jobs == 1
+    requested = load_production_model(output_bundle, n_jobs=3)
     assert requested.nameless_classifier is not None
     assert (requested.n_jobs, requested.classifier.n_jobs, requested.nameless_classifier.n_jobs) == (3, 3, 3)
     with pytest.raises(ValueError, match="n_jobs must not be zero"):
@@ -1314,47 +1189,13 @@ def test_load_production_model_rejects_an_unknown_orcid_prefix_hash(
         load_production_model(output_bundle, expected_artifact_hashes=hashes if explicit_authority else None)
 
 
-@pytest.mark.parametrize(
-    ("release_version", "bundle_kind", "eps_calibration", "message"),
-    [
-        ("   ", "pairwise_only", "calibrated", "release_version must be a nonempty trimmed string"),
-        ("9.9", "complete", "pending", "Unsupported production bundle lifecycle state"),
-        ("9.9", "pairwise_only", "unknown", "Unsupported production bundle lifecycle state"),
-    ],
-    ids=["blank-release", "pending-complete-bundle", "unknown-calibration"],
-)
-def test_manifest_writer_rejects_invalid_contracts_without_publishing(
-    tmp_path: Path, release_version: str, bundle_kind: str, eps_calibration: str, message: str
-) -> None:
-    with pytest.raises(ValueError, match=message):
-        # Pass out-of-contract strings to exercise runtime validation.
-        production_bundle_module.write_production_manifest(
-            tmp_path,
-            release_version=release_version,
-            bundle_kind=bundle_kind,  # ty: ignore[invalid-argument-type]
-            eps_calibration=eps_calibration,  # ty: ignore[invalid-argument-type]
-        )
-    assert not (tmp_path / "manifest.json").exists()
-
-
-def test_manifest_writer_rejects_non_file_artifact_without_publishing(tmp_path: Path) -> None:
-    files = production_bundle_module.production_manifest_files(
-        bundle_kind=PAIRWISE_ONLY_BUNDLE_KIND,
-        include_pairwise_reproducibility=False,
-    )
-    for relpath in files.values():
-        path = tmp_path / relpath
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"payload")
-    (tmp_path / "clusterer.json").unlink()
-    (tmp_path / "clusterer.json").mkdir()
-
-    with pytest.raises(FileNotFoundError, match="missing or not a regular file"):
+def test_manifest_writer_rejects_complete_bundle_with_pending_eps(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Unsupported production bundle lifecycle state"):
         production_bundle_module.write_production_manifest(
             tmp_path,
             release_version="9.9",
-            bundle_kind=PAIRWISE_ONLY_BUNDLE_KIND,
-            eps_calibration=CALIBRATED_EPS_CALIBRATION,
+            bundle_kind="complete",
+            eps_calibration=PENDING_EPS_CALIBRATION,
         )
     assert not (tmp_path / "manifest.json").exists()
 

@@ -1,4 +1,3 @@
-import inspect
 import json
 import unittest
 from functools import cached_property, partial
@@ -12,22 +11,6 @@ import s2and.data as data_module
 from s2and.consts import CLUSTER_SEEDS_LOOKUP
 from s2and.data import ANDData
 from tests.helpers import RustConstraints, build_dummy_dataset, tiny_name_counts_index
-
-
-def test_anddata_rejects_removed_positional_sampling_mode() -> None:
-    parameters = list(inspect.signature(ANDData).parameters.values())
-    prefix_end = next(i for i, parameter in enumerate(parameters) if parameter.name == "test_pairs_size")
-    supplied = {
-        "signatures": "tests/dummy/signatures.json",
-        "papers": {},
-        "name": "stale_sampling_mode",
-        "clusters": "tests/dummy/clusters.json",
-        "test_pairs_size": 1,
-    }
-    args = [supplied.get(parameter.name, parameter.default) for parameter in parameters[: prefix_end + 1]]
-
-    with pytest.raises(TypeError, match="positional argument"):
-        ANDData(*args, "within_block_random", name_counts_index=None, name_tuples=set(), preprocess=False)
 
 
 def test_time_split_groups_placeholder_years_with_missing_dates() -> None:

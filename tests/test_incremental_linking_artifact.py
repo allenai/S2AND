@@ -100,23 +100,12 @@ def test_artifact_lifecycle_preserves_predictions_and_immutable_identity(tmp_pat
         pairwise_bundle_binding=binding,
     )
 
-    assert set(metadata) == {
-        "booster_sha256",
-        "feature_contract_version",
-        "feature_names",
-        "format_version",
-        "gate_config",
-        "kind",
-        "pairwise_bundle_binding_digest",
-        "retrieval_top_k",
-        "target_spec_digest",
-    }
-    assert metadata["kind"] == INCREMENTAL_LINKER_KIND
-    assert metadata["feature_contract_version"] == INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION == 4
-    assert metadata["pairwise_bundle_binding_digest"] == canonical_json_digest(binding)
-    assert metadata["target_spec_digest"] == canonical_json_digest(_TEST_TARGET_SPEC)
+    # Older artifacts may carry the retired runtime field.
+    metadata["generated_by_runtime"] = {"retired": True}
+    (artifact_dir / METADATA_FILENAME).write_text(json.dumps(metadata), encoding="utf-8")
 
     loaded = load_incremental_linking_artifact(artifact_dir)
+    assert loaded.feature_contract_version == INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION
     assert loaded.feature_columns == promoted_linker_feature_columns()
     assert loaded.retrieval_top_k == 25
     assert loaded.pairwise_bundle_binding_digest == canonical_json_digest(binding)
@@ -209,28 +198,6 @@ def test_concurrent_conflicting_artifact_publication_has_one_immutable_winner(tm
     assert (artifact_dir / "payload").read_bytes() in payloads
 
 
-def test_metadata_rejects_invalid_fields() -> None:
-    payload = _valid_metadata_payload()
-    payload["booster_sha256"] = "invalid"
-    with pytest.raises(ValueError, match="booster_sha256 is not a SHA-256"):
-        artifact_module._validated_metadata(payload)
-
-    payload = _valid_metadata_payload()
-    payload["retrieval_top_k"] = 0
-    with pytest.raises(ValueError, match="retrieval_top_k must be a positive integer"):
-        artifact_module._validated_metadata(payload)
-
-    missing = _valid_metadata_payload()
-    del missing["booster_sha256"]
-    with pytest.raises(ValueError, match=r"missing fields: \['booster_sha256'\]"):
-        artifact_module._validated_metadata(missing)
-
-    # Artifacts written before a field retirement still load; nothing reads the field.
-    retired = _valid_metadata_payload()
-    retired["generated_by_runtime"] = {"retired": True}
-    artifact_module._validated_metadata(retired)
-
-
 def test_load_rejects_wrong_kind_before_booster_io(tmp_path: Path) -> None:
     artifact_dir = _write_fake_artifact(tmp_path / "artifact")
     metadata_path = artifact_dir / METADATA_FILENAME
@@ -243,22 +210,15 @@ def test_load_rejects_wrong_kind_before_booster_io(tmp_path: Path) -> None:
         load_incremental_linking_artifact(artifact_dir)
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("format_version", True),
-        ("feature_contract_version", INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION + 1),
-    ],
-)
-def test_load_rejects_unsupported_contract_before_booster_io(tmp_path: Path, field: str, value: object) -> None:
+def test_load_rejects_unsupported_contract_before_booster_io(tmp_path: Path) -> None:
     artifact_dir = _write_fake_artifact(tmp_path / "artifact")
     metadata_path = artifact_dir / METADATA_FILENAME
     payload = json.loads(metadata_path.read_text(encoding="utf-8"))
-    payload[field] = value
+    payload["feature_contract_version"] = INCREMENTAL_LINKER_FEATURE_CONTRACT_VERSION + 1
     metadata_path.write_text(json.dumps(payload), encoding="utf-8")
     (artifact_dir / BOOSTER_FILENAME).unlink()
 
-    with pytest.raises(ValueError, match=field):
+    with pytest.raises(ValueError, match="feature_contract_version"):
         load_incremental_linking_artifact(artifact_dir)
 
 

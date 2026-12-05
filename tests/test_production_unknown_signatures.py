@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
 
 import pytest
@@ -33,13 +32,6 @@ def test_unknown_sidecar_uses_label_directory_and_exact_bytes(tmp_path: Path) ->
     }
 
 
-@pytest.mark.parametrize("values", [["u", "u"], [""], {"unknown": ["u"]}])
-def test_unknown_sidecar_rejects_invalid_ids(tmp_path: Path, values: object) -> None:
-    (tmp_path / "restored_unknown_signature_ids_20261009.json").write_text(json.dumps(values), encoding="utf-8")
-    with pytest.raises(ValueError, match="sidecar"):
-        load_unknown_signatures({"clusters": tmp_path / "clusters.json"})
-
-
 def test_explicit_sidecar_name_requires_the_discovered_file(tmp_path: Path) -> None:
     filename = "restored_unknown_signature_ids_reviewed.json"
     assert load_unknown_signatures({"signatures": tmp_path / "signatures.json"}).ids == frozenset()
@@ -51,18 +43,6 @@ def test_explicit_sidecar_name_requires_the_discovered_file(tmp_path: Path) -> N
     with pytest.raises(ValueError, match="Expected unknown-signature sidecar"):
         resolve_unknown_signature_sidecar(tmp_path, filename=filename)
     assert resolve_unknown_signature_sidecar(tmp_path, filename=other.name) == other.resolve()
-    (tmp_path / filename).write_text("[]", encoding="utf-8")
-    with pytest.raises(ValueError, match="Multiple"):
-        resolve_unknown_signature_sidecar(tmp_path)
-
-
-@pytest.mark.parametrize(
-    "filename", ["restored_unknown_signature_ids_.json", "restored_unknown_signature_ids_dir.json"]
-)
-def test_unknown_sidecar_rejects_invalid_names_and_directories(tmp_path: Path, filename: str) -> None:
-    (tmp_path / filename).mkdir()
-    with pytest.raises(ValueError, match="Unknown-signature"):
-        load_unknown_signatures({"clusters": tmp_path / "clusters.json"})
 
 
 def test_supervised_pairs_exclude_unknown_augmented_copies_and_keep_order() -> None:

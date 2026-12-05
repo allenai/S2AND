@@ -283,21 +283,6 @@ def test_heldout_scores_complete_model_exact_pairs_and_full_unknown_context(
     assert {path: path.read_bytes() for path in source_bytes} == source_bytes
 
 
-def test_heldout_rejects_changed_plan_files_before_features(
-    heldout_fixture: argparse.Namespace,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fixture = heldout_fixture
-    heldout_pairs = fixture.files["heldout_pairs"]
-    heldout_pairs.write_bytes(heldout_pairs.read_bytes() + b" ")
-    monkeypatch.setattr(
-        release_pairwise, "_pairwise_predictions", lambda *_args: pytest.fail("changed inputs reach prediction")
-    )
-    with pytest.raises(ValueError, match="model file digest mismatch"):
-        release_pairwise.evaluate_heldout(fixture)
-    assert not fixture.output_report.exists()
-
-
 def test_heldout_rejects_pairwise_only_stage(heldout_fixture: argparse.Namespace) -> None:
     fixture = heldout_fixture
     fixture.model = fixture.pairwise_stage

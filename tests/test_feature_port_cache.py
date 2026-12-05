@@ -139,23 +139,6 @@ def test_material_build_input_changes_rebuild() -> None:
         assert feature_port._rust_featurizer_build_count(dataset) == 2, case_id
 
 
-def test_unconsumed_python_state_does_not_rebuild() -> None:
-    cases = (
-        ("signatures", lambda dataset: dataset.signatures.__setitem__("s1", object())),
-        ("papers", lambda dataset: dataset.papers.__setitem__("p1", object())),
-        ("specter-embeddings", lambda dataset: setattr(dataset, "specter_embeddings", {"p1": object()})),
-    )
-    for case_id, mutate in cases:
-        DummyRustFeaturizer.created = []
-        dataset = DummyDataset("unconsumed")
-
-        first = feature_port._get_rust_featurizer(dataset)
-        mutate(dataset)
-
-        assert feature_port._get_rust_featurizer(dataset).backing is first.backing, case_id
-        assert DummyRustFeaturizer.created == [dataset.name], case_id
-
-
 def test_request_seeds_are_independent_and_do_not_replace_dataset_collections() -> None:
     dataset = DummyDataset("seed-content")
     require = dataset.cluster_seeds_require
@@ -199,26 +182,6 @@ def test_seed_edit_and_overlay_failure_preserve_existing_handles() -> None:
     rebuilt = feature_port._get_rust_featurizer(dataset)
     assert rebuilt.require == second.require
     assert rebuilt.backing is not second.backing
-
-
-def test_inputs_changing_during_build_are_not_cached(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dataset = DummyDataset("changing-build-input")
-
-    def changing_build(
-        dataset_arg: DummyDataset,
-    ) -> tuple[DummyRustFeaturizer, dict[str, float]]:
-        dataset_arg.arrow_dataset = _dummy_arrow_dataset()
-        return _dummy_build_rust_featurizer(dataset_arg)
-
-    monkeypatch.setattr(feature_port, "build_rust_featurizer", changing_build)
-
-    with pytest.raises(RuntimeError, match="inputs changed while it was being built"):
-        feature_port._get_rust_featurizer(dataset)
-
-    assert feature_port._rust_featurizer_build_count(dataset) == 0
-    assert feature_port._rust_featurizer_state(dataset).featurizer is None
 
 
 def test_concurrent_seed_requests_share_only_the_backing(

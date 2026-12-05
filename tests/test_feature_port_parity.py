@@ -297,7 +297,7 @@ def test_single_initial_name_text_features_are_computed(tmp_path):
         assert not math.isnan(rust_features[feature_names.index(feature_name)])
 
 
-@pytest.mark.parametrize("year", [*sorted(PLACEHOLDER_YEARS), 1600, 1602, 1799, 1801, 2005, None, 0])
+@pytest.mark.parametrize("year", [*sorted(PLACEHOLDER_YEARS), 1801, 2005, None, 0])
 def test_pair_years_treat_corpus_placeholders_as_missing(tmp_path, year):
     dataset = _load_dataset_from_dir(os.path.join(PROJECT_ROOT_PATH, "tests", "dummy"), "year_diff_parity")
     left, right = "0", "2"

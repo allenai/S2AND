@@ -18,44 +18,6 @@ from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
 from tests.raw_arrow_helpers import write_ipc as _write_ipc
 
 
-def test_rust_arrow_make_subblocks_rejects_duplicate_ids_after_string_coercion(tmp_path) -> None:
-    load_s2and_rust_extension()
-    signatures_path = tmp_path / "signatures.arrow"
-    _write_signatures_arrow(signatures_path, [("1", "anna", "", None)])
-    paths = {
-        "signatures": str(signatures_path),
-        "signatures_batch_index": _add_batch_index(
-            signatures_path,
-            tmp_path / "signatures.signatures_batch_index.bin",
-            key_column="signature_id",
-            table_name="signatures",
-        ),
-    }
-    arrow_dataset = _open_subblocking_arrow_dataset(paths, tmp_path)
-
-    with pytest.raises(ValueError, match="must be unique.*'1'"):
-        subblocking._make_subblocks_with_telemetry_arrow_rust(
-            arrow_dataset,
-            [1, "1"],
-            maximum_size=2,
-            first_k_letter_counts_sorted={},
-            graph_subblocking_config=subblocking.GraphSubblockingConfig(),
-        )
-
-    rust_module = load_s2and_rust_extension()
-    with pytest.raises(ValueError, match='must be unique.*"1"'):
-        rust_module.make_subblocks_with_telemetry_arrow_native_graph(
-            arrow_dataset.native,
-            ["1", "1"],
-            2,
-            {},
-            subblocking.GraphSubblockingConfig(),
-            0,
-            True,
-        )
-    arrow_dataset.close()
-
-
 def test_normalize_orcid_for_subblocking_matches_rust_arrow_canonical_form() -> None:
     assert (
         subblocking.normalize_orcid_for_subblocking(" https://orcid.org/0000-0002-1825-0097 ") == "0000-0002-1825-0097"

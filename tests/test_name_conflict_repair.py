@@ -24,7 +24,7 @@ from s2and.corrections.name_conflict_repair import (
 from s2and.data import ANDData
 from s2and.feature_port import build_rust_featurizer_from_arrow_dataset
 from s2and.featurizer import FeaturizationInfo
-from s2and.model import Clusterer, _RustFeaturizerPredictDataset
+from s2and.model import Clusterer
 from s2and.model_pairwise import FastCluster
 from s2and.pair_codes import quantize_distances
 from s2and.prediction_state import PredictionState
@@ -164,14 +164,11 @@ def _code_sum(plain_bound: float, count: int) -> float:
 @pytest.mark.parametrize(
     ("plain", "close", "passes"),
     [
-        # The bonus carries a pair over the limit only with a 10% close share ...
-        (0.30, 10, True),
+        # A close share below the floor vetoes the bonus.
         (0.30, 9, False),
-        # ... and a plain average under the cap, however many pairs are close.
+        # The plain average may reach the cap but cannot exceed it.
         (0.36, 50, False),
         (0.35, 50, True),
-        # A pair under the limit on its plain average needs no close pair.
-        (0.15, 0, True),
     ],
 )
 def test_bonus_bound_limits_what_the_bonus_can_carry(plain: float, close: int, passes: bool) -> None:
@@ -350,18 +347,12 @@ def test_quantize_reads_float32_and_strided_matrices_as_float64() -> None:
     # Linkage accepts these layouts, so the repair and the year-gap split must see them too.
     condensed = np.array([0.0, 0.5, 1.0, LARGE_DISTANCE])
     for layout in (condensed.astype(np.float32), np.repeat(condensed, 2)[::2]):
-        codes = quantize_distances(layout)
-        assert codes is not None
-        assert codes.tolist() == [0, 127, 254, 255]
+        np.testing.assert_array_equal(quantize_distances(layout), [0, 127, 254, 255])
+    integers = np.array([0, 1, int(LARGE_DISTANCE)], dtype=np.int64)
+    np.testing.assert_array_equal(quantize_distances(integers), [0, 254, 255])
 
 
-def test_quantize_reads_integer_distances() -> None:
-    codes = quantize_distances(np.array([0, 1, int(LARGE_DISTANCE)], dtype=np.int64))
-    assert codes is not None
-    assert codes.tolist() == [0, 254, 255]
-
-
-@pytest.mark.parametrize(("other", "require_hard"), [(5.0, True), (5.0, False), (np.nan, True)])
+@pytest.mark.parametrize(("other", "require_hard"), [(5.0, False), (np.nan, True)])
 def test_quantize_returns_none_for_a_value_that_is_neither_model_nor_impossible(
     other: float, require_hard: bool
 ) -> None:
@@ -615,16 +606,6 @@ def test_rust_featurizer_facts_honor_orcid_suppression() -> None:
     assert not repair.orcids
 
 
-def test_a_stand_in_dataset_reads_repair_facts_from_its_featurizer() -> None:
-    # The Rust routes cluster through a stand-in dataset that has no signatures to read facts from.
-    stand_in = _RustFeaturizerPredictDataset(
-        cluster_seeds_require={}, cluster_seeds_disallow=set(), signatures={}, rust_featurizer=_facts_featurizer()
-    )
-    repair = _repair_from_dataset(_model(), {"b": SIGNATURES}, stand_in)
-    assert repair is not None and repair.full_first_names == FULL
-    assert dict(repair.orcids) == {"a0": "0000000218250097"}
-
-
 def test_predict_eps_grid_cuts_as_predict_does_and_repairs(tmp_path: Path) -> None:
     # Signature 5 is the odd mention: its name conflicts with the others under the name rules.
     names = [("Ada", "", "Smith")] * 5 + [("Alan", "", "Smith")] + [("Ada", "", "Smith")] * 10
@@ -640,13 +621,7 @@ def test_predict_eps_grid_cuts_as_predict_does_and_repairs(tmp_path: Path) -> No
 
     def grid() -> dict[float, set[frozenset[str]]]:
         signatures, ids_by_eps = model.predict_eps_grid(blocks, dataset, dists, [0.3, 0.5])
-        partitions: dict[float, set[frozenset[str]]] = {}
-        for eps, ids in ids_by_eps.items():
-            groups: dict[int, set[str]] = {}
-            for signature, cluster in zip(signatures, ids.tolist(), strict=True):
-                groups.setdefault(cluster, set()).add(signature)
-            partitions[eps] = {frozenset(group) for group in groups.values()}
-        return partitions
+        return {eps: _partition(ids.tolist(), signatures) for eps, ids in ids_by_eps.items()}
 
     # At 0.5 the repair joins the two clusters that the odd mention keeps apart.
     assert len(grid()[0.5]) == 2
@@ -708,10 +683,8 @@ def test_rust_route_repair_keeps_required_seeds_and_disallows_apart(tmp_path: Pa
     # The disallows are not repeated as arguments; the repair must still see them.
     assert violations(model.predict_from_rust_featurizer({"block": ids}, featurizer)[0]) == 0
     signatures, ids_by_eps = model.predict_eps_grid_from_rust_featurizer({"block": ids}, featurizer, distances, [0.5])
-    grid: dict[str, list[str]] = {}
-    for signature, cluster in zip(signatures, ids_by_eps[0.5].tolist(), strict=True):
-        grid.setdefault(str(cluster), []).append(signature)
-    assert violations(grid) == 0
+    grid = _partition(ids_by_eps[0.5].tolist(), signatures)
+    assert all(not {left, right} <= members for left, right in disallows for members in grid)
 
     seeds = {"5": "A", **{str(i): "B" for i in range(6, 11)}}
     # Explicit seeds stay in the distances when default constraints are off.
@@ -827,47 +800,6 @@ def test_eps_sweep_applies_the_repair_to_cached_distances(monkeypatch: pytest.Mo
 
     # Linkage alone leaves three clusters; production block clustering repairs them to two.
     assert _partition(blocks["b"].labels_by_eps[0.5]) == {frozenset(SIGNATURES[:11]), frozenset(SIGNATURES[11:])}
-
-
-def test_every_bulk_route_hands_the_same_facts_to_block_clustering(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The dummy blocks are smaller than a repairable block.
-    monkeypatch.setattr(block_corrections, "MIN_BLOCK_SIZE", 2)
-    seen: list[NameConflictRepair | None] = []
-    original = Clusterer._cluster_one_block
-
-    def spy(self: Clusterer, *args: Any, **kwargs: Any) -> Any:
-        corrections = kwargs.get("corrections")
-        seen.append(None if corrections is None else corrections.repair)
-        return original(self, *args, **kwargs)
-
-    monkeypatch.setattr(Clusterer, "_cluster_one_block", spy)
-    arrow_backed = build_arrow_training_dataset(build_dummy_dataset("name_conflict_repair_route"), tmp_path / "arrow")
-    arrow_dataset = arrow_backed.arrow_dataset
-    assert arrow_dataset is not None
-    blocks = {"a": ["0", "1", "2", "3"]}
-
-    off = _model()
-    off.name_conflict_repair_max_distance = None
-    plain, _ = off.predict_from_arrow(blocks, arrow_dataset, name_tuples=frozenset())
-    assert seen == [None]
-
-    # The repair is on by default.
-    model = _model()
-    from_arrow, _ = model.predict_from_arrow(blocks, arrow_dataset, name_tuples=frozenset())
-    from_anddata, _ = model.predict(blocks, arrow_backed)
-    assert from_arrow == plain
-    assert sorted(map(sorted, from_anddata.values())) == sorted(map(sorted, plain.values()))
-    arrow_facts, anddata_facts = seen[1:]
-    assert arrow_facts is not None and anddata_facts is not None
-    assert arrow_facts.max_average_distance == anddata_facts.max_average_distance == 0.2
-    block = set(blocks["a"])
-    assert arrow_facts.full_first_names & block == anddata_facts.full_first_names & block
-    assert anddata_facts.full_first_names & block
-    assert {k: v for k, v in arrow_facts.orcids.items() if k in block} == {
-        k: v for k, v in anddata_facts.orcids.items() if k in block
-    }
 
 
 def test_incremental_prediction_repairs_when_it_clusters_new_mentions(

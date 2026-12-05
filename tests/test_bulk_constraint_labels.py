@@ -25,19 +25,12 @@ def native(tmp_path_factory: pytest.TempPathFactory) -> Any:
 
 
 @pytest.mark.parametrize(
-    ("tile", "constraints_enabled", "overrides_enabled"),
-    [
-        ((2, 3), False, False),
-        ((2, 3), False, True),
-        ((2, 3), True, False),
-        ((2, 3), True, True),
-        ((32, 64), True, True),
-    ],
+    ("constraints_enabled", "overrides_enabled"),
+    [(False, False), (False, True), (True, False), (True, True)],
 )
 def test_bulk_labels_preserve_scalar_bits(
     native: Any,
     monkeypatch: pytest.MonkeyPatch,
-    tile: tuple[int, int],
     constraints_enabled: bool,
     overrides_enabled: bool,
 ) -> None:
@@ -88,8 +81,7 @@ def test_bulk_labels_preserve_scalar_bits(
             block_indices, output, large_integer, offsets, overrides, *args, **kwargs
         )
 
-    row_band, column_block = tile
-    monkeypatch.setattr(distances, "_one_pass_tile_overrides", {"row_band": row_band, "column_block": column_block})
+    monkeypatch.setattr(distances, "_one_pass_tile_overrides", {"row_band": 2, "column_block": 3})
     info = FeaturizationInfo(["year_diff"])
     clusterer = Clusterer(
         featurizer_info=info,

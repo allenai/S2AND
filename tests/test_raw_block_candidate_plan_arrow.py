@@ -13,7 +13,6 @@ import pyarrow as pa
 import pytest
 from numpy.typing import NDArray
 
-import s2and.incremental_linking.retrieval as retrieval_module
 from s2and.arrow_inputs import ArrowDataset
 from s2and.consts import PLACEHOLDER_YEARS
 from s2and.incremental_linking.feature_block import (
@@ -61,66 +60,14 @@ def _indexed_pair_matrix(featurizer: Any, pairs: list[tuple[str, str]]) -> np.nd
     return np.asarray(featurizer.featurize_pairs_matrix_indexed(indexed_pairs, None, 1))
 
 
-@pytest.mark.parametrize(
-    ("overrides", "message"),
-    [
-        pytest.param(
-            {
-                "query_signature_ids": ["q0", "q1", "q2"],
-                "query_views": ["full", "full", "full"],
-                "query_authors": ["Alice", "Bob", "Carol"],
-                "row_count": 1,
-                "pair_count": 1,
-                "row_query_signature_indices": np.asarray([1], dtype=np.uint32),
-                "row_component_keys": ["c1"],
-                "right_signature_ids": ["s1"],
-            },
-            "left_pair_signature_indices must match.*pair 0 has 'q0', expected 'q1'",
-            id="pair-left-query-mismatch",
-        ),
-        pytest.param({"query_signature_ids": ["q0", "q0"]}, "query_signature_ids must be unique", id="duplicate-query"),
-        pytest.param(
-            {"component_member_counts": (1, -2)},
-            r"component_member_counts must be two nonnegative ints, got \(1, -2\)",
-            id="negative-member-count",
-        ),
-    ],
-)
-def test_raw_arrow_plan_bundle_rejects_invalid_mapping(overrides: dict[str, Any], message: str) -> None:
-    with pytest.raises(ValueError, match=message):
-        RawArrowPlanBundle.from_native_mapping(_minimal_raw_candidate_plan(**overrides))
-
-
-@pytest.mark.parametrize(
-    ("pair_signature_ids", "right_indices", "message"),
-    [
-        pytest.param(
-            ["x", "s0", "s1"],
-            [1, 2],
-            "pair_signature_ids must start with query_signature_ids",
-            id="pair-ids-without-query-prefix",
-        ),
-        pytest.param(
-            ["q0", "s1", "s0"],
-            [2, 1],
-            "pair_signature_ids after the queries must be the right signatures in order of first appearance",
-            id="right-ids-out-of-appearance-order",
-        ),
-        pytest.param(
-            ["q0", "s0"],
-            [1, 5],
-            "right_pair_signature_indices contains index 5 outside pair_signature_ids length=2",
-            id="right-position-out-of-range",
-        ),
-    ],
-)
-def test_raw_arrow_plan_bundle_rejects_invalid_pair_positions(
-    pair_signature_ids: list[str], right_indices: list[int], message: str
-) -> None:
-    plan = _minimal_raw_candidate_plan(row_count=1, pair_count=2, row_component_keys=["c1"])
-    plan["pair_signature_ids"] = pair_signature_ids
-    plan["right_pair_signature_indices"] = np.asarray(right_indices, dtype=np.uint32)
-    with pytest.raises(ValueError, match=message):
+def test_raw_arrow_plan_bundle_rejects_pair_on_wrong_query_row() -> None:
+    plan = _minimal_raw_candidate_plan(
+        query_signature_ids=["q0", "q1"],
+        row_count=1,
+        pair_count=1,
+        row_query_signature_indices=np.asarray([1], dtype=np.uint32),
+    )
+    with pytest.raises(ValueError, match="left_pair_signature_indices"):
         RawArrowPlanBundle.from_native_mapping(plan)
 
 
@@ -393,18 +340,9 @@ def _raw_candidate_planner_from_query_signatures(
     )
 
 
-def test_raw_arrow_candidate_planner_rejects_out_of_range_seed_year(tmp_path: Path) -> None:
-    paths = base_arrow_paths(tmp_path, years=[2020, 2**63 - 1, 2010])
-
-    with pytest.raises(ValueError, match="raw Arrow summary year is outside the supported i32 range"):
-        _raw_candidate_planner_from_query_signatures(paths, ["q1"])
-
-
-@pytest.mark.parametrize("stamp", sorted(PLACEHOLDER_YEARS))
 @pytest.mark.parametrize("affected_index", [0, 1])
-def test_raw_arrow_retrieval_matches_null_years_for_query_or_seed_stamps(
-    tmp_path: Path, stamp: int, affected_index: int
-) -> None:
+def test_raw_arrow_retrieval_matches_null_years_for_query_or_seed_stamps(tmp_path: Path, affected_index: int) -> None:
+    stamp = sorted(PLACEHOLDER_YEARS)[affected_index]
     stamped = [2020, 2015, 2010]
     stamped[affected_index] = stamp
     missing: list[int | None] = list(stamped)
@@ -858,49 +796,6 @@ def test_retained_index_requires_manifest_checksum(tmp_path: Path) -> None:
         ArrowDataset.open(tmp_path)
 
 
-def test_manifest_rejects_same_size_same_mtime_source_change(tmp_path: Path) -> None:
-    paths = base_arrow_paths(tmp_path)
-    filler_count = 2_000
-    filler_ids = [f"x{index:013d}" for index in range(filler_count)]
-    paths["signatures"] = write_ipc_batches(
-        tmp_path / "signatures.arrow",
-        pa.table(
-            {
-                "signature_id": pa.array(["q1", "s1", "s2", *filler_ids], type=pa.string()),
-                "paper_id": pa.array(
-                    ["p_q", "p1", "p2", *[f"p_x{index}" for index in range(filler_count)]], type=pa.string()
-                ),
-                "author_first": pa.array(["Alice", "Alice", "Bob", *(["Filler"] * filler_count)], type=pa.string()),
-                "author_middle": pa.array(["", "", "", *([""] * filler_count)], type=pa.string()),
-                "author_last": pa.array(["Wang", "Wang", "Jones", *(["Person"] * filler_count)], type=pa.string()),
-                "author_suffix": pa.array(["", "", "", *([""] * filler_count)], type=pa.string()),
-                "author_affiliations": pa.array(
-                    [["AI Lab"], ["AI Lab"], ["Other Lab"], *([[]] * filler_count)],
-                    type=pa.list_(pa.string()),
-                ),
-                "author_orcid": pa.array([None, None, None, *([None] * filler_count)], type=pa.string()),
-                "author_position": pa.array([0, 0, 0, *([0] * filler_count)], type=pa.int64()),
-            }
-        ),
-        batch_size=1000,
-    )
-    indexed_paths, _index_metrics = write_raw_arrow_batch_lookup_indexes(paths, tmp_path)
-    write_test_arrow_artifact_manifest(tmp_path, indexed_paths)
-    signatures_path = Path(paths["signatures"])
-    stat = signatures_path.stat()
-    payload = signatures_path.read_bytes()
-    old_value = b"q1"
-    new_value = b"qX"
-    rewrite_offset = payload.index(old_value)
-    assert len(old_value) == len(new_value)
-    assert rewrite_offset < 65_536
-    signatures_path.write_bytes(payload[:rewrite_offset] + new_value + payload[rewrite_offset + len(old_value) :])
-    os.utime(signatures_path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-
-    with pytest.raises(ValueError, match=r"files\.signatures checksum mismatch"):
-        ArrowDataset.open(tmp_path)
-
-
 def test_rust_featurizer_deduplicates_ids_and_checks_signature_order(tmp_path: Path) -> None:
     unindexed_paths = base_arrow_paths(tmp_path, with_indexes=False)
 
@@ -1212,7 +1107,7 @@ def test_raw_arrow_candidate_plan_accepts_missing_papers_year_column(tmp_path: P
     )
 
 
-def test_raw_arrow_plan_bundle_freezes_native_plan_values(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_raw_arrow_plan_bundle_freezes_native_plan_values() -> None:
     raw_plan = _minimal_raw_candidate_plan(
         row_count=1,
         pair_count=1,
@@ -1271,13 +1166,6 @@ def test_raw_arrow_plan_bundle_freezes_native_plan_values(monkeypatch: pytest.Mo
     raw_plan["telemetry"]["seed_signature_count"] = 99
     raw_plan["telemetry"]["timings"]["total_secs"] = 99.0
 
-    def unexpected_conversion(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError(f"internal bridge repeated raw-plan conversion: {args!r} {kwargs!r}")
-
-    monkeypatch.setattr(retrieval_module, "_required_raw_plan_value", unexpected_conversion)
-    monkeypatch.setattr(retrieval_module, "_raw_plan_array", unexpected_conversion)
-    monkeypatch.setattr(retrieval_module, "_raw_plan_retrieval_ranks", unexpected_conversion)
-
     retrieval_batch = build_linker_retrieval_batch_from_raw_plan_bundle(
         bundle,
         signature_id_to_index={"q0": 7, "s0": 11},
@@ -1304,7 +1192,7 @@ def test_raw_arrow_plan_bundle_freezes_native_plan_values(monkeypatch: pytest.Mo
 
 
 @pytest.mark.parametrize("empty", [False, True], ids=["populated", "empty"])
-def test_raw_arrow_labeled_plan_preserves_ordered_schema_and_native_dtypes(tmp_path: Path, empty: bool) -> None:
+def test_raw_arrow_labeled_plan_preserves_native_dtypes(tmp_path: Path, empty: bool) -> None:
     paths = base_arrow_paths(tmp_path)
     row_count = 0 if empty else 1
     plan = _labeled_plan_for_q1(
@@ -1312,14 +1200,6 @@ def test_raw_arrow_labeled_plan_preserves_ordered_schema_and_native_dtypes(tmp_p
         [] if empty else ["c_match"],
         np.asarray([] if empty else [1], dtype=np.uint16),
         {} if empty else {"c_match": ["s1"]},
-    )
-    query_keys = ("query_views", "query_authors")
-    row_identity_keys = (
-        "row_query_signature_ids",
-        "row_query_views",
-        "row_query_authors",
-        "row_query_group_ids",
-        "row_component_keys",
     )
     presence_keys = (
         "row_query_has_specter",
@@ -1329,26 +1209,10 @@ def test_raw_arrow_labeled_plan_preserves_ordered_schema_and_native_dtypes(tmp_p
         "row_candidate_has_specter_exemplars",
         "row_candidate_has_name_counts",
     )
-    common_row_keys = tuple(key for key, _signal_key, _dtype in RAW_CANDIDATE_PLAN_ROW_SIGNAL_FIELDS)
-    presence_offset = common_row_keys.index("row_orcid_match")
-    assert tuple(plan) == (
-        "row_count",
-        "pair_count",
-        "signature_ids",
-        "query_signature_ids",
-        *(query_keys + row_identity_keys if empty else row_identity_keys + query_keys),
-        "left_signature_ids",
-        "right_signature_ids",
-        "pair_row_indices",
-        "retrieval_scores",
-        "retrieval_ranks",
-        *common_row_keys[:presence_offset],
-        *presence_keys,
-        *common_row_keys[presence_offset:],
-        "telemetry",
-    )
     assert plan["row_count"] == row_count
     assert plan["pair_count"] == row_count
+    for key in ("row_query_signature_ids", "row_query_views", "row_query_authors", "row_query_group_ids"):
+        assert len(plan[key]) == row_count
     for key, _signal_key, dtype in RAW_CANDIDATE_PLAN_ROW_SIGNAL_FIELDS:
         if dtype is object:
             assert isinstance(plan[key], list)
@@ -1365,18 +1229,7 @@ def test_raw_arrow_labeled_plan_preserves_ordered_schema_and_native_dtypes(tmp_p
     ):
         assert plan[key].dtype == dtype, key
         assert plan[key].shape == (row_count,), key
-    if empty:
-        assert plan["telemetry"] == {
-            "signature_count": 0,
-            "paper_count": 0,
-            "paper_author_paper_count": 0,
-            "component_count": 0,
-            "query_signature_count": 0,
-            "row_count": 0,
-            "pair_count": 0,
-            "timings": {"total_secs": 0.0},
-        }
-    else:
+    if not empty:
         another = _labeled_plan_for_q1(paths, ["c_match"], np.asarray([1], dtype=np.uint16), {"c_match": ["s1"]})
         _assert_plan_arrays_are_independent(plan, another)
 

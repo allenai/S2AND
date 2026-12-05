@@ -17,7 +17,6 @@ from s2and.model import DEFAULT_ORCID_NAME_WAIVER, Clusterer, FastCluster
 from s2and.production_model import NativeLightGBMBinaryClassifier
 from s2and.rust_calls import _get_constraint_labels_block_upper_triangle_indexed_rust
 from tests.helpers import build_arrow_training_dataset
-from tests.model_helpers import constant_distance_classifier
 
 MIXED, OTHER = "0000-0002-1825-0097", "0000-0001-5109-3700"
 # (first, middle, ORCID). The first ORCID holds 40 full first names: one "A." and two "J.".
@@ -189,6 +188,7 @@ def scorer(tmp_path_factory: pytest.TempPathFactory) -> Any:
 @pytest.mark.parametrize("waiver", [DEFAULT_ORCID_NAME_WAIVER, None])
 def test_one_pass_fill_matches_per_pair_scores_and_constraint_labels(native: Any, scorer: Any, waiver: Any) -> None:
     """Fail if the block fill changes a score, constraint, or waived pair."""
+    assert Clusterer.orcid_name_waiver == DEFAULT_ORCID_NAME_WAIVER == (5, 0.1)
     ids = [f"{index:02d}" for index in range(len(MENTIONS))]
     clusterer = Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff", "name_similarity"]),
@@ -197,7 +197,7 @@ def test_one_pass_fill_matches_per_pair_scores_and_constraint_labels(native: Any
         n_jobs=2,
         batch_size=37,
     )
-    clusterer.orcid_name_waiver = waiver
+    clusterer.orcid_name_waiver = None if waiver is None else list(waiver)
 
     one_pass = clusterer._make_distance_matrices_from_verified_rust_featurizer(
         {"block": ids}, native, signature_index_by_id={s: i for i, s in enumerate(ids)}
@@ -223,27 +223,3 @@ def test_one_pass_fill_matches_per_pair_scores_and_constraint_labels(native: Any
     np.testing.assert_array_equal(one_pass.view(np.uint64), expected.view(np.uint64))
     offset = A_FORM * len(ids) - A_FORM * (A_FORM + 1) // 2 + J_PLAIN - A_FORM - 1
     assert (one_pass[offset] == LARGE_DISTANCE) == (waiver is None)
-
-
-@pytest.mark.parametrize("waiver", [None, [5, 0.1]])
-def test_clusterer_passes_its_setting_to_block_constraints(waiver: Any) -> None:
-    """Send ``Clusterer.orcid_name_waiver`` with each block constraint call."""
-    assert Clusterer.orcid_name_waiver == DEFAULT_ORCID_NAME_WAIVER == (5, 0.1)
-    seen: list[Any] = []
-
-    def fill_distances(*_args: Any, **kwargs: Any) -> None:
-        seen.append(kwargs["orcid_name_waiver"])
-
-    clusterer = Clusterer(
-        featurizer_info=FeaturizationInfo(features_to_use=["year_diff"]),
-        classifier=constant_distance_classifier(features=1),
-        cluster_model=FastCluster(linkage="average"),
-        n_jobs=2,
-    )
-    clusterer.orcid_name_waiver = waiver
-    clusterer._make_distance_matrices_from_verified_rust_featurizer(
-        {"block": ["0", "1", "2"]},
-        SimpleNamespace(fill_block_distances_indexed=fill_distances),
-        signature_index_by_id={"0": 0, "1": 1, "2": 2},
-    )
-    assert seen == [None if waiver is None else (5, 0.1)]

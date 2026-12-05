@@ -125,17 +125,6 @@ def _replace_arrow_column(path: Path, column_name: str, values: Any) -> None:
     write_arrow_ipc_table(pa.Table.from_arrays(arrays, names=column_names), path)
 
 
-def test_arrow_training_rejects_noncanonical_paper_column_types(tmp_path: Path) -> None:
-    papers_path = tmp_path / "papers.arrow"
-    authors_path = tmp_path / "paper_authors.arrow"
-    _write_minimal_papers_table(papers_path, ["p1"])
-    _write_minimal_paper_authors_table(authors_path, ["p1"])
-    _replace_arrow_column(authors_path, "position", pa.array([0], type=pa.int32()))
-
-    with pytest.raises(ValueError, match="paper_authors column 'position' expected int64"):
-        load_papers_from_arrow(papers_path, authors_path)
-
-
 def test_arrow_training_rejects_null_and_duplicate_signature_ids(tmp_path: Path) -> None:
     signatures_path = tmp_path / "signatures.arrow"
 

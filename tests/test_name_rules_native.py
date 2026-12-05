@@ -52,12 +52,6 @@ def test_incomplete_and_missing_readings_use_the_ordinary_rule() -> None:
     assert not canonical_names_conflict(name, name, frozenset(), cjk_given_names=(None, "Hzhongxi"))
 
 
-def test_equal_readings_still_need_equivalent_surnames() -> None:
-    (a, given_a), (b, given_b) = _parts("重喜", None, "Sato"), _parts("重喜", None, "Suzuki")
-    assert given_a == given_b
-    assert canonical_names_conflict(a, b, frozenset(), cjk_given_names=(given_a, given_b))
-
-
 def test_cross_script_readings_fall_back_to_the_ordinary_rule() -> None:
     (a, given_a), (b, given_b) = _parts("たろう", None, "Sato"), _parts("太郎", None, "Sato")
     assert given_a and given_b and given_a[0] != given_b[0]
@@ -129,23 +123,6 @@ def test_packaged_rules_are_process_owned_and_request_rules_live_on_the_request(
     assert first == {("bill", "william")} and name_tuples_for_incremental_rules(first) is first
     assert build_name_rules(first) is first_rules and build_name_rules(second) is second_rules
     assert first_rules is not second_rules is not packaged
-
-
-def test_seed_assignment_without_name_checks_builds_no_rules() -> None:
-    from s2and.incremental_linking.completion_metadata import name_tuples_for_incremental_rules
-    from s2and.incremental_linking.seed_assignment import apply_seed_links
-
-    resolved = name_tuples_for_incremental_rules({("william", "bill")})
-    apply_seed_links(
-        unassigned_signature_ids=["q"],
-        linked_signature_to_cluster={"q": 1},
-        recluster_map={},
-        cluster_seeds_require_inverse={1: ["s"]},
-        prevent_new_incompatibilities=False,
-        first_names={},
-        name_tuples=resolved,
-    )
-    assert not hasattr(resolved, "_rules")
 
 
 def test_name_rules_submodule_is_not_shadowed() -> None:

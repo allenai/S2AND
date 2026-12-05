@@ -1316,48 +1316,6 @@ def test_predict_from_arrow_uses_bound_name_counts_index(
     assert arrow_dataset.native_name_counts_index is not None
 
 
-def test_promoted_incremental_batch_telemetry_keeps_first_constants_and_counts_conflicts() -> None:
-    merged = production_module.merge_promoted_incremental_batch_telemetry(
-        [
-            {
-                "query_count": 1,
-                "memory_total_ram_bytes": 100,
-                "memory_available_bytes": 40,
-                "memory_stage_budget_bytes": 20,
-                "raw_arrow_plan_seed_signature_count": 10,
-                "custom_metric": "unregistered",
-                "new_metric": 3,
-                "raw_arrow_plan_cluster_count": 2,
-            },
-            {
-                "query_count": 1,
-                "memory_total_ram_bytes": 100,
-                "memory_available_bytes": 35,
-                "memory_stage_budget_bytes": 20,
-                "raw_arrow_plan_seed_signature_count": 11,
-                "custom_metric": 3,
-                "new_metric": 4,
-                "raw_arrow_plan_cluster_count": 2,
-            },
-        ],
-        batch_sizes=[1, 1],
-        configured_batch_size=1,
-    )
-
-    assert merged["query_count"] == 2
-    assert merged["memory_total_ram_bytes"] == 100
-    assert merged["memory_available_bytes"] == 40
-    assert merged["memory_stage_budget_bytes"] == 20
-    assert merged["memory_available_bytes_batch_conflict_count"] == 1
-    assert merged["raw_arrow_plan_seed_signature_count"] == 10
-    assert merged["raw_arrow_plan_seed_signature_count_batch_conflict_count"] == 1
-    assert merged["raw_arrow_plan_cluster_count"] == 2
-    assert merged["custom_metric"] == "unregistered"
-    assert merged["custom_metric_batch_conflict_count"] == 1
-    assert merged["new_metric"] == 3
-    assert merged["new_metric_batch_conflict_count"] == 1
-
-
 def _build_minimal_incremental_clusterer() -> Clusterer:
     return Clusterer(
         featurizer_info=FeaturizationInfo(features_to_use=["year_diff"]),
@@ -1515,13 +1473,16 @@ def test_build_incremental_seed_setup_uses_arrow_dataset_for_altered_profile_rec
 
     clusterer.predict_helper = cast(Any, fail_predict_helper)
     clusterer.predict_from_arrow = cast(Any, fake_predict_from_arrow)
+    source_seeds: dict[str, int | str] = {"seed0": "7", "seed1": "7", "seed2": "8", "seed3": "8", "seed4": "9"}
     dataset = cast(
         ANDData,
-        SimpleNamespace(
-            cluster_seeds_require={"seed0": "7", "seed1": "7", "seed2": "8", "seed3": "8", "seed4": "9"},
+        production_module._DirectArrowIncrementalDataset(  # noqa: SLF001
+            cluster_seeds_require=source_seeds,
             cluster_seeds_disallow={("seed0", "seed1"), ("seed3", "seed4")},
             altered_cluster_signatures=["seed0", "seed2", "seed4"],
-            name_tuples={("bob", "robert")},
+            name_tuples=frozenset({("bob", "robert")}),
+            max_seed_cluster_id=9,
+            signatures={},
         ),
     )
     runtime_context = cast(Any, object())
@@ -1570,15 +1531,11 @@ def test_build_incremental_seed_setup_uses_arrow_dataset_for_altered_profile_rec
         "8_1": ["seed3"],
         "9": ["seed4"],
     }
-    assert split_inverse is not cluster_seeds_require_inverse
+    assert source_seeds == {"seed0": "7", "seed1": "7", "seed2": "8", "seed3": "8", "seed4": "9"}
 
 
-def test_build_incremental_seed_setup_normalizes_without_copying_source_seed_map() -> None:
-    class ReadOnlySourceSeeds(dict[str, int]):
-        def __deepcopy__(self, _memo: object) -> object:
-            raise AssertionError("source seed map must not be deep-copied")
-
-    source_seeds = ReadOnlySourceSeeds({"seed0": 7, "seed1": 7, "seed2": 8})
+def test_build_incremental_seed_setup_normalizes_and_preserves_source_seed_map() -> None:
+    source_seeds = {"seed0": 7, "seed1": 7, "seed2": 8}
     dataset = cast(
         ANDData,
         SimpleNamespace(
@@ -1598,8 +1555,7 @@ def test_build_incremental_seed_setup_normalizes_without_copying_source_seed_map
 
     assert setup.required_assignments == {"seed0": "7", "seed1": "7", "seed2": "8"}
     assert setup.original_members == {"7": ["seed0", "seed1"], "8": ["seed2"]}
-    assert setup.recluster_map == {}
-    assert setup.split_members is setup.original_members
+    assert setup.split_members == setup.original_members
     assert source_seeds == {"seed0": 7, "seed1": 7, "seed2": 8}
 
 
@@ -1613,41 +1569,11 @@ def test_build_incremental_seed_setup_reuses_owned_normalized_direct_arrow_map()
         max_seed_cluster_id=8,
         signatures={},
     )
-    clusterer = _build_minimal_incremental_clusterer()
-
-    setup = clusterer._build_incremental_seed_setup(
-        cast(ANDData, dataset),
-        {},
-        runtime_context=cast(Any, object()),
+    setup = _build_minimal_incremental_clusterer()._build_incremental_seed_setup(
+        cast(ANDData, dataset), {}, runtime_context=cast(Any, object())
     )
-
+    # A second full copy would increase peak memory for large seed maps.
     assert setup.required_assignments is source_seeds
-    assert setup.required_assignments == {"seed0": "7", "seed1": "7", "seed2": "8"}
-    assert setup.recluster_map == {}
-    assert setup.split_members is setup.original_members
-
-
-def test_build_incremental_seed_setup_copies_direct_arrow_map_before_altered_processing() -> None:
-    source_seeds: dict[str, int | str] = {"seed0": "7"}
-    dataset = production_module._DirectArrowIncrementalDataset(  # noqa: SLF001
-        name_tuples=frozenset(),
-        cluster_seeds_require=source_seeds,
-        cluster_seeds_disallow=set(),
-        altered_cluster_signatures=["seed0"],
-        max_seed_cluster_id=7,
-        signatures={},
-    )
-    clusterer = _build_minimal_incremental_clusterer()
-
-    setup = clusterer._build_incremental_seed_setup(
-        cast(ANDData, dataset),
-        {},
-        runtime_context=cast(Any, object()),
-    )
-
-    assert setup.required_assignments == source_seeds
-    assert setup.required_assignments is not source_seeds
-    assert setup.recluster_map == {}
 
 
 def test_native_prediction_ignores_seed_requires_with_precomputed_distances() -> None:

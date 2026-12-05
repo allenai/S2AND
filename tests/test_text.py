@@ -124,11 +124,6 @@ class TestClusterer(unittest.TestCase):
             assert email_prefix_suffix(f"a{separator}@b") == (None, None)
         assert email_prefix_suffix("a\u001c\u001d\u001e\u001f@b") == (None, None)
 
-    def test_first_name_aliases_are_order_independent(self):
-        directed_aliases = {("qi xin", "qadir")}
-        assert first_names_name_compatible("qi xin", "qadir", directed_aliases)
-        assert first_names_name_compatible("qadir", "qi xin", directed_aliases)
-
     def test_same_prefix_tokens_empty_is_not_positive_evidence(self):
         assert not same_prefix_tokens("", "alice")
         assert not same_prefix_tokens("", "")

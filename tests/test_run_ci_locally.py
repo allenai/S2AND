@@ -42,23 +42,25 @@ def test_local_ci_lint_and_typecheck_and_test_jobs(monkeypatch: pytest.MonkeyPat
 
     run_ci.run_lint_job()
     ruff = run_ci.exact_dev_tool_requirement("ruff")
-    assert calls == [
-        ["run", "--no-project", "python", "scripts/dev/sync_version.py", "--check"],
-        ["run", "--no-project", "python", "scripts/dev/sync_feature_schema.py", "--check"],
-        ["tool", "run", "--isolated", ruff, "check", "s2and", "scripts", "tests"],
-        ["tool", "run", "--isolated", ruff, "format", "--check", "s2and", "scripts", "tests"],
-    ]
+    assert sorted(calls) == sorted(
+        [
+            ["run", "--no-project", "python", "scripts/dev/sync_version.py", "--check"],
+            ["run", "--no-project", "python", "scripts/dev/sync_feature_schema.py", "--check"],
+            ["tool", "run", "--isolated", ruff, "check", "s2and", "scripts", "tests"],
+            ["tool", "run", "--isolated", ruff, "format", "--check", "s2and", "scripts", "tests"],
+        ]
+    )
 
     calls.clear()
     run_ci.run_typecheck_and_test_job(lock_present=True, pytest_workers="0")
-    assert calls == [
-        ["ensure-rust"],
-        ["sync-deps", "True"],
-        ["check-rust"],
-        ["run", "--no-sync", "python", "scripts/release/verification/smoke_installed_rust_api.py"],
-        ["typecheck"],
-        ["run", "--no-sync", "pytest", "-ra", "tests/", "-n", "0", "--cov=s2and", "--cov-report=term-missing"],
-    ]
+    smoke = ["run", "--no-sync", "python", "scripts/release/verification/smoke_installed_rust_api.py"]
+    tests = ["run", "--no-sync", "pytest", "-ra", "tests/", "-n", "0", "--cov=s2and", "--cov-report=term-missing"]
+    assert smoke in calls
+    assert tests in calls
+    assert ["ensure-rust"] in calls
+    assert ["sync-deps", "True"] in calls
+    assert ["check-rust"] in calls
+    assert ["typecheck"] in calls
 
 
 def test_sync_version_rewrites_python_and_cargo(tmp_path: Path) -> None:

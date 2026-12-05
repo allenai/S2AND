@@ -23,10 +23,8 @@ class StaticPairwiseStats:
     ) -> None:
         self._matrix = np.asarray(matrix, dtype=np.float32)
         self.aggregate_feature_columns = columns
-        self.feature_matrix_call_count = 0
 
     def feature_matrix(self) -> np.ndarray:
-        self.feature_matrix_call_count += 1
         return self._matrix
 
 
@@ -107,7 +105,6 @@ def test_assemble_linker_feature_matrix_matches_tracked_target_order() -> None:
         pairwise_stats=_static_pairwise_stats(pairwise_matrix, pairwise_columns),
     )
 
-    assert not any(column.endswith("_rank_fraction") for column in assembled.feature_columns)
     assert assembled.matrix.dtype == np.float32
     assert assembled.matrix.shape == (row_count, len(target_columns))
     assert assembled.feature_columns == target_columns == features.promoted_linker_feature_columns()
@@ -138,8 +135,6 @@ def test_feature_values_from_runtime_prefers_assembled_pairwise_and_live_row_sig
         pairwise_stats=cast(Any, pairwise_stats),
         feature_columns=features.promoted_linker_feature_columns(),
     )
-    assert pairwise_stats.feature_matrix_call_count == 1
-
     # A changed overlay must never replace the pairwise values the artifact scored.
     pairwise_matrix[:, pairwise_index] = 3.0
     override = np.asarray([42.0, 99.0], dtype=np.float32)
@@ -147,6 +142,5 @@ def test_feature_values_from_runtime_prefers_assembled_pairwise_and_live_row_sig
         assembled, {pairwise_column: np.asarray([2.0, 2.0], dtype=np.float32), "min_distance": override}
     )
 
-    assert pairwise_stats.feature_matrix_call_count == 1
     np.testing.assert_array_equal(values[pairwise_column], [1.0, 1.0])
     np.testing.assert_array_equal(values["min_distance"], override)

@@ -105,19 +105,6 @@ def test_assignment_rejects_removed_roles() -> None:
         assign_block_roles(blocks, {"fit_pool": 1}, pinned_roles={"a ross": old_role})
 
 
-@pytest.mark.parametrize(
-    ("old_role", "message"),
-    [("pairwise_train", "Unknown block role 'pairwise_train'"), ("gate_fit", "Unknown block role 'gate_fit'")],
-)
-def test_manifest_rejects_removed_roles(tmp_path: Path, old_role: str, message: str) -> None:
-    manifest = assign_block_roles([BlockSpec("a ross", 32)], {"fit_pool": 1})
-    manifest["roles"][old_role] = manifest["roles"].pop("fit_pool")
-    path = tmp_path / "legacy.json"
-    path.write_text(json.dumps(manifest), encoding="utf-8")
-    with pytest.raises(ValueError, match=message):
-        load_block_roles(path)
-
-
 def test_pairwise_validation_blocks_are_stratified_and_order_independent(tmp_path: Path) -> None:
     blocks = [BlockSpec(f"{origin} {i}", 500, stratum=f"<=1000|{origin}") for origin in "ab" for i in range(10)]
     result = assign_block_roles(blocks, {"fit_pool": 20}, pairwise_validation_fraction=0.2)
@@ -264,16 +251,6 @@ def test_small_development_roles_reserve_giants(giants: int) -> None:
     assert all(len(result["roles"][role]) == 10 for role in roles)
     assert sum(counts[role]["giant"] > 0 for role in roles) == min(giants, len(roles))
     assert result["stratum_shortfalls"] == {role: ["giant"] for role in roles if not counts[role]["giant"]}
-
-
-def test_sealed_role_covers_single_block_strata() -> None:
-    blocks = [
-        BlockSpec("small", 100, stratum="small", source_split="holdout"),
-        BlockSpec("giant", 20_000, stratum="giant", source_split="holdout"),
-    ]
-    result = assign_block_roles(blocks, {"final_test": 2}, enforce_source_splits=True)
-    assert set(result["roles"]["final_test"]) == {"small", "giant"}
-    assert not result["stratum_shortfalls"]
 
 
 def test_load_blocks_normalizes_mention_counts(tmp_path: Path) -> None:

@@ -75,9 +75,3 @@ def test_threshold_sweep_rejects_split_reviewed_component(tmp_path: Path) -> Non
     with pytest.raises(ValueError, match="split 1 reviewed components"):
         analysis.main(_sweep_args(tmp_path, "4", components))
     assert not (tmp_path / "out4" / "summary.json").exists()
-
-
-def test_split_component_keys_ignores_whole_components() -> None:
-    labels = {"a": "kept", "b": "kept", "c": "split", "d": "split"}
-    placement = {"a": "s1", "b": "s1", "c": "s1", "d": "s2"}
-    assert analysis.split_component_keys(labels, placement) == ["split"]

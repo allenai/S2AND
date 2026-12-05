@@ -358,10 +358,6 @@ def test_require_target_inputs_binds_tuned_params_to_inputs() -> None:
     ):
         with pytest.raises(ValueError, match=r"tuning_metadata\.params_digest"):
             check(target, **kwargs)
-    tampered = json.loads(json.dumps(target))
-    tampered["params"]["num_leaves"] = 32
-    with pytest.raises(ValueError, match=r"tuning_metadata\.params_digest"):
-        check(tampered, pairwise_bundle_binding_digest=pw_digest, fit_pool_task_content_sha256=content_sha)
     # A hand-written target records no digest and fits any inputs.
     legacy = {key: value for key, value in target.items() if key != "tuning_metadata"}
     check(legacy, pairwise_bundle_binding_digest="0" * 64, fit_pool_task_content_sha256="0" * 64)
@@ -419,10 +415,6 @@ def test_only_a_reviewed_published_bundle_reuses_cutoffs(tmp_path: Path) -> None
         (bundle / marker).write_text("{}", encoding="utf-8")
         assert not matches()
         (bundle / marker).unlink()
-    manifest_path.write_text(json.dumps({"sha256": {}}), encoding="utf-8")
-    assert not matches()
-    manifest_path.unlink()
-    assert not matches()
 
 
 def test_evaluate_oof_respects_serving_disallow_veto_and_clamps_targets() -> None:

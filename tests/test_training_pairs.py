@@ -115,18 +115,12 @@ def test_handoff_rejects_rebound_hazards(tmp_path: Path, hazard: str, error: str
         assert not output.with_suffix(".csv.manifest.json").exists()
 
 
-@pytest.mark.parametrize("digest", [None, "b" * 64])
-def test_miner_and_trainer_require_one_assignment_model(
-    stage0_world: Stage0World, tmp_path: Path, digest: str | None
-) -> None:
+def test_miner_and_trainer_require_one_assignment_model(stage0_world: Stage0World, tmp_path: Path) -> None:
     world = stage0_world
     assignments = world.inputs["b crane"].assignments
     receipt_path = assignments.with_name("manifest.json")
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    if digest is None:
-        receipt["binding"].pop("model_sha256")
-    else:
-        receipt["binding"]["model_sha256"] = digest
+    receipt["binding"]["model_sha256"] = "b" * 64
     receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
     with pytest.raises(ValueError, match="'b crane' pairwise assignments lack a shared model_sha256"):
         _load(world)

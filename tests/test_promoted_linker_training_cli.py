@@ -86,7 +86,6 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
                 "roles": {"fit_pool": sorted(world.inputs)},
                 "block_to_role": dict.fromkeys(world.inputs, "fit_pool"),
                 "pairwise_validation_blocks": sorted(world.roles.pairwise_validation_blocks),
-                "verification": {"cross_role_orcid_overlap": 0},
             }
         ),
         encoding="utf-8",

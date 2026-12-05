@@ -30,7 +30,6 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from s2and._atomic_io import exclusive_file_lock  # noqa: E402
-from s2and._sha256 import sha256_file as _file_sha256  # noqa: E402
 from s2and.arrow_inputs import (  # noqa: E402
     ArrowDataset,
     build_arrow_artifact_manifest,
@@ -889,7 +888,6 @@ def convert_runtime_dataset_to_arrow(
         )
         if path is not None
     )
-    source_hashes = {role: _file_sha256(path) for role, path in provenance_sources.items()}
     signatures = _load_json(sources.signatures_path)
     pair_rows = _validated_fixed_pair_labels(sources, set(signatures))
     if dataset_name == "augmented" and (sources.source_dir / "test_pairs.json").is_file():
@@ -988,16 +986,8 @@ def convert_runtime_dataset_to_arrow(
                 require_name_counts_index=not skip_name_counts_index,
                 base_dir=staging,
             )
-        changed_sources = [
-            role for role, path in provenance_sources.items() if _file_sha256(path) != source_hashes[role]
-        ]
-        if changed_sources:
-            raise ValueError(f"Source files changed during conversion: {changed_sources}; rerun from stable inputs")
         write_arrow_artifact_manifest(manifest, staging)
-        provenance_path = write_conversion_provenance(staging, sources=provenance_sources, converter=converter)
-        recorded_sources = _load_json(provenance_path)["sources"]
-        if any(recorded_sources[role]["sha256"] != digest for role, digest in source_hashes.items()):
-            raise ValueError("Source files changed while writing conversion provenance; rerun from stable inputs")
+        write_conversion_provenance(staging, sources=provenance_sources, converter=converter)
         if redact_emails:
             # Everything that will be published (tables, provenance with its source paths, retained
             # files) is scanned strictly as it will appear at the final path.

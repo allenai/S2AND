@@ -27,6 +27,7 @@ RELEASE_MEMBERS = {
     "s2and/data/orcid_prefix_counts_v1_4/first_k_letter_counts_from_orcid.manifest.json": b"{}\n",
     "s2and/arrow_schema_contract.json": b"{}\n",
 }
+ORCID_COUNTS = "first_k_letter_counts_from_orcid.json"
 LICENSE_MEMBERS = {path: f"license text: {path}".encode() for path in LICENSE_PATHS}
 PACKAGE_MEMBERS = {**RELEASE_MEMBERS, "s2and/__init__.py": b""}
 
@@ -91,8 +92,17 @@ def test_feature_schema_is_synchronized(tmp_path: Path, monkeypatch: pytest.Monk
     assert schema.read_bytes() == generated
 
 
-@pytest.mark.parametrize("omit_license", [False, True], ids=["complete", "missing-license"])
-def test_distribution_inventory_and_licenses(tmp_path: Path, omit_license: bool) -> None:
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("complete", None),
+        ("missing-license", "missing or changed license notice"),
+        ("missing-asset", "missing required data files"),
+        ("model", "forbidden production model paths"),
+        ("undeclared", "undeclared data files"),
+    ],
+)
+def test_distribution_data_and_licenses(tmp_path: Path, change: str, message: str | None) -> None:
     sdist_members = {**PACKAGE_MEMBERS, **LICENSE_MEMBERS}
     for name, content in sdist_members.items():
         path = tmp_path / name
@@ -106,11 +116,16 @@ def test_distribution_inventory_and_licenses(tmp_path: Path, omit_license: bool)
     wheel_path = dist_dir / "s2and-0.0.0-cp311-cp311-win_amd64.whl"
     with zipfile.ZipFile(wheel_path, "w") as wheel:
         for path, content in PACKAGE_MEMBERS.items():
-            wheel.writestr(path, content)
+            if not (change == "missing-asset" and path.endswith("orcid_prefix_counts_v1_4/" + ORCID_COUNTS)):
+                wheel.writestr(path, content)
+        if change == "model":
+            wheel.writestr("s2and/data/production_model_v1.5/manifest.json", b"{}")
+        if change == "undeclared":
+            wheel.writestr("s2and/data/private_labels.json", b"{}")
         wheel.writestr("s2and/_s2and_rust.cp311-win_amd64.pyd", b"native")
         wheel.writestr("s2and-0.0.0.dist-info/METADATA", b"Name: s2and\n")
         for path, content in LICENSE_MEMBERS.items():
-            if not (omit_license and path == LICENSE_PATHS[0]):
+            if not (change == "missing-license" and path == LICENSE_PATHS[0]):
                 wheel.writestr(f"s2and-0.0.0.dist-info/licenses/{path}", content)
 
     sdist_path = dist_dir / "s2and-0.0.0.tar.gz"
@@ -120,9 +135,11 @@ def test_distribution_inventory_and_licenses(tmp_path: Path, omit_license: bool)
             member.size = len(content)
             sdist.addfile(member, io.BytesIO(content))
 
-    archives = [wheel_path, sdist_path]
-    if omit_license:
-        with pytest.raises(ValueError, match="missing or changed license notice"):
-            verify_production_model_distributions(dist_dir=dist_dir, source_root=tmp_path, license_archives=archives)
+    if message is None:
+        assert verify_production_model_distributions(dist_dir=dist_dir, source_root=tmp_path) == [
+            wheel_path,
+            sdist_path,
+        ]
     else:
-        verify_production_model_distributions(dist_dir=dist_dir, source_root=tmp_path, license_archives=archives)
+        with pytest.raises(ValueError, match=message):
+            verify_production_model_distributions(dist_dir=dist_dir, source_root=tmp_path)

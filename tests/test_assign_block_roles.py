@@ -79,7 +79,6 @@ def test_assign_block_roles_normalizes_keys_excludes_f_matsen_and_handles_overfl
     # final_test receives ONLY holdout blocks and does NOT absorb overflow.
     assert len(res1["roles"]["final_test"]) == 6
     assert len(res1["unassigned"]) > 0
-    assert res1["verification"]["cross_role_orcid_overlap"] == 0
 
 
 def test_assign_block_roles_balances_strata_without_aliasing() -> None:
@@ -108,7 +107,7 @@ def test_assignment_rejects_removed_roles() -> None:
 
 @pytest.mark.parametrize(
     ("old_role", "message"),
-    [("pairwise_train", "Unknown block role 'pairwise_train'"), ("gate_fit", "retired gate_fit role")],
+    [("pairwise_train", "Unknown block role 'pairwise_train'"), ("gate_fit", "Unknown block role 'gate_fit'")],
 )
 def test_manifest_rejects_removed_roles(tmp_path: Path, old_role: str, message: str) -> None:
     manifest = assign_block_roles([BlockSpec("a ross", 32)], {"fit_pool": 1})
@@ -178,7 +177,6 @@ def test_block_roles_do_not_follow_shared_orcids() -> None:
     assert res["block_to_role"]["blk 1"] == "eps_cal"
     assert res["block_to_role"]["blk 2"] == "eps_cal"
     assert res["verification"]["raw_cross_role_orcid_overlap"] == 1
-    assert res["verification"]["cross_role_orcid_overlap"] == 0
 
 
 def test_verify_rejects_misassigned_legacy_blocks() -> None:

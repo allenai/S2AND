@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import json
-import math
 from collections.abc import Collection, Mapping, Set
 from pathlib import Path
 from typing import Any, Literal, cast
 
 from s2and._sha256 import is_lowercase_sha256, sha256_file
 from s2and.incremental_linking.contracts import canonical_json_digest
-from s2and.production_bundle_contract import CLOSE_PAIR_FIELDS, PAIRWISE_FEATURE_CONTRACT_VERSION
+from s2and.production_bundle_contract import PAIRWISE_FEATURE_CONTRACT_VERSION
 from scripts.common.block_roles import ROLE_SHA256_FIELD, BlockRoles
 from scripts.common.distance_policy import DISTANCE_POLICY_VERSION
 
@@ -132,26 +131,6 @@ def require_linker_task_binding(
     )
     if missing := sorted(set(required_fields) - manifest.keys()):
         raise ValueError(f"Linker tasks lack seeding provenance: {missing}")
-    eps = manifest["seeding_eps"]
-    if type(eps) is not float or not math.isfinite(eps) or not 0 <= eps <= 1:
-        raise ValueError("Linker tasks require finite float seeding_eps in [0, 1]")
-    if type(manifest["use_default_constraints_as_supervision"]) is not bool:
-        raise ValueError("Linker tasks require boolean use_default_constraints_as_supervision")
-    version = manifest["s2and_version"]
-    if not isinstance(version, str) or not version.strip():
-        raise ValueError("Linker tasks require nonempty s2and_version")
-    if "seeding_close_pair" in manifest:
-        close_pair = manifest["seeding_close_pair"]
-        if (
-            not isinstance(close_pair, dict)
-            or close_pair.keys() != set(CLOSE_PAIR_FIELDS)
-            or any(type(value) is not float or not math.isfinite(value) for value in close_pair.values())
-        ):
-            raise ValueError("Linker tasks require finite float seeding_close_pair values")
-    if "seeding_batching_threshold" in manifest:
-        threshold = manifest["seeding_batching_threshold"]
-        if type(threshold) is not int or threshold <= 0:
-            raise ValueError("Linker tasks require positive integer seeding_batching_threshold")
     return {
         **{key: manifest[key] for key in required_fields},
         **{key: manifest[key] for key in ("seeding_close_pair", "seeding_batching_threshold") if key in manifest},

@@ -183,15 +183,8 @@ def plan_unknown_signatures(dataset: ModelDataset) -> UnknownSignatures:
 
 @contextmanager
 def open_plan_arrow(dataset: ModelDataset) -> Iterator[ArrowDataset]:
-    """Open the Arrow dataset that the plan binds by manifest digest.
+    """Open the Arrow dataset whose manifest digest the loaded plan verified."""
 
-    The manifest is checked again at open time, so a swap after plan verification
-    fails here. ``ArrowDataset.open`` then checks every file against the manifest.
-    """
-
-    manifest = dataset.files["arrow"]
-    if sha256_file(manifest) != dataset.sha256["arrow"]:
-        raise ValueError(f"Arrow dataset changed after model-plan verification: {manifest}")
     with ArrowDataset.open(
         dataset.files["arrow"].parent,
         require_specter=True,

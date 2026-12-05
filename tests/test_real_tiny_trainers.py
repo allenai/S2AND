@@ -14,7 +14,6 @@ from s2and.incremental_linking_training.fit import fit_linker
 from s2and.incremental_linking_training.gate import cutoff_gate_config
 from s2and.production_training_contract import (
     ModelDataset,
-    ProductionArtifactAuthority,
     load_packaged_artifact_authority,
 )
 from scripts.pairwise import train_pairwise
@@ -242,7 +241,7 @@ def test_pairwise_bundle_adds_mined_pairs_to_both_heads_without_fitting_the_vali
 
 @pytest.mark.parametrize(
     "augmented_population",
-    ["test", "changed-arrow", "unknown-validation"],
+    ["test", "unknown-validation"],
 )
 def test_train_pairwise_bundle_runs_real_featurization_and_model_fits(
     tmp_path: Path,
@@ -278,7 +277,6 @@ def test_train_pairwise_bundle_runs_real_featurization_and_model_fits(
     safe = next(iter(train.values()))[0]
     target = {
         "test": next(iter(test.values()))[0],
-        "changed-arrow": next(iter(train.values()))[1],
         "unknown-validation": next(iter(val.values()))[0],
     }[augmented_population]
     from s2and.featurizer import resolve_selection_pairs
@@ -312,14 +310,7 @@ def test_train_pairwise_bundle_runs_real_featurization_and_model_fits(
         train_pairwise, "_preflight_pairwise", lambda _args: _preflight_plan(args, datasets, matrix_work_dir)
     )
 
-    def load_authority(**_kwargs: Any) -> ProductionArtifactAuthority:
-        if augmented_population == "changed-arrow":
-            # The swap happens after plan verification and after the early leakage check.
-            manifest = plan_dataset.files["arrow"]
-            manifest.write_text(manifest.read_text(encoding="utf-8") + " ", encoding="utf-8")
-        return authority
-
-    monkeypatch.setattr(train_pairwise, "load_packaged_artifact_authority", load_authority)
+    monkeypatch.setattr(train_pairwise, "load_packaged_artifact_authority", lambda **_kwargs: authority)
     real_loader = train_pairwise.load_development_dataset
 
     def checked_loader(*loader_args: Any, **kwargs: Any) -> ANDData:
@@ -329,18 +320,13 @@ def test_train_pairwise_bundle_runs_real_featurization_and_model_fits(
         return real_loader(*loader_args, **kwargs)
 
     monkeypatch.setattr(train_pairwise, "load_development_dataset", checked_loader)
-    if augmented_population in {"test", "changed-arrow"}:
+    if augmented_population == "test":
         monkeypatch.setattr(
             train_pairwise,
             "_featurize_selection",
             lambda *_args, **_kwargs: pytest.fail("unsafe inputs reached featurization"),
         )
-        message = (
-            "changed after model-plan verification"
-            if augmented_population == "changed-arrow"
-            else "outside its training split"
-        )
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match="outside its training split"):
             train_pairwise.train_pairwise_bundle(args)
         assert not args.output_dir.exists()
         assert list(matrix_work_dir.iterdir()) == []

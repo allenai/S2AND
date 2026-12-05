@@ -6,7 +6,6 @@ import re
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +21,7 @@ from s2and.incremental_linking.feature_block import (
 )
 from s2and.incremental_linking.feature_block_arrow import write_name_counts_index
 from s2and.text import detect_language
-from scripts.common import arrow_conversion_helpers, email_redaction
+from scripts.common import email_redaction
 from scripts.intake import convert_to_arrow
 from scripts.intake.convert_to_arrow import RuntimeDatasetSources
 from tests.fixture_templates import copy_template
@@ -553,51 +552,6 @@ def test_swap_restores_the_old_output_when_the_rename_fails(tmp_path: Path, monk
     assert (output_dir / "old.txt").read_text() == "old"
     assert (staging / "new.txt").read_text() == "new"
     assert not list(tmp_path.glob(".final.previous-*"))
-
-
-@pytest.mark.parametrize(
-    ("stage", "message"),
-    [
-        ("arrow", "Source files changed during conversion: ['clusters']; rerun from stable inputs"),
-        ("provenance", "Source files changed while writing conversion provenance; rerun from stable inputs"),
-    ],
-    ids=["during-conversion", "while-writing-provenance"],
-)
-def test_runtime_conversion_rejects_changed_sources(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    signature_sources: RuntimeDatasetSources,
-    stage: str,
-    message: str,
-) -> None:
-    if stage == "arrow":
-        path = signature_sources.source_dir / "clusters.json"
-        _write_json(path, {"c": {"signature_ids": ["s1"]}})
-        signature_sources = replace(signature_sources, clusters_path=path)
-        module, function = arrow_conversion_helpers, "write_raw_planner_arrow_from_anddata"
-    else:
-        path = signature_sources.papers_path
-        module, function = convert_to_arrow, "write_conversion_provenance"
-    original = getattr(module, function)
-
-    def append_whitespace() -> None:
-        # Change the file digest while keeping the JSON valid.
-        with path.open("ab") as stream:
-            stream.write(b"\n")
-
-    def write_and_change_source(*args: Any, **kwargs: Any) -> Any:
-        if stage == "provenance":
-            append_whitespace()
-        result = original(*args, **kwargs)
-        if stage == "arrow":
-            append_whitespace()
-        return result
-
-    monkeypatch.setattr(module, function, write_and_change_source)
-    with pytest.raises(ValueError, match=rf"^{re.escape(message)}$"):
-        _convert(tmp_path, signature_sources)
-
-    assert not (tmp_path / "out" / "manifest.json").exists()
     assert not (tmp_path / "out" / "dummy" / "conversion_provenance.json").exists()
 
 

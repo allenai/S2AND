@@ -44,6 +44,7 @@ def apply_reviewed_eps(
         raise FileExistsError("Use a new model path")
     if source in output.parents or output in source.parents:
         raise ValueError("The model output must be separate from its source")
+    # Stamping gives the rewritten files new hashes, so check the source against its own first.
     load_production_model(source)
     manifest = read_json_object(source / "manifest.json")
     config = read_json_object(source / "clusterer.json")
@@ -72,9 +73,7 @@ def apply_reviewed_eps(
                 provisional_marker.unlink()
                 cleared_provisional_cutoffs = True
         _write_json(staging / "manifest.json", manifest)
-        for relative, expected in manifest["sha256"].items():
-            if sha256_file(staging / relative) != expected:
-                raise RuntimeError(f"EPS review changes a trained artifact: {relative}")
+        # Loading verifies every manifest hash, so a bad copy fails here.
         load_production_model(staging)
     return {
         "source_eps": previous_eps,

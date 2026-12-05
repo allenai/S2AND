@@ -21,37 +21,6 @@ from s2and.orcid_prefix_counts import (
     load_packaged_orcid_prefix_counts,
 )
 
-REQUIRED_LINKER_TABLE_KEYS = (
-    "train_path",
-    "classic_gate_source_path",
-    "s2and_eval_path",
-    "hwang_eval_path",
-)
-INTEGER_OFFICIAL_METRIC_KEYS = frozenset(
-    {
-        "training_rows",
-        "training_positive_rows",
-        "stratified_test_queries",
-        "stratified_test_errors",
-        "stratified_test_false_abstain",
-        "stratified_test_false_link",
-        "stratified_test_wrong_candidate_link",
-    }
-)
-FLOAT_OFFICIAL_METRIC_KEYS = frozenset(
-    {
-        "stratified_test_accuracy",
-        "stratified_test_balanced_accuracy",
-        "stratified_test_error_rate",
-        "false_abstain_error_rate",
-        "false_link_error_rate",
-        "wrong_link_error_rate",
-        "weighted_average_error",
-    }
-)
-SUPPORTED_OFFICIAL_METRIC_KEYS = (
-    INTEGER_OFFICIAL_METRIC_KEYS | FLOAT_OFFICIAL_METRIC_KEYS | {"weighted_average_error_weights"}
-)
 _COMMON_MODEL_ROLES = frozenset({"papers", "signatures", "specter_embeddings"})
 _RANDOM_BLOCK_ROLES = _COMMON_MODEL_ROLES | {"clusters"}
 _FIXED_PAIR_ROLES = _COMMON_MODEL_ROLES | {"train_pairs", "val_pairs"}

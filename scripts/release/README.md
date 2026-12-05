@@ -15,12 +15,13 @@ The writer projects the matching `fit_pool` requests, roles, table, and ordered 
 It preserves the model plan and Arrow manifests, removes source paths from conversion
 provenance, and writes `dataset/checksums.json`.
 Only declared files are staged. Private notes and scratch files beside them stay in the work root.
-The writer checks the public file and column inventories, permission digests, plaintext email, and machine-local paths.
-Email verification reads the staged files in place.
+The writer checks the request permission digests and contract columns, and scans every staged file for plaintext email.
 It rejects diagnostic models, models with provisional cutoffs, and models trained with mined pairs.
 The published fit pool must match the model's `fit_pool_task_content_sha256`.
 
-The writer checks the merged layout in a staging directory before renaming the result.
+The writer validates the merged layout in a staging directory before renaming the result.
+The validation opens every Arrow dataset against the shared index and verifies the plan's file
+digests, the model's bindings, and `checksums.json`, and rejects files that no manifest lists.
 Files are hardlinked on the same volume and copied across volumes. The data license defaults to
 `LICENSE-DATA`. See the [dataset inventory](../../docs/data.md#folder-layout).
 
@@ -63,10 +64,10 @@ uv run --no-project --python 3.11 --with 'maturin==1.14.1' maturin build `
 uv run --no-project python `
   scripts/release/verification/verify_production_model_distributions.py `
   --dist-dir $DistRoot `
-  --source-root . --with-rust-licenses
+  --source-root .
 ```
 
-The verifier checks runtime assets and license notice bytes, and rejects packaged model paths and default model declarations.
+The verifier requires the runtime data files and license notices, and rejects packaged models, default model declarations, and data files that `pyproject.toml` does not declare. The install smokes cover everything else.
 
 For a bounded local Arrow layout check:
 
@@ -113,7 +114,6 @@ The component-members file needs `signature_id` and `candidate_component_key` co
 Rows for signatures outside the block are ignored.
 The sweep fails, and writes no report, if a subblock exceeds the threshold or a
 reviewed component spans two subblocks.
-Record the preservation metrics with the release evidence.
 
 ### Promoted incremental performance
 

@@ -2,41 +2,26 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from s2and._sha256 import is_lowercase_sha256, sha256_file
+from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import RAW_PLANNER_ARROW_BATCH_INDEX_KEYS, ArrowDataset, read_arrow_collection_root
 from s2and.arrow_provenance import PROVENANCE_FILENAME
-from s2and.arrow_schema import _contract_tables
-from s2and.incremental_linking.contracts import DEFAULT_RETRIEVAL_TOP_K
 from s2and.name_counts_index import NameCountsIndex
 from s2and.production_bundle_contract import PAIRWISE_REPRODUCIBILITY_MANIFEST_FILES
 from s2and.production_model import load_production_model
 from s2and.production_training_contract import ModelPlan, load_model_plan, load_packaged_artifact_authority
 from scripts.common.arrow_roots import read_json_object, resolved_manifest_artifact_path
 from scripts.common.block_roles import load_block_roles
-from scripts.common.plan_datasets import (
-    benchmark_permission_sources,
-    load_population_corrections,
-    permission_digests,
-    require_arrow_plan,
-    require_gated_conversion,
-)
 from scripts.common.stage0_invariants import (
     fit_pool_task_content_digest,
     require_fit_pool_coverage,
     require_linker_task_binding,
 )
 from scripts.common.unknown_signatures import resolve_unknown_signature_sidecar
-from scripts.linker.build_linker_task_tables import TASK_COLUMNS
 
-DATASET_ROOT_FILES = {"manifest.json", "checksums.json", "LICENSE.txt"}
 INDEX_FILES = {"manifest.json", "first.bin", "last.bin", "first_last.bin", "last_first_initial.bin"}
 TRAINING_CONFIG = PAIRWISE_REPRODUCIBILITY_MANIFEST_FILES["pairwise_training_config"]
 
@@ -56,7 +41,7 @@ def release_name(name: str) -> str:
 def public_fit_pool_block(
     block: str, *, arrow_generation_id: object, seeds_sha256: object, rows: object
 ) -> dict[str, Any]:
-    """Return the published spec of one fit_pool block; the bundler writes it and the validator compares it."""
+    """Return the published spec of one fit_pool block."""
     name = release_name(block.replace(" ", "_"))
     return {
         "arrow_dir": f"../requests/datasets/{name}",
@@ -140,25 +125,6 @@ def pairwise_release_files(root: Path, plan: ModelPlan) -> set[Path]:
     return files
 
 
-def _require_columns(path: Path, columns: list[str], allowed: set[str], *, exact: bool = False) -> None:
-    extra = set(columns) - allowed
-    if extra or len(columns) != len(set(columns)):
-        raise ValueError(f"Unexpected columns in {path.name}: {sorted(extra)}")
-    if exact and set(columns) != allowed:
-        raise ValueError(f"Missing columns in {path.name}: {sorted(allowed - set(columns))}")
-
-
-def _require_arrow_columns(manifest: Path) -> None:
-    paths = read_json_object(manifest)["paths"]
-    contract = _contract_tables()
-    for table in RAW_PLANNER_ARROW_BATCH_INDEX_KEYS:
-        path = manifest.parent / paths[table]
-        with pa.memory_map(str(path), "r") as source:
-            _require_columns(
-                path, pa.ipc.open_file(source).schema.names, {column["name"] for column in contract[table]}
-            )
-
-
 def _open_arrow(directory: Path) -> str:
     try:
         with ArrowDataset.open(directory, require_specter=True, require_name_counts_index=True) as dataset:
@@ -171,8 +137,6 @@ def _arrow_layout(root: Path) -> tuple[dict[str, Path], str, NameCountsIndex]:
     benchmarks, _, release_version = read_arrow_collection_root(root / "manifest.json")
     if release_version is None:
         raise ValueError("Expected an s2and_public_data root manifest")
-    if not (root / "LICENSE.txt").is_file():
-        raise ValueError(f"Missing release license: {root / 'LICENSE.txt'}")
     index_path = root / "name_counts_index"
     index = NameCountsIndex.open(index_path, verify=True)
     for manifest in benchmarks.values():
@@ -181,76 +145,21 @@ def _arrow_layout(root: Path) -> tuple[dict[str, Path], str, NameCountsIndex]:
     return benchmarks, release_version, index
 
 
-def _metrics(root: Path, benchmarks: Mapping[str, Path]) -> dict[str, Any]:
-    return {
-        "release_root": str(root),
-        "dataset_manifest_count": len(benchmarks),
-        "name_counts_index": str(root / "name_counts_index"),
-        "network_access": False,
-    }
-
-
-def _validate_linker(root: Path, index_digest: str) -> tuple[set[Path], dict[str, Any], str]:
+def _validate_linker(root: Path, index_digest: str) -> tuple[dict[str, Any], str]:
     linker = root / "linker"
     tasks = linker / "tasks"
     manifest = read_json_object(tasks / "manifest.json")
     binding = require_linker_task_binding(manifest, index_sha256=index_digest)
-    if (
-        manifest.keys() != {"tables", "retrieval_top_k", *binding}
-        or manifest["tables"].keys() != {"fit_pool"}
-        or manifest["retrieval_top_k"] != DEFAULT_RETRIEVAL_TOP_K
-    ):
-        raise ValueError("Published linker tasks must contain only the fit_pool table and its public binding")
     table = manifest["tables"]["fit_pool"]
-    if table.keys() != {"path", "sha256", "blocks"} or table["path"] != "fit_pool.parquet":
-        raise ValueError("Unexpected published fit_pool table")
-    roles_path = linker / "freeze/assignments.json"
-    roles = load_block_roles(roles_path, allow_fit_pool_projection=True)
+    roles = load_block_roles(linker / "freeze/assignments.json", allow_fit_pool_projection=True)
     if not roles.projected:
         raise ValueError("Published linker tasks require a fit_pool role projection")
     require_fit_pool_coverage(roles, table["blocks"])
-
-    files = {roles_path, tasks / "manifest.json", tasks / "fit_pool.parquet"}
-    counts = {}
     for block, spec in table["blocks"].items():
-        name = release_name(block.replace(" ", "_"))
-        request = linker / "requests/datasets" / name
-        seed = tasks / "seeds" / f"{name}.parquet"
-        counts_spec = spec.get("counts")
-        expected_spec = public_fit_pool_block(
-            block,
-            arrow_generation_id=spec.get("arrow_generation_id"),
-            seeds_sha256=spec.get("seeds_sha256"),
-            rows=counts_spec.get("rows") if isinstance(counts_spec, dict) else None,
-        )
-        if spec != expected_spec:
-            raise ValueError(f"Unexpected published fit_pool paths or fields for {block!r}")
-        request_files = arrow_release_files(request, root / "name_counts_index")
-        files.update(request / filename for filename in request_files)
-        files.add(seed)
-        _require_arrow_columns(request / "manifest.json")
-        _require_columns(seed, pq.read_schema(seed).names, {"signature_id", "component_key"}, exact=True)
-        if _open_arrow(request) != spec["arrow_generation_id"]:
+        if _open_arrow(tasks / spec["arrow_dir"]) != spec["arrow_generation_id"]:
             raise ValueError(f"Frozen linker Arrow generation changed for {block!r}")
-        rows = spec["counts"]["rows"]
-        if type(rows) is not int or rows < 0:
-            raise ValueError(f"Invalid fit_pool row count for {block!r}")
-        if rows:
-            counts[block] = rows
-
-    table_path = tasks / "fit_pool.parquet"
-    actual: Counter[str] = Counter()
-    with pq.ParquetFile(table_path) as parquet:
-        _require_columns(table_path, parquet.schema_arrow.names, set(TASK_COLUMNS), exact=True)
-        for batch in parquet.iter_batches(columns=["dataset"], use_threads=False):
-            actual.update({row["values"]: row["counts"] for row in batch.column("dataset").value_counts().to_pylist()})
-    if not actual or actual != counts:
-        raise ValueError("Rows in fit_pool.parquet do not match the frozen fit_pool block counts")
-    return (
-        {path.relative_to(root) for path in files},
-        binding,
-        fit_pool_task_content_digest(manifest, manifest_dir=tasks),
-    )
+    # The content digest hashes the fit table and every seed file against the manifest.
+    return binding, fit_pool_task_content_digest(manifest, manifest_dir=tasks)
 
 
 def _validate_model(
@@ -287,84 +196,49 @@ def _validate_model(
         raise ValueError("Published linker fit_pool_task_content_sha256 does not match the production model")
 
 
-def _validate_inventory(root: Path, files: set[Path]) -> None:
-    dirs = {parent for path in files for parent in path.parents} - {Path(".")}
-    actual = set()
-    for path in root.rglob("*"):
-        relative = path.relative_to(root)
-        if path.is_symlink() or relative not in (dirs if path.is_dir() else files):
-            raise ValueError(f"Unexpected release artifact: {relative}")
-        if path.is_file():
-            actual.add(relative)
-    if missing := files - actual:
-        raise ValueError(f"Missing regular release files: {sorted(missing)}")
-
-
-def _validate_checksums(root: Path, files: set[Path]) -> None:
+def _validate_files(root: Path, model: Path) -> None:
     checksums = read_json_object(root / "checksums.json")
-    if checksums.keys() != {path.as_posix() for path in files} - {"manifest.json", "checksums.json"}:
-        raise ValueError("Dataset checksum inventory does not match the public files")
     for path, digest in checksums.items():
-        if not is_lowercase_sha256(digest) or sha256_file(root / path) != digest:
+        if sha256_file(root / path) != digest:
             raise ValueError(f"Dataset checksum mismatch: {path}")
+    # An upload prefix can keep objects from an earlier attempt, so the listing must be exact.
+    expected = {"manifest.json", "checksums.json", *checksums, *(f"name_counts_index/{name}" for name in INDEX_FILES)}
+    if model.exists():
+        hashes = read_json_object(model / "manifest.json")["sha256"]
+        expected.update(f"{model.name}/{name}" for name in ("manifest.json", *hashes))
+    actual = {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
+    if actual != expected:
+        raise ValueError(f"Unexpected or missing release files: {sorted(actual ^ expected)[:5]}")
 
 
 def validate_release_root(release_root: Path) -> dict[str, Any]:
     """Check a merged 1.5+ release root, including the shared index.
 
-    Releases before 1.5 lack ``checksums.json`` and ship contract-1 models; validate them with
-    the s2and revision that published them.
+    The check opens every Arrow dataset against the shared index, verifies the plan's file
+    digests, binds the model to the plan, the index, and the published fit pool, verifies
+    ``checksums.json``, and rejects files that no manifest lists. Validate releases before 1.5
+    with the s2and revision that published them.
     """
     root = release_root.resolve()
     benchmarks, version, index = _arrow_layout(root)
-    model = root / f"production_model_v{version}"
-    if not (root / "checksums.json").is_file():
-        raise ValueError("Published release requires dataset/checksums.json")
-    inference_files = {Path("name_counts_index") / name for name in INDEX_FILES}
     plan = load_model_plan(root / "pairwise/model_plan.json")
     if plan.permissions_sha256 is None:
         raise ValueError("Published release requires a model plan that binds pairwise/permissions.json")
-    files = {Path(name) for name in DATASET_ROOT_FILES}
-    files.update(pairwise_release_files(root, plan))
-    permissions_path = root / "pairwise/permissions.json"
-    permission_digests(permissions_path)
-    source_hashes = benchmark_permission_sources(permissions_path)
-    for name, dataset in plan.datasets.items():
-        if name not in source_hashes:
-            raise ValueError(f"{name}: missing dataset source digests in {permissions_path}")
-        require_gated_conversion(
-            dataset.files["arrow"].parent,
-            source_hashes[name],
-            fixed_pairs=dataset.split_mode == "fixed_pairs",
-            heldout_sha256=dataset.sha256["heldout_pairs"],
-        )
-    load_population_corrections(root / "pairwise")
-
-    for manifest in benchmarks.values():
-        _require_arrow_columns(manifest)
-    require_arrow_plan(plan.datasets)
     if plan.release_version != version:
         raise ValueError("Model plan release_version differs from the dataset root")
-    expected = {name: data.files["arrow"] for name, data in plan.datasets.items() if name != "augmented"}
-    if expected != benchmarks:
-        raise ValueError("Published benchmarks do not match the model plan")
     if "augmented" in plan.datasets:
         manifest = plan.datasets["augmented"].files["arrow"]
         check_name_counts_path(manifest, read_json_object(manifest)["paths"], root / "name_counts_index")
         _open_arrow(manifest.parent)
-        _require_arrow_columns(manifest)
 
+    model = root / f"production_model_v{version}"
     has_linker = (root / "linker").exists()
     if has_linker and not model.is_dir():
         raise ValueError("Published linker tasks require the complete production model")
     if model.exists():
         if not has_linker:
             raise ValueError("A complete release model requires linker/ artifacts")
-        linker_files, binding, content_digest = _validate_linker(root, index.manifest_sha256)
-        files.update(linker_files)
-        hashes = read_json_object(model / "manifest.json")["sha256"]
-        inference_files.update(Path(model.name) / name for name in ("manifest.json", *hashes))
+        binding, content_digest = _validate_linker(root, index.manifest_sha256)
         _validate_model(model, plan, index.manifest_sha256, binding, content_digest)
-    _validate_inventory(root, files | inference_files)
-    _validate_checksums(root, files)
-    return _metrics(root, benchmarks)
+    _validate_files(root, model)
+    return {"release_root": str(root), "dataset_manifest_count": len(benchmarks)}

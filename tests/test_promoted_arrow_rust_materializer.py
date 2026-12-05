@@ -46,11 +46,6 @@ def test_load_target_accepts_canonical_features(tmp_path: Path, target_payload: 
             r"params\.n_estimators must be a positive integer",
             id="boolean-estimators",
         ),
-        pytest.param(
-            {"metrics": {"stratified_test_accuracy": 1.0}},
-            "metrics must be empty or contain the complete official metric set",
-            id="incomplete-metrics",
-        ),
     ],
 )
 def test_load_target_rejects_invalid_payload(

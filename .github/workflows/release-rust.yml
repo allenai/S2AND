@@ -73,7 +73,7 @@ jobs:
         run: uv build --sdist --out-dir dist --clear
 
       - name: Verify package inventory and license notices
-        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root . --with-rust-licenses
+        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root .
 
       - name: Install and exercise s2and sdist
         shell: bash
@@ -116,7 +116,7 @@ jobs:
           args: --release --locked --compatibility pypi --out dist
 
       - name: Verify package inventory and license notices
-        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root . --with-rust-licenses
+        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root .
 
       - name: Install and exercise Windows wheel
         shell: pwsh
@@ -166,7 +166,7 @@ jobs:
           args: --release --locked --compatibility pypi --out dist
 
       - name: Verify package inventory and license notices
-        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root . --with-rust-licenses
+        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root .
 
       - name: Install and exercise macOS wheel
         shell: bash
@@ -226,7 +226,7 @@ jobs:
             -i python3.11 -i python3.12 -i python3.13
 
       - name: Verify package inventory and license notices
-        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root . --with-rust-licenses
+        run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root .
 
       - name: Set up QEMU for the arm64 wheel import
         if: matrix.platform.docker-platform == 'linux/arm64'

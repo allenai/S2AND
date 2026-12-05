@@ -289,8 +289,6 @@ def write_model_plan(
         )
     for target, source in copies.items():
         _place_sidecar(source, target)
-    if sha256_file(pairwise / BENCHMARK_PERMISSIONS_NAME) != permission_digest:
-        raise ValueError(f"Permission receipt changed while creating the model plan: {permission_path}")
     payload = {
         "release_version": release_version,
         "permissions_sha256": permission_digest,

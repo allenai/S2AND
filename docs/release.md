@@ -142,8 +142,8 @@ cmp "$RUN/bundles/dataset/manifest.json" "$ROOT/manifest.json" &&
 After the comparisons pass, approve the protected PyPI environment for the run whose commit SHA
 matches the accepted wheel.
 
-Record the package, model, and data versions, exact Git ref, verified download paths, manifest
-hashes, and acceptance decision in the [release notes](release_notes.md). Tag the reviewed source commit.
+Record the package, model, and data versions, exact Git ref, manifest hashes, and acceptance
+decision in the [release notes](release_notes.md). Tag the reviewed source commit.
 
 ### Publish a beta before merge
 

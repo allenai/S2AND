@@ -387,17 +387,8 @@ def test_redact_source_tree_rebuilds_indexes_refreshes_inventory_and_scans_clean
     assert len(findings_before) >= 4
     assert "b.chen@example.org" not in json.dumps(findings_before)
 
-    with monkeypatch.context() as readonly:
-        readonly.setattr(
-            "scripts.common.email_redaction._atomic_temp_path",
-            lambda *_a, **_kw: pytest.fail("write during verification"),
-        )
-        checked_arrow = redact_source_tree(tmp_path / "dataset", check_only=True)
-        checked_json = redact_source_tree(tmp_path / "source", check_only=True)
-
     arrow_counts = redact_source_tree(tmp_path / "dataset", scrub_free_text=True)
     source_counts = redact_source_tree(tmp_path / "source", scrub_free_text=True)
-    assert (checked_arrow, checked_json) == (arrow_counts, source_counts)
     assert sum(value for key, value in arrow_counts.items() if "arrow" in key) == 3
     assert source_counts["signature_json_fields"] + source_counts["paper_json_fields"] == 3
     assert scan_tree_for_plaintext_emails(tmp_path) == []

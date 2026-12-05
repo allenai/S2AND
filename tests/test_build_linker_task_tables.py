@@ -54,7 +54,7 @@ _ORCIDS = ("0000-0001-5000-0007", "0000-0002-9079-593X", "0000-0002-1825-0855")
 
 
 def _materialize(manifest_path: Path, roles: BlockRoles, **kwargs: Any) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
-    manifest, _, _ = _read_task_manifest(manifest_path)
+    manifest, _ = _read_task_manifest(manifest_path)
     return _materialize_frozen_linker_tasks(manifest, roles, manifest_dir=manifest_path.parent, **kwargs)
 
 

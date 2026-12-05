@@ -13,20 +13,20 @@ import pyarrow.parquet as pq
 import pytest
 
 from s2and._sha256 import sha256_file
-from s2and.arrow_inputs import RAW_PLANNER_ARROW_BATCH_INDEX_KEYS, read_arrow_collection_root
+from s2and.arrow_inputs import read_arrow_collection_root
 from s2and.arrow_provenance import PROVENANCE_FILENAME
-from s2and.arrow_tables import write_name_counts_index, write_raw_arrow_batch_lookup_indexes
+from s2and.arrow_tables import write_name_counts_index
 from s2and.incremental_linking.features import promoted_linker_feature_columns
 from s2and.production_bundle import write_pairwise_production_bundle
 from s2and.production_training_contract import load_model_plan, load_packaged_artifact_authority
 from scripts.common.block_roles import load_block_roles
 from scripts.common.plan_datasets import benchmark_source_digests
 from scripts.common.release_root_checks import TRAINING_CONFIG, pairwise_release_files, validate_release_root
-from scripts.common.stage0_invariants import fit_pool_task_content_digest, require_linker_task_binding
+from scripts.common.stage0_invariants import fit_pool_task_content_digest
 from scripts.eps.apply_reviewed_eps import apply_reviewed_eps
 from scripts.linker import build_linker_inputs, train_linker_and_finalize
 from scripts.linker.build_linker_task_tables import build_linker_task_tables
-from scripts.release.write_release_bundles import _check_artifact_paths, _local_path_in, main, write_release_bundles
+from scripts.release.write_release_bundles import main, write_release_bundles
 from tests.fixture_templates import copy_template
 from tests.helpers import tiny_name_counts_tuple
 from tests.pairwise_release_helpers import convert_release_arrow, write_pairwise_dataset
@@ -34,58 +34,6 @@ from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
 from tests.stage0_world import build_stage0_world
 
 pytestmark = pytest.mark.tooling
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        r"D:\Users\example\model",
-        r"cwd:D:\Users\example\model",
-        "C:/work/x",
-        "path:/home/example/model",
-        "workspace=/home/example/model",
-        "file:///tmp/x",
-        "~/model",
-        "~user/model",
-        r"\\server\share\file",
-        "/tmp/foo",
-    ],
-)
-def test_local_path_in_detects_machine_paths(value: str) -> None:
-    assert _local_path_in(value)
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        "a:1",
-        "p:0.5",
-        "k:v",
-        "I:O ratio",
-        "and /or",
-        "(/x)",
-        "see section /results",
-        "https://example.org/a/b/c",
-        "../requests/datasets/a_ross",
-        "benchmarks/qian/manifest.json",
-    ],
-)
-def test_local_path_in_allows_nonlocal_text(value: str) -> None:
-    assert not _local_path_in(value)
-
-
-@pytest.mark.parametrize("suffix", [".ARROW", ".PARQUET"])
-def test_check_artifact_paths_handles_uppercase_suffix(tmp_path: Path, suffix: str) -> None:
-    path = tmp_path / f"table{suffix}"
-    table = pa.table({"id": [1]}).replace_schema_metadata({b"source": b"/tmp/foo"})
-    if suffix == ".ARROW":
-        with pa.OSFile(str(path), "wb") as stream, pa.ipc.new_file(stream, table.schema) as writer:
-            writer.write_table(table)
-    else:
-        pq.write_table(table, path)
-
-    with pytest.raises(ValueError, match=rf"Machine-local path in table\{suffix} schema metadata"):
-        _check_artifact_paths(path)
 
 
 def _write(path: Path, payload: Any) -> Path:
@@ -427,32 +375,19 @@ def _replace_task_table(tasks: Path, table: pa.Table) -> None:
     _write(tasks, payload)
 
 
-@pytest.mark.parametrize(
-    ("change", "message"),
-    [
-        ("extra_column", "Unexpected columns"),
-        ("wrong_role", "do not match the frozen fit_pool block counts"),
-        ("substitute_table", "fit_pool_task_content_sha256 does not match"),
-    ],
-)
-def test_reject_wrong_fit_pool_table(work: Path, tmp_path: Path, change: str, message: str) -> None:
+def test_reject_changed_fit_pool_table(work: Path, tmp_path: Path) -> None:
     options = _options(work)
     tasks = options["linker_tasks"]
     table = pq.read_table(tasks.parent / "fit_pool.parquet")
-    if change == "extra_column":
-        table = table.append_column("orcid", pa.array(["private"] * len(table)))
-    elif change == "wrong_role":
-        table = table.set_column(table.schema.get_field_index("dataset"), "dataset", pa.array(["c lane"] * len(table)))
-    else:
-        labels = table.column("label")
-        table = table.set_column(
-            table.schema.get_field_index("label"),
-            "label",
-            pa.array([1 - label for label in labels.to_pylist()], labels.type),
-        )
+    labels = table.column("label")
+    table = table.set_column(
+        table.schema.get_field_index("label"),
+        "label",
+        pa.array([1 - label for label in labels.to_pylist()], labels.type),
+    )
     _replace_task_table(tasks, table)
     bundles = tmp_path / "release"
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="fit_pool_task_content_sha256 does not match"):
         write_release_bundles(work, bundles, **options)
     _nothing_published(bundles)
 
@@ -462,10 +397,6 @@ def test_reject_wrong_fit_pool_table(work: Path, tmp_path: Path, change: str, me
     [
         ("permission", "Request permission digests differ"),
         ("plaintext", "Plaintext email scan"),
-        ("structured_email", "emails intake did not redact"),
-        ("machine_path", "Machine-local path in pairwise_training_config.json"),
-        ("windows_path_after_colon", "Machine-local path in pairwise_training_config.json"),
-        ("posix_path_after_colon", "Machine-local path in pairwise_training_config.json"),
         ("smoke", "SMOKE_MODE_DO_NOT_SHIP"),
         ("mined", "trained with mined_pairs"),
         ("wrong_index_path", "must resolve to the publication root index"),
@@ -486,24 +417,9 @@ def test_publish_rejects_private_or_inconsistent_artifacts(
         _write(path, receipt)
     elif change == "plaintext":
         _write(work / "pairwise/population_corrections.json", {"note": "someone@example.org"})
-    elif change == "structured_email":
-        path = work / "benchmarks/qian/signatures.arrow"
-        with pa.ipc.open_file(path) as reader:
-            table = reader.read_all()
-        table = table.set_column(
-            table.schema.get_field_index("author_email"), "author_email", pa.array(["unhashed"] * len(table))
-        )
-        with pa.OSFile(str(path), "wb") as stream, pa.ipc.new_file(stream, table.schema) as writer:
-            writer.write_table(table)
-    elif change in {"machine_path", "windows_path_after_colon", "posix_path_after_colon", "mined"}:
+    elif change == "mined":
         config = model / TRAINING_CONFIG
-        extra = {
-            "machine_path": {"note": r"D:\Users\example\model"},
-            "windows_path_after_colon": {"note": r"cwd:D:\Users\example\model"},
-            "posix_path_after_colon": {"note": "path:/home/example/model"},
-            "mined": {"mined_pairs": {}},
-        }[change]
-        _write(config, _read(config) | extra)
+        _write(config, _read(config) | {"mined_pairs": {}})
         manifest = _read(model / "manifest.json")
         manifest["sha256"][TRAINING_CONFIG] = sha256_file(config)
         _write(model / "manifest.json", manifest)
@@ -517,35 +433,57 @@ def test_publish_rejects_private_or_inconsistent_artifacts(
         _rebind_arrow_manifest(work, "qian", path)
     bundles = tmp_path / "release"
     with pytest.raises(ValueError, match=message):
-        write_release_bundles(work, bundles, verify_no_plaintext_emails=False, **options)
+        write_release_bundles(work, bundles, **options)
     _nothing_published(bundles)
 
 
-def test_check_public_inventory_and_digest_after_sync(work: Path, tmp_path: Path) -> None:
+def test_check_dataset_checksums_after_sync(work: Path, tmp_path: Path) -> None:
     output = tmp_path / "release"
     write_release_bundles(work, output, **_options(work))
     root = _user_root(output, tmp_path / "merged")
-    gate = root / "linker/tasks/gate_thresh.parquet"
-    gate.touch()
-    with pytest.raises(ValueError, match="Unexpected release artifact: .*gate_thresh.parquet"):
-        validate_release_root(root)
-    gate.unlink()
-    request = root / "linker/requests/datasets/c_lane"
-    request.mkdir()
-    with pytest.raises(ValueError, match="Unexpected release artifact: .*c_lane"):
-        validate_release_root(root)
-    request.rmdir()
-    for directory in ("production_model_v1.5", "name_counts_index"):
-        stray = _write(root / directory / "SMOKE_MODE_DO_NOT_SHIP.json", {})
-        with pytest.raises(ValueError, match="Unexpected release artifact: .*SMOKE_MODE_DO_NOT_SHIP.json"):
+    for stray in ("linker/tasks/gate_thresh.parquet", "production_model_v1.5/SMOKE_MODE_DO_NOT_SHIP.json"):
+        (root / stray).touch()
+        with pytest.raises(ValueError, match=f"Unexpected or missing release files: .*{Path(stray).name}"):
             validate_release_root(root)
-        stray.unlink()
+        (root / stray).unlink()
     (root / "LICENSE.txt").write_text("tampered", encoding="utf-8")
     with pytest.raises(ValueError, match="Dataset checksum mismatch: LICENSE.txt"):
         validate_release_root(root)
     (root / "checksums.json").unlink()
-    with pytest.raises(ValueError, match="requires dataset/checksums.json"):
+    with pytest.raises(FileNotFoundError):
         validate_release_root(root)
+
+
+def test_publish_rejects_an_extra_request_arrow_column(work: Path, tmp_path: Path) -> None:
+    options = _options(work)
+    request = work / "linker/requests/datasets/a_ross"
+    signatures = request / "signatures.arrow"
+    with pa.ipc.open_file(signatures) as reader:
+        table = reader.read_all()
+    table = table.append_column("private", pa.array([1] * len(table)))
+    with pa.OSFile(str(signatures), "wb") as stream, pa.ipc.new_file(stream, table.schema) as writer:
+        writer.write_table(table)
+    manifest_path = request / "manifest.json"
+    manifest = _read(manifest_path)
+    manifest["files"]["signatures"] = {"sha256": sha256_file(signatures), "byte_count": signatures.stat().st_size}
+    _write(manifest_path, manifest)
+    receipt = request / "request_source.json"
+    _write(receipt, _read(receipt) | {"dataset_manifest_sha256": sha256_file(manifest_path)})
+    bundles = tmp_path / "release"
+    with pytest.raises(ValueError, match="Unexpected columns in signatures.arrow.*private"):
+        write_release_bundles(work, bundles, **options)
+    _nothing_published(bundles)
+
+
+def test_publish_rejects_a_plan_without_the_permission_binding(work: Path, tmp_path: Path) -> None:
+    plan_path = work / "pairwise/model_plan.json"
+    plan = _read(plan_path)
+    del plan["permissions_sha256"]
+    _write(plan_path, plan)
+    bundles = tmp_path / "release"
+    with pytest.raises(ValueError, match="binds pairwise/permissions.json"):
+        write_release_bundles(work, bundles, **_options(work))
+    _nothing_published(bundles)
 
 
 def test_publish_rejects_unreviewed_cutoffs(work: Path, tmp_path: Path) -> None:
@@ -593,140 +531,11 @@ def test_publish_rejects_changed_seeding_provenance(work: Path, tmp_path: Path, 
     _nothing_published(bundles)
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("seeding_eps", float("nan")),
-        ("seeding_eps", 1),
-        ("seeding_eps", 1.1),
-        ("s2and_version", ""),
-        ("use_default_constraints_as_supervision", 1),
-        ("seeding_batching_threshold", 0),
-        ("seeding_batching_threshold", True),
-        ("seeding_close_pair", {"close_pair_bonus": 0.1}),
-    ],
-)
-def test_reject_invalid_seeding_provenance(work: Path, field: str, value: Any) -> None:
-    original = _read(_options(work)["linker_tasks"])
-    with pytest.raises(ValueError, match=field):
-        require_linker_task_binding(original | {field: value}, index_sha256=original["name_counts_index_sha256"])
-
-
-def test_publish_rejects_an_extra_request_arrow_column(work: Path, tmp_path: Path) -> None:
-    options = _options(work)
-    request = work / "linker/requests/datasets/a_ross"
-    signatures = request / "signatures.arrow"
-    with pa.ipc.open_file(signatures) as reader:
-        table = reader.read_all()
-    table = table.append_column("private", pa.array([1] * len(table)))
-    with pa.OSFile(str(signatures), "wb") as stream, pa.ipc.new_file(stream, table.schema) as writer:
-        writer.write_table(table)
-    manifest_path = request / "manifest.json"
-    manifest = _read(manifest_path)
-    manifest["files"]["signatures"] = {"sha256": sha256_file(signatures), "byte_count": signatures.stat().st_size}
-    _write(manifest_path, manifest)
-    receipt = request / "request_source.json"
-    _write(receipt, _read(receipt) | {"dataset_manifest_sha256": sha256_file(manifest_path)})
-    bundles = tmp_path / "release"
-    with pytest.raises(ValueError, match="Unexpected columns in signatures.arrow.*private"):
-        write_release_bundles(work, bundles, **options)
-    _nothing_published(bundles)
-
-
 def _rebind_arrow_manifest(work: Path, name: str, manifest_path: Path) -> None:
     plan_path = work / "pairwise/model_plan.json"
     plan = _read(plan_path)
     plan["datasets"][name]["arrow"]["sha256"] = sha256_file(manifest_path)
     _write(plan_path, plan)
-
-
-def _replace_benchmark_signatures(work: Path, name: str, table: pa.Table) -> None:
-    directory = work / ("pairwise/augmented" if name == "augmented" else f"benchmarks/{name}")
-    path = directory / "signatures.arrow"
-    with pa.OSFile(str(path), "wb") as stream, pa.ipc.new_file(stream, table.schema) as writer:
-        writer.write_table(table)
-    paths, _ = write_raw_arrow_batch_lookup_indexes({"signatures": path}, directory)
-    manifest_path = directory / "manifest.json"
-    manifest = _read(manifest_path)
-    for role in ("signatures", RAW_PLANNER_ARROW_BATCH_INDEX_KEYS["signatures"]):
-        current = Path(paths[role])
-        manifest["files"][role] = {"sha256": sha256_file(current), "byte_count": current.stat().st_size}
-    _write(manifest_path, manifest)
-    provenance_path = directory / PROVENANCE_FILENAME
-    provenance = _read(provenance_path)
-    for role in provenance["arrow_files"]:
-        provenance["arrow_files"][role] = manifest["files"][role]["sha256"]
-    _write(provenance_path, provenance)
-    _rebind_arrow_manifest(work, name, manifest_path)
-
-
-@pytest.mark.parametrize("name", ["qian", "augmented"])
-def test_publish_rejects_an_extra_benchmark_arrow_column(work: Path, tmp_path: Path, name: str) -> None:
-    directory = work / ("pairwise/augmented" if name == "augmented" else f"benchmarks/{name}")
-    with pa.ipc.open_file(directory / "signatures.arrow") as reader:
-        table = reader.read_all()
-    _replace_benchmark_signatures(work, name, table.append_column("private_cluster_label", pa.array([1] * len(table))))
-    bundles = tmp_path / "release"
-    with pytest.raises(ValueError, match="Unexpected columns in signatures.arrow.*private_cluster_label"):
-        write_release_bundles(work, bundles)
-    _nothing_published(bundles)
-
-
-@pytest.mark.parametrize("location", ["arrow_schema", "arrow_field", "parquet_schema", "parquet_field"])
-def test_publish_rejects_workstation_paths_in_table_metadata(work: Path, tmp_path: Path, location: str) -> None:
-    options = _options(work)
-    tasks = options["linker_tasks"]
-    if location.startswith("arrow"):
-        with pa.ipc.open_file(work / "benchmarks/qian/signatures.arrow") as reader:
-            table = reader.read_all()
-        filename = "signatures.arrow"
-    else:
-        filename = "fit_pool.parquet"
-        table = pq.read_table(tasks.parent / filename)
-    metadata = {b"source": b"workspace=/home/example/model"}
-    if location.endswith("field"):
-        table = table.set_column(0, table.schema.field(0).with_metadata(metadata), table.column(0))
-    else:
-        table = table.replace_schema_metadata(metadata)
-    if location.startswith("arrow"):
-        _replace_benchmark_signatures(work, "qian", table)
-        options = {}
-    else:
-        _replace_task_table(tasks, table)
-    bundles = tmp_path / "release"
-    with pytest.raises(ValueError, match=rf"Machine-local path in {filename} schema metadata"):
-        write_release_bundles(work, bundles, **options)
-    _nothing_published(bundles)
-
-
-def test_publish_accepts_links_and_relative_paths(work: Path, tmp_path: Path) -> None:
-    options = _options(work)
-    model = options["model"]
-    config = model / TRAINING_CONFIG
-    _write(config, _read(config) | {"note": "url:https://example.org/model path:../models/model"})
-    manifest = _read(model / "manifest.json")
-    manifest["sha256"][TRAINING_CONFIG] = sha256_file(config)
-    _write(model / "manifest.json", manifest)
-    write_release_bundles(work, tmp_path / "release", **options)
-
-
-@pytest.mark.parametrize(
-    ("dataset", "role"), [("qian", "papers"), ("augmented", "train_pairs"), ("augmented", "heldout_pairs")]
-)
-def test_publish_checks_gated_sources_even_with_bound_permissions(
-    work: Path, tmp_path: Path, dataset: str, role: str
-) -> None:
-    receipt_path = work / "pairwise/permissions.json"
-    receipt = _read(receipt_path)
-    receipt["dataset_source_sha256"][dataset][role] = "1" * 64
-    _write(receipt_path, receipt)
-    plan_path = work / "pairwise/model_plan.json"
-    _write(plan_path, _read(plan_path) | {"permissions_sha256": sha256_file(receipt_path)})
-    bundles = tmp_path / "release"
-    message = "Held-out pairs differ" if role == "heldout_pairs" else f"different {role} source"
-    with pytest.raises(ValueError, match=message):
-        write_release_bundles(work, bundles)
-    _nothing_published(bundles)
 
 
 def test_public_release_validation_rejects_mismatched_fit_pool_without_report(work: Path, tmp_path: Path) -> None:
@@ -766,19 +575,3 @@ def test_public_release_validation_rejects_mismatched_fit_pool_without_report(wo
 
     with pytest.raises(ValueError, match="fit_pool_task_content_sha256 does not match"):
         validate_release_root(merged)
-
-
-def test_parquet_footer_metadata_path_rejected_while_arrow_schema_passes(tmp_path: Path) -> None:
-    from scripts.release.write_release_bundles import _check_artifact_paths
-
-    table = pa.table({"a": [1, 2, 3], "b": ["x", "y", "z"]})
-    clean = tmp_path / "clean.parquet"
-    pq.write_table(table, clean)
-    _check_artifact_paths(clean)
-
-    leaked = tmp_path / "leaked.parquet"
-    with pq.ParquetWriter(leaked, table.schema) as writer:
-        writer.write_table(table)
-        writer.add_key_value_metadata({b"build_dir": b"/home/user/private_model"})
-    with pytest.raises(ValueError, match="Machine-local path in leaked.parquet file metadata"):
-        _check_artifact_paths(leaked)

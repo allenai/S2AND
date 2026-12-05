@@ -280,6 +280,17 @@ def test_review_requires_calibrated_complete_source(tmp_path: Path) -> None:
     assert not (tmp_path / "output").exists()
 
 
+def test_review_rejects_a_source_edited_after_training(tmp_path: Path, complete_model: Path) -> None:
+    source = tmp_path / "source"
+    shutil.copytree(complete_model, source)
+    config = _read_json(source / "clusterer.json")
+    config["cluster_model"]["linkage"] = "single"
+    (source / "clusterer.json").write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        apply_reviewed_eps(source, tmp_path / "output", 0.65)
+    assert not (tmp_path / "output").exists()
+
+
 def test_review_rejects_corrupted_staged_booster(
     tmp_path: Path, complete_model: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -293,6 +304,6 @@ def test_review_rejects_corrupted_staged_booster(
         return result
 
     monkeypatch.setattr(apply_reviewed_eps_module.shutil, "copytree", corrupt_copy)
-    with pytest.raises(RuntimeError, match="EPS review changes a trained artifact"):
+    with pytest.raises(ValueError, match="checksum mismatch"):
         apply_reviewed_eps(complete_model, tmp_path / "output", 0.65)
     assert not (tmp_path / "output").exists()

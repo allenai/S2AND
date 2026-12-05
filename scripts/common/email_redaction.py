@@ -24,7 +24,6 @@ import pickle
 import re
 import tempfile
 from collections.abc import Callable, Collection, Iterator
-from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
@@ -371,7 +370,7 @@ def _validate_arrow_email_policy() -> None:
             )
 
 
-def _redact_arrow(path: Path, destination: Path | None, *, scrub_free_text: bool) -> int:
+def _redact_arrow(path: Path, destination: Path, *, scrub_free_text: bool) -> int:
     changed = 0
     with pa.memory_map(str(path), "r") as source:
         reader = pa.ipc.open_file(source)
@@ -389,11 +388,7 @@ def _redact_arrow(path: Path, destination: Path | None, *, scrub_free_text: bool
                 columns.append((index, field, action))
         if not columns:
             return 0
-        with ExitStack() as output:
-            writer = None
-            if destination is not None:
-                sink = output.enter_context(pa.OSFile(str(destination), "wb"))
-                writer = output.enter_context(pa.ipc.new_file(sink, reader.schema))
+        with pa.OSFile(str(destination), "wb") as sink, pa.ipc.new_file(sink, reader.schema) as writer:
             for index in range(reader.num_record_batches):
                 batch = reader.get_batch(index)
                 for col_idx, field, action in columns:
@@ -404,10 +399,8 @@ def _redact_arrow(path: Path, destination: Path | None, *, scrub_free_text: bool
                     else:
                         after, col_changed = _scrub_arrow_string_or_list(batch.column(col_idx), field)
                     changed += col_changed
-                    if writer is not None:
-                        batch = batch.set_column(col_idx, field, pa.array(after, type=field.type))
-                if writer is not None:
-                    writer.write_batch(batch)
+                    batch = batch.set_column(col_idx, field, pa.array(after, type=field.type))
+                writer.write_batch(batch)
     return changed
 
 
@@ -452,11 +445,9 @@ def _redact_paper(record: Any) -> int:
     return changed
 
 
-def _redact_json(path: Path, destination: Path | None, *, redact_record: Callable[[Any], int]) -> int:
+def _redact_json(path: Path, destination: Path, *, redact_record: Callable[[Any], int]) -> int:
     with path.open("rb") as source:
         records = ijson.kvitems(source, "", use_float=True)
-        if destination is None:
-            return sum(redact_record(record) for _, record in records)
         changed = 0
         with destination.open("w", encoding="utf-8", newline="\n") as output:
             output.write("{")
@@ -469,7 +460,7 @@ def _redact_json(path: Path, destination: Path | None, *, redact_record: Callabl
     return changed
 
 
-def _replace_redacted(path: Path, redact: Callable[[Path, Path | None], int]) -> int:
+def _replace_redacted(path: Path, redact: Callable[[Path, Path], int]) -> int:
     """Replace the file only after redaction succeeds and its input handles close."""
     temporary = _atomic_temp_path(path)
     try:
@@ -530,10 +521,8 @@ def _refresh_source_inventory(source_root: Path, modified_paths: list[Path]) -> 
         _write_json(inventory_path, payload)
 
 
-def redact_source_tree(source_root: Path, *, scrub_free_text: bool = True, check_only: bool = False) -> dict[str, int]:
+def redact_source_tree(source_root: Path, *, scrub_free_text: bool = True) -> dict[str, int]:
     """Redact emails once at intake across JSON and Arrow files under ``source_root``.
-
-    With ``check_only`` nothing is written; the counts say how many values redaction would change.
 
     Hashes structured ``email`` / ``emails`` / ``author_email`` fields while preserving
     normalized pairwise equality, and optionally scrubs plaintext email mentions from
@@ -568,15 +557,12 @@ def redact_source_tree(source_root: Path, *, scrub_free_text: bool = True, check
             key = _ARROW_COUNT_FIELDS.get(path.stem, f"{path.stem}_arrow_values")
         else:
             continue
-        changed = redact(path, None) if check_only else _replace_redacted(path, redact)
+        changed = _replace_redacted(path, redact)
         if changed:
             counts[key] = counts.get(key, 0) + changed
-            if not check_only:
-                modified.append(path)
-                if path.suffix == ".arrow":
-                    arrow_dirs.setdefault(path.parent, set()).add(path.stem)
-    if check_only:
-        return counts
+            modified.append(path)
+            if path.suffix == ".arrow":
+                arrow_dirs.setdefault(path.parent, set()).add(path.stem)
     for directory, tables in sorted(arrow_dirs.items()):
         if _refresh_arrow_dataset_manifest(directory, sorted(tables)):
             # The refresh rewrote the manifest and the rewritten tables' lookup indexes.

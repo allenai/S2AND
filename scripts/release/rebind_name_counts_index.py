@@ -96,9 +96,7 @@ def rebind_name_counts_index(
         for relative in _REBOUND_FILES:
             manifest["sha256"][relative] = sha256_file(staging / relative)
         _write_json(staging / "manifest.json", manifest)
-        for relative, expected in manifest["sha256"].items():
-            if sha256_file(staging / relative) != expected:
-                raise RuntimeError(f"Rebinding changes a trained artifact: {relative}")
+        # Loading verifies every manifest hash, so a bad copy fails here.
         load_production_model(staging)
     return {
         "source_manifest_sha256": sha256_file(source / "manifest.json"),

@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import argparse
 import gc
-import hashlib
 import json
-import math
 import sys
 import tempfile
 import time
@@ -48,11 +46,9 @@ from s2and.incremental_linking.runtime import (  # noqa: E402
 )
 from s2and.incremental_linking_training.data_loading import load_clusterer  # noqa: E402
 from s2and.incremental_linking_training.fit import fit_linker  # noqa: E402
-from s2and.incremental_linking_training.gate import WEIGHTED_ERROR_WEIGHTS, cutoff_gate_config  # noqa: E402
+from s2and.incremental_linking_training.gate import cutoff_gate_config  # noqa: E402
 from s2and.incremental_linking_training.ranker import (  # noqa: E402
-    PROMOTED_NON_PAIRWISE_COLUMNS,
     PROMOTED_PAIRWISE_COLUMNS,
-    SUPPORTED_PROMOTED_FEATURE_COLUMNS,
     canonical_linker_params_digest,
 )
 from s2and.incremental_linking_training.tune import (  # noqa: E402
@@ -65,12 +61,8 @@ from s2and.incremental_linking_training.tune import (  # noqa: E402
 from s2and.model import Clusterer  # noqa: E402
 from s2and.production_bundle import finalize_production_bundle  # noqa: E402
 from s2and.production_bundle_contract import COMPLETE_MANIFEST_FILES  # noqa: E402
-from s2and.production_model import load_production_model, pairwise_bundle_binding  # noqa: E402
-from s2and.production_training_contract import (  # noqa: E402
-    INTEGER_OFFICIAL_METRIC_KEYS,
-    SUPPORTED_OFFICIAL_METRIC_KEYS,
-    load_packaged_artifact_authority,
-)
+from s2and.production_model import pairwise_bundle_binding  # noqa: E402
+from s2and.production_training_contract import load_packaged_artifact_authority  # noqa: E402
 from s2and.runtime import build_runtime_context  # noqa: E402
 from s2and.rust_calls import get_constraint_labels_index_arrays_rust  # noqa: E402
 from scripts.common.arrow_roots import read_json_object  # noqa: E402
@@ -121,97 +113,17 @@ def _write_json(path: Path, payload: Any) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
 
 
-def _require_finite_metric_values(
-    value: Any,
-    *,
-    path: str,
-    context: str,
-    error_type: type[Exception],
-) -> None:
-    if isinstance(value, Mapping):
-        for key, nested in value.items():
-            _require_finite_metric_values(
-                nested,
-                path=f"{path}.{key}",
-                context=context,
-                error_type=error_type,
-            )
-    elif isinstance(value, bool) or not isinstance(value, int | float | np.integer | np.floating):
-        raise error_type(f"{context} {path} must be numeric, got {value!r}")
-    elif not math.isfinite(float(value)):
-        raise error_type(f"{context} {path} must be finite, got {value!r}")
-
-
 def _load_target(path: Path) -> dict[str, Any]:
-    target = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(target, dict):
-        raise ValueError(f"Promoted target must be a JSON object in {path}")
-    raw_features = target.get("features")
-    if not isinstance(raw_features, list) or any(
-        not isinstance(feature, str) or not feature for feature in raw_features
-    ):
-        raise ValueError(f"Promoted target features must be a list of nonempty strings in {path}")
-    feature_count = target.get("feature_count")
-    if isinstance(feature_count, bool) or not isinstance(feature_count, int) or feature_count < 0:
-        raise ValueError(f"Promoted target feature_count must be a nonnegative integer in {path}")
-    features = tuple(raw_features)
-    if len(features) != feature_count:
-        raise ValueError(f"Promoted target feature_count mismatch in {path}")
-    if len(features) != len(set(features)):
-        raise ValueError(f"Promoted target contains duplicate features in {path}")
-    unknown_pw = sorted(
-        feature for feature in features if feature.startswith("pw_") and feature not in PROMOTED_PAIRWISE_COLUMNS
-    )
-    unknown_non_pw = sorted(
-        feature
-        for feature in features
-        if not feature.startswith("pw_") and feature not in PROMOTED_NON_PAIRWISE_COLUMNS
-    )
-    if unknown_pw or unknown_non_pw:
-        raise ValueError(f"Promoted target contains unknown features: {unknown_pw[:5] + unknown_non_pw[:5]}")
-    unsupported = sorted(set(features) - SUPPORTED_PROMOTED_FEATURE_COLUMNS)
-    if unsupported:
-        raise ValueError(f"Promoted target contains unsupported features: {unsupported[:5]}")
-    expected_features = promoted_linker_feature_columns()
-    if features != expected_features:
+    """Read a linker target and check it before the expensive featurization."""
+    target = read_json_object(path)
+    if tuple(target["features"]) != promoted_linker_feature_columns():
         raise ValueError(
             "Promoted target features must exactly match promoted_linker_feature_columns() "
             f"in canonical order in {path}"
         )
-    params = target.get("params")
-    if not isinstance(params, Mapping) or not params:
-        raise ValueError(f"Promoted target params must be a nonempty object in {path}")
-    n_estimators = params.get("n_estimators")
+    n_estimators = target["params"].get("n_estimators")
     if isinstance(n_estimators, bool) or not isinstance(n_estimators, int) or n_estimators <= 0:
         raise ValueError(f"Promoted target params.n_estimators must be a positive integer in {path}")
-    metrics = target.get("metrics")
-    if not isinstance(metrics, Mapping):
-        raise ValueError(f"Promoted target metrics must be an object in {path}")
-    _require_finite_metric_values(
-        metrics,
-        path="metrics",
-        context="Promoted target metric",
-        error_type=ValueError,
-    )
-    unknown_metrics = sorted(set(metrics) - SUPPORTED_OFFICIAL_METRIC_KEYS)
-    if unknown_metrics:
-        raise ValueError(f"Promoted target contains unknown metric keys: {unknown_metrics}")
-    for key in INTEGER_OFFICIAL_METRIC_KEYS & set(metrics):
-        value = metrics[key]
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"Promoted target metric metrics.{key} must be a nonnegative integer")
-    weights = metrics.get("weighted_average_error_weights")
-    if weights is not None:
-        if not isinstance(weights, Mapping) or dict(weights) != dict(WEIGHTED_ERROR_WEIGHTS):
-            raise ValueError(
-                "Promoted target metric metrics.weighted_average_error_weights "
-                f"must equal {dict(WEIGHTED_ERROR_WEIGHTS)}"
-            )
-    if metrics and set(metrics) != SUPPORTED_OFFICIAL_METRIC_KEYS:
-        raise ValueError(
-            "Promoted target metrics must be empty or contain the complete official metric set: "
-            f"missing={sorted(SUPPORTED_OFFICIAL_METRIC_KEYS - set(metrics))}"
-        )
     return target
 
 
@@ -673,14 +585,10 @@ def _validate_frozen_task_bindings(
         raise ValueError("Frozen linker tasks require ledger-backed roles")
 
 
-def _read_task_manifest(manifest_path: Path) -> tuple[dict[str, Any], str, str]:
-    """Read the frozen task manifest once; return it, its file digest, and its fit-pool content digest."""
-    manifest_bytes = manifest_path.read_bytes()
-    manifest = json.loads(manifest_bytes)
-    if not isinstance(manifest, dict):
-        raise ValueError(f"Expected a task manifest object: {manifest_path}")
-    content_digest = fit_pool_task_content_digest(manifest, manifest_dir=manifest_path.parent)
-    return manifest, hashlib.sha256(manifest_bytes).hexdigest(), content_digest
+def _read_task_manifest(manifest_path: Path) -> tuple[dict[str, Any], str]:
+    """Read the frozen task manifest and return it with its fit-pool content digest."""
+    manifest = read_json_object(manifest_path)
+    return manifest, fit_pool_task_content_digest(manifest, manifest_dir=manifest_path.parent)
 
 
 def _materialize_frozen_linker_tasks(
@@ -860,7 +768,6 @@ def _run_tune_ranker(
     featureization_summaries: list[dict[str, Any]],
     pairwise_binding: Mapping[str, Any],
     binding_digest: str,
-    task_digest: str,
     content_digest: str,
     roles_sha256: str,
 ) -> dict[str, Any]:
@@ -895,7 +802,6 @@ def _run_tune_ranker(
         "pairwise_bundle_binding": dict(pairwise_binding),
         "pairwise_bundle_binding_digest": binding_digest,
         "block_role_assignments_sha256": roles_sha256,
-        "linker_task_manifest_sha256": task_digest,
         "fit_pool_task_content_sha256": content_digest,
         "feature_materialization_summaries": featureization_summaries,
         "feature_nan_policy": _feature_nan_policy_summary(),
@@ -927,7 +833,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     roles = load_block_roles(args.block_role_assignments, allow_fit_pool_projection=True)
     pairwise_binding = pairwise_bundle_binding(pairwise_path, expected_artifact_hashes=authority.hashes)
     binding_digest = canonical_json_digest(pairwise_binding)
-    manifest, task_digest, content_digest = _read_task_manifest(args.linker_task_manifest)
+    manifest, content_digest = _read_task_manifest(args.linker_task_manifest)
     provisional = False
     if gate_config is not None:
         # Check the target before the expensive featurization.
@@ -958,7 +864,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             featureization_summaries=featureization_summaries,
             pairwise_binding=pairwise_binding,
             binding_digest=binding_digest,
-            task_digest=task_digest,
             content_digest=content_digest,
             roles_sha256=roles.sha256,
         )
@@ -1004,16 +909,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             expected_artifact_hashes=authority.hashes,
             extra_markers=extra_markers or None,
         )
-    complete_model = load_production_model(complete_model_dir, expected_artifact_hashes=authority.hashes)
-    if complete_model.incremental_linker_artifact is None:
-        raise RuntimeError("Reloaded complete model does not contain an incremental linker artifact")
 
     result = {
         "mode": "arrow-rust",
         "complete_model_path": str(complete_model_dir),
         "model_manifest_path": str(finalized.manifest_path),
         "target_json": str(args.target_json.resolve()),
-        "feature_count": target["feature_count"],
+        "feature_count": len(target["features"]),
         "n_estimators": target["params"]["n_estimators"],
         "model_params": target["params"],
         "elapsed_seconds": round(time.perf_counter() - started, 3),

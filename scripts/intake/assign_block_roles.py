@@ -148,7 +148,6 @@ def verify_role_assignments(
         "role_block_counts_by_stratum": {
             role: {stratum: counts[role, stratum] for stratum in strata} for role in VALID_ROLES
         },
-        "cross_role_orcid_overlap": 0,
         "raw_cross_role_orcid_overlap": len(raw_overlap),
     }
 

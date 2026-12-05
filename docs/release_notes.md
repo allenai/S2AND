@@ -36,6 +36,22 @@
   `--output-report` (it now prints its summary). Frozen task manifests no longer carry
   per-block input receipts or block bindings. `validate_release_root` checks only 1.5 and
   later roots. [Release runbook](release.md)
+- Release packaging drops checks that repeated another check or guarded a case the work root
+  cannot produce. `write_release_bundles.py` no longer scans for machine-local paths, rejects
+  symlinks, or reruns email redaction in check mode; the strict plaintext-email scan always
+  runs, and `--no-verify-no-plaintext-emails` is removed. The writer still rejects request
+  tables with columns outside the Arrow contract. `validate_release_root` no longer recomputes
+  the fit-pool row counts, the benchmark column lists, or the gated-conversion digests, and its
+  JSON output drops `name_counts_index` and `network_access`. It still opens every Arrow
+  dataset, verifies the plan and its permission binding, the model bindings, the fit-pool
+  content digest, and `checksums.json`, and rejects files that no manifest lists. A linker
+  target's `metrics` object is no longer validated. Conversion, EPS stamping, index rebinding,
+  and linker finalization no longer re-hash or reload files to detect a change during the run.
+  Block role files drop the constant `verification.cross_role_orcid_overlap`, and the linker
+  tuning report drops `linker_task_manifest_sha256`. [Release tooling](../scripts/release/README.md)
+- `verify_production_model_distributions.py` now checks only what the install smokes cannot:
+  required data files, license notices, packaged models, and undeclared `s2and/data` files.
+  `--with-rust-licenses` is removed; the notices are always checked.
 - `s2and.metrics.author_b3_sums` and `author_b3_metrics` report author-weighted B-cubed
   next to standard B-cubed. They also report `author_mixed`, `author_split`, and
   `author_unhappiness`, which give each author one vote and weigh a mixed profile above a
@@ -91,9 +107,9 @@
   leftovers.
 - The scrubber removes everything either detector flags, so scrubbed text passes the scan.
 - `write_release_bundles.py` assembles the bundles in a staging directory and
-  publishes after verifying the merged root, conversion provenance, and strict
-  plaintext-email scan. The scan checks data, text, schemas, metadata, and paths
-  without printing any matched address.
+  publishes after verifying the merged root and running the strict plaintext-email
+  scan. The scan checks data, text, schemas, and metadata without printing any
+  matched address.
 - LightGBM inputs keep missing values as NaN; nothing fills them. The pairwise and linker feature
   contracts move to version 4. Retrain both heads and the linker because the linker aggregates the
   pairwise SPECTER feature. Use `1.0.0b14` for 1.4 and earlier models. The contract-1 raw paper-year rule is

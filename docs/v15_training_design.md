@@ -50,7 +50,7 @@ Intake filters non-S2AG papers, preserves restricted abstracts as `Has Abstract`
 email, and scrubs plaintext before sampling. Check the seven JSON benchmarks against the same lists every
 release, even when source records are unchanged. Run the [prepared benchmark gate](../scripts/intake/README.md#prepare-the-next-data-update)
 before Arrow conversion to preserve the frozen splits.
-The release bundle writer scans for plaintext by default.
+The release bundle writer always scans for plaintext.
 Supply reviewed signature vetoes with `--reviewed-errors-json`. Inspect per-block join and exclusion counts.
 Evidence excludes blocks above 2% join errors or 10% missing export rows by default.
 If any block is excluded, re-intake the accepted cohort in a clean fit root before freezing. Rejected joins veto affected

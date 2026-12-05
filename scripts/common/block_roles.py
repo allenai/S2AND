@@ -134,14 +134,6 @@ def load_block_roles(path: Path, *, allow_fit_pool_projection: bool = False) -> 
     if not isinstance(payload, dict):
         raise ValueError(f"Expected a block role manifest object: {path}")
     roles = payload.get("roles")
-    block_to_role = payload.get("block_to_role")
-    if (isinstance(roles, dict) and "gate_fit" in roles) or (
-        isinstance(block_to_role, dict) and "gate_fit" in block_to_role.values()
-    ):
-        raise ValueError(f"Block role manifest {path} uses the retired gate_fit role. Reassign blocks.")
-    verification = payload.get("verification", {})
-    if not isinstance(verification, dict) or verification.get("cross_role_orcid_overlap") != 0:
-        raise ValueError(f"Block role manifest {path} does not certify zero cross-role ORCID overlap for scoring")
     if not isinstance(roles, dict):
         raise ValueError(f"Block role manifest {path} is missing roles")
     by_block: dict[str, str] = {}
@@ -168,12 +160,12 @@ def load_block_roles(path: Path, *, allow_fit_pool_projection: bool = False) -> 
         if not allow_fit_pool_projection:
             raise ValueError(f"Full frozen block roles required: {path}")
         if (
-            set(payload) != {"format_version", "roles", "block_to_role", "pairwise_validation_blocks", "verification"}
+            # Earlier projections also carried a constant ``verification`` field.
+            set(payload) - {"verification"}
+            != {"format_version", "roles", "block_to_role", "pairwise_validation_blocks"}
             or roles.keys() != {"fit_pool"}
             or not by_block
             or set(roles["fit_pool"]) != by_block.keys()
-            or verification != {"cross_role_orcid_overlap": 0}
-            or type(verification["cross_role_orcid_overlap"]) is not int
         ):
             raise ValueError(f"Invalid fit_pool role projection: {path}")
         return BlockRoles(

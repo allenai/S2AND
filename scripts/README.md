@@ -16,7 +16,7 @@ Follow the [release process](../docs/release.md) for production runs.
 | `pairwise/release_pairwise.py` | Validation-only EPS calibration (`calibrate-eps`) and outer-test evaluation (`evaluate-heldout`) |
 | `release/rebind_name_counts_index.py` | Bind a copy of a complete model to a rebuilt `name_counts_index/` without refitting |
 | `intake/build_identity_evidence.py` | Join and audit Gold ORCID labels against a frozen Arrow snapshot |
-| `intake/assign_block_roles.py` | Deterministically partition production blocks into ORCID-disjoint 1.5 training, tuning, and test pools |
+| `intake/assign_block_roles.py` | Deterministically partition production blocks into 1.5 training, tuning, and test pools, and count the identities that span roles (the ledger excludes them from fitting and scoring) |
 | `intake/gate_public_snapshot.py` | Filter one dataset by S2AG paper availability and abstract rights, and scrub emails |
 | `intake/gate_prepared_benchmarks.py` | Gate prepared benchmark splits and augmentation, and write `population_corrections.json` for changed development populations |
 | `judging/review_packets.py` | Blind review packet builder, embedded ORCID control injector, and pre-launch validator; `judged_bank.py` reuses its renderer |
@@ -49,9 +49,9 @@ digest, feature contract and distance policy versions, and name-counts index
 digest. The seeding package version, EPS, close-pair settings when enabled,
 batching threshold, and supervision setting record how the seeds were produced.
 
-The local task directory keeps both role tables and their input receipts for gate
-review and audit. A public `fit_pool` projection can omit the input receipts and
-query lists. Keep each block's seed Parquet path and digest in the projected
+The local task directory keeps both role tables for gate review and audit. The linker
+input directory keeps each block's input receipt. A public `fit_pool` projection omits
+the query lists. Keep each block's seed Parquet path and digest in the projected
 manifest, and preserve its row order when copying it.
 
 ### Tutorials
@@ -78,7 +78,7 @@ Use [the data guide](../docs/data.md) to download them.
 | `eps/plot_b3_eps_sweeps.py` | Plot completed giant-block B3 curves for manual EPS review |
 | `eps/apply_reviewed_eps.py` | Stamp reviewed EPS, close-pair settings, and linker cutoffs into a fresh complete model |
 | `release/verification/validate_local_arrow_release.py` | Verify a merged release locally, including dataset checksums, Arrow datasets, the shared index, and model and linker bindings |
-| `release/verification/verify_production_model_distributions.py` | Verify wheel/sdist bytes, require canonical tuple/ORCID assets and an exact `s2and` package inventory, reject packaged default/model paths, and check license notices with `--with-rust-licenses` |
+| `release/verification/verify_production_model_distributions.py` | Require the canonical tuple/ORCID assets and license notices in each wheel/sdist, and reject packaged default/model paths and undeclared `s2and/data` files |
 | `release/verification/smoke_installed_incremental_arrow.py` | Installed-wheel synthetic canonical Arrow/linker smoke; the release runbook additionally requires one smoke with the real v1.3 bundle |
 | `release/verification/evaluate_incremental_gold.py` | Freeze bounded gold identity cases before scores; test positive and author-absent profiles through the complete model's public Arrow API |
 | `release/verification/profile_promoted_incremental_arrow.py` | Produce the release performance report from a bounded promoted incremental Arrow workload |
@@ -100,7 +100,7 @@ Code that several stages import. Put new shared helpers here rather than importi
 | Module | What it holds |
 |---|---|
 | `common/arrow_conversion_helpers.py` | Convert `ANDData`-like inputs directly to Arrow |
-| `common/arrow_roots.py` | Read, copy and rebind Arrow collection roots; check their name-count index binding |
+| `common/arrow_roots.py` | Read Arrow collection roots, resolve their manifest paths, and write root manifests |
 | `common/block_roles.py` | Read frozen block roles and apply their ORCID scoring policy |
 | `common/distance_policy.py` | `DISTANCE_POLICY_VERSION`, which EPS curves and linker task tables record |
 | `common/email_redaction.py` | Hash and scrub emails, and scan trees for plaintext emails |

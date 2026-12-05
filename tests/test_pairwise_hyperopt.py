@@ -90,7 +90,7 @@ def test_default_search_space_bounds() -> None:
     space = model.search_space
     assert space.keys().isdisjoint({"n_estimators", "max_depth", "subsample"})
     params = model.estimator.get_params()
-    assert (params["n_estimators"], params["max_depth"], params["tree_learner"]) == (12, -1, "data")
+    assert (params["n_estimators"], params["max_depth"], params["tree_learner"]) == (100, -1, "data")
     rng = np.random.default_rng(1)
     samples = [stochastic.sample(space, rng=rng) for _ in range(400)]
     assert min(p["num_leaves"] for p in samples) == 8
@@ -230,7 +230,26 @@ def test_skipped_rounds_reproduce_exact_prefix_trees_and_predictions(splits: tup
     )
 
 
-def test_search_to_fixed_round_trip_preserves_nondefault_seed(splits: tuple[np.ndarray, ...], tmp_path: Path) -> None:
+def test_extra_candidate_fits_with_default_tree_count(splits: tuple[np.ndarray, ...]) -> None:
+    X_train, y_train, X_val, y_val, groups = splits
+    model = PairwiseModeler(max_trees=20, n_iter=1, n_jobs=1)
+    model.search_space = {"min_child_samples": len(X_train)}
+    model.fit(
+        X_train,
+        y_train,
+        X_val,
+        y_val,
+        validation_groups=groups,
+        extra_candidates={"incumbent": {"num_leaves": 8, "min_child_samples": 10}},
+    )
+    assert model.confirmation_summary is not None
+    assert model.confirmation_summary["candidates"]["incumbent"]["seeds"][0]["num_trees"] == 100
+
+
+@pytest.mark.parametrize("use_incumbent", [False, True], ids=["search", "incumbent"])
+def test_search_to_fixed_round_trip_preserves_nondefault_seed(
+    splits: tuple[np.ndarray, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_incumbent: bool
+) -> None:
     from tests.helpers import pairwise_training_args as _args
 
     X_train, y_train, X_val, y_val, groups = splits
@@ -241,22 +260,39 @@ def test_search_to_fixed_round_trip_preserves_nondefault_seed(splits: tuple[np.n
     names = [f"f{i}" for i in range(X_train.shape[1])]
 
     args = _args(tmp_path, n_iter=2, n_jobs=1, max_trees=15, confirm_seeds=(101, 202), confirm_top_k=1)
+    incumbent_recipe = {"num_leaves": 8, "n_estimators": 6, "min_child_samples": 10}
+    constraints = "1,0,0,0,0,0" if use_incumbent else None
+    if use_incumbent:
+
+        def stalled_search(**kwargs: Any) -> PairwiseModeler:
+            # Make the finalist constant so confirmation selects the incumbent.
+            model = PairwiseModeler(**kwargs)
+            model.search_space = {"min_child_samples": len(X_train)}
+            return model
+
+        monkeypatch.setattr(train_pairwise, "PairwiseModeler", stalled_search)
     searched, _, _ = train_pairwise._fit_pairwise_model(
         args,
         arrays,
         feature_prefix="",
-        monotone_constraints=None,
+        monotone_constraints=constraints,
         feature_names=names,
         validation_groups=groups,
+        incumbent=incumbent_recipe if use_incumbent else None,
     )
     assert searched.best_params is not None
     assert searched.best_params["random_state"] == 101
+    if use_incumbent:
+        assert searched.confirmation_summary is not None
+        assert searched.confirmation_summary["selected_candidate"] == "incumbent"
+        assert searched.best_params == incumbent_recipe | {"random_state": args.confirm_seeds[0]}
+        monkeypatch.setattr(train_pairwise, "PairwiseModeler", PairwiseModeler)
 
     fixed, _, _ = train_pairwise._fit_pairwise_model(
         args,
         arrays,
         feature_prefix="",
-        monotone_constraints=None,
+        monotone_constraints=constraints,
         feature_names=names,
         validation_groups=groups,
         fixed=searched.best_params,

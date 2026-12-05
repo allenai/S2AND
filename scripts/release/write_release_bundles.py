@@ -51,7 +51,8 @@ _WINDOWS_NOT_SAME_DEVICE = 17
 _LOCAL_PATH = re.compile(
     # Consume URLs whole so their scheme and absolute URL paths do not match.
     r"(?i)(?<![\w./\\])(?:"
-    r"(?P<local>file:/|[a-z]:[\w./\\-]|~[\w.-]*[\\/]|[\\/]{2}(?=[\w?.])|[/\\](?=[\w.]))"
+    r"(?P<local>file:/|[a-z]:[\\/]|~[\w.-]*[\\/]|[\\/]{2}(?=[\w?.])"
+    r"|/[\w.-]+/[\w.-]|\\[\w.-]+\\[\w.-])"
     r"|[a-z][a-z0-9+.-]+://[^\s<>\"'`,;]+)"
 )
 _TEXT_SUFFIXES = {".csv", ".json", ".jsonl", ".lgb", ".log", ".md", ".toml", ".txt", ".tsv", ".yaml", ".yml"}
@@ -91,8 +92,9 @@ def _field_has_local_path(field: pa.Field) -> bool:
 
 
 def _check_artifact_paths(path: Path) -> None:
-    if path.suffix in {".arrow", ".parquet"}:
-        if path.suffix == ".arrow":
+    raw_suffix = path.suffix.lower()
+    if raw_suffix in {".arrow", ".parquet"}:
+        if raw_suffix == ".arrow":
             with pa.memory_map(str(path), "r") as source:
                 schema = pa.ipc.open_file(source).schema
         else:

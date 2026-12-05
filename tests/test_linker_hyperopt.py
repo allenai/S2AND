@@ -23,6 +23,7 @@ from s2and.incremental_linking_training.ranker import (
 from s2and.incremental_linking_training.tune import (
     CANDIDATE_RECALIBRATION_STATUS,
     LinkerFitPool,
+    _fit_with_tree_iterations,
     assign_balanced_family_folds,
     default_linker_search_space,
     evaluate_oof_linker_predictions,
@@ -180,6 +181,52 @@ def _synthetic_fit_pool(
                     row[name] = float(val)
                 rows.append(row)
     return pd.DataFrame(rows), features
+
+
+def test_fit_with_tree_iterations_overrides_recipe_seeds() -> None:
+    df, features = _synthetic_fit_pool()
+    pool = LinkerFitPool.from_dataframe(df, features)
+    train_rows = np.arange(len(df))
+    clean_params = {
+        "num_leaves": 8,
+        "subsample": 0.6,
+        "subsample_freq": 1,
+        "colsample_bytree": 0.6,
+        "min_child_samples": 10,
+    }
+    seeded_params = {
+        **clean_params,
+        "random_state": 31,
+        "seed": 32,
+        "bagging_seed": 33,
+        "feature_fraction_seed": 34,
+        "data_random_seed": 35,
+    }
+
+    predictions = []
+    for seed in (13, 101):
+        clean, _ = _fit_with_tree_iterations(pool, train_rows, clean_params, n_estimators=8, seed=seed, n_jobs=1)
+        seeded, _ = _fit_with_tree_iterations(pool, train_rows, seeded_params, n_estimators=8, seed=seed, n_jobs=1)
+        predicted = np.asarray(seeded.predict(pool.matrix, num_threads=1))
+        np.testing.assert_array_equal(predicted, clean.predict(pool.matrix, num_threads=1))
+        assert seeded.params == clean.params
+        predictions.append(predicted)
+
+    assert not np.array_equal(predictions[0], predictions[1])
+
+
+def test_linker_fit_pool_drops_unlabeled_singleton_orcid_before_weighting() -> None:
+    df, features = _synthetic_fit_pool(n_families=1, queries_per_family=2, k=3)
+    df["supervision_type"] = "gold"
+    df.loc[[2, 3, 4, 5], "supervision_type"] = "unlabeled_singleton_orcid"
+
+    pool = LinkerFitPool.from_dataframe(df, features)
+
+    assert pool.n_queries == 1
+    assert pool.component_keys == ("c_0_0_1", "c_0_0_2")
+    np.testing.assert_array_equal(pool.query_index_per_row, [0, 0])
+    np.testing.assert_array_equal(pool.sample_weight, [0.5, 0.5])
+    np.testing.assert_array_equal(pool.family_balance[:, 0], [1])
 
 
 def test_evaluate_replacement_gate_blocks_minus2pp_regression_and_accepts_clean_winner() -> None:

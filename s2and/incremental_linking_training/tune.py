@@ -38,6 +38,7 @@ from .ranker import (
     DEFAULT_CLASSIC_N_JOBS,
     _build_classic_classifier,
     _classic_feature_matrix,
+    _drop_unlabeled_singleton_orcid_rows,
     canonical_linker_params_digest,
     resolved_classic_classifier_params,
     validate_linker_fast_plan_budgets,
@@ -146,7 +147,6 @@ def assign_balanced_family_folds(
     best_balance = math.inf
 
     for _ in range(max(1, restarts)):
-        order = rng.permutation(n_families)
         # Sort larger families earlier with slight jitter so greedy placement stays balanced.
         weights = counts[:, 0] / max(float(counts[:, 0].max()), 1.0) + 0.15 * rng.random(n_families)
         order = np.argsort(-weights, kind="stable")
@@ -251,6 +251,7 @@ class LinkerFitPool:
         }
         if missing := sorted(required - set(df.columns)):
             raise ValueError(f"fit_pool dataframe missing required columns for tuning: {missing}")
+        df, _ = _drop_unlabeled_singleton_orcid_rows(df, context="linker_tune")
         features = tuple(str(col) for col in feature_columns)
         ranks = pd.to_numeric(df["retrieval_rank"], errors="coerce")
         keep = ranks.notna() & ranks.ge(1) & ranks.le(retrieval_top_k)
@@ -636,7 +637,7 @@ def _fit_with_tree_iterations(
     seed: int,
     n_jobs: int,
 ) -> tuple[Booster, dict[int, int]]:
-    fit_params = dict(params)
+    fit_params = {k: v for k, v in params.items() if k not in {"seed", "random_state"} and not k.endswith("_seed")}
     fit_params["n_estimators"] = int(n_estimators)
     clf = _build_classic_classifier(fit_params, n_jobs=n_jobs, random_state=seed)
     iteration_for_tree: dict[int, int] = {}

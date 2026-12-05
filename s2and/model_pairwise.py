@@ -797,7 +797,7 @@ class PairwiseModeler:
             self.estimator.set_params(monotone_constraints=monotone_constraints, monotone_constraints_method="advanced")
 
         if search_space is None and isinstance(self.estimator, LGBMClassifier):
-            self.estimator.set_params(n_estimators=max_trees, max_depth=-1)
+            self.estimator.set_params(max_depth=-1)
             num_leaves_space = (
                 hp.choice("num_leaves", [max_leaves])
                 if max_leaves <= 8
@@ -984,10 +984,11 @@ class PairwiseModeler:
                 extras = dict(extra_candidates or {})
                 if finalists.keys() & extras.keys():
                     raise ValueError("Extra candidate names must be distinct from search finalist names")
+                confirmed_candidates = finalists | extras
                 effective_seeds = tuple(self.confirm_seeds or (self.random_state,))
                 classifier, summary = confirm_pairwise_candidates(
                     classifier,
-                    finalists | extras,
+                    confirmed_candidates,
                     X_train,
                     y_train,
                     X_val,
@@ -1018,8 +1019,8 @@ class PairwiseModeler:
                     summary["candidates"][name].update(flags)
                 self.confirmation_summary = summary
                 selected = summary["selected_candidate"]
-                if selected in finalists:
-                    self.best_params = finalists[selected] | {"random_state": effective_seeds[0]}
+                if selected in confirmed_candidates:
+                    self.best_params = confirmed_candidates[selected] | {"random_state": effective_seeds[0]}
                 else:
                     self.best_params = classifier.get_params()
             elif select_prefix:

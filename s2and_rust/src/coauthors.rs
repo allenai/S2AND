@@ -88,11 +88,18 @@ impl NameGrams {
         papers: &[(&PaperId, Vec<(i64, u32)>)],
         parallel: bool,
     ) -> PyResult<Self> {
-        let mut per_name = names
-            .par_iter()
-            .with_min_len(MIN_ITEMS_PER_TASK)
-            .map(|name| name_grams(name))
-            .collect::<PyResult<Vec<_>>>()?;
+        let mut per_name = if parallel {
+            names
+                .par_iter()
+                .with_min_len(MIN_ITEMS_PER_TASK)
+                .map(|name| name_grams(name))
+                .collect::<PyResult<Vec<_>>>()?
+        } else {
+            names
+                .iter()
+                .map(|name| name_grams(name))
+                .collect::<PyResult<Vec<_>>>()?
+        };
         // Frequency ranks shorten only the merges of papers big enough to reach
         // the similarity cap. Ranking costs about as much as a build's other
         // coauthor work, so builds with few such papers skip it.
@@ -114,16 +121,21 @@ impl NameGrams {
             papers.iter().map(is_big).filter(|big| *big).count()
         };
         let ranked = if big_papers >= RANKED_GRAMS_MIN_BIG_PAPERS {
-            let (ranks, ranked) = gram_ranks(&per_name);
-            per_name
-                .par_iter_mut()
-                .with_min_len(MIN_ITEMS_PER_TASK)
-                .for_each(|grams| {
-                    for (key, _) in grams.iter_mut() {
-                        *key = ranks[gram_index(*key)];
-                    }
-                    grams.sort_unstable_by_key(|(key, _)| *key);
-                });
+            let (ranks, ranked) = gram_ranks(&per_name, parallel);
+            let remap = |grams: &mut Vec<(u32, u32)>| {
+                for (key, _) in grams.iter_mut() {
+                    *key = ranks[gram_index(*key)];
+                }
+                grams.sort_unstable_by_key(|(key, _)| *key);
+            };
+            if parallel {
+                per_name
+                    .par_iter_mut()
+                    .with_min_len(MIN_ITEMS_PER_TASK)
+                    .for_each(remap);
+            } else {
+                per_name.iter_mut().for_each(remap);
+            }
             Some(ranked)
         } else {
             None
@@ -186,45 +198,54 @@ fn gram_index(key: u32) -> usize {
 /// Rank of every gram index that the names contain: grams by decreasing
 /// total count over the names, ties by index. Only those entries are read.
 /// Also returns how many grams the names contain.
-fn gram_ranks(per_name: &[Vec<(u32, u32)>]) -> (Vec<u32>, usize) {
+fn gram_ranks(per_name: &[Vec<(u32, u32)>], parallel: bool) -> (Vec<u32>, usize) {
     let entries: usize = per_name.iter().map(Vec::len).sum();
     if entries < GRAM_SPACE {
         sparse_gram_ranks(per_name)
     } else {
-        dense_gram_ranks(per_name, entries)
+        dense_gram_ranks(per_name, entries, parallel)
     }
 }
 
 /// `gram_ranks` from dense count tables over every gram.
-fn dense_gram_ranks(per_name: &[Vec<(u32, u32)>], entries: usize) -> (Vec<u32>, usize) {
-    // One dense table per chunk, and a chunk per million gram entries at
-    // most: small requests build several featurizers, and a table per thread
-    // cost them more than their whole gram work.
-    let tables = (entries / GRAM_RANK_ENTRIES_PER_TABLE).clamp(1, rayon::current_num_threads());
-    let chunk = per_name.len().div_ceil(tables).max(1);
-    let partial: Vec<Vec<u64>> = per_name
-        .par_chunks(chunk)
-        .map(|names| {
-            let mut totals = vec![0u64; GRAM_SPACE];
-            for (key, count) in names.iter().flatten() {
-                totals[gram_index(*key)] += u64::from(*count);
-            }
-            totals
-        })
-        .collect();
-    let mut totals = vec![0u64; GRAM_SPACE];
-    for table in partial {
-        for (total, other) in totals.iter_mut().zip(table) {
-            *total += other;
+fn dense_gram_ranks(
+    per_name: &[Vec<(u32, u32)>],
+    entries: usize,
+    parallel: bool,
+) -> (Vec<u32>, usize) {
+    let count_grams = |names: &[Vec<(u32, u32)>]| {
+        let mut totals = vec![0u64; GRAM_SPACE];
+        for (key, count) in names.iter().flatten() {
+            totals[gram_index(*key)] += u64::from(*count);
         }
-    }
+        totals
+    };
+    let totals = if parallel {
+        // Limit the number of dense tables to keep allocation costs low.
+        let tables = (entries / GRAM_RANK_ENTRIES_PER_TABLE).clamp(1, rayon::current_num_threads());
+        let chunk = per_name.len().div_ceil(tables).max(1);
+        let partial: Vec<_> = per_name.par_chunks(chunk).map(count_grams).collect();
+        let mut totals = vec![0u64; GRAM_SPACE];
+        for table in partial {
+            for (total, other) in totals.iter_mut().zip(table) {
+                *total += other;
+            }
+        }
+        totals
+    } else {
+        count_grams(per_name)
+    };
     // Grams that occur, by decreasing total then index, then the rest by
     // index: the order a sort of every gram by (decreasing total, index) gives.
     let mut occurring: Vec<u32> = (0..GRAM_SPACE as u32)
         .filter(|index| totals[*index as usize] > 0)
         .collect();
-    occurring
-        .par_sort_unstable_by_key(|index| (std::cmp::Reverse(totals[*index as usize]), *index));
+    let sort_key = |index: &u32| (std::cmp::Reverse(totals[*index as usize]), *index);
+    if parallel {
+        occurring.par_sort_unstable_by_key(sort_key);
+    } else {
+        occurring.sort_unstable_by_key(sort_key);
+    }
     let ranked = occurring.len();
     let mut ranks = vec![0u32; GRAM_SPACE];
     let mut next = 0u32;
@@ -345,6 +366,7 @@ impl PaperEntry {
         mut authors: Vec<(i64, u32)>,
         name_blocks: &[u32],
         name_grams: &NameGrams,
+        allocated: &std::sync::atomic::AtomicBool,
     ) -> PyResult<Self> {
         authors.sort_unstable_by_key(|(position, _)| *position);
         if let Some(pair) = authors.windows(2).find(|pair| pair[0].0 == pair[1].0) {
@@ -371,6 +393,7 @@ impl PaperEntry {
                 let (grams, gram_total) = dense_gram_sum(
                     authors.iter().map(|(_, name)| name_grams.of(Some(*name))),
                     ranked,
+                    allocated,
                 );
                 #[cfg(target_arch = "x86_64")]
                 let dense_prefix = if std::arch::is_x86_feature_detected!("avx2") {
@@ -455,9 +478,9 @@ thread_local! {
     static DENSE_GRAM_COUNTS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Whether a worker allocated its `DENSE_GRAM_COUNTS` since the last release.
-static DENSE_GRAM_COUNTS_ALLOCATED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+fn clear_dense_gram_counts_current_thread() {
+    DENSE_GRAM_COUNTS.with(|counts| drop(std::mem::take(&mut *counts.borrow_mut())));
+}
 
 /// The summed `(rank, count)` list of several sorted gram lists, sorted by
 /// rank, and the total count: what a sort and merge of all entries gives.
@@ -465,12 +488,13 @@ static DENSE_GRAM_COUNTS_ALLOCATED: std::sync::atomic::AtomicBool =
 fn dense_gram_sum<'a>(
     lists: impl Iterator<Item = &'a [(u32, u32)]>,
     ranked: usize,
+    allocated: &std::sync::atomic::AtomicBool,
 ) -> (Vec<(u32, u32)>, u64) {
     DENSE_GRAM_COUNTS.with(|cell| {
         let mut counts = cell.borrow_mut();
         if counts.len() < ranked {
             counts.resize(ranked, 0);
-            DENSE_GRAM_COUNTS_ALLOCATED.store(true, std::sync::atomic::Ordering::Relaxed);
+            allocated.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let mut touched: Vec<u32> = Vec::new();
         let mut total = 0u64;
@@ -663,8 +687,35 @@ impl CoauthorTables {
         } else {
             paper_authors.iter().map(clone_id).collect()
         };
+        struct DenseGramCountsGuard {
+            allocated: std::sync::atomic::AtomicBool,
+            parallel: bool,
+        }
+
+        impl Drop for DenseGramCountsGuard {
+            fn drop(&mut self) {
+                // Release build scratch space even when a paper fails to build.
+                if self.allocated.load(std::sync::atomic::Ordering::Relaxed) {
+                    clear_dense_gram_counts_current_thread();
+                    if self.parallel {
+                        rayon::broadcast(|_| clear_dense_gram_counts_current_thread());
+                    }
+                }
+            }
+        }
+
+        let dense_gram_guard = DenseGramCountsGuard {
+            allocated: std::sync::atomic::AtomicBool::new(false),
+            parallel,
+        };
         let build_paper = |(paper_id, authors): (&PaperId, Vec<(i64, u32)>)| {
-            PaperEntry::build(paper_id, authors, &name_blocks, &name_grams)
+            PaperEntry::build(
+                paper_id,
+                authors,
+                &name_blocks,
+                &name_grams,
+                &dense_gram_guard.allocated,
+            )
         };
         let papers = if parallel {
             paper_authors
@@ -686,14 +737,6 @@ impl CoauthorTables {
                 .enumerate()
                 .map(|(position, paper_id)| (paper_id, position)),
         );
-        // The dense count tables are only for this build; free them on every
-        // worker rather than hold a table per thread for the process lifetime.
-        // Builds without big papers allocated none, and skip waking the pool.
-        if DENSE_GRAM_COUNTS_ALLOCATED.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            rayon::broadcast(|_| {
-                DENSE_GRAM_COUNTS.with(|counts| drop(std::mem::take(&mut *counts.borrow_mut())))
-            });
-        }
         Ok(Self {
             papers,
             index,
@@ -1839,9 +1882,10 @@ mod tests {
                 entries,
                 ranked: ranked.then_some(occurrences as usize),
             };
-            PaperEntry::build("1", vec![(0, 0)], &[0], &names)
-                .unwrap()
-                .coauthors
+            let allocated = std::sync::atomic::AtomicBool::new(false);
+            let paper = PaperEntry::build("1", vec![(0, 0)], &[0], &names, &allocated);
+            clear_dense_gram_counts_current_thread();
+            paper.unwrap().coauthors
         };
         let big = DENSE_GRAM_SUM_MIN_OCCURRENCES as u32;
         let eligible = build(true, big, 65_535);
@@ -2213,6 +2257,56 @@ mod tests {
     }
 
     #[test]
+    fn name_grams_match_between_serial_and_parallel_builds() {
+        let names = ["abcdefghijklmnopqrstuvwxyz", "anna smith"];
+        let gram_count = name_grams(names[0]).unwrap().len() + name_grams(names[1]).unwrap().len();
+        let paper_id = String::from("big");
+        let authors: Vec<_> = (0..DENSE_GRAM_SUM_MIN_OCCURRENCES.div_ceil(gram_count) * 2)
+            .map(|position| (position as i64, (position % 2) as u32))
+            .collect();
+        let papers = vec![(&paper_id, authors); RANKED_GRAMS_MIN_BIG_PAPERS];
+
+        for names in [
+            names.to_vec(),
+            names.repeat(GRAM_SPACE.div_ceil(gram_count)),
+        ] {
+            let serial = NameGrams::build(&names, &papers, false).unwrap();
+            let parallel = NameGrams::build(&names, &papers, true).unwrap();
+            assert!(serial.ranked.is_some());
+            assert_eq!(serial.offsets, parallel.offsets);
+            assert_eq!(serial.entries, parallel.entries);
+            assert_eq!(serial.ranked, parallel.ranked);
+        }
+    }
+
+    #[test]
+    fn serial_build_releases_dense_gram_counts_on_success_and_error() {
+        let name = "abcdefghijklmnopqrstuvwxyz".to_owned();
+        let gram_count = name_grams(&name).unwrap().len();
+        let authors: Vec<_> = (0..DENSE_GRAM_SUM_MIN_OCCURRENCES.div_ceil(gram_count))
+            .map(|position| (position as i64, name.clone()))
+            .collect();
+        let paper_ids: Vec<_> = (0..RANKED_GRAMS_MIN_BIG_PAPERS)
+            .map(|id| id.to_string())
+            .collect();
+        let mut papers: Vec<_> = paper_ids
+            .iter()
+            .map(|id| (id, authors.as_slice()))
+            .collect();
+        let duplicate_id = String::from("duplicate");
+        let duplicate_authors = [(0, name.clone()), (0, name)];
+        assert!(papers.len() * authors.len() + duplicate_authors.len() < 4096);
+
+        let tables = CoauthorTables::build(papers.iter().copied(), true).unwrap();
+        assert_eq!(tables.name_grams.ranked, Some(gram_count));
+        DENSE_GRAM_COUNTS.with(|counts| assert_eq!(counts.borrow().capacity(), 0));
+
+        papers.push((&duplicate_id, &duplicate_authors));
+        assert!(CoauthorTables::build(papers, true).is_err());
+        DENSE_GRAM_COUNTS.with(|counts| assert_eq!(counts.borrow().capacity(), 0));
+    }
+
+    #[test]
     fn sparse_gram_ranks_match_the_dense_tables() {
         let names: Vec<String> = (0..300)
             .map(|index| {
@@ -2228,7 +2322,7 @@ mod tests {
         let entries = per_name.iter().map(Vec::len).sum();
         let ((sparse, sparse_ranked), (dense, dense_ranked)) = (
             sparse_gram_ranks(&per_name),
-            dense_gram_ranks(&per_name, entries),
+            dense_gram_ranks(&per_name, entries, true),
         );
         assert_eq!(sparse_ranked, dense_ranked);
         for (key, _) in per_name.iter().flatten() {

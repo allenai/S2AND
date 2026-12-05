@@ -25,7 +25,7 @@ from scripts.common.release_root_checks import TRAINING_CONFIG, pairwise_release
 from scripts.common.stage0_invariants import fit_pool_task_content_digest, require_linker_task_binding
 from scripts.linker import build_linker_inputs, train_linker_and_finalize
 from scripts.linker.build_linker_task_tables import build_linker_task_tables
-from scripts.release.write_release_bundles import main, write_release_bundles
+from scripts.release.write_release_bundles import _check_artifact_paths, _local_path_in, main, write_release_bundles
 from tests.fixture_templates import copy_template
 from tests.helpers import tiny_name_counts_tuple
 from tests.pairwise_release_helpers import convert_release_arrow, write_pairwise_dataset
@@ -33,6 +33,58 @@ from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
 from tests.stage0_world import build_stage0_world
 
 pytestmark = pytest.mark.tooling
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        r"D:\Users\example\model",
+        r"cwd:D:\Users\example\model",
+        "C:/work/x",
+        "path:/home/example/model",
+        "workspace=/home/example/model",
+        "file:///tmp/x",
+        "~/model",
+        "~user/model",
+        r"\\server\share\file",
+        "/tmp/foo",
+    ],
+)
+def test_local_path_in_detects_machine_paths(value: str) -> None:
+    assert _local_path_in(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "a:1",
+        "p:0.5",
+        "k:v",
+        "I:O ratio",
+        "and /or",
+        "(/x)",
+        "see section /results",
+        "https://example.org/a/b/c",
+        "../requests/datasets/a_ross",
+        "benchmarks/qian/manifest.json",
+    ],
+)
+def test_local_path_in_allows_nonlocal_text(value: str) -> None:
+    assert not _local_path_in(value)
+
+
+@pytest.mark.parametrize("suffix", [".ARROW", ".PARQUET"])
+def test_check_artifact_paths_handles_uppercase_suffix(tmp_path: Path, suffix: str) -> None:
+    path = tmp_path / f"table{suffix}"
+    table = pa.table({"id": [1]}).replace_schema_metadata({b"source": b"/tmp/foo"})
+    if suffix == ".ARROW":
+        with pa.OSFile(str(path), "wb") as stream, pa.ipc.new_file(stream, table.schema) as writer:
+            writer.write_table(table)
+    else:
+        pq.write_table(table, path)
+
+    with pytest.raises(ValueError, match=rf"Machine-local path in table\{suffix} schema metadata"):
+        _check_artifact_paths(path)
 
 
 def _write(path: Path, payload: Any) -> Path:

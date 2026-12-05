@@ -397,7 +397,7 @@ def test_incumbent_parameters_compete_with_the_search_winner(
         assert auc < roc_auc_score(labels, scores_by_source[other])
     if selected == "incumbent":
         assert model.classifier is candidate
-        assert model.best_params == incumbent_params
+        assert model.best_params == {**searched, **overrides, "random_state": 42}
     else:
         assert model.classifier is refit
         assert model.best_params == {**searched, "random_state": 42}

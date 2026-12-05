@@ -13,7 +13,7 @@ import pyarrow.compute as pc
 from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
 from scripts.common.arrow_roots import generic_dataset_manifests, read_json_object
-from scripts.common.block_roles import BLOCK_BINDINGS_FIELD, BlockRoles, normalize_block_key
+from scripts.common.block_roles import BlockRoles, normalize_block_key
 from scripts.common.identity_ledger import IdentityEvidence, IdentityLedger, evidence_identities
 from scripts.common.linker_seeds import PRODUCTION_MAX_EXEMPLARS, members_by_component, read_frozen_seeds
 
@@ -98,11 +98,9 @@ def resolve_gate_exemplars(
     if task_manifest_path is None:
         raise ValueError("Ledger-backed gate packets require --linker-task-manifest")
     manifest = read_json_object(task_manifest_path)
+    # The role digest pins the whole assignment, including each block's evidence and eligibility.
     roles.require_assignment(manifest, context="Frozen gate tasks")
     blocks = manifest["tables"]["gate_thresh"]["blocks"]
-    bindings = manifest[BLOCK_BINDINGS_FIELD]
-    if any(bindings.get(block) != binding for block, binding in roles.bindings_for(by_block).items()):
-        raise ValueError("Frozen gate task block provenance does not match the identity ledger")
     resolved: dict[int, Mapping[str, Any]] = {}
     seed_digests = {}
     for block, block_items in by_block.items():

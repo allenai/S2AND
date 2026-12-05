@@ -165,7 +165,6 @@ def gate_packet_inputs(tmp_path: Path) -> tuple[str, IdentityLedger, Path]:
         tmp_path / "tasks.json",
         {
             "tables": {"gate_thresh": {"blocks": {block: spec}}},
-            BLOCK_BINDINGS_FIELD: roles.bindings_for({block}),
             ROLE_SHA256_FIELD: roles.sha256,
         },
     )
@@ -828,15 +827,7 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     gate_table = pq.read_table(tasks / "gate_thresh.parquet").to_pandas()
     task_manifest = json.loads((tasks / build_linker_task_tables.TASK_MANIFEST).read_text())
     assert set(task_manifest["tables"]) == {"fit_pool", "gate_thresh"}
-    index_digest = ledger.evidence.name_counts_index_sha256
-    _validate_frozen_task_bindings(task_manifest, roles, index_sha256=index_digest, manifest_dir=tasks)
-    for field, error in (
-        ("index_sha256", "Linker inputs use a different name-counts index"),
-        ("model_sha256", "Input model, index, or role digest mismatch"),
-    ):
-        rebound = {**task_manifest, "linker_input_binding": {**task_manifest["linker_input_binding"], field: "0" * 64}}
-        with pytest.raises(ValueError, match=error):
-            _validate_frozen_task_bindings(rebound, roles, index_sha256=index_digest, manifest_dir=tasks)
+    _validate_frozen_task_bindings(task_manifest, roles)
     vetoed = gate_table.loc[gate_table["candidate_component_key"].isin(vetoed_components)]
     assert set(vetoed["candidate_component_key"]) == vetoed_components
     assert gate_table["candidate_has_vetoed_identity"].equals(
@@ -951,20 +942,7 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         b3_assignments,
     )
     reviewed_model = tmp_path / "reviewed-model"
-    report = tmp_path / "eps-review.json"
-    _run(
-        apply_reviewed_eps,
-        "--source-model",
-        model,
-        "--output-model",
-        reviewed_model,
-        "--eps",
-        "0.38",
-        "--review-note",
-        "Synthetic review",
-        "--output-report",
-        report,
-    )
+    _run(apply_reviewed_eps, "--source-model", model, "--output-model", reviewed_model, "--eps", "0.38")
     assert load_production_model(reviewed_model).cluster_model.eps == 0.38
 
     old_evidence = load_identity_evidence(evidence)
@@ -1014,14 +992,7 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     assert newer_roles.block_to_role == roles.block_to_role
     assert {path: sha256_file(path) for path in filenames} == old_files
     with pytest.raises(ValueError, match="master block role assignment"):
-        _validate_frozen_task_bindings(task_manifest, newer_roles, manifest_dir=tasks)
-    foreign_roles = replace(
-        newer_roles, identity_roles={**newer_roles.identity_roles, gate_a: frozenset({"gate_thresh", "final_test"})}
-    )
-    with pytest.raises(ValueError, match="block provenance"):
-        _validate_frozen_task_bindings(
-            {**task_manifest, ROLE_SHA256_FIELD: foreign_roles.sha256}, foreign_roles, manifest_dir=tasks
-        )
+        _validate_frozen_task_bindings(task_manifest, newer_roles)
     newer_judged = tmp_path / "gate-judgments-after-append.json"
     _run(
         review_packets,

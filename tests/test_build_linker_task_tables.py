@@ -4,6 +4,7 @@ import json
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -39,7 +40,7 @@ from scripts.linker.build_linker_task_tables import (
     build_linker_task_tables,
     read_seed_components,
 )
-from scripts.linker.train_linker_and_finalize import _materialize_frozen_linker_tasks
+from scripts.linker.train_linker_and_finalize import _materialize_frozen_linker_tasks, _read_task_manifest
 from tests.helpers import write_arrow_tables_bundle, write_test_arrow_artifact_manifest
 from tests.model_helpers import constant_distance_classifier
 from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
@@ -50,6 +51,11 @@ pytestmark = pytest.mark.tooling
 
 _OUTSIDE_HOME = "0000-0002-1694-233X"
 _ORCIDS = ("0000-0001-5000-0007", "0000-0002-9079-593X", "0000-0002-1825-0855")
+
+
+def _materialize(manifest_path: Path, roles: BlockRoles, **kwargs: Any) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
+    manifest, _, _ = _read_task_manifest(manifest_path)
+    return _materialize_frozen_linker_tasks(manifest, roles, manifest_dir=manifest_path.parent, **kwargs)
 
 
 def _block_inputs(
@@ -269,6 +275,9 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
     assert manifest["name_counts_index_sha256"] == index_digest
     assert manifest["seeding_eps"] == 0.5
     assert "seeding_close_pair" not in manifest
+    # The role digest and the content digest pin the inputs, so receipts stay out of the task manifest.
+    assert not {"linker_input_binding", "block_bindings"} & manifest.keys()
+    assert all("input_manifest" not in spec for spec in manifest["tables"]["fit_pool"]["blocks"].values())
     assert manifest["seeding_batching_threshold"] == build_linker_inputs.BATCHING_THRESHOLD
     public = tmp_path / "release" / "tasks"
     (public / "seeds").mkdir(parents=True)
@@ -278,15 +287,12 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
     for block, spec in fit_table["blocks"].items():
         seed_path = f"seeds/{block.replace(' ', '_')}.parquet"
         shutil.copy2(output / spec["seeds"], public / seed_path)
-        projected = {**spec, "seeds": seed_path}
-        del projected["input_manifest"]
-        projected_blocks[block] = projected
+        projected_blocks[block] = {**spec, "seeds": seed_path}
     earlier_package = {
         **manifest,
         "s2and_version": "1.5.0b1",
         "tables": {"fit_pool": {**fit_table, "blocks": projected_blocks}},
     }
-    del earlier_package["linker_input_binding"]
     public_manifest = public / "manifest.json"
     public_manifest.write_text(json.dumps(earlier_package), encoding="utf-8")
     earlier_package = json.loads(public_manifest.read_text(encoding="utf-8"))
@@ -320,7 +326,7 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
         feature_contract={NAME_COUNTS_MANIFEST_SHA256_FIELD: world.ledger.evidence.name_counts_index_sha256},
     )
     roles = world.roles
-    fit_rows, summaries, digest, _ = _materialize_frozen_linker_tasks(
+    fit_rows, summaries = _materialize(
         output / TASK_MANIFEST,
         roles,
         target_features=promoted_linker_feature_columns(),
@@ -332,7 +338,6 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
         max_query_groups=None,
     )
     assert sum(summary["rows"] for summary in summaries) == len(rows)
-    assert digest == sha256_file(output / TASK_MANIFEST)
     assert fit_rows["candidate_component_key"].tolist() == rows["candidate_component_key"].tolist()
     np.testing.assert_array_equal(fit_rows["retrieval_rank"], rows["retrieval_rank"])
     np.testing.assert_allclose(fit_rows["retrieval_score"], rows["retrieval_score"])
@@ -400,7 +405,7 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
         json.dumps({**manifest, "distance_policy_version": DISTANCE_POLICY_VERSION - 1}), encoding="utf-8"
     )
     with pytest.raises(ValueError, match="require distance_policy_version"):
-        _materialize_frozen_linker_tasks(
+        _materialize(
             manifest_path,
             roles,
             target_features=(),
@@ -414,7 +419,7 @@ def test_frozen_linker_tables_retrieve_after_author_exclusion_and_feed_trainer(
     manifest_path.write_bytes(original_manifest)
     (output / "fit_pool.parquet").write_bytes(b"changed")
     with pytest.raises(ValueError, match="Frozen linker table changed"):
-        _materialize_frozen_linker_tasks(
+        _materialize(
             output / TASK_MANIFEST,
             roles,
             target_features=(),

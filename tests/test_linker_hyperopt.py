@@ -1,4 +1,4 @@
-"""Unit and safety-rail tests for guarded incremental linker hyperopt and cutoff binding."""
+"""Unit and safety-rail tests for guarded incremental linker hyperopt and target binding."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ from s2and.incremental_linking_training.ranker import (
     validate_linker_fast_plan_budgets,
 )
 from s2and.incremental_linking_training.tune import (
-    CANDIDATE_RECALIBRATION_STATUS,
     LinkerFitPool,
     _fit_with_tree_iterations,
     assign_balanced_family_folds,
@@ -286,7 +285,7 @@ def test_evaluate_replacement_gate_blocks_minus2pp_regression_and_accepts_clean_
     assert gate_tied["checks"]["exact_count_match_full_name"] is False
 
 
-def test_tune_linker_ranker_end_to_end_synthetic_and_fallback_preserves_recalibration() -> None:
+def test_tune_linker_ranker_end_to_end_synthetic_and_fallback_keeps_primary_seed() -> None:
     df, features = _synthetic_fit_pool(n_families=9, queries_per_family=10, k=4)
     incumbent = {"n_estimators": 10, "num_leaves": 8, "learning_rate": 0.05, "min_child_samples": 10}
     # Fewer than min_confirm_seeds rejected.
@@ -303,8 +302,7 @@ def test_tune_linker_ranker_end_to_end_synthetic_and_fallback_preserves_recalibr
             retrieval_top_k=4,
         )
 
-    # Re-tuning from an uncalibrated candidate target with incumbent fallback MUST preserve
-    # cutoffs_recalibration_required=True and incumbent_primary_seed=13!
+    # Incumbent fallback keeps the incumbent's primary seed.
     target, report, provisional = tune_linker_ranker(
         df,
         feature_columns=features,
@@ -324,7 +322,6 @@ def test_tune_linker_ranker_end_to_end_synthetic_and_fallback_preserves_recalibr
         search_space={"num_leaves": 8, "learning_rate": 0.1, "min_child_samples": 10, "subsample": 0.8},
         pairwise_bundle_binding_digest="a" * 64,
         fit_pool_task_content_sha256="b" * 64,
-        incumbent_requires_recalibration=True,
         incumbent_primary_seed=13,
     )
     assert target["metrics"] == {}
@@ -332,163 +329,42 @@ def test_tune_linker_ranker_end_to_end_synthetic_and_fallback_preserves_recalibr
     assert provisional["status"] == "provisional"
     assert target["tuning_metadata"]["params_digest"] == provisional["params_digest"]
     assert target["tuning_metadata"]["replaced_incumbent"] is False
-    assert target["status"] == CANDIDATE_RECALIBRATION_STATUS
-    assert target["tuning_metadata"]["cutoffs_recalibration_required"] is True
+    assert target["status"] == "candidate"
     assert target["tuning_metadata"]["primary_seed"] == 13
     assert report["partitions"]["n_families"] == 9
     assert len(report["finalists"]) == 1
 
 
-def test_cutoff_calibration_binding_safety_rail(tmp_path: Path) -> None:
+def test_require_target_inputs_binds_tuned_params_to_inputs() -> None:
     features = list(promoted_linker_feature_columns())
     params = {"n_estimators": 150, "num_leaves": 64, "learning_rate": 0.03, "subsample": 0.6, "subsample_freq": 1}
-    pw_digest = "c" * 64
-    manifest_sha = "d" * 64
+    pw_digest, content_sha = "c" * 64, "d" * 64
     digest = canonical_linker_params_digest(
-        params,
-        features=features,
-        pairwise_bundle_binding_digest=pw_digest,
-        fit_pool_task_content_sha256=manifest_sha,
+        params, features=features, pairwise_bundle_binding_digest=pw_digest, fit_pool_task_content_sha256=content_sha
     )
-    candidate_target = {
+    target = {
         "feature_count": len(features),
         "features": features,
         "metrics": {},
         "params": params,
-        "status": CANDIDATE_RECALIBRATION_STATUS,
-        "variant": "tuned_linker_search_1",
-        "tuning_metadata": {
-            "cutoffs_recalibration_required": True,
-            "params_digest": digest,
-            "primary_seed": 13,
-        },
+        "status": "candidate",
+        "tuning_metadata": {"params_digest": digest, "primary_seed": 13},
     }
-
-    # 1. Missing calibration JSON -> refused!
-    with pytest.raises(ValueError, match="requires calibrated cutoffs"):
-        train_linker_and_finalize._validate_cutoff_calibration_binding(
-            candidate_target,
-            gate_cutoffs=(0.91, 0.81),
-            calibration_path=None,
-            pairwise_bundle_binding_digest=pw_digest,
-            fit_pool_task_content_sha256=manifest_sha,
-        )
-
-    # 2. Provisional cutoffs JSON -> refused!
-    prov_path = tmp_path / "provisional.json"
-    prov_path.write_text(
-        json.dumps({"status": "provisional", "t_full": 0.91, "t_init": 0.81, "params_digest": digest}),
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="status='calibrated'"):
-        train_linker_and_finalize._validate_cutoff_calibration_binding(
-            candidate_target,
-            gate_cutoffs=(0.91, 0.81),
-            calibration_path=prov_path,
-            pairwise_bundle_binding_digest=pw_digest,
-            fit_pool_task_content_sha256=manifest_sha,
-        )
-
-    # 3. Stale params_digest -> refused!
-    stale_path = tmp_path / "stale.json"
-    stale_path.write_text(
-        json.dumps({"status": "calibrated", "t_full": 0.91, "t_init": 0.81, "params_digest": "0" * 64}),
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="params_digest mismatch"):
-        train_linker_and_finalize._validate_cutoff_calibration_binding(
-            candidate_target,
-            gate_cutoffs=(0.91, 0.81),
-            calibration_path=stale_path,
-            pairwise_bundle_binding_digest=pw_digest,
-            fit_pool_task_content_sha256=manifest_sha,
-        )
-
-    # 4. Cutoff value mismatch vs --gate-cutoffs (including sub-1e-12 drift) -> refused!
-    good_path = tmp_path / "calibrated.json"
-    good_path.write_text(
-        json.dumps(
-            {
-                "status": "calibrated",
-                "t_full": 0.5,
-                "t_init": 0.81,
-                "params_digest": digest,
-                "booster_sha256": "e" * 64,
-                "pairwise_bundle_binding_digest": pw_digest,
-                "fit_pool_task_content_sha256": manifest_sha,
-            }
-        ),
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="does not match --cutoff-calibration-json"):
-        train_linker_and_finalize._validate_cutoff_calibration_binding(
-            candidate_target,
-            gate_cutoffs=(0.4999999999995, 0.81),
-            calibration_path=good_path,
-            pairwise_bundle_binding_digest=pw_digest,
-            fit_pool_task_content_sha256=manifest_sha,
-        )
-
-    # 5. Tampered params against recorded tuning_metadata.params_digest -> refused!
-    tampered = json.loads(json.dumps(candidate_target))
+    check = train_linker_and_finalize._require_target_inputs
+    check(target, pairwise_bundle_binding_digest=pw_digest, fit_pool_task_content_sha256=content_sha)
+    for kwargs in (
+        {"pairwise_bundle_binding_digest": "0" * 64, "fit_pool_task_content_sha256": content_sha},
+        {"pairwise_bundle_binding_digest": pw_digest, "fit_pool_task_content_sha256": "0" * 64},
+    ):
+        with pytest.raises(ValueError, match=r"tuning_metadata\.params_digest"):
+            check(target, **kwargs)
+    tampered = json.loads(json.dumps(target))
     tampered["params"]["num_leaves"] = 32
     with pytest.raises(ValueError, match=r"tuning_metadata\.params_digest"):
-        train_linker_and_finalize._validate_cutoff_calibration_binding(
-            tampered,
-            gate_cutoffs=(0.5, 0.81),
-            calibration_path=good_path,
-            pairwise_bundle_binding_digest=pw_digest,
-            fit_pool_task_content_sha256=manifest_sha,
-        )
-
-    # 6. Matching calibrated JSON -> accepted!
-    bound, resolved_digest, is_prov = train_linker_and_finalize._validate_cutoff_calibration_binding(
-        candidate_target,
-        gate_cutoffs=(0.5, 0.81),
-        calibration_path=good_path,
-        pairwise_bundle_binding_digest=pw_digest,
-        fit_pool_task_content_sha256=manifest_sha,
-    )
-    assert bound is not None and bound["status"] == "calibrated"
-    assert resolved_digest == digest
-    assert is_prov is False
-
-    # 7. --allow-provisional-cutoffs builds a non-publishable provisional bundle (no deadlock!)
-    prov_bound, _, prov_flag = train_linker_and_finalize._validate_cutoff_calibration_binding(
-        candidate_target,
-        gate_cutoffs=(0.91, 0.81),
-        calibration_path=None,
-        pairwise_bundle_binding_digest=pw_digest,
-        fit_pool_task_content_sha256=manifest_sha,
-        allow_provisional_cutoffs=True,
-    )
-    assert prov_bound is None and prov_flag is True
-
-    # 8. write_release_bundles refuses to publish a model carrying PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json!
-    from scripts.release.write_release_bundles import _place_model
-
-    provisional_dir = tmp_path / "provisional_model"
-    provisional_dir.mkdir()
-    (provisional_dir / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(ValueError, match="PROVISIONAL_CUTOFFS_DO_NOT_SHIP"):
-        _place_model(provisional_dir, tmp_path / "published_model")
-
-    # 9. Legacy production target without calibration JSON -> allowed!
-    legacy = {
-        "feature_count": len(features),
-        "features": features,
-        "metrics": {},
-        "params": params,
-        "status": "production",
-    }
-    legacy_bound, _, legacy_prov = train_linker_and_finalize._validate_cutoff_calibration_binding(
-        legacy,
-        gate_cutoffs=(0.868, 0.792),
-        calibration_path=None,
-        pairwise_bundle_binding_digest=pw_digest,
-        fit_pool_task_content_sha256=manifest_sha,
-    )
-    assert legacy_bound is None and legacy_prov is False
+        check(tampered, pairwise_bundle_binding_digest=pw_digest, fit_pool_task_content_sha256=content_sha)
+    # A hand-written target records no digest and fits any inputs.
+    legacy = {key: value for key, value in target.items() if key != "tuning_metadata"}
+    check(legacy, pairwise_bundle_binding_digest="0" * 64, fit_pool_task_content_sha256="0" * 64)
 
 
 def test_cli_tune_ranker_flag_exclusivity(tmp_path: Path) -> None:
@@ -504,8 +380,6 @@ def test_cli_tune_ranker_flag_exclusivity(tmp_path: Path) -> None:
         linker_task_manifest=tmp_path / "tasks.json",
         block_role_assignments=tmp_path / "roles.json",
         max_query_groups_per_table=None,
-        cutoff_calibration_json=None,
-        allow_provisional_cutoffs=False,
         tune_archived_cutoffs=[0.868, 0.792],
     )
     with pytest.raises(ValueError, match="omit --gate-cutoffs"):
@@ -516,99 +390,39 @@ def test_cli_tune_ranker_flag_exclusivity(tmp_path: Path) -> None:
         train_linker_and_finalize.run(no_cutoffs_finalize)
 
 
-def test_published_tuned_bundle_allows_public_refit_and_rejects_mismatches(tmp_path: Path) -> None:
+def test_only_a_reviewed_published_bundle_reuses_cutoffs(tmp_path: Path) -> None:
     from s2and.incremental_linking.contracts import canonical_json_digest
-    from s2and.incremental_linking_training.gate import cutoff_gate_config
 
-    features = ["f0", "f1"]
-    params = {"n_estimators": 80, "num_leaves": 16}
-    pw_digest = "a" * 64
-    content_sha = "b" * 64
-    digest = canonical_linker_params_digest(
-        params,
-        features=features,
-        random_state=13,
-        pairwise_bundle_binding_digest=pw_digest,
-        fit_pool_task_content_sha256=content_sha,
-    )
-    target = {
-        "feature_count": len(features),
-        "features": features,
-        "metrics": {},
-        "params": params,
-        "status": CANDIDATE_RECALIBRATION_STATUS,
-        "variant": "tuned_linker_search_1",
-        "tuning_metadata": {
-            "cutoffs_recalibration_required": True,
-            "params_digest": digest,
-            "primary_seed": 13,
-        },
-    }
-
-    bundle = tmp_path / "published_tuned"
+    target = {"feature_count": 2, "features": ["f0", "f1"], "metrics": {}, "params": {"n_estimators": 80}}
+    gate = cutoff_gate_config(0.868, 0.792)
+    bundle = tmp_path / "published"
     (bundle / "incremental_linker").mkdir(parents=True)
-    metadata_path = bundle / "incremental_linker" / "metadata.json"
-    metadata_payload = {
-        "target_spec_digest": canonical_json_digest(target),
-        "gate_config": cutoff_gate_config(0.868, 0.792),
-    }
-    metadata_path.write_text(json.dumps(metadata_payload), encoding="utf-8")
-    (bundle / "manifest.json").write_text(
-        json.dumps({"sha256": {"incremental_linker/metadata.json": "0" * 64}}),
-        encoding="utf-8",
-    )
+    metadata_path = bundle / "incremental_linker/metadata.json"
+    metadata = {"target_spec_digest": canonical_json_digest(target), "gate_config": gate}
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    manifest_path = bundle / "manifest.json"
+    manifest_path.write_text(json.dumps({"sha256": {"incremental_linker/metadata.json": "0" * 64}}), encoding="utf-8")
 
-    # Matching non-provisional complete bundle accepts public refit with no receipt.
-    bound, resolved, provisional = train_linker_and_finalize._validate_cutoff_calibration_binding(
-        target,
-        gate_cutoffs=(0.868, 0.792),
-        calibration_path=None,
-        pairwise_bundle_binding_digest=pw_digest,
-        fit_pool_task_content_sha256=content_sha,
-        source_bundle_dir=bundle,
-    )
-    assert bound is None and resolved == digest and provisional is False
+    def matches(gate_config: dict[str, Any] = gate, candidate: dict[str, Any] = target) -> bool:
+        return train_linker_and_finalize._matches_published_bundle(bundle, target=candidate, gate_config=gate_config)
 
-    # Mismatched cutoffs fail.
-    with pytest.raises(ValueError, match="--cutoff-calibration-json"):
-        train_linker_and_finalize._validate_cutoff_calibration_binding(
-            target,
-            gate_cutoffs=(0.90, 0.792),
-            calibration_path=None,
-            pairwise_bundle_binding_digest=pw_digest,
-            fit_pool_task_content_sha256=content_sha,
-            source_bundle_dir=bundle,
-        )
-
-    # Spoofed training_summary with wrong weights/bias fails full gate_config check.
+    assert matches()
+    assert not matches(cutoff_gate_config(0.90, 0.792))
+    assert not matches(candidate=target | {"params": {"n_estimators": 81}})
+    # Matching cutoff values with other weights is not the reviewed gate.
     spoofed = cutoff_gate_config(0.10, 0.10)
     spoofed["training_summary"] = {"t_full": 0.868, "t_init": 0.792}
-    metadata_path.write_text(
-        json.dumps({"target_spec_digest": canonical_json_digest(target), "gate_config": spoofed}),
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="--cutoff-calibration-json"):
-        train_linker_and_finalize._validate_cutoff_calibration_binding(
-            target,
-            gate_cutoffs=(0.868, 0.792),
-            calibration_path=None,
-            pairwise_bundle_binding_digest=pw_digest,
-            fit_pool_task_content_sha256=content_sha,
-            source_bundle_dir=bundle,
-        )
-
-    # Restore valid gate_config, then add provisional marker -> rejected.
-    metadata_path.write_text(json.dumps(metadata_payload), encoding="utf-8")
-    (bundle / train_linker_and_finalize.PROVISIONAL_CUTOFFS_MARKER).write_text("{}", encoding="utf-8")
-    with pytest.raises(ValueError, match="--cutoff-calibration-json"):
-        train_linker_and_finalize._validate_cutoff_calibration_binding(
-            target,
-            gate_cutoffs=(0.868, 0.792),
-            calibration_path=None,
-            pairwise_bundle_binding_digest=pw_digest,
-            fit_pool_task_content_sha256=content_sha,
-            source_bundle_dir=bundle,
-        )
+    metadata_path.write_text(json.dumps(metadata | {"gate_config": spoofed}), encoding="utf-8")
+    assert not matches()
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    for marker in (train_linker_and_finalize.PROVISIONAL_CUTOFFS_MARKER, "SMOKE_MODE_DO_NOT_SHIP.json"):
+        (bundle / marker).write_text("{}", encoding="utf-8")
+        assert not matches()
+        (bundle / marker).unlink()
+    manifest_path.write_text(json.dumps({"sha256": {}}), encoding="utf-8")
+    assert not matches()
+    manifest_path.unlink()
+    assert not matches()
 
 
 def test_evaluate_oof_respects_serving_disallow_veto_and_clamps_targets() -> None:

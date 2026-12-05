@@ -18,12 +18,19 @@
   AUC and passes the native speed checks. New `train_pairwise.py` flags: `--max-leaves`,
   `--max-trees`, `--confirm-seeds`, `--confirm-top-k`, `--search-seed`. [Release runbook](release.md)
 - `train_linker_and_finalize.py --tune-ranker` searches linker recipes on the frozen fit
-  pool and writes a candidate target with provisional cutoffs. A tuned target needs
-  judged cutoffs: `--allow-provisional-cutoffs` builds a bundle marked
-  `PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json` that release packaging rejects until
-  `apply_reviewed_eps --gate-cutoffs` stamps reviewed cutoffs. Linker fits now pin
+  pool and writes a candidate target with provisional cutoffs. Linker fits now pin
   LightGBM's `bagging_seed` to the fit seed, so the booster file differs from an earlier
   refit of the same recipe. [1.5 next steps](v15_next_steps.md#2-retune-the-linker)
+- Every fresh linker fit is marked `PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json`, and release
+  packaging rejects it until `apply_reviewed_eps --gate-cutoffs` stamps judged cutoffs. A
+  refit of a published model with its own target and cutoffs needs no new review. The
+  public validator checks the published fit pool against the model's
+  `fit_pool_task_content_sha256`. Removed flags: `write_release_bundles.py
+  --linker-training-report`, `train_linker_and_finalize.py --cutoff-calibration-json` and
+  `--allow-provisional-cutoffs`, and `apply_reviewed_eps.py --review-note` and
+  `--output-report` (it now prints its summary). Frozen task manifests no longer carry
+  per-block input receipts or block bindings. `validate_release_root` checks only 1.5 and
+  later roots. [Release runbook](release.md)
 - `s2and.metrics.author_b3_sums` and `author_b3_metrics` report author-weighted B-cubed
   next to standard B-cubed. They also report `author_mixed`, `author_split`, and
   `author_unhappiness`, which give each author one vote and weigh a mixed profile above a

@@ -34,6 +34,7 @@ from scripts.release import write_release_bundles
 from tests.helpers import request_bundle, tiny_name_counts_tuple
 from tests.pairwise_release_helpers import convert_release_arrow, write_pairwise_dataset
 
+PROVISIONAL_MARKER = "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json"
 pytestmark = pytest.mark.tooling
 
 FIT_BLOCKS = {"a ross", "b crane"}
@@ -414,6 +415,8 @@ def test_refit_from_relocated_release(tmp_path: Path, monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(train_linker_and_finalize, "fit_linker", capture_fit)
     original = _fit_linker(work, private_manifest, roles, target, pairwise, stage2 / "fit", ("0.5", "0.5"))
+    # A fresh fit is provisional until its cutoffs are reviewed.
+    assert (Path(original["complete_model_path"]) / PROVISIONAL_MARKER).exists()
     reviewed = stage2 / "reviewed" / MODEL_NAME
     cutoffs = ("0.15", "0.85")
     _run(
@@ -426,10 +429,6 @@ def test_refit_from_relocated_release(tmp_path: Path, monkeypatch: pytest.Monkey
         "0.33",
         "--gate-cutoffs",
         *cutoffs,
-        "--review-note",
-        "Synthetic acceptance fixture",
-        "--output-report",
-        stage2 / "reviewed.json",
     )
     values = np.ascontiguousarray(materialized[0][list(features)], dtype=np.float32)
     # Exercise both cutoff modes on every frozen row, including any mode absent from the tiny sample.
@@ -449,8 +448,6 @@ def test_refit_from_relocated_release(tmp_path: Path, monkeypatch: pytest.Monkey
         private_manifest,
         "--block-role-assignments",
         roles,
-        "--linker-training-report",
-        stage2 / "fit/linker_training_report.json",
     )
     relocated = tmp_path / "downloaded"
     shutil.copytree(bundles / "inference", relocated)
@@ -527,6 +524,8 @@ def test_refit_from_relocated_release(tmp_path: Path, monkeypatch: pytest.Monkey
         tmp_path / "refit",
         published_cutoffs,
     )
+    # The public refit reuses the reviewed target and cutoffs, so it needs no new review.
+    assert not (Path(refit["complete_model_path"]) / PROVISIONAL_MARKER).exists()
     assert len(materialized) == 2
     pd.testing.assert_frame_equal(
         materialized[0].drop(columns=list(features)), materialized[1].drop(columns=list(features))

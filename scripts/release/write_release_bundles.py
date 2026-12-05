@@ -17,7 +17,6 @@ from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from packaging.version import Version
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -29,11 +28,7 @@ from s2and.arrow_provenance import PROVENANCE_FILENAME  # noqa: E402
 from s2and.production_bundle_contract import COMPLETE_BUNDLE_KIND, infer_bundle_kind  # noqa: E402
 from s2and.production_training_contract import ModelPlan, load_model_plan  # noqa: E402
 from scripts.common.arrow_roots import read_json_object, write_root_manifest  # noqa: E402
-from scripts.common.block_roles import (  # noqa: E402
-    BLOCK_BINDINGS_FIELD,
-    FIT_POOL_PROJECTION_VERSION,
-    load_block_roles,
-)
+from scripts.common.block_roles import FIT_POOL_PROJECTION_VERSION, load_block_roles  # noqa: E402
 from scripts.common.email_redaction import redact_source_tree, scan_tree_for_plaintext_emails  # noqa: E402
 from scripts.common.identity_ledger import INTAKE_SOURCE_RECORD  # noqa: E402
 from scripts.common.plan_datasets import permission_digests  # noqa: E402
@@ -41,6 +36,7 @@ from scripts.common.release_root_checks import (  # noqa: E402
     INDEX_FILES,
     arrow_release_files,
     pairwise_release_files,
+    public_fit_pool_block,
     release_name,
     require_directory_inventory,
     validate_release_root,
@@ -174,9 +170,6 @@ def _place_linker(
     if roles.evidence_sha256 is None:
         raise ValueError("Publishing linker tasks requires ledger-backed block roles")
     roles.require_assignment(manifest, context="Frozen linker tasks")
-    bindings = manifest.get(BLOCK_BINDINGS_FIELD)
-    selected_bindings = {block: bindings.get(block) for block in blocks} if isinstance(bindings, dict) else None
-    roles.require_bindings({BLOCK_BINDINGS_FIELD: selected_bindings}, blocks, context="Frozen linker tasks")
     index = data / "name_counts_index"
     index_digest = sha256_file(index / "manifest.json")
     binding = require_linker_task_binding(manifest, index_sha256=index_digest)
@@ -205,15 +198,13 @@ def _place_linker(
         request = linker / "requests/datasets" / name
         for file in sorted(files):
             _place(source / file, request / file)
-        seed = f"seeds/{name}.parquet"
-        _place(tasks_path.parent / spec["seeds"], tasks / seed)
-        public_blocks[block] = {
-            "arrow_dir": f"../requests/datasets/{name}",
-            "arrow_generation_id": spec["arrow_generation_id"],
-            "seeds": seed,
-            "seeds_sha256": spec["seeds_sha256"],
-            "counts": {"rows": spec["counts"]["rows"]},
-        }
+        public_blocks[block] = public_fit_pool_block(
+            block,
+            arrow_generation_id=spec["arrow_generation_id"],
+            seeds_sha256=spec["seeds_sha256"],
+            rows=spec["counts"]["rows"],
+        )
+        _place(tasks_path.parent / spec["seeds"], tasks / public_blocks[block]["seeds"])
     write_fresh_json(
         tasks / "manifest.json",
         {
@@ -251,7 +242,7 @@ def _verify_privacy(output: Path, *, verify_plaintext: bool) -> None:
         raise ValueError(f"Plaintext email scan found {len(findings)} match(es) or unreadable files: {sample}")
 
 
-def _verify_user_root(output: Path, *, linker_training_report: Path | None) -> None:
+def _verify_user_root(output: Path) -> None:
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=f"{output.name}.verify-") as temporary:
         view = Path(temporary)
         for bundle in ("inference", "dataset"):
@@ -259,7 +250,7 @@ def _verify_user_root(output: Path, *, linker_training_report: Path | None) -> N
             for path in tree.rglob("*"):
                 if path.is_file() and not (bundle == "inference" and path.name == "LICENSE.txt"):
                     _place(path, view / path.relative_to(tree))
-        validate_release_root(view, linker_training_report=linker_training_report)
+        validate_release_root(view)
 
 
 def write_release_bundles(
@@ -270,7 +261,6 @@ def write_release_bundles(
     linker_tasks: Path | None = None,
     requests_root: Path | None = None,
     block_role_assignments: Path | None = None,
-    linker_training_report: Path | None = None,
     verify_no_plaintext_emails: bool = True,
 ) -> dict[str, Any]:
     """Stage immutable release inputs, verify the merged view, and publish atomically.
@@ -282,17 +272,14 @@ def write_release_bundles(
         linker_tasks: Private manifest whose fit pool is projected into the release.
         requests_root: Optional request collection root to check against task paths.
         block_role_assignments: Full frozen assignments used to build the tasks.
-        linker_training_report: Private receipt binding the fit tasks to the model.
         verify_no_plaintext_emails: Scan all staged files. Always scan when publishing a model.
     """
-    if linker_tasks is not None and (model is None or block_role_assignments is None or linker_training_report is None):
-        raise ValueError("--linker-tasks requires --model, --block-role-assignments, and --linker-training-report")
-    if linker_tasks is None and any(
-        value is not None for value in (requests_root, block_role_assignments, linker_training_report)
-    ):
-        raise ValueError(
-            "--requests-root, --block-role-assignments, and --linker-training-report require --linker-tasks"
-        )
+    if linker_tasks is not None and (model is None or block_role_assignments is None):
+        raise ValueError("--linker-tasks requires --model and --block-role-assignments")
+    if linker_tasks is None and (requests_root is not None or block_role_assignments is not None):
+        raise ValueError("--requests-root and --block-role-assignments require --linker-tasks")
+    if model is not None and linker_tasks is None:
+        raise ValueError("Publishing a complete model requires --linker-tasks and --block-role-assignments")
     data = data_root.resolve()
     if output_root.exists() or output_root.is_symlink():
         raise FileExistsError(output_root)
@@ -300,11 +287,6 @@ def write_release_bundles(
     final.parent.mkdir(parents=True, exist_ok=True)
     plan = load_model_plan(data / "pairwise/model_plan.json")
     version = plan.release_version
-    if model is not None and Version(version).release >= (1, 5) and linker_tasks is None:
-        raise ValueError(
-            "Publishing a complete 1.5+ model requires --linker-tasks, --block-role-assignments, "
-            "and --linker-training-report"
-        )
     with tempfile.TemporaryDirectory(dir=final.parent, prefix=f".{final.name}.staging-") as temporary:
         staging = Path(temporary) / "release"
         dataset, inference = staging / "dataset", staging / "inference"
@@ -345,7 +327,7 @@ def write_release_bundles(
             },
         )
         _verify_privacy(staging, verify_plaintext=verify_no_plaintext_emails or model is not None)
-        _verify_user_root(staging, linker_training_report=linker_training_report)
+        _verify_user_root(staging)
         bundle_files = {
             tree.name: [path for path in tree.rglob("*") if path.is_file()] for tree in (dataset, inference)
         }
@@ -373,9 +355,6 @@ def main(argv: list[str] | None = None) -> None:
         "--requests-root", type=Path, help="Check that the tasks reference this private request collection."
     )
     parser.add_argument("--block-role-assignments", type=Path, help="Full frozen assignments used to build the tasks.")
-    parser.add_argument(
-        "--linker-training-report", type=Path, help="Private report binding the fit pool to the ranker."
-    )
     parser.add_argument(
         "--no-verify-no-plaintext-emails",
         dest="verify_no_plaintext_emails",

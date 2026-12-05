@@ -56,7 +56,6 @@ from s2and.incremental_linking_training.ranker import (  # noqa: E402
     canonical_linker_params_digest,
 )
 from s2and.incremental_linking_training.tune import (  # noqa: E402
-    CANDIDATE_RECALIBRATION_STATUS,
     CONSTRAINT_DISALLOW_VETOED_COLUMN,
     DEFAULT_LINKER_ARCHIVED_CUTOFFS,
     DEFAULT_LINKER_CONFIRM_SEEDS,
@@ -75,11 +74,7 @@ from s2and.production_training_contract import (  # noqa: E402
 from s2and.runtime import build_runtime_context  # noqa: E402
 from s2and.rust_calls import get_constraint_labels_index_arrays_rust  # noqa: E402
 from scripts.common.arrow_roots import read_json_object  # noqa: E402
-from scripts.common.block_roles import (  # noqa: E402
-    BLOCK_BINDINGS_FIELD,
-    BlockRoles,
-    load_block_roles,
-)
+from scripts.common.block_roles import BlockRoles, load_block_roles  # noqa: E402
 from scripts.common.linker_seeds import (  # noqa: E402
     PRODUCTION_MAX_EXEMPLARS,
     members_by_component,
@@ -88,8 +83,6 @@ from scripts.common.linker_seeds import (  # noqa: E402
 from scripts.common.stage0_invariants import (  # noqa: E402
     fit_pool_task_content_digest,
     require_fit_pool_coverage,
-    require_linker_input_binding,
-    require_linker_input_receipt,
     require_linker_task_binding,
 )
 
@@ -650,11 +643,12 @@ def _validate_frozen_task_bindings(
     roles: BlockRoles,
     *,
     task_role: str | None = None,
-    index_sha256: str | None = None,
-    task_binding: Mapping[str, Any] | None = None,
-    manifest_dir: Path = Path("."),
 ) -> None:
-    """Check the roles and block provenance of every frozen task table."""
+    """Check that every frozen task table matches the role assignment it was built from.
+
+    The role digest pins the whole assignment, and the content digest pins the table and seeds,
+    so per-block bindings and input receipts would only repeat those checks.
+    """
     tables = manifest["tables"]
     if roles.projected:
         if tables.keys() != {"fit_pool"} or task_role not in (None, "fit_pool"):
@@ -663,7 +657,6 @@ def _validate_frozen_task_bindings(
         return
     roles.require_current_exclusions()
     roles.require_assignment(manifest, context="Frozen linker tasks")
-    bound_blocks = set()
     if task_role is not None:
         if task_role not in tables:
             raise ValueError(f"Missing frozen linker table for {task_role!r}")
@@ -676,34 +669,25 @@ def _validate_frozen_task_bindings(
                 f"Linker task {role!r} does not match the frozen block roles. "
                 f"Missing {sorted(assigned - blocks)}. Unexpected {sorted(blocks - assigned)}."
             )
-        bound_blocks.update(blocks)
     if roles.evidence_sha256 is None:
         raise ValueError("Frozen linker tasks require ledger-backed roles")
-    bindings = manifest.get(BLOCK_BINDINGS_FIELD)
-    if task_role is not None and isinstance(bindings, dict):
-        bindings = {block: bindings.get(block) for block in bound_blocks}
-    roles.require_bindings({BLOCK_BINDINGS_FIELD: bindings}, bound_blocks, context="Frozen linker tasks")
-    common = require_linker_input_binding(roles, manifest.get("linker_input_binding"), index_sha256=index_sha256)
-    if task_binding is not None:
-        common.update(task_binding)
-    for table in tables.values():
-        for block, spec in table["blocks"].items():
-            path = spec.get("input_manifest")
-            if not isinstance(path, str) or not path:
-                raise ValueError(f"Incomplete frozen linker input receipt for {block!r}. Rebuild frozen linker tasks.")
-            require_linker_input_receipt(
-                roles,
-                block,
-                read_json_object(manifest_dir / path),
-                common,
-                {manifest_dir / spec["seeds"]: spec["seeds_sha256"]},
-            )
+
+
+def _read_task_manifest(manifest_path: Path) -> tuple[dict[str, Any], str, str]:
+    """Read the frozen task manifest once; return it, its file digest, and its fit-pool content digest."""
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes)
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Expected a task manifest object: {manifest_path}")
+    content_digest = fit_pool_task_content_digest(manifest, manifest_dir=manifest_path.parent)
+    return manifest, hashlib.sha256(manifest_bytes).hexdigest(), content_digest
 
 
 def _materialize_frozen_linker_tasks(
-    manifest_path: Path,
+    manifest: Mapping[str, Any],
     roles: BlockRoles,
     *,
+    manifest_dir: Path,
     target_features: Sequence[str],
     name_tuples: frozenset[tuple[str, str]],
     clusterer: Clusterer,
@@ -711,13 +695,9 @@ def _materialize_frozen_linker_tasks(
     n_jobs: int,
     total_ram_bytes: int,
     max_query_groups: int | None,
-) -> tuple[pd.DataFrame, list[dict[str, Any]], str, str]:
+) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
     """Verify frozen fit-pool tasks and attach features to the original windows."""
     role = "fit_pool"
-    manifest_bytes = manifest_path.read_bytes()
-    manifest = json.loads(manifest_bytes)
-    if not isinstance(manifest, dict):
-        raise ValueError(f"Expected a task manifest object: {manifest_path}")
     index_sha256 = clusterer.feature_contract[NAME_COUNTS_MANIFEST_SHA256_FIELD]
     task_binding = require_linker_task_binding(
         manifest, index_sha256=index_sha256, pairwise_bundle_binding_digest=pairwise_bundle_binding_digest
@@ -726,18 +706,10 @@ def _materialize_frozen_linker_tasks(
         raise ValueError("Frozen linker tasks use different use_default_constraints_as_supervision")
     if manifest["retrieval_top_k"] != DEFAULT_RETRIEVAL_TOP_K:
         raise ValueError("Frozen linker tasks require top-25 windows")
-    _validate_frozen_task_bindings(
-        manifest,
-        roles,
-        task_role=role,
-        index_sha256=index_sha256,
-        task_binding=task_binding,
-        manifest_dir=manifest_path.parent,
-    )
+    _validate_frozen_task_bindings(manifest, roles, task_role=role)
     summaries = []
     table = manifest["tables"][role]
-    table_path = manifest_path.parent / table["path"]
-    content_digest = fit_pool_task_content_digest(manifest, manifest_dir=manifest_path.parent)
+    table_path = manifest_dir / table["path"]
     rows = pd.read_parquet(table_path)
     expected_counts = {
         block: spec["counts"]["rows"] for block, spec in table["blocks"].items() if spec["counts"]["rows"]
@@ -751,9 +723,9 @@ def _materialize_frozen_linker_tasks(
     blocks_with_rows = rows.groupby("dataset", sort=False)
     for block in (*blocks_with_rows.indices, *sorted(blocks.keys() - blocks_with_rows.indices.keys())):
         spec = blocks[block]
-        seeds = read_frozen_seeds(spec, manifest_dir=manifest_path.parent)
+        seeds = read_frozen_seeds(spec, manifest_dir=manifest_dir)
         with ArrowDataset.open(
-            manifest_path.parent / spec["arrow_dir"], require_specter=True, require_name_counts_index=True
+            manifest_dir / spec["arrow_dir"], require_specter=True, require_name_counts_index=True
         ) as arrow:
             if arrow.generation_id != spec["arrow_generation_id"]:
                 raise ValueError(f"Frozen linker Arrow generation changed for {block!r}")
@@ -795,12 +767,7 @@ def _materialize_frozen_linker_tasks(
                 _release_arrow_rust_dataset_context(context)
     if not materialized:
         raise ValueError(f"No fit_pool candidate rows in {table_path}")
-    return (
-        pd.concat(materialized, ignore_index=True),
-        summaries,
-        hashlib.sha256(manifest_bytes).hexdigest(),
-        content_digest,
-    )
+    return pd.concat(materialized, ignore_index=True), summaries
 
 
 PROVISIONAL_CUTOFFS_MARKER = "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json"
@@ -811,21 +778,16 @@ def _tuning_metadata(target: Mapping[str, Any]) -> Mapping[str, Any]:
     return metadata if isinstance(metadata, Mapping) else {}
 
 
-def _target_requires_cutoff_recalibration(target: Mapping[str, Any]) -> bool:
-    return target.get("status") == CANDIDATE_RECALIBRATION_STATUS or bool(
-        _tuning_metadata(target).get("cutoffs_recalibration_required")
-    )
-
-
-def _matches_published_tuned_bundle(
-    source_bundle_dir: Path | None,
+def _matches_published_bundle(
+    source_bundle_dir: Path,
     *,
     target: Mapping[str, Any],
-    gate_cutoffs: Sequence[float],
+    gate_config: Mapping[str, Any],
 ) -> bool:
-    """Return True when ``source_bundle_dir`` is a published bundle bound to ``target`` and ``gate_cutoffs``."""
-    if source_bundle_dir is None:
-        return False
+    """Return whether ``source_bundle_dir`` is a reviewed complete bundle with this target and these cutoffs.
+
+    Only a refit from a published model reuses reviewed cutoffs; every other fit is provisional.
+    """
     if (source_bundle_dir / PROVISIONAL_CUTOFFS_MARKER).exists() or (
         source_bundle_dir / "SMOKE_MODE_DO_NOT_SHIP.json"
     ).exists():
@@ -833,46 +795,36 @@ def _matches_published_tuned_bundle(
     manifest_path = source_bundle_dir / "manifest.json"
     if not manifest_path.is_file():
         return False
-    manifest = read_json_object(manifest_path)
     metadata_relpath = COMPLETE_MANIFEST_FILES["incremental_linker_metadata"]
-    if metadata_relpath not in manifest.get("sha256", {}):
+    if metadata_relpath not in read_json_object(manifest_path).get("sha256", {}):
         return False
     metadata = read_json_object(source_bundle_dir / metadata_relpath)
-    return metadata.get("target_spec_digest") == canonical_json_digest(dict(target)) and metadata.get(
-        "gate_config"
-    ) == cutoff_gate_config(float(gate_cutoffs[0]), float(gate_cutoffs[1]))
+    return (
+        metadata.get("target_spec_digest") == canonical_json_digest(dict(target))
+        and metadata.get("gate_config") == gate_config
+    )
 
 
-def _validate_cutoff_calibration_binding(
+def _require_target_inputs(
     target: Mapping[str, Any],
     *,
-    gate_cutoffs: Sequence[float],
-    calibration_path: Path | None,
     pairwise_bundle_binding_digest: str,
     fit_pool_task_content_sha256: str,
-    allow_provisional_cutoffs: bool = False,
-    source_bundle_dir: Path | None = None,
-) -> tuple[dict[str, Any] | None, str, bool]:
-    """Check that gate cutoffs were calibrated for this exact ranker recipe.
-
-    A tuned candidate target changes the score scale, so the archived cutoffs no longer apply.
-    It needs a calibration receipt whose ``params_digest`` matches the resolved recipe.
+) -> None:
+    """Reject a tuned target used with other pairwise heads or another fit pool.
 
     Args:
         target: Promoted-linker target, possibly written by ``--tune-ranker``.
-        gate_cutoffs: ``(t_full, t_init)`` from the command line.
-        calibration_path: Calibration receipt JSON, if any.
         pairwise_bundle_binding_digest: Digest of the pairwise bundle the ranker reads.
         fit_pool_task_content_sha256: Fit-pool content digest, shared by the private and projected task layouts.
-        allow_provisional_cutoffs: Build a judging-only bundle without a receipt.
-
-    Returns:
-        ``(calibration_payload, expected_params_digest, is_provisional_bundle)``.
 
     Raises:
-        ValueError: If the receipt is missing, provisional, stale, or disagrees with the cutoffs.
+        ValueError: If the target records a ``params_digest`` for other inputs.
     """
     tuning_meta = _tuning_metadata(target)
+    recorded_digest = tuning_meta.get("params_digest")
+    if recorded_digest is None:
+        return
     expected_digest = canonical_linker_params_digest(
         target["params"],
         features=target["features"],
@@ -881,67 +833,17 @@ def _validate_cutoff_calibration_binding(
         pairwise_bundle_binding_digest=pairwise_bundle_binding_digest,
         fit_pool_task_content_sha256=fit_pool_task_content_sha256,
     )
-    recorded_digest = tuning_meta.get("params_digest")
-    if recorded_digest is not None and recorded_digest != expected_digest:
+    if recorded_digest != expected_digest:
         raise ValueError(
             "Target tuning_metadata.params_digest does not match resolved params/features/inputs: "
             f"recorded={recorded_digest} expected={expected_digest}"
         )
-    if allow_provisional_cutoffs and calibration_path is not None:
-        raise ValueError("Do not combine --allow-provisional-cutoffs with --cutoff-calibration-json")
-    if calibration_path is None:
-        if (
-            _target_requires_cutoff_recalibration(target)
-            and not allow_provisional_cutoffs
-            and not _matches_published_tuned_bundle(source_bundle_dir, target=target, gate_cutoffs=gate_cutoffs)
-        ):
-            raise ValueError(
-                "Tuned linker candidate target requires calibrated cutoffs via --cutoff-calibration-json "
-                "before finalizing a production bundle (or pass --allow-provisional-cutoffs to build a "
-                f"non-publishable bundle marked {PROVISIONAL_CUTOFFS_MARKER} for judging)"
-            )
-        return None, expected_digest, allow_provisional_cutoffs
-
-    payload = json.loads(Path(calibration_path).read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError(f"--cutoff-calibration-json must contain a JSON object: {calibration_path}")
-    if payload.get("status") != "calibrated":
-        raise ValueError(
-            f"--cutoff-calibration-json must have status='calibrated' (got {payload.get('status')!r}); "
-            "provisional tuning cutoffs cannot finalize a production bundle"
-        )
-    for key, supplied in (("t_full", float(gate_cutoffs[0])), ("t_init", float(gate_cutoffs[1]))):
-        value = payload.get(key)
-        if isinstance(value, bool) or not isinstance(value, int | float) or not 0.0 <= float(value) <= 1.0:
-            raise ValueError(f"--cutoff-calibration-json {key} must be a probability in [0, 1], got {value!r}")
-        if float(value) != supplied:
-            raise ValueError(
-                f"--gate-cutoffs {key}={supplied!r} does not match --cutoff-calibration-json {key}={value!r}"
-            )
-    if payload.get("params_digest") != expected_digest:
-        raise ValueError(
-            "--cutoff-calibration-json params_digest mismatch: "
-            f"calibration={payload.get('params_digest')!r} expected={expected_digest!r}"
-        )
-    for key, expected in (
-        ("pairwise_bundle_binding_digest", pairwise_bundle_binding_digest),
-        ("fit_pool_task_content_sha256", fit_pool_task_content_sha256),
-    ):
-        if payload.get(key) is not None and payload[key] != expected:
-            raise ValueError(
-                f"--cutoff-calibration-json {key} mismatch: calibration={payload[key]!r} expected={expected!r}"
-            )
-    return payload, expected_digest, False
 
 
 def _validate_tune_arguments(args: argparse.Namespace) -> None:
     """Reject flags that would make a tuning run look like a publishable finalize run."""
     if args.gate_cutoffs is not None:
         raise ValueError("--tune-ranker does not publish a bundle; omit --gate-cutoffs")
-    if args.cutoff_calibration_json is not None:
-        raise ValueError("--tune-ranker cannot be combined with --cutoff-calibration-json")
-    if args.allow_provisional_cutoffs:
-        raise ValueError("--tune-ranker cannot be combined with --allow-provisional-cutoffs")
     if args.max_query_groups_per_table is not None:
         raise ValueError("--tune-ranker cannot be combined with --max-query-groups-per-table smoke mode")
     cutoffs = tuple(float(value) for value in args.tune_archived_cutoffs)
@@ -978,7 +880,6 @@ def _run_tune_ranker(
         pairwise_bundle_binding_digest=binding_digest,
         fit_pool_task_content_sha256=content_digest,
         incumbent_variant=str(target.get("variant", "incumbent")),
-        incumbent_requires_recalibration=_target_requires_cutoff_recalibration(target),
         incumbent_primary_seed=int(_tuning_metadata(target).get("primary_seed", 13)),
     )
     output_dir.mkdir(parents=True)
@@ -1026,29 +927,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     roles = load_block_roles(args.block_role_assignments, allow_fit_pool_projection=True)
     pairwise_binding = pairwise_bundle_binding(pairwise_path, expected_artifact_hashes=authority.hashes)
     binding_digest = canonical_json_digest(pairwise_binding)
-    calibration_receipt: dict[str, Any] | None = None
-    params_digest: str | None = None
+    manifest, task_digest, content_digest = _read_task_manifest(args.linker_task_manifest)
     provisional = False
-    early_content_digest: str | None = None
     if gate_config is not None:
-        # Check the cutoff receipt before the expensive featurization.
-        early_content_digest = fit_pool_task_content_digest(
-            read_json_object(args.linker_task_manifest), manifest_dir=args.linker_task_manifest.parent
+        # Check the target before the expensive featurization.
+        _require_target_inputs(
+            target, pairwise_bundle_binding_digest=binding_digest, fit_pool_task_content_sha256=content_digest
         )
-        calibration_receipt, params_digest, provisional = _validate_cutoff_calibration_binding(
-            target,
-            gate_cutoffs=args.gate_cutoffs,
-            calibration_path=args.cutoff_calibration_json,
-            pairwise_bundle_binding_digest=binding_digest,
-            fit_pool_task_content_sha256=early_content_digest,
-            allow_provisional_cutoffs=args.allow_provisional_cutoffs,
-            source_bundle_dir=pairwise_path,
-        )
+        provisional = not _matches_published_bundle(pairwise_path, target=target, gate_config=gate_config)
     clusterer = load_clusterer(pairwise_path, n_jobs=args.n_jobs, expected_artifact_hashes=authority.hashes)
     started = time.perf_counter()
-    rows, featureization_summaries, task_digest, content_digest = _materialize_frozen_linker_tasks(
-        args.linker_task_manifest,
+    rows, featureization_summaries = _materialize_frozen_linker_tasks(
+        manifest,
         roles,
+        manifest_dir=args.linker_task_manifest.parent,
         target_features=target["features"],
         name_tuples=authority.name_tuples.pairs,
         clusterer=clusterer,
@@ -1057,8 +949,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         total_ram_bytes=args.total_ram_bytes,
         max_query_groups=smoke_limit,
     )
-    if early_content_digest is not None and content_digest != early_content_digest:
-        raise ValueError("Frozen linker task manifest or fit_pool content changed during materialization")
     if gate_config is None:
         return _run_tune_ranker(
             args,
@@ -1093,7 +983,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             gate_config=calibrated.gate_config,
             target_spec=target,
             pairwise_bundle_binding=pairwise_binding,
-            fit_pool_task_content_sha256=content_digest,
+            # A smoke fit samples the pool, so it must not claim the full pool's digest.
+            # Without it, a smoke model fails release validation even if its marker is deleted.
+            fit_pool_task_content_sha256=None if smoke_limit is not None else content_digest,
         )
         extra_markers: dict[str, dict[str, Any]] = {}
         if smoke_limit is not None:
@@ -1103,13 +995,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             }
         if provisional:
             # Release packaging refuses this marker until apply_reviewed_eps.py stamps reviewed cutoffs.
-            extra_markers[PROVISIONAL_CUTOFFS_MARKER] = {
-                "provisional_cutoffs": True,
-                "params_digest": params_digest,
-                "booster_sha256": artifact_metadata["booster_sha256"],
-                "t_full": float(args.gate_cutoffs[0]),
-                "t_init": float(args.gate_cutoffs[1]),
-            }
+            extra_markers[PROVISIONAL_CUTOFFS_MARKER] = {"provisional_cutoffs": True}
         finalized = finalize_production_bundle(
             pairwise_bundle_dir=pairwise_path,
             output_bundle_dir=complete_model_dir,
@@ -1131,15 +1017,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "n_estimators": target["params"]["n_estimators"],
         "model_params": target["params"],
         "elapsed_seconds": round(time.perf_counter() - started, 3),
-        "block_role_assignments_sha256": roles.sha256,
-        "linker_task_manifest_sha256": task_digest,
-        "fit_pool_task_content_sha256": content_digest,
-        "ranker_booster_sha256": artifact_metadata["booster_sha256"],
-        "pairwise_bundle_binding_digest": binding_digest,
         "use_default_constraints_as_supervision": clusterer.use_default_constraints_as_supervision,
-        "target_spec_digest": artifact_metadata["target_spec_digest"],
-        "pairwise_bundle_binding": pairwise_binding,
-        "input_artifact_hashes": authority.hashes,
         "feature_materialization_summaries": {"training": featureization_summaries},
         "feature_nan_policy": _feature_nan_policy_summary(),
         "artifact_summary": dict(artifact_metadata),
@@ -1148,10 +1026,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "component_scope": "block-local",
         "smoke_mode": smoke_limit is not None,
         "max_query_groups_per_table": smoke_limit,
-        "provisional_cutoffs": provisional,
     }
-    if calibration_receipt is not None:
-        result["cutoff_calibration_binding"] = calibration_receipt
     _write_json(output_dir / "linker_training_report.json", result)
     return result
 
@@ -1171,17 +1046,6 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=None,
         help="Link above these ranker probabilities for full-name and initial-only queries (omit with --tune-ranker).",
-    )
-    parser.add_argument(
-        "--cutoff-calibration-json",
-        type=Path,
-        default=None,
-        help="Calibration receipt binding --gate-cutoffs to a tuned target's params_digest.",
-    )
-    parser.add_argument(
-        "--allow-provisional-cutoffs",
-        action="store_true",
-        help=f"Build a judging-only bundle marked {PROVISIONAL_CUTOFFS_MARKER}; release packaging rejects it.",
     )
     parser.add_argument(
         "--tune-ranker",

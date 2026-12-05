@@ -24,7 +24,7 @@ See the [1.5 runbook](v15_training_design.md) for commands and [negative results
   - `c2`: reweighting only. Add no `query_view` feature, so the feature contract and Rust stay unchanged.
   - `c3`: `c2` plus unlabeled top-25 candidates as negatives, only for queries whose gold identity has a verified-pure seed among the candidates. Never use them for new-author or whole-author holdout queries. Watch for the same author split into an unlabeled cluster at EPS 0.38.
 - Search recipes with `train_linker_and_finalize.py --tune-ranker`. It runs surname-family grouped cross-validation, a whole-author-holdout false-link guard, and a confirmation gate against the incumbent. It writes a candidate target and provisional cutoffs, never a bundle.
-- A tuned target needs new cutoffs. Judge them on a bundle built with `--allow-provisional-cutoffs`, then stamp them with `apply_reviewed_eps.py --gate-cutoffs`.
+- A tuned target needs new cutoffs. Fit it with provisional `--gate-cutoffs`, judge them on that bundle, then stamp them with `apply_reviewed_eps.py --gate-cutoffs`.
 - When `c2` or `c3` lands, recheck the tuner's confirmation guards against the new labels and weights. Also give the tuner any row filter or cap that `fit_linker` starts applying; today both train on the same rows.
 
 ## 3. Compare models beyond standard B3

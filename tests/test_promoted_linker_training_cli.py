@@ -21,6 +21,7 @@ from s2and.production_model import load_production_model, pairwise_bundle_bindin
 from s2and.production_training_contract import load_packaged_artifact_authority
 from scripts.common.arrow_roots import relative_artifact_path
 from scripts.common.stage0_invariants import fit_pool_task_content_digest
+from scripts.eps.apply_reviewed_eps import apply_reviewed_eps
 from scripts.linker import build_linker_inputs, train_linker_and_finalize
 from scripts.linker.build_linker_task_tables import build_linker_task_tables
 from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
@@ -74,10 +75,7 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
         shutil.copyfile(private / spec["seeds"], seed_path)
         spec["seeds"] = seed_path.relative_to(public).as_posix()
         spec["arrow_dir"] = relative_artifact_path(private / spec["arrow_dir"], public)
-        del spec["input_manifest"]
-    del tasks["linker_input_binding"]
     del tasks["block_role_assignments_sha256"]
-    del tasks["block_bindings"]
     manifest_path = public / "manifest.json"
     manifest_path.write_text(json.dumps(tasks), encoding="utf-8")
     roles_path = public / "assignments.json"
@@ -152,21 +150,33 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
     assert model == output / source.name
     source_binding = pairwise_bundle_binding(source)
     booster = COMPLETE_MANIFEST_FILES["incremental_linker_booster"]
+    metadata = json.loads((model / COMPLETE_MANIFEST_FILES["incremental_linker_metadata"]).read_bytes())
     assert report["training_summary"]["ranker_refit"]
-    assert report["linker_task_manifest_sha256"] == sha256_file(manifest_path)
-    assert report["fit_pool_task_content_sha256"] == content_digest
-    assert report["ranker_booster_sha256"] == sha256_file(model / booster) != sha256_file(source / booster)
-    assert report["pairwise_bundle_binding_digest"] == canonical_json_digest(source_binding)
+    assert metadata["fit_pool_task_content_sha256"] == content_digest
+    assert metadata["target_spec_digest"] == canonical_json_digest(target)
+    assert sha256_file(model / booster) != sha256_file(source / booster)
     assert report["use_default_constraints_as_supervision"] is tasks["use_default_constraints_as_supervision"]
-    assert report["target_spec_digest"] == canonical_json_digest(target)
     assert pairwise_bundle_binding(model) == source_binding
     reloaded = load_production_model(model, expected_artifact_hashes=authority.hashes)
     assert reloaded.incremental_linker_artifact is not None
     gate = reloaded.incremental_linker_artifact.gate_model
     np.testing.assert_array_equal(gate.predict_link(np.array([[0.7, 0], [0.7, 1]])), [True, False])
 
-    # A tuned candidate target needs a cutoff receipt; without one the trainer stops before featurizing.
-    # Bind the recipe to fit-pool content, so a byte-level manifest rewrite (or the projected layout) still matches.
+    # The source has another target and gate, so these cutoffs stay provisional until reviewed.
+    marker = train_linker_and_finalize.PROVISIONAL_CUTOFFS_MARKER
+    assert json.loads((model / marker).read_bytes()) == {"provisional_cutoffs": True}
+    stamped = tmp_path / "stamped" / source.name
+    eps = json.loads((model / "clusterer.json").read_bytes())["cluster_model"]["eps"]
+    apply_reviewed_eps(model, stamped, eps, gate_cutoffs=(0.63, 0.81))
+    assert not (stamped / marker).exists()
+    # A public refit of the reviewed bundle with its own target and cutoffs needs no new review.
+    public_args = Namespace(**(vars(args) | {"pairwise_model_path": stamped, "output_dir": tmp_path / "public"}))
+    public_refit = train_linker_and_finalize.run(public_args)
+    assert not (Path(public_refit["complete_model_path"]) / marker).exists()
+    other_cutoffs = Namespace(**(vars(public_args) | {"gate_cutoffs": [0.64, 0.81], "output_dir": tmp_path / "other"}))
+    assert (Path(train_linker_and_finalize.run(other_cutoffs)["complete_model_path"]) / marker).exists()
+
+    # A tuned target binds its recipe to fit-pool content, so a byte-level manifest rewrite still matches.
     params_digest = canonical_linker_params_digest(
         target["params"],
         features=features,
@@ -174,27 +184,18 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
         fit_pool_task_content_sha256=content_digest,
     )
     candidate = target | {
-        "status": "candidate_requires_cutoff_recalibration",
+        "status": "candidate",
         "variant": "tuned_linker_search_1",
         "tuning_metadata": {"params_digest": params_digest, "primary_seed": 13},
     }
     manifest_path.write_text(json.dumps(tasks, indent=1), encoding="utf-8")
     candidate_path = tmp_path / "candidate_target.json"
-    candidate_path.write_text(json.dumps(candidate), encoding="utf-8")
-    candidate_args = Namespace(**(vars(args) | {"target_json": candidate_path, "output_dir": tmp_path / "provisional"}))
-    with pytest.raises(ValueError, match="requires calibrated cutoffs"):
+    candidate_args = Namespace(**(vars(args) | {"target_json": candidate_path, "output_dir": tmp_path / "tuned"}))
+    stale = candidate | {"tuning_metadata": {"params_digest": "0" * 64, "primary_seed": 13}}
+    candidate_path.write_text(json.dumps(stale), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"tuning_metadata\.params_digest"):
         train_linker_and_finalize.run(candidate_args)
-    assert not (tmp_path / "provisional").exists()
-
-    # A judging-only bundle carries the marker that release packaging refuses.
-    provisional = train_linker_and_finalize.run(
-        Namespace(**(vars(candidate_args) | {"allow_provisional_cutoffs": True}))
-    )
-    assert provisional["provisional_cutoffs"] is True
-    marker = json.loads(
-        (Path(provisional["complete_model_path"]) / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").read_bytes()
-    )
-    assert marker["booster_sha256"] == provisional["ranker_booster_sha256"]
-    assert (marker["t_full"], marker["t_init"]) == (0.63, 0.81)
-    assert report["provisional_cutoffs"] is False
-    assert not (model / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").exists()
+    assert not (tmp_path / "tuned").exists()
+    candidate_path.write_text(json.dumps(candidate), encoding="utf-8")
+    tuned = train_linker_and_finalize.run(candidate_args)
+    assert (Path(tuned["complete_model_path"]) / marker).exists()

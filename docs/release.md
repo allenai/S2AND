@@ -61,7 +61,8 @@ A challenger replaces the incumbent only if it gains at least 0.0001 AUC and pas
 Use the calibrated heads to cluster the fitting seeds. Reuse production seeds for `gate_thresh`.
 Freeze the fitting and gate candidate windows, then materialize the fitting features and train the linker.
 Set `T_FULL` and `T_INIT` to provisional values for this fit. The complete candidate inherits the calibrated
-pairwise directory's basename. Bind publication to the original `linker_training_report.json`.
+pairwise directory's basename. A fresh fit carries `PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json`. Release packaging
+rejects it until `apply_reviewed_eps --gate-cutoffs` stamps the judged cutoffs.
 
 ~~~bash
 LINKER="$WORK/linker"
@@ -85,11 +86,9 @@ uv run --offline --no-sync python -m scripts.linker.train_linker_and_finalize \
 ~~~
 
 To search for a new linker recipe, replace `--gate-cutoffs` with `--tune-ranker`. It writes
-`candidate_target.json` and provisional cutoffs, not a bundle. Fit that target with
-`--allow-provisional-cutoffs` for cutoff judging; release packaging rejects the resulting
-`PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json` until `apply_reviewed_eps --gate-cutoffs` stamps reviewed cutoffs.
-A `--cutoff-calibration-json` receipt also works. It needs `status: "calibrated"`, the target's
-`params_digest`, and `t_full` and `t_init` equal to `--gate-cutoffs`.
+`candidate_target.json` and provisional cutoffs, not a bundle. Fit that target with its provisional
+`--gate-cutoffs` for cutoff judging, then stamp the judged cutoffs. The target records a `params_digest`,
+so it fits only the pairwise heads and fit pool it was tuned on.
 
 Set `GATE_REQUESTS` to a directory containing only selected gate archives. Set `ARRIVALS` to
 the arrivals Parquet, `ARRIVAL_CUTOFF` to the inclusive UTC start, and `LINKER_TARGET` to the
@@ -104,25 +103,22 @@ frozen requests. Use `REVIEWED_EPS`, `REVIEWED_FULL`, and `REVIEWED_INIT` for th
 REVIEWED="$RUN/reviewed/production_model_v1.5"
 uv run --offline --no-sync python -m scripts.eps.apply_reviewed_eps \
   --source-model "$RUN/finalized/production_model_v1.5" --output-model "$REVIEWED" \
-  --eps "$REVIEWED_EPS" --gate-cutoffs "$REVIEWED_FULL" "$REVIEWED_INIT" \
-  --review-note "$REVIEW_NOTE" --output-report "$RUN/eps-review.json"
+  --eps "$REVIEWED_EPS" --gate-cutoffs "$REVIEWED_FULL" "$REVIEWED_INIT"
 ~~~
 
-Use `REVIEW_NOTE` to identify the judged evidence and decision. Run the sealed acceptance checks
-on the reviewed model and record the decision before publication.
+Run the sealed acceptance checks on the reviewed model before publication.
 [Fresh-block release bars](v15_training_design.md#validate-on-fresh-blocks) · [Release checks](../scripts/release/README.md#acceptance-checks)
 
 ## Stage 3 Publish and smoke
 
 Run the project checks from the release commit with `uv run --offline --no-sync python scripts/dev/run_ci_locally.py`.
-Build distributions from that commit. Write the release bundles once using the reviewed model and
-the private training receipt.
+Build distributions from that commit. Write the release bundles once using the reviewed model,
+the private task manifest, and the full role assignments.
 
 ~~~bash
 uv run --offline --no-sync python -m scripts.release.write_release_bundles \
   --data-root "$WORK" --output-root "$RUN/bundles" --model "$REVIEWED" \
-  --linker-tasks "$TASKS" --block-role-assignments "$ROLES" \
-  --linker-training-report "$RUN/finalized/linker_training_report.json"
+  --linker-tasks "$TASKS" --block-role-assignments "$ROLES"
 ~~~
 
 Merge `inference/` and `dataset/` into a fresh directory to simulate a download. Validate the

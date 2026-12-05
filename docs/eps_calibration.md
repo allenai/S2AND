@@ -43,19 +43,16 @@ Use `plot_b3_eps_sweeps.py` to inspect `eps_b3.tsv` and `eps_b3_with_singletons.
 
 ## Apply the reviewed settings
 
-Record the selected EPS, the evidence location, and the tradeoff in the review note.
-
 ~~~powershell
 uv run --offline --no-sync python scripts/eps/apply_reviewed_eps.py `
   --source-model $Candidate --output-model $ReviewedModel --eps $ReviewedEps `
-  --gate-cutoffs $ReviewedFull $ReviewedInit `
-  --review-note '<decision, tradeoff, and evidence location>' --output-report "$EpsRun/eps_review.json"
+  --gate-cutoffs $ReviewedFull $ReviewedInit
 ~~~
 
 Use `--close-pair BONUS DISTANCE` to set reviewed linkage settings,
 `--gate-cutoffs T_FULL T_INIT` to set reviewed linker cutoffs, and `--release-version` to set the
 bundle version. The command reloads the staged complete model, verifies the original booster hashes,
-and writes the source and output manifest hashes to the report. Repeat the affected evaluations
+and prints a summary of the changed settings. Stamped cutoffs remove the provisional-cutoffs marker. Repeat the affected evaluations
 with the reviewed model before release.
 
 ## Recorded release decisions

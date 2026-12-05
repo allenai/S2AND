@@ -28,7 +28,6 @@ from s2and.incremental_linking.contracts import DEFAULT_RETRIEVAL_TOP_K  # noqa:
 from s2and.incremental_linking.feature_block_arrow import temporary_cluster_seed_sidecars  # noqa: E402
 from scripts.common.arrow_roots import read_json_object, relative_artifact_path  # noqa: E402
 from scripts.common.block_roles import (  # noqa: E402
-    BLOCK_BINDINGS_FIELD,
     ROLE_SHA256_FIELD,
     load_block_roles,
     normalize_block_key,
@@ -323,7 +322,6 @@ def build_linker_task_tables(
                         "arrow_generation_id": arrow.generation_id,
                         "seeds": relative_artifact_path(seed_path, output_dir),
                         "seeds_sha256": seed_digest,
-                        "input_manifest": relative_artifact_path(receipt_path, output_dir),
                         "counts": counts,
                     }
                 if not frame.empty:
@@ -339,10 +337,8 @@ def build_linker_task_tables(
         tables[role] = {"path": role_path.name, "sha256": sha256_file(role_path), "blocks": block_records}
     manifest = {
         ROLE_SHA256_FIELD: roles.sha256,
-        BLOCK_BINDINGS_FIELD: roles.bindings_for(required),
         **task_binding,
         "retrieval_top_k": DEFAULT_RETRIEVAL_TOP_K,
-        "linker_input_binding": common_binding,
         "seed": seed,
         "holdout_fraction": holdout_fraction,
         "tables": tables,

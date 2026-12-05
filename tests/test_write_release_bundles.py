@@ -23,6 +23,7 @@ from scripts.common.block_roles import load_block_roles
 from scripts.common.plan_datasets import benchmark_source_digests
 from scripts.common.release_root_checks import TRAINING_CONFIG, pairwise_release_files, validate_release_root
 from scripts.common.stage0_invariants import fit_pool_task_content_digest, require_linker_task_binding
+from scripts.eps.apply_reviewed_eps import apply_reviewed_eps
 from scripts.linker import build_linker_inputs, train_linker_and_finalize
 from scripts.linker.build_linker_task_tables import build_linker_task_tables
 from scripts.release.write_release_bundles import _check_artifact_paths, _local_path_in, main, write_release_bundles
@@ -240,6 +241,11 @@ def _work_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
             ]
         )
     )
+    # A fresh fit carries provisional cutoffs; the reviewed stamp makes it publishable.
+    trained = work / "trained/pairwise-model"
+    assert (trained / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").exists()
+    eps = _read(trained / "clusterer.json")["cluster_model"]["eps"]
+    apply_reviewed_eps(trained, work / "stamped-model", eps, gate_cutoffs=(0.63, 0.81))
     task_path = tasks / "linker_tasks.json"
     task_manifest = _read(task_path)
     # The fixture has a private gate block. A gate table and its receipt never reach the public fit pool.
@@ -270,11 +276,10 @@ def work(_work_template: Path, tmp_path: Path) -> Path:
 
 def _options(work: Path) -> dict[str, Any]:
     return {
-        "model": work / "trained/pairwise-model",
+        "model": work / "stamped-model",
         "linker_tasks": work / "linker/linker-tasks/linker_tasks.json",
         "requests_root": work / "linker/requests",
         "block_role_assignments": work / "linker/roles.json",
-        "linker_training_report": work / "trained/linker_training_report.json",
     }
 
 
@@ -332,7 +337,7 @@ def test_publish_fit_pool_and_open_merged_release(work: Path, tmp_path: Path) ->
         assert "input_manifest" not in spec
     assert (
         fit_pool_task_content_digest(public, manifest_dir=tasks)
-        == _read(options["linker_training_report"])["fit_pool_task_content_sha256"]
+        == _read(options["model"] / "incremental_linker/metadata.json")["fit_pool_task_content_sha256"]
     )
     role_path = root / "linker/freeze/assignments.json"
     roles = load_block_roles(role_path, allow_fit_pool_projection=True)
@@ -363,9 +368,7 @@ def test_stage_data_without_model_and_refuse_existing_output(work: Path, tmp_pat
 def test_complete_model_requires_linker_artifacts(work: Path, tmp_path: Path) -> None:
     bundles = tmp_path / "release"
     model = _options(work)["model"]
-    with pytest.raises(
-        ValueError, match="requires --linker-tasks, --block-role-assignments, and --linker-training-report"
-    ):
+    with pytest.raises(ValueError, match="requires --linker-tasks and --block-role-assignments"):
         write_release_bundles(work, bundles, model=model)
     _nothing_published(bundles)
     write_release_bundles(work, bundles)
@@ -542,25 +545,27 @@ def test_check_public_inventory_and_digest_after_sync(work: Path, tmp_path: Path
         validate_release_root(root)
 
 
-@pytest.mark.parametrize("field", ["ranker_booster_sha256", "target_spec_digest", "pairwise_bundle_binding_digest"])
-def test_publish_requires_the_training_report_to_bind_the_model(work: Path, tmp_path: Path, field: str) -> None:
-    options = _options(work)
-    report = options["linker_training_report"]
-    _write(report, _read(report) | {field: "0" * 64})
+def test_publish_rejects_unreviewed_cutoffs(work: Path, tmp_path: Path) -> None:
+    options = _options(work) | {"model": work / "trained/pairwise-model"}
     bundles = tmp_path / "release"
-    with pytest.raises(ValueError, match=field):
+    with pytest.raises(ValueError, match="PROVISIONAL_CUTOFFS_DO_NOT_SHIP"):
         write_release_bundles(work, bundles, **options)
     _nothing_published(bundles)
 
 
-@pytest.mark.parametrize("override", [{"smoke_mode": True}, {"max_query_groups_per_table": 1}])
-def test_publish_rejects_smoke_training_report(work: Path, tmp_path: Path, override: dict[str, Any]) -> None:
+def test_publish_rejects_a_model_without_the_fit_pool_digest(work: Path, tmp_path: Path) -> None:
+    # A smoke fit records no digest, so removing its marker by hand still cannot publish it.
     options = _options(work)
-    assert not (options["model"] / "SMOKE_MODE_DO_NOT_SHIP.json").exists()
-    report = options["linker_training_report"]
-    _write(report, _read(report) | override)
+    model = options["model"]
+    metadata_path = model / "incremental_linker/metadata.json"
+    metadata = _read(metadata_path)
+    del metadata["fit_pool_task_content_sha256"]
+    _write(metadata_path, metadata)
+    manifest = _read(model / "manifest.json")
+    manifest["sha256"]["incremental_linker/metadata.json"] = sha256_file(metadata_path)
+    _write(model / "manifest.json", manifest)
     bundles = tmp_path / "release"
-    with pytest.raises(ValueError, match="smoke-mode or query-limited linker training report"):
+    with pytest.raises(ValueError, match="fit_pool_task_content_sha256 does not match"):
         write_release_bundles(work, bundles, **options)
     _nothing_published(bundles)
 
@@ -758,26 +763,6 @@ def test_public_release_validation_rejects_mismatched_fit_pool_without_report(wo
 
     with pytest.raises(ValueError, match="fit_pool_task_content_sha256 does not match"):
         validate_release_root(merged)
-
-
-def test_full_role_task_validation_requires_input_receipts(work: Path) -> None:
-    from scripts.common.block_roles import load_block_roles
-    from scripts.linker.train_linker_and_finalize import _validate_frozen_task_bindings
-
-    options = _options(work)
-    manifest_path = options["linker_tasks"]
-    roles = load_block_roles(options["block_role_assignments"], allow_fit_pool_projection=False)
-    manifest = _read(manifest_path)
-
-    no_binding = {key: value for key, value in manifest.items() if key != "linker_input_binding"}
-    with pytest.raises(ValueError, match="linker_input_binding"):
-        _validate_frozen_task_bindings(no_binding, roles, task_role="fit_pool", manifest_dir=manifest_path.parent)
-
-    stripped_block = json.loads(json.dumps(manifest))
-    first_spec = next(iter(stripped_block["tables"]["fit_pool"]["blocks"].values()))
-    first_spec.pop("input_manifest")
-    with pytest.raises(ValueError, match="Incomplete frozen linker input receipt"):
-        _validate_frozen_task_bindings(stripped_block, roles, task_role="fit_pool", manifest_dir=manifest_path.parent)
 
 
 def test_parquet_footer_metadata_path_rejected_while_arrow_schema_passes(tmp_path: Path) -> None:

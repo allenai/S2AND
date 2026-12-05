@@ -7,16 +7,17 @@ For the examples below, set `$Root` to the merged root and `$RunRoot` to a separ
 ## Release bundles
 
 Run `write_release_bundles.py` once with the gated work root, reviewed complete model,
-private task manifest, full role assignments, and original linker training report.
+private task manifest, and full role assignments.
 Place `benchmarks/`, `pairwise/`, and the shared `name_counts_index/` under the work root.
 The writer finds the matching requests from the frozen task manifest. Pass
 `--requests-root` to check their collection root explicitly.
 
 The writer projects the matching `fit_pool` requests, roles, table, and ordered seeds.
 It preserves the model plan and Arrow manifests, removes source paths from conversion
-provenance, and writes `dataset/checksums.json`. The training report stays private.
+provenance, and writes `dataset/checksums.json`.
 It checks file and column allowlists, permission digests, plaintext email, and machine-local paths.
-It rejects diagnostic models and models trained with mined pairs.
+It rejects diagnostic models, models with provisional cutoffs, and models trained with mined pairs.
+The published fit pool must match the model's `fit_pool_task_content_sha256`.
 
 The writer checks the merged layout in a staging directory before renaming the result.
 Files are hardlinked on the same volume and copied across volumes. The data license defaults to

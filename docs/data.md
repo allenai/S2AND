@@ -48,7 +48,8 @@ aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.4/dataset/ s2a
 Git ignores everything in `s2and/data/` except its small tracked files.
 Code that reads the name-count index from the default location finds it there without configuration.
 After syncing `inference/` and `dataset/`, check the layout and index digests.
-The validator requires the root `manifest.json` from `dataset/`.
+The validator requires the root `manifest.json` and `checksums.json` from `dataset/`.
+It checks 1.5 and later releases. Validate 1.4 with the matching runtime.
 
 ```bash
 uv run python scripts/release/verification/validate_local_arrow_release.py --release-root s2and/data

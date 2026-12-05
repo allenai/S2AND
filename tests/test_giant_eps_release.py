@@ -70,9 +70,7 @@ def _review_args(tmp_path: Path, source: Path, *extra: str, eps: str = "0.65") -
     return [
         f"--source-model={source}",
         f"--output-model={tmp_path / 'output'}",
-        f"--output-report={tmp_path / 'review.json'}",
         f"--eps={eps}",
-        "--review-note=Fixture review",
         *extra,
     ]
 
@@ -209,8 +207,6 @@ def test_owner_review_can_set_the_close_pair_bonus_and_release_version(tmp_path:
         complete_model,
         output,
         0.41,
-        "Internal review",
-        tmp_path / "review.json",
         close_pair=(8.0, 0.05),
         release_version="9.9.1",
     )
@@ -221,7 +217,6 @@ def test_owner_review_can_set_the_close_pair_bonus_and_release_version(tmp_path:
         8.0,
         0.05,
     )
-    assert report["review_note"] == "Internal review"
     assert model.production_model_release_version == "9.9.1" == report["release_version"]
     assert load_production_model(complete_model).cluster_model.close_pair_bonus == 0.0
 
@@ -244,7 +239,9 @@ def test_manual_curve_reader_rejects_hash_valid_old_distance_policy(curve: Path)
         read_sweep_curve(curve.parent, "unit")
 
 
-def test_internal_review_stamps_gate_cutoffs_and_keeps_the_ranker(tmp_path: Path, complete_model: Path) -> None:
+def test_internal_review_stamps_gate_cutoffs_and_keeps_the_ranker(
+    tmp_path: Path, complete_model: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     output = tmp_path / "output"
     # Reviewed cutoffs replace provisional ones, so the stamped bundle must drop the do-not-ship marker.
     (complete_model / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").write_text("{}", encoding="utf-8")
@@ -261,16 +258,16 @@ def test_internal_review_stamps_gate_cutoffs_and_keeps_the_ranker(tmp_path: Path
     gate = _read_json(output / "incremental_linker/metadata.json")["gate_config"]
     assert gate["training_summary"] == {"t_full": 0.702, "t_init": 0.792}
     assert load_production_model(output).cluster_model.eps == 0.38
-    assert _read_json(tmp_path / "review.json")["gate_cutoffs"] == [0.702, 0.792]
-    assert _read_json(tmp_path / "review.json")["cleared_provisional_cutoffs_marker"] is True
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["gate_cutoffs"] == [0.702, 0.792]
+    assert summary["cleared_provisional_cutoffs_marker"] is True
 
 
 @pytest.mark.parametrize("eps", [-0.01, 1.01, float("nan")])
 def test_review_rejects_eps_outside_unit_interval(tmp_path: Path, complete_model: Path, eps: float) -> None:
     with pytest.raises(ValueError, match="EPS must be finite and within"):
-        apply_reviewed_eps(complete_model, tmp_path / "output", eps, "Review", tmp_path / "review.json")
+        apply_reviewed_eps(complete_model, tmp_path / "output", eps)
     assert not (tmp_path / "output").exists()
-    assert not (tmp_path / "review.json").exists()
 
 
 def test_review_requires_calibrated_complete_source(tmp_path: Path) -> None:
@@ -279,7 +276,7 @@ def test_review_requires_calibrated_complete_source(tmp_path: Path) -> None:
         source, artifact_hashes=canonical_artifact_hashes(), release_version="9.9", eps_calibration="pending"
     )
     with pytest.raises(ValueError, match="complete.*calibrated"):
-        apply_reviewed_eps(source, tmp_path / "output", 0.65, "Review", tmp_path / "review.json")
+        apply_reviewed_eps(source, tmp_path / "output", 0.65)
     assert not (tmp_path / "output").exists()
 
 
@@ -297,6 +294,5 @@ def test_review_rejects_corrupted_staged_booster(
 
     monkeypatch.setattr(apply_reviewed_eps_module.shutil, "copytree", corrupt_copy)
     with pytest.raises(RuntimeError, match="EPS review changes a trained artifact"):
-        apply_reviewed_eps(complete_model, tmp_path / "output", 0.65, "Review", tmp_path / "review.json")
+        apply_reviewed_eps(complete_model, tmp_path / "output", 0.65)
     assert not (tmp_path / "output").exists()
-    assert not (tmp_path / "review.json").exists()

@@ -11,8 +11,8 @@ validation comes from ``gate_thresh`` judging and fresh blocks), plus native
 FastPlan/BatchPlan budget and prefix-refit parity checks.
 
 Tuning never finalizes a production bundle: it emits only a candidate target
-JSON marked ``candidate_requires_cutoff_recalibration``, an out-of-fold report,
-and explicitly provisional link-rate-matched cutoffs.
+JSON, an out-of-fold report, and explicitly provisional link-rate-matched cutoffs.
+Any bundle fit from the target is marked provisional until its cutoffs are reviewed.
 """
 
 from __future__ import annotations
@@ -57,7 +57,6 @@ DEFAULT_LINKER_ARCHIVED_CUTOFFS = (0.868, 0.7917180453332181)
 DEFAULT_LINKER_OFFSETS_PP = (-2, 0, 2)
 DEFAULT_LINKER_BOOTSTRAP_DRAWS = 10_000
 DEFAULT_LINKER_BOOTSTRAP_SEED = 20261201
-CANDIDATE_RECALIBRATION_STATUS = "candidate_requires_cutoff_recalibration"
 MIN_BATCH_PLAN_TREES = 16
 MIN_BATCH_PLAN_LEAVES = 8
 DEFAULT_MIN_CONFIRM_SEEDS = 3
@@ -868,13 +867,11 @@ def tune_linker_ranker(
     pairwise_bundle_binding_digest: str | None = None,
     fit_pool_task_content_sha256: str | None = None,
     incumbent_variant: str = "incumbent",
-    incumbent_requires_recalibration: bool = False,
     incumbent_primary_seed: int = 13,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Run guarded linker hyperopt and return ``(candidate_target, tuning_report, provisional_cutoffs)``.
 
-    Never finalizes a production bundle; any winning challenger is emitted with
-    ``status="candidate_requires_cutoff_recalibration"`` and provisional cutoffs.
+    Never finalizes a production bundle; the target comes with provisional cutoffs only.
     """
     from hyperopt import STATUS_OK, Trials, fmin, tpe
 
@@ -1066,7 +1063,6 @@ def tune_linker_ranker(
         provisional_t_init = float(archived_cutoffs[1])
         provisional_by_seed = None
 
-    requires_recalibration = replaced or bool(incumbent_requires_recalibration)
     params_digest = canonical_linker_params_digest(
         selected_params,
         features=pool.feature_columns,
@@ -1081,7 +1077,7 @@ def tune_linker_ranker(
         "status": "provisional",
         "warning": (
             "Provisional OOF link-rate-matched cutoffs for review only. "
-            "Do NOT pass these to production finalization without independent cutoff calibration."
+            "A bundle fit with them is marked provisional until apply_reviewed_eps stamps judged cutoffs."
         ),
         "selected_candidate": selected_name,
         "replaced_incumbent": replaced,
@@ -1098,12 +1094,11 @@ def tune_linker_ranker(
         "features": list(pool.feature_columns),
         "metrics": {},
         "params": selected_params,
-        "status": CANDIDATE_RECALIBRATION_STATUS if requires_recalibration else "production",
+        "status": "candidate",
         "variant": f"tuned_{selected_name}" if replaced else incumbent_variant,
         "tuning_metadata": {
             "selected_candidate": selected_name,
             "replaced_incumbent": replaced,
-            "cutoffs_recalibration_required": requires_recalibration,
             "params_digest": params_digest,
             "resolved_params": resolved_params,
             "primary_seed": selected_primary_seed,

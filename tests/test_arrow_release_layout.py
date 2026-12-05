@@ -16,7 +16,7 @@ from s2and.incremental_linking.feature_block import (
     write_arrow_ipc_table,
     write_name_counts_index,
 )
-from scripts.common.release_root_checks import validate_release_root
+from scripts.common.release_root_checks import _arrow_layout
 from tests.helpers import tiny_name_counts_tuple
 
 pytestmark = pytest.mark.tooling
@@ -163,26 +163,24 @@ def _rewrite_dataset_manifest_paths(release_root: Path, dataset_name: str, paths
 
 def test_release_validation_follows_verified_artifacts(tmp_path: Path) -> None:
     release_root, dataset_name = _build_arrow_release_fixture(tmp_path)
-    assert validate_release_root(release_root) == {
-        "release_root": str(release_root.resolve()),
-        "dataset_manifest_count": 1,
-        "name_counts_index": str(release_root.resolve() / "name_counts_index"),
-        "network_access": False,
-    }
+    # The Arrow layout checks are shared by every release root; the 1.5 contract is covered in
+    # test_write_release_bundles.py.
+    benchmarks, version, _ = _arrow_layout(release_root)
+    assert (benchmarks.keys(), version) == ({dataset_name}, "1.3")
 
     root_manifest_path = release_root / "manifest.json"
     root_manifest = json.loads(root_manifest_path.read_text(encoding="utf-8"))
     root_manifest["dataset_manifests"][dataset_name]["sha256"] = "0" * 64
     _touch_json(root_manifest_path, root_manifest)
     with pytest.raises(ValueError, match=r"dataset_manifests\..*\.sha256 mismatch"):
-        validate_release_root(release_root)
+        _arrow_layout(release_root)
     _write_root_manifest(release_root, dataset_name)
 
     signatures = release_root / dataset_name / "signatures.arrow"
     saved_signatures = signatures.with_suffix(".saved")
     signatures.rename(saved_signatures)
     with pytest.raises(ValueError, match=r"signatures\.arrow"):
-        validate_release_root(release_root)
+        _arrow_layout(release_root)
     saved_signatures.rename(signatures)
 
     alternate_index, _ = write_name_counts_index(release_root / "alternate", tiny_name_counts_tuple())
@@ -190,9 +188,9 @@ def test_release_validation_follows_verified_artifacts(tmp_path: Path) -> None:
     paths = json.loads(manifest_path.read_text(encoding="utf-8"))["paths"]
     _rewrite_dataset_manifest_paths(release_root, dataset_name, {**paths, "name_counts_index": alternate_index})
     with pytest.raises(ValueError, match="must resolve to the publication root index"):
-        validate_release_root(release_root)
+        _arrow_layout(release_root)
 
     del paths["specter_batch_index"]
     _rewrite_dataset_manifest_paths(release_root, dataset_name, paths)
     with pytest.raises(ValueError, match="both specter and specter_batch_index"):
-        validate_release_root(release_root)
+        _arrow_layout(release_root)

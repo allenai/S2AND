@@ -84,16 +84,16 @@ seed members.
 
 The fit reads private `RUN/linker-tasks/linker_tasks.json` and full assignments. The bundle writer
 projects only the ordered fit rows, seed membership, matching requests, and fit roles.
-Public refits use `linker/tasks/manifest.json` and the complete model. The original training report
-binds the projected tasks to the shipped ranker. Rebuild features or windows when their binding
-changes. A fit with `--max-query-groups-per-table` produces a diagnostic model.
+Public refits use `linker/tasks/manifest.json` and the complete model. The model's
+`fit_pool_task_content_sha256` binds the projected tasks to the shipped ranker. Rebuild features or
+windows when their binding changes. A fit with `--max-query-groups-per-table` produces a diagnostic model.
 
 `--tune-ranker` searches linker recipes on `fit_pool` with surname-family grouped cross-validation and a
 whole-author-holdout false-link guard. Partition B confirmation is repeated cross-validation over the same
 `fit_pool` families with Bonferroni adjustment on the Top-1 lower bound for selecting among finalists (it
 corrects best-of-K confirmation, not the Partition-A search; independent validation comes from `gate_thresh`
 judging and fresh blocks). It writes a candidate target and provisional cutoffs and stops.
-A tuned target changes the score scale, so the finalizer refuses it without judged cutoffs.
+A tuned target changes the score scale, so its bundle stays provisional until judged cutoffs are stamped.
 See [Retune the linker](v15_next_steps.md#2-retune-the-linker).
 
 ## Review production EPS

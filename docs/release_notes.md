@@ -2,6 +2,11 @@
 
 ## Unreleased (data release 1.5)
 
+- Bundle packaging resolves request datasets from the frozen linker task manifest. Remove
+  `--requests-root` from packaging commands. In `pairwise/model_plan.json`, the augmented
+  `heldout_pairs.path` must resolve to `augmented/test_pairs.json` beside the plan.
+  Use the publishing revision to reproduce an older plan that uses `heldout/augmented/test_pairs.json`.
+
 - Prediction splits a cluster where two full given names differ by one trailing letter
   ("Jaeha" and "Jaehak") and each spelling has its own repeated ORCID. On 59 production-route
   blocks it split 25 clusters; blind judges found different people across the spellings in all 25. Set `Clusterer.orcid_spelling_split = False` to turn

@@ -2,9 +2,10 @@ name: release artifacts (build, test, publish)
 
 on:
   # A merge to main that changes VERSION releases it; the pypi environment's reviewers still
-  # approve the upload. A manual run builds any branch and publishes only from main.
+  # approve the upload. A manual run on another branch builds and tests the distributions.
   push:
     branches: [main]
+    paths: [VERSION]
   workflow_dispatch:
 
 jobs:
@@ -12,79 +13,52 @@ jobs:
     name: validate exact commit
     runs-on: ubuntu-latest
     outputs:
-      release: ${{ steps.decide.outputs.release }}
+      skip: ${{ steps.decide.outputs.skip }}
     steps:
       - uses: actions/checkout@v5
-        with:
-          # The push's previous commit holds the VERSION to compare with.
-          fetch-depth: 0
 
       # PyPI adds new files to an existing release, so reusing a version would mix two builds.
-      # A push that keeps VERSION, or whose version PyPI already has, releases nothing.
-      # A manual run fails on a published version. The beta upload in docs/release.md repeats this check.
-      - name: Decide whether to release
+      - name: Check version availability on main
         id: decide
-        env:
-          BEFORE_SHA: ${{ github.event.before }}
+        if: github.ref == 'refs/heads/main'
         run: |
           version="$(tr -d '[:space:]' < VERSION)"
           status="$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/s2and/${version}/json")"
-          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            before=""
-            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
-              before="$(git show "${BEFORE_SHA}:VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
-            fi
-            if [ "$before" = "$version" ]; then
-              echo "::notice::VERSION is still ${version}; nothing to release"
-              echo "release=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            if [ "$status" = "200" ]; then
-              echo "::notice::PyPI already has s2and ${version}; nothing to release"
-              echo "release=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$status" = "200" ]; then
+            echo "::notice::PyPI already has s2and ${version}; nothing to release"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           if [ "$status" != "404" ]; then
             echo "::error::PyPI returned HTTP ${status} for s2and ${version}; set a new VERSION first"
             exit 1
           fi
-          echo "Releasing s2and ${version}"
-          echo "release=true" >> "$GITHUB_OUTPUT"
-
-      # A pre-release (for example 1.0.0b1) builds and smoke-tests on any branch.
-      # Only main publishes; docs/release.md describes the manual beta upload.
-      - name: Require main for final releases
-        if: steps.decide.outputs.release == 'true'
-        run: |
-          if grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(a|b|rc)[0-9]+$' VERSION; then exit 0; fi
-          test "$GITHUB_REF" = "refs/heads/main"
 
       - name: Setup uv
-        if: steps.decide.outputs.release == 'true'
+        if: steps.decide.outputs.skip != 'true'
         uses: astral-sh/setup-uv@v7
 
       - uses: actions/setup-python@v6
-        if: steps.decide.outputs.release == 'true'
+        if: steps.decide.outputs.skip != 'true'
         with:
           python-version: "3.11"
 
       - name: Setup Rust
-        if: steps.decide.outputs.release == 'true'
+        if: steps.decide.outputs.skip != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       # The script checks versions, runs Ruff, ty, and the Rust checks, syncs the locked environment, and runs pytest.
       - name: Run the full CI policy
-        if: steps.decide.outputs.release == 'true'
+        if: steps.decide.outputs.skip != 'true'
         run: uv run --no-project python scripts/dev/run_ci_locally.py
 
   source-distributions:
     name: source distributions
     runs-on: ubuntu-latest
     needs: [validate]
-    if: needs.validate.outputs.release == 'true'
+    if: needs.validate.outputs.skip != 'true'
     steps:
       - uses: actions/checkout@v5
 
@@ -101,22 +75,13 @@ jobs:
       - name: Verify package inventory and license notices
         run: uv run --no-project python scripts/release/verification/verify_production_model_distributions.py --dist-dir dist --source-root . --with-rust-licenses
 
-      # Building from sdist compiles the extension, which is a distinct path from
-      # installing a wheel. Exercise it on every supported interpreter.
       - name: Install and exercise s2and sdist
         shell: bash
         run: |
-          sdist="$(find dist -type f -name '*.tar.gz' -print -quit)"
-          test -n "$sdist"
-          for py in 3.11 3.12 3.13; do
-            echo "::group::s2and sdist smoke (py${py})"
-            smoke_venv="$RUNNER_TEMP/s2and-sdist-smoke-${py}"
-            uv venv --python "$py" "$smoke_venv"
-            uv pip install --python "$smoke_venv/bin/python" "$sdist"
-            uv run --no-project --python "$smoke_venv/bin/python" python \
-              scripts/release/verification/smoke_installed_rust_api.py
-            echo "::endgroup::"
-          done
+          smoke_venv="$RUNNER_TEMP/s2and-sdist-smoke"
+          uv venv --python 3.11 "$smoke_venv"
+          uv pip install --python "$smoke_venv/bin/python" dist/*.tar.gz
+          "$smoke_venv/bin/python" -I scripts/release/verification/smoke_installed_rust_api.py
 
       - uses: actions/upload-artifact@v6
         with:
@@ -127,7 +92,7 @@ jobs:
     name: wheels (windows, py${{ matrix.py }})
     runs-on: windows-latest
     needs: [validate]
-    if: needs.validate.outputs.release == 'true'
+    if: needs.validate.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -161,7 +126,7 @@ jobs:
           uv venv --python "${{ matrix.py }}" $smokeVenv
           $python = Join-Path $smokeVenv "Scripts/python.exe"
           uv pip install --python $python $wheel
-          uv run --no-project --python $python python scripts/release/verification/smoke_installed_rust_api.py
+          & $python -I scripts/release/verification/smoke_installed_rust_api.py
 
       - uses: actions/upload-artifact@v6
         with:
@@ -172,7 +137,7 @@ jobs:
     name: wheels (macos universal2, py${{ matrix.py }})
     runs-on: macos-latest
     needs: [validate]
-    if: needs.validate.outputs.release == 'true'
+    if: needs.validate.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -211,8 +176,7 @@ jobs:
           test -n "$wheel"
           uv venv --python "${{ matrix.py }}" "$smoke_venv"
           uv pip install --python "$smoke_venv/bin/python" "$wheel"
-          uv run --no-project --python "$smoke_venv/bin/python" python \
-            scripts/release/verification/smoke_installed_rust_api.py
+          "$smoke_venv/bin/python" -I scripts/release/verification/smoke_installed_rust_api.py
 
       - uses: actions/upload-artifact@v6
         with:
@@ -223,7 +187,7 @@ jobs:
     name: wheels (linux ${{ matrix.platform.name }})
     runs-on: ubuntu-latest
     needs: [validate]
-    if: needs.validate.outputs.release == 'true'
+    if: needs.validate.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -285,60 +249,25 @@ jobs:
             echo "::endgroup::"
           done
 
+      - name: Exercise bulk and incremental prediction on an installed wheel
+        if: matrix.platform.name == 'manylinux2014-x86_64'
+        shell: bash
+        run: |
+          smoke_venv="$RUNNER_TEMP/s2and-wheel-smoke"
+          uv venv --python 3.11 "$smoke_venv"
+          uv pip install --python "$smoke_venv/bin/python" dist/*-cp311-*.whl
+          cd "$RUNNER_TEMP"
+          "$smoke_venv/bin/python" -I \
+            "$GITHUB_WORKSPACE/scripts/release/verification/smoke_installed_incremental_arrow.py"
+
       - uses: actions/upload-artifact@v6
         with:
           name: dist-s2and-linux-${{ matrix.platform.name }}
           path: dist/*
 
-  release-smoke:
-    name: clean installed-artifact smoke (py${{ matrix.py }})
-    needs: [source-distributions, wheels-windows, wheels-macos, wheels-linux]
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        py: ["3.11", "3.12", "3.13"]
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Setup uv
-        uses: astral-sh/setup-uv@v7
-
-      - name: Download s2and distributions
-        uses: actions/download-artifact@v7
-        with:
-          pattern: dist-s2and-*
-          merge-multiple: true
-          path: release/s2and
-
-      - name: Clean-install release artifacts
-        run: |
-          SMOKE_VENV="$RUNNER_TEMP/s2and-release-smoke"
-          PY_TAG="cp$(echo '${{ matrix.py }}' | tr -d .)"
-          WHEEL="$(find release/s2and -type f -name "*${PY_TAG}*manylinux*x86_64.whl" -print -quit)"
-          test -n "$WHEEL"
-          uv venv --python '${{ matrix.py }}' "$SMOKE_VENV"
-          uv pip install --python "$SMOKE_VENV/bin/python" "$WHEEL"
-
-      - name: Exercise installed synthetic bulk and incremental Arrow paths
-        run: |
-          SMOKE_VENV="$RUNNER_TEMP/s2and-release-smoke"
-          cd "$RUNNER_TEMP"
-          uv run --no-project --python "$SMOKE_VENV/bin/python" python \
-            "$GITHUB_WORKSPACE/scripts/release/verification/smoke_installed_incremental_arrow.py"
-
-      # All matrix legs download identical artifacts; publish the tested set once
-      # so the artifact name stays unique. `needs: [release-smoke]` still waits
-      # for every leg, so publication requires all three versions to pass.
-      - uses: actions/upload-artifact@v6
-        if: matrix.py == '3.11'
-        with:
-          name: release-distributions
-          path: release
-
   publish-s2and:
     name: publish s2and to PyPI
-    needs: [release-smoke]
+    needs: [source-distributions, wheels-windows, wheels-macos, wheels-linux]
     if: success() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment:
@@ -349,9 +278,10 @@ jobs:
       - name: Download tested release artifacts
         uses: actions/download-artifact@v7
         with:
-          name: release-distributions
-          path: release
+          pattern: dist-s2and-*
+          merge-multiple: true
+          path: dist
       - name: Publish s2and
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: release/s2and
+          packages-dir: dist

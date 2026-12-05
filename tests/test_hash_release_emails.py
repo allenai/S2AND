@@ -298,7 +298,23 @@ def test_redact_source_tree_scrubs_classified_arrow_text(tmp_path: Path) -> None
         redact_source_tree(unknown)
 
 
-def test_redact_source_tree_rebuilds_indexes_refreshes_inventory_and_scans_clean(tmp_path: Path) -> None:
+def test_failed_arrow_redaction_preserves_source_and_removes_temporary_file(tmp_path: Path) -> None:
+    path = tmp_path / "signatures.arrow"
+    table = pa.table({"author_affiliations": [[["lab"]]]})
+    with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table)
+    before = path.read_bytes()
+
+    with pytest.raises(ValueError, match="Cannot scrub Arrow string column 'author_affiliations'"):
+        redact_source_tree(tmp_path)
+
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_redact_source_tree_rebuilds_indexes_refreshes_inventory_and_scans_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Redaction rebuilds papers_batch_index and refreshes the source inventory.
     dataset_dir = tmp_path / "dataset" / "datasets" / "b_chen"
     dataset_dir.mkdir(parents=True)
@@ -371,8 +387,17 @@ def test_redact_source_tree_rebuilds_indexes_refreshes_inventory_and_scans_clean
     assert len(findings_before) >= 4
     assert "b.chen@example.org" not in json.dumps(findings_before)
 
+    with monkeypatch.context() as readonly:
+        readonly.setattr(
+            "scripts.common.email_redaction._atomic_temp_path",
+            lambda *_a, **_kw: pytest.fail("write during verification"),
+        )
+        checked_arrow = redact_source_tree(tmp_path / "dataset", check_only=True)
+        checked_json = redact_source_tree(tmp_path / "source", check_only=True)
+
     arrow_counts = redact_source_tree(tmp_path / "dataset", scrub_free_text=True)
     source_counts = redact_source_tree(tmp_path / "source", scrub_free_text=True)
+    assert (checked_arrow, checked_json) == (arrow_counts, source_counts)
     assert sum(value for key, value in arrow_counts.items() if "arrow" in key) == 3
     assert source_counts["signature_json_fields"] + source_counts["paper_json_fields"] == 3
     assert scan_tree_for_plaintext_emails(tmp_path) == []

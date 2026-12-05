@@ -95,10 +95,10 @@ release-root/
     model_plan.json           # dataset: training populations, held-out tests, EPS policy
     permissions.json          # dataset: paper and abstract permission digests
     population_corrections.json  # dataset: optional fingerprints when the gate changes development membership
-    heldout/<source>/         # dataset: test_blocks.json and test_pairs.json
+    heldout/<source>/         # dataset: held-out benchmark pairs and random-block test IDs
     dev_splits/<source>.json  # dataset: frozen development folds
     excluded/<source>.json    # dataset: optional reserved signatures
-    augmented/                # dataset: augmented Arrow tables and fixed pairs
+    augmented/                # dataset: augmented Arrow tables, fixed pairs, and held-out test_pairs.json
   linker/
     requests/datasets/<block>/  # permission-gated signatures, papers, authors, vectors and lookup indexes
     freeze/assignments.json   # fit_pool role projection

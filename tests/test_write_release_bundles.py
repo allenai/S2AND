@@ -278,7 +278,6 @@ def _options(work: Path) -> dict[str, Any]:
     return {
         "model": work / "stamped-model",
         "linker_tasks": work / "linker/linker-tasks/linker_tasks.json",
-        "requests_root": work / "linker/requests",
         "block_role_assignments": work / "linker/roles.json",
     }
 
@@ -297,11 +296,19 @@ def _nothing_published(output: Path) -> None:
 def test_publish_fit_pool_and_open_merged_release(work: Path, tmp_path: Path) -> None:
     bundles = tmp_path / "release"
     options = _options(work)
+    for directory in ("benchmarks/qian", "linker/requests/datasets/a_ross", "name_counts_index"):
+        _write(work / directory / ".staging-0/private.json", {"contact": "private@example.org"})
     main(
         [f"--data-root={work}", f"--output-root={bundles}"]
         + [f"--{name.replace('_', '-')}={value}" for name, value in options.items()]
     )
     assert {path.name for path in bundles.iterdir()} == {"inference", "dataset"}
+    assert not list(bundles.rglob("private.json"))
+    assert {path.name for path in (bundles / "inference").iterdir()} == {
+        "LICENSE.txt",
+        "name_counts_index",
+        "production_model_v1.5",
+    }
     root = _user_root(bundles, tmp_path / "merged")
     assert validate_release_root(root)["dataset_manifest_count"] == 1
     assert {path.name for path in (root / "linker").iterdir()} == {"requests", "freeze", "tasks"}
@@ -396,7 +403,7 @@ def test_stage_fixed_pair_benchmark(tmp_path: Path) -> None:
     assert validate_release_root(root)["dataset_manifest_count"] == 2
 
 
-def test_stage_previous_augmented_plan_without_rebinding(work: Path, tmp_path: Path) -> None:
+def test_reject_previous_augmented_heldout_path(work: Path, tmp_path: Path) -> None:
     pairwise = work / "pairwise"
     plan = pairwise / "model_plan.json"
     payload = _read(plan)
@@ -406,10 +413,9 @@ def test_stage_previous_augmented_plan_without_rebinding(work: Path, tmp_path: P
     payload["datasets"]["augmented"]["heldout_pairs"]["path"] = legacy_path
     _write(plan, payload)
     bundles = tmp_path / "release"
-    write_release_bundles(work, bundles)
-    staged = bundles / "dataset/pairwise"
-    assert (staged / "model_plan.json").read_bytes() == plan.read_bytes()
-    assert (staged / "augmented/test_pairs.json").read_bytes() == (staged / legacy_path).read_bytes()
+    with pytest.raises(ValueError, match="Unexpected public model plan paths for 'augmented'"):
+        write_release_bundles(work, bundles)
+    _nothing_published(bundles)
 
 
 def _replace_task_table(tasks: Path, table: pa.Table) -> None:
@@ -463,7 +469,6 @@ def test_reject_wrong_fit_pool_table(work: Path, tmp_path: Path, change: str, me
         ("smoke", "SMOKE_MODE_DO_NOT_SHIP"),
         ("mined", "trained with mined_pairs"),
         ("wrong_index_path", "must resolve to the publication root index"),
-        ("stray_source_file", "Unexpected release files"),
     ],
 )
 def test_publish_rejects_private_or_inconsistent_artifacts(
@@ -504,14 +509,12 @@ def test_publish_rejects_private_or_inconsistent_artifacts(
         _write(model / "manifest.json", manifest)
     elif change == "smoke":
         _write(model / "SMOKE_MODE_DO_NOT_SHIP.json", {})
-    elif change == "wrong_index_path":
+    else:  # wrong_index_path
         path = work / "benchmarks/qian/manifest.json"
         manifest = _read(path)
         manifest["paths"]["name_counts_index"] = "../name_counts_index"
         _write(path, manifest)
         _rebind_arrow_manifest(work, "qian", path)
-    else:
-        _write(work / "benchmarks/qian/.qian.staging-0/private.json", {})
     bundles = tmp_path / "release"
     with pytest.raises(ValueError, match=message):
         write_release_bundles(work, bundles, verify_no_plaintext_emails=False, **options)
@@ -524,17 +527,17 @@ def test_check_public_inventory_and_digest_after_sync(work: Path, tmp_path: Path
     root = _user_root(output, tmp_path / "merged")
     gate = root / "linker/tasks/gate_thresh.parquet"
     gate.touch()
-    with pytest.raises(ValueError, match="Unexpected public dataset artifact: .*gate_thresh.parquet"):
+    with pytest.raises(ValueError, match="Unexpected release artifact: .*gate_thresh.parquet"):
         validate_release_root(root)
     gate.unlink()
     request = root / "linker/requests/datasets/c_lane"
     request.mkdir()
-    with pytest.raises(ValueError, match="Unexpected public dataset artifact: .*c_lane"):
+    with pytest.raises(ValueError, match="Unexpected release artifact: .*c_lane"):
         validate_release_root(root)
     request.rmdir()
     for directory in ("production_model_v1.5", "name_counts_index"):
         stray = _write(root / directory / "SMOKE_MODE_DO_NOT_SHIP.json", {})
-        with pytest.raises(ValueError, match="Unexpected release files.*SMOKE_MODE_DO_NOT_SHIP.json"):
+        with pytest.raises(ValueError, match="Unexpected release artifact: .*SMOKE_MODE_DO_NOT_SHIP.json"):
             validate_release_root(root)
         stray.unlink()
     (root / "LICENSE.txt").write_text("tampered", encoding="utf-8")
@@ -611,7 +614,7 @@ def test_reject_invalid_seeding_provenance(work: Path, field: str, value: Any) -
 
 def test_publish_rejects_an_extra_request_arrow_column(work: Path, tmp_path: Path) -> None:
     options = _options(work)
-    request = options["requests_root"] / "datasets/a_ross"
+    request = work / "linker/requests/datasets/a_ross"
     signatures = request / "signatures.arrow"
     with pa.ipc.open_file(signatures) as reader:
         table = reader.read_all()

@@ -111,9 +111,13 @@ Run the sealed acceptance checks on the reviewed model before publication.
 
 ## Stage 3 Publish and smoke
 
-Run the project checks from the release commit with `uv run --offline --no-sync python scripts/dev/run_ci_locally.py`.
-Build distributions from that commit. Write the release bundles once using the reviewed model,
-the private task manifest, and the full role assignments.
+Use the candidate wheel from the `main` workflow run you intend to approve. A push to `main` that
+changes `VERSION` starts the workflow. A manual run on another branch can rehearse any version.
+The workflow runs project CI, builds the distributions, and tests the installed packages.
+If a fix supersedes the candidate, cancel its pending approval run and dispatch the workflow
+on the corrected `main` commit. Use the replacement wheel for acceptance. [Release workflow](../.github/workflows/release-rust.yml)
+
+Write the bundles from the reviewed model, private task manifest, and full role assignments.
 
 ~~~bash
 uv run --offline --no-sync python -m scripts.release.write_release_bundles \
@@ -121,16 +125,38 @@ uv run --offline --no-sync python -m scripts.release.write_release_bundles \
   --linker-tasks "$TASKS" --block-role-assignments "$ROLES"
 ~~~
 
-Merge `inference/` and `dataset/` into a fresh directory to simulate a download. Validate the
-merged root, evaluate the held-out pairs with the complete model, and verify the installed wheel
-on bulk and incremental prediction. The public linker refit uses this same merged root.
-[Public validation and refit commands](reproduce.md) · [Installed release smoke](../scripts/release/README.md#installed-release-smoke)
+The writer validates the merged layout before returning. Merge `inference/` and `dataset/` into
+a fresh directory for the held-out evaluation and the candidate wheel's bulk and incremental
+prediction smoke. [Held-out evaluation](reproduce.md#evaluate-held-out-benchmarks) · [Installed release smoke](../scripts/release/README.md#installed-release-smoke)
 
 After acceptance, publish each bundle under its own immutable prefix at
-`s3://ai2-s2-research-public/s2and/1.5/`. Sync both prefixes into a new directory and repeat
-validation and installed smoke checks. Publish the reviewed package through
-[`release-rust.yml`](../.github/workflows/release-rust.yml). Verify the workflow commit and
-approve its protected PyPI environment after model and data acceptance.
+`s3://ai2-s2-research-public/s2and/1.5/`. Follow the [download and verify commands](reproduce.md#download-and-verify)
+with a fresh `ROOT` to check the public transfer. Match the verified download to the accepted bundles.
+
+~~~bash
+cmp "$RUN/bundles/dataset/manifest.json" "$ROOT/manifest.json" &&
+  cmp "$RUN/bundles/dataset/checksums.json" "$ROOT/checksums.json" &&
+  cmp "$RUN/bundles/inference/production_model_v1.5/manifest.json" "$MODEL/manifest.json"
+~~~
+
+After the comparisons pass, approve the protected PyPI environment for the run whose commit SHA
+matches the accepted wheel.
 
 Record the package, model, and data versions, exact Git ref, verified download paths, manifest
 hashes, and acceptance decision in the [release notes](release_notes.md). Tag the reviewed source commit.
+
+### Publish a beta before merge
+
+For a manual beta upload, set `RUN_ID` to the successful branch run and check out its commit.
+Download that run's distributions into a fresh directory and upload the unpublished beta
+with the release owner's PyPI credentials.
+
+~~~bash
+BETA=$(tr -d '[:space:]' < VERSION)
+DIST="$RUN/beta-$RUN_ID"
+[[ $BETA =~ ^[0-9]+\.[0-9]+\.[0-9]+b[0-9]+$ ]] &&
+  mkdir "$DIST" &&
+  gh run download "$RUN_ID" --pattern 'dist-s2and-*' --dir "$DIST" &&
+  test "$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/s2and/$BETA/json")" = 404 &&
+  uv publish "$DIST"/dist-s2and-*/s2and-"$BETA"-*.whl "$DIST"/dist-s2and-source/s2and-"$BETA".tar.gz
+~~~

@@ -38,7 +38,6 @@ from scripts.common.release_root_checks import (  # noqa: E402
     pairwise_release_files,
     public_fit_pool_block,
     release_name,
-    require_directory_inventory,
     validate_release_root,
 )
 from scripts.common.stage0_invariants import require_fit_pool_coverage, require_linker_task_binding  # noqa: E402
@@ -54,10 +53,15 @@ _LOCAL_PATH = re.compile(
 _TEXT_SUFFIXES = {".csv", ".json", ".jsonl", ".lgb", ".log", ".md", ".toml", ".txt", ".tsv", ".yaml", ".yml"}
 
 
-def _place(source: Path, target: Path) -> None:
-    """Hardlink an immutable file, or copy it across volumes."""
+def _regular_file(source: Path) -> Path:
     if source.is_symlink() or not source.is_file():
         raise ValueError(f"Expected a regular release file: {source}")
+    return source
+
+
+def _place(source: Path, target: Path) -> None:
+    """Hardlink an immutable file, or copy it across volumes."""
+    _regular_file(source)
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.link(source, target)
@@ -121,24 +125,15 @@ def _check_artifact_paths(path: Path) -> None:
 
 
 def _place_pairwise(data: Path, dataset: Path, plan: ModelPlan) -> None:
-    files = pairwise_release_files(data, plan)
-    # Allow private working artifacts elsewhere in the work root.
-    selected = {path.parent for path in files if path.name in {"test_blocks.json", PROVENANCE_FILENAME}}
-    for directory in selected:
-        require_directory_inventory(data / directory, {path.name for path in files if path.parent == directory})
-    for relative in sorted(files):
+    for relative in sorted(pairwise_release_files(data, plan)):
         source, target = data / relative, dataset / relative
         if relative.name == PROVENANCE_FILENAME:
-            record = read_json_object(source)
+            record = read_json_object(_regular_file(source))
             for entry in record["sources"].values():
                 entry.pop("path", None)
             write_fresh_json(target, record)
         else:
             _place(source, target)
-    legacy_test = dataset / "pairwise/heldout/augmented/test_pairs.json"
-    augmented_test = dataset / "pairwise/augmented/test_pairs.json"
-    if legacy_test.is_file() and not augmented_test.exists():
-        _place(legacy_test, augmented_test)
 
 
 def _place_model(source: Path, target: Path) -> None:
@@ -160,7 +155,6 @@ def _place_linker(
     dataset: Path,
     tasks_path: Path,
     assignments: Path,
-    requests_root: Path | None,
 ) -> None:
     manifest = read_json_object(tasks_path)
     roles = load_block_roles(assignments)
@@ -181,16 +175,10 @@ def _place_linker(
     for block, spec in blocks.items():
         name = release_name(block.replace(" ", "_"))
         source = tasks_path.parent / spec["arrow_dir"]
-        if (
-            source.is_symlink()
-            or source.name != name
-            or source.parent.name != "datasets"
-            or (requests_root is not None and source.resolve() != requests_root / "datasets" / name)
-        ):
+        if source.is_symlink() or source.name != name or source.parent.name != "datasets":
             raise ValueError(f"Unexpected request dataset for fit_pool block {block!r}: {source}")
         files = arrow_release_files(source, index)
-        require_directory_inventory(source, files, source_only={INTAKE_SOURCE_RECORD})
-        receipt = source / INTAKE_SOURCE_RECORD
+        receipt = _regular_file(source / INTAKE_SOURCE_RECORD)
         if permission_digests(receipt) != permissions:
             raise ValueError(f"Request permission digests differ from pairwise/permissions.json for {block!r}")
         if read_json_object(receipt).get("dataset_manifest_sha256") != sha256_file(source / "manifest.json"):
@@ -228,12 +216,9 @@ def _place_linker(
 
 
 def _verify_privacy(output: Path, *, verify_plaintext: bool) -> None:
-    for directory in ("benchmarks", "pairwise", "linker"):
-        tree = output / "dataset" / directory
-        if tree.is_dir():
-            pending = redact_source_tree(tree, check_only=True)
-            if any(pending.values()):
-                raise ValueError(f"{directory}/ contains emails intake did not redact: {pending}")
+    pending = redact_source_tree(output / "dataset", check_only=True)
+    if any(pending.values()):
+        raise ValueError(f"Release contains emails intake did not redact: {pending}")
     for path in output.rglob("*"):
         if path.is_file():
             _check_artifact_paths(path)
@@ -259,7 +244,6 @@ def write_release_bundles(
     *,
     model: Path | None = None,
     linker_tasks: Path | None = None,
-    requests_root: Path | None = None,
     block_role_assignments: Path | None = None,
     verify_no_plaintext_emails: bool = True,
 ) -> dict[str, Any]:
@@ -270,14 +254,13 @@ def write_release_bundles(
         output_root: New directory for the inference and dataset bundles.
         model: Complete production model directory.
         linker_tasks: Private manifest whose fit pool is projected into the release.
-        requests_root: Optional request collection root to check against task paths.
         block_role_assignments: Full frozen assignments used to build the tasks.
         verify_no_plaintext_emails: Scan all staged files. Always scan when publishing a model.
     """
     if linker_tasks is not None and (model is None or block_role_assignments is None):
         raise ValueError("--linker-tasks requires --model and --block-role-assignments")
-    if linker_tasks is None and (requests_root is not None or block_role_assignments is not None):
-        raise ValueError("--requests-root and --block-role-assignments require --linker-tasks")
+    if linker_tasks is None and block_role_assignments is not None:
+        raise ValueError("--block-role-assignments requires --linker-tasks")
     if model is not None and linker_tasks is None:
         raise ValueError("Publishing a complete model requires --linker-tasks and --block-role-assignments")
     data = data_root.resolve()
@@ -291,7 +274,8 @@ def write_release_bundles(
         staging = Path(temporary) / "release"
         dataset, inference = staging / "dataset", staging / "inference"
         index = data / "name_counts_index"
-        require_directory_inventory(index, INDEX_FILES)
+        if index.is_symlink():
+            raise ValueError(f"Expected a regular index directory: {index}")
         for name in sorted(INDEX_FILES):
             _place(index / name, inference / "name_counts_index" / name)
         license_path = data / "LICENSE.txt"
@@ -304,13 +288,7 @@ def write_release_bundles(
             _place_model(model, inference / f"production_model_v{version}")
         if linker_tasks is not None:
             assert block_role_assignments is not None
-            _place_linker(
-                data,
-                dataset,
-                linker_tasks,
-                block_role_assignments,
-                requests_root.resolve() if requests_root is not None else None,
-            )
+            _place_linker(data, dataset, linker_tasks, block_role_assignments)
         write_root_manifest(
             dataset,
             dataset_manifests={
@@ -351,9 +329,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--output-root", type=Path, required=True, help="New directory for the two release bundles.")
     parser.add_argument("--model", type=Path, help="Complete production model directory.")
     parser.add_argument("--linker-tasks", type=Path, help="Private linker_tasks.json to project to its fit pool.")
-    parser.add_argument(
-        "--requests-root", type=Path, help="Check that the tasks reference this private request collection."
-    )
     parser.add_argument("--block-role-assignments", type=Path, help="Full frozen assignments used to build the tasks.")
     parser.add_argument(
         "--no-verify-no-plaintext-emails",

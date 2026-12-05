@@ -9,13 +9,14 @@ For the examples below, set `$Root` to the merged root and `$RunRoot` to a separ
 Run `write_release_bundles.py` once with the gated work root, reviewed complete model,
 private task manifest, and full role assignments.
 Place `benchmarks/`, `pairwise/`, and the shared `name_counts_index/` under the work root.
-The writer finds the matching requests from the frozen task manifest. Pass
-`--requests-root` to check their collection root explicitly.
+The writer finds each request dataset from the frozen task manifest and verifies its permission receipt.
 
 The writer projects the matching `fit_pool` requests, roles, table, and ordered seeds.
 It preserves the model plan and Arrow manifests, removes source paths from conversion
 provenance, and writes `dataset/checksums.json`.
-It checks file and column allowlists, permission digests, plaintext email, and machine-local paths.
+Only declared files are staged. Private notes and scratch files beside them stay in the work root.
+The writer checks the public file and column inventories, permission digests, plaintext email, and machine-local paths.
+Email verification reads the staged files in place.
 It rejects diagnostic models, models with provisional cutoffs, and models trained with mined pairs.
 The published fit pool must match the model's `fit_pool_task_content_sha256`.
 
@@ -41,7 +42,10 @@ Regenerate it only when the source or canonical rules change.
 
 ## Distribution and Arrow checks
 
-Build one source distribution and one unified wheel for the local platform.
+The release workflow builds the source distribution and wheels, checks their inventories and
+licenses, and exercises the native API on every wheel. Python 3.11 covers a source install and a
+full bulk and incremental prediction smoke on the Linux x86-64 wheel.
+For a local packaging rehearsal, build one source distribution and one wheel for the local platform.
 Set `$DistRoot` to a fresh external directory for an asset-only check.
 Run from the repository root so Maturin reads `[tool.maturin]` in `pyproject.toml`.
 Build for Python 3.11 to match the installed release smoke.
@@ -136,13 +140,13 @@ Keep command logs beside the report.
 
 ## Installed release smoke
 
-Install the candidate wheel into an empty environment and run outside the checkout.
+Place the candidate wheel for your platform and Python 3.11 in `$DistRoot`.
+Install it into an empty environment and run outside the checkout.
 Set the path config to the downloaded public-data root before Python imports `s2and`.
 
 The smoke command uses an 8 GiB budget.
 
 ```powershell
-$DistRoot = "$RunRoot\stages\local-dist"
 $PublicDataRoot = $Root
 $SmokeVenv = "$RunRoot\stages\installed-smoke-venv"
 $SmokePython = "$SmokeVenv\Scripts\python.exe"

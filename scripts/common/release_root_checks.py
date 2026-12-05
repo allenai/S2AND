@@ -106,26 +106,21 @@ def pairwise_release_files(root: Path, plan: ModelPlan) -> set[Path]:
         release_name(name)
         augmented = name == "augmented"
         directory = Path("pairwise/augmented") if augmented else Path("benchmarks") / name
-        roles = {"arrow": directory / "manifest.json"}
         heldout = Path("pairwise/heldout") / name
+        roles = {
+            "arrow": directory / "manifest.json",
+            "heldout_pairs": (directory if augmented else heldout) / "test_pairs.json",
+        }
         if dataset.split_mode == "fixed_pairs":
             sidecars = {"train_pairs.csv", "val_pairs.csv"}
             if "test_pairs" in read_json_object(root / roles["arrow"])["paths"]:
                 sidecars.add("test_pairs.csv")
             roles.update({key: directory / f"{key}.csv" for key in ("train_pairs", "val_pairs")})
-            # Preserve the plan produced before test pairs moved alongside the augmented tables.
-            heldout_pairs = heldout / "test_pairs.json"
-            roles["heldout_pairs"] = (
-                directory / "test_pairs.json"
-                if augmented and dataset.files["heldout_pairs"] != root / heldout_pairs
-                else heldout_pairs
-            )
         else:
             sidecars = {f"{name}_clusters.json"}
             roles.update(
                 clusters=directory / f"{name}_clusters.json",
                 heldout_blocks=heldout / "test_blocks.json",
-                heldout_pairs=heldout / "test_pairs.json",
                 dev_splits=Path("pairwise/dev_splits") / f"{name}.json",
             )
             if "excluded_signatures" in dataset.files:
@@ -137,33 +132,12 @@ def pairwise_release_files(root: Path, plan: ModelPlan) -> set[Path]:
         if dataset.files != {role: root / path for role, path in roles.items()}:
             raise ValueError(f"Unexpected public model plan paths for {name!r}")
         files.update(roles.values())
-        # Include the augmented test pairs beside its Arrow tables in every publication.
-        if augmented and (root / directory / "test_pairs.json").exists():
-            sidecars.add("test_pairs.json")
         sidecars.add(PROVENANCE_FILENAME)
         files.update(
             directory / file
             for file in arrow_release_files(root / directory, root / "name_counts_index", sidecars=sidecars)
         )
     return files
-
-
-def require_directory_inventory(directory: Path, files: Collection[str], *, source_only: Collection[str] = ()) -> None:
-    """Require the declared regular files and their parent directories."""
-    required = {Path(name) for name in files}
-    allowed = required | {Path(name) for name in source_only}
-    directories = {parent for path in allowed for parent in path.parents} - {Path(".")}
-    children = {path.relative_to(directory): path for path in directory.rglob("*")}
-    unexpected = children.keys() - allowed - directories
-    if directory.is_symlink() or unexpected:
-        raise ValueError(f"Unexpected release files in {directory}: {sorted(path.as_posix() for path in unexpected)}")
-    if missing := required - children.keys():
-        raise ValueError(f"Missing release files in {directory}: {sorted(path.as_posix() for path in missing)}")
-    if any(
-        path.is_symlink() or not (path.is_dir() if name in directories else path.is_file())
-        for name, path in children.items()
-    ):
-        raise ValueError(f"Expected regular release files in {directory}")
 
 
 def _require_columns(path: Path, columns: list[str], allowed: set[str], *, exact: bool = False) -> None:
@@ -313,20 +287,20 @@ def _validate_model(
         raise ValueError("Published linker fit_pool_task_content_sha256 does not match the production model")
 
 
-def _validate_checksums(root: Path, files: set[Path], model_name: str) -> None:
+def _validate_inventory(root: Path, files: set[Path]) -> None:
     dirs = {parent for path in files for parent in path.parents} - {Path(".")}
     actual = set()
-    for child in root.iterdir():
-        if child.name in {"name_counts_index", model_name}:
-            continue
-        for path in (child, *child.rglob("*")) if child.is_dir() else (child,):
-            relative = path.relative_to(root)
-            if path.is_symlink() or relative not in (dirs if path.is_dir() else files) or not path.exists():
-                raise ValueError(f"Unexpected public dataset artifact: {relative}")
-            if path.is_file():
-                actual.add(relative)
-    if actual != files:
-        raise ValueError(f"Missing public dataset artifacts: {sorted(files - actual)}")
+    for path in root.rglob("*"):
+        relative = path.relative_to(root)
+        if path.is_symlink() or relative not in (dirs if path.is_dir() else files):
+            raise ValueError(f"Unexpected release artifact: {relative}")
+        if path.is_file():
+            actual.add(relative)
+    if missing := files - actual:
+        raise ValueError(f"Missing regular release files: {sorted(missing)}")
+
+
+def _validate_checksums(root: Path, files: set[Path]) -> None:
     checksums = read_json_object(root / "checksums.json")
     if checksums.keys() != {path.as_posix() for path in files} - {"manifest.json", "checksums.json"}:
         raise ValueError("Dataset checksum inventory does not match the public files")
@@ -336,7 +310,7 @@ def _validate_checksums(root: Path, files: set[Path], model_name: str) -> None:
 
 
 def validate_release_root(release_root: Path) -> dict[str, Any]:
-    """Check a merged 1.5+ release root, or its dataset bundle alone while staging.
+    """Check a merged 1.5+ release root, including the shared index.
 
     Releases before 1.5 lack ``checksums.json`` and ship contract-1 models; validate them with
     the s2and revision that published them.
@@ -346,9 +320,7 @@ def validate_release_root(release_root: Path) -> dict[str, Any]:
     model = root / f"production_model_v{version}"
     if not (root / "checksums.json").is_file():
         raise ValueError("Published release requires dataset/checksums.json")
-    index_path = root / "name_counts_index"
-    index_files = read_json_object(index_path / "manifest.json")["files"]
-    require_directory_inventory(index_path, {"manifest.json", *(f"{release_name(name)}.bin" for name in index_files)})
+    inference_files = {Path("name_counts_index") / name for name in INDEX_FILES}
     plan = load_model_plan(root / "pairwise/model_plan.json")
     if plan.permissions_sha256 is None:
         raise ValueError("Published release requires a model plan that binds pairwise/permissions.json")
@@ -377,15 +349,10 @@ def validate_release_root(release_root: Path) -> dict[str, Any]:
     if expected != benchmarks:
         raise ValueError("Published benchmarks do not match the model plan")
     if "augmented" in plan.datasets:
-        augmented = plan.datasets["augmented"]
-        manifest = augmented.files["arrow"]
+        manifest = plan.datasets["augmented"].files["arrow"]
         check_name_counts_path(manifest, read_json_object(manifest)["paths"], root / "name_counts_index")
         _open_arrow(manifest.parent)
         _require_arrow_columns(manifest)
-        public_pairs = manifest.parent / "test_pairs.json"
-        if public_pairs != augmented.files["heldout_pairs"]:
-            if not public_pairs.is_file() or sha256_file(public_pairs) != augmented.sha256["heldout_pairs"]:
-                raise ValueError("Augmented test_pairs.json differs from the frozen held-out pairs")
 
     has_linker = (root / "linker").exists()
     if has_linker and not model.is_dir():
@@ -396,7 +363,8 @@ def validate_release_root(release_root: Path) -> dict[str, Any]:
         linker_files, binding, content_digest = _validate_linker(root, index.manifest_sha256)
         files.update(linker_files)
         hashes = read_json_object(model / "manifest.json")["sha256"]
-        require_directory_inventory(model, {"manifest.json", *hashes})
+        inference_files.update(Path(model.name) / name for name in ("manifest.json", *hashes))
         _validate_model(model, plan, index.manifest_sha256, binding, content_digest)
-    _validate_checksums(root, files, model.name)
+    _validate_inventory(root, files | inference_files)
+    _validate_checksums(root, files)
     return _metrics(root, benchmarks)

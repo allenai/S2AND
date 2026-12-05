@@ -23,7 +23,9 @@ import json
 import pickle
 import re
 import tempfile
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
+from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -292,13 +294,15 @@ def _write_json(path: Path, payload: Any) -> None:
         raise
 
 
-def _scrub_arrow_string_or_list(array: pa.Array, field: pa.Field) -> tuple[pa.Array, int]:
+def _scrub_arrow_string_or_list(
+    array: pa.Array, field: pa.Field
+) -> tuple[list[str | None] | list[list[str | None] | None], int]:
     """Scrub plaintext emails in a string or list<string> Arrow column."""
     values = array.to_pylist()
     if pa.types.is_string(field.type) or pa.types.is_large_string(field.type):
         after = [scrub_text_emails(v) if isinstance(v, str) else v for v in values]
         changed = sum(a != b for a, b in zip(values, after, strict=True))
-        return pa.array(after, type=field.type), changed
+        return after, changed
     if (pa.types.is_list(field.type) or pa.types.is_large_list(field.type)) and (
         pa.types.is_string(field.type.value_type) or pa.types.is_large_string(field.type.value_type)
     ):
@@ -311,7 +315,7 @@ def _scrub_arrow_string_or_list(array: pa.Array, field: pa.Field) -> tuple[pa.Ar
             cleaned = [scrub_text_emails(item) if isinstance(item, str) else item for item in row]
             changed += sum(a != b for a, b in zip(row, cleaned, strict=True))
             after_list.append(cleaned)
-        return pa.array(after_list, type=field.type), changed
+        return after_list, changed
     raise ValueError(f"Cannot scrub Arrow string column {field.name!r} of type {field.type}")
 
 
@@ -367,130 +371,114 @@ def _validate_arrow_email_policy() -> None:
             )
 
 
-def _redact_arrow(path: Path, *, scrub_free_text: bool, check_only: bool = False) -> int:
-    temporary = _atomic_temp_path(path)
+def _redact_arrow(path: Path, destination: Path | None, *, scrub_free_text: bool) -> int:
     changed = 0
-    try:
-        with pa.memory_map(str(path), "r") as source:
-            reader = pa.ipc.open_file(source)
-            policies = _ARROW_EMAIL_POLICY[path.stem]
-            if path.stem == "signatures" and "affiliations" in reader.schema.names:
-                policies = {**policies, "affiliations": "scrub"}
-            columns = []
-            for index, field in enumerate(reader.schema):
-                if not _type_contains_string(field.type):
-                    continue
-                if field.name not in policies:
-                    raise ValueError(f"Unclassified Arrow string column {path.name}:{field.name}")
-                action = policies[field.name]
-                if action == "hash" or (action == "scrub" and scrub_free_text):
-                    columns.append((index, field, action))
-            if not columns:
-                return 0
-            with pa.OSFile(str(temporary), "wb") as sink, pa.ipc.new_file(sink, reader.schema) as writer:
-                for index in range(reader.num_record_batches):
-                    batch = reader.get_batch(index)
-                    for col_idx, field, action in columns:
-                        if action == "hash":
-                            before = batch.column(col_idx).to_pylist()
-                            after = [hash_feature_email(value) for value in before]
-                            col_changed = sum(a != b for a, b in zip(before, after, strict=True))
-                            column = pa.array(after, type=field.type)
-                        else:
-                            column, col_changed = _scrub_arrow_string_or_list(batch.column(col_idx), field)
-                        changed += col_changed
-                        batch = batch.set_column(col_idx, field, column)
+    with pa.memory_map(str(path), "r") as source:
+        reader = pa.ipc.open_file(source)
+        policies = _ARROW_EMAIL_POLICY[path.stem]
+        if path.stem == "signatures" and "affiliations" in reader.schema.names:
+            policies = {**policies, "affiliations": "scrub"}
+        columns = []
+        for index, field in enumerate(reader.schema):
+            if not _type_contains_string(field.type):
+                continue
+            if field.name not in policies:
+                raise ValueError(f"Unclassified Arrow string column {path.name}:{field.name}")
+            action = policies[field.name]
+            if action == "hash" or (action == "scrub" and scrub_free_text):
+                columns.append((index, field, action))
+        if not columns:
+            return 0
+        with ExitStack() as output:
+            writer = None
+            if destination is not None:
+                sink = output.enter_context(pa.OSFile(str(destination), "wb"))
+                writer = output.enter_context(pa.ipc.new_file(sink, reader.schema))
+            for index in range(reader.num_record_batches):
+                batch = reader.get_batch(index)
+                for col_idx, field, action in columns:
+                    if action == "hash":
+                        before = batch.column(col_idx).to_pylist()
+                        after = [hash_feature_email(value) for value in before]
+                        col_changed = sum(a != b for a, b in zip(before, after, strict=True))
+                    else:
+                        after, col_changed = _scrub_arrow_string_or_list(batch.column(col_idx), field)
+                    changed += col_changed
+                    if writer is not None:
+                        batch = batch.set_column(col_idx, field, pa.array(after, type=field.type))
+                if writer is not None:
                     writer.write_batch(batch)
-        if changed and not check_only:
+    return changed
+
+
+def _redact_signature(record: Any, *, scrub_free_text: bool) -> int:
+    if not isinstance(record, dict) or not isinstance(info := record.get("author_info"), dict):
+        return 0
+    changed = 0
+    for field in ("email", "emails"):
+        if field in info:
+            before = info[field]
+            after = [hash_feature_email(v) for v in before] if isinstance(before, list) else hash_feature_email(before)
+            changed += before != after
+            info[field] = after
+    if scrub_free_text:
+        for field in ("affiliations", "affiliation"):
+            before = info.get(field)
+            if isinstance(before, list):
+                after = [scrub_text_emails(v) if isinstance(v, str) else v for v in before]
+            elif isinstance(before, str):
+                after = scrub_text_emails(before)
+            else:
+                continue
+            changed += before != after
+            info[field] = after
+    return changed
+
+
+def _redact_paper(record: Any) -> int:
+    if not isinstance(record, dict):
+        return 0
+    changed = 0
+    for field in ("title", "abstract"):
+        before = record.get(field)
+        if isinstance(before, str) and (after := scrub_text_emails(before)) != before:
+            changed += 1
+            record[field] = after
+    for author in record.get("authors") or ():
+        name = author.get("author_name") if isinstance(author, dict) else None
+        if isinstance(name, str) and (cleaned := scrub_text_emails(name)) != name:
+            changed += 1
+            author["author_name"] = cleaned
+    return changed
+
+
+def _redact_json(path: Path, destination: Path | None, *, redact_record: Callable[[Any], int]) -> int:
+    with path.open("rb") as source:
+        records = ijson.kvitems(source, "", use_float=True)
+        if destination is None:
+            return sum(redact_record(record) for _, record in records)
+        changed = 0
+        with destination.open("w", encoding="utf-8", newline="\n") as output:
+            output.write("{")
+            for index, (key, record) in enumerate(records):
+                changed += redact_record(record)
+                if index:
+                    output.write(",")
+                output.write(json.dumps(key) + ":" + json.dumps(record, ensure_ascii=False, separators=(",", ":")))
+            output.write("}\n")
+    return changed
+
+
+def _replace_redacted(path: Path, redact: Callable[[Path, Path | None], int]) -> int:
+    """Replace the file only after redaction succeeds and its input handles close."""
+    temporary = _atomic_temp_path(path)
+    try:
+        changed = redact(path, temporary)
+        if changed:
             temporary.replace(path)
+        return changed
     finally:
         temporary.unlink(missing_ok=True)
-    return changed
-
-
-def _hash_source_json(path: Path, *, scrub_free_text: bool = False, check_only: bool = False) -> int:
-    changed = 0
-    temporary = _atomic_temp_path(path)
-    try:
-        with path.open("rb") as source, temporary.open("w", encoding="utf-8", newline="\n") as output:
-            output.write("{")
-            first = True
-            for key, record in ijson.kvitems(source, "", use_float=True):
-                if isinstance(record, dict) and isinstance(record.get("author_info"), dict):
-                    info = record["author_info"]
-                    for field in ("email", "emails"):
-                        if field not in info:
-                            continue
-                        before = info[field]
-                        after = (
-                            [hash_feature_email(value) for value in before]
-                            if isinstance(before, list)
-                            else hash_feature_email(before)
-                        )
-                        changed += before != after
-                        info[field] = after
-                    if scrub_free_text:
-                        for field in ("affiliations", "affiliation"):
-                            if field not in info:
-                                continue
-                            before = info[field]
-                            if isinstance(before, list):
-                                after = [scrub_text_emails(v) if isinstance(v, str) else v for v in before]
-                            elif isinstance(before, str):
-                                after = scrub_text_emails(before)
-                            else:
-                                continue
-                            changed += before != after
-                            info[field] = after
-                if not first:
-                    output.write(",")
-                first = False
-                output.write(json.dumps(key) + ":" + json.dumps(record, ensure_ascii=False, separators=(",", ":")))
-            output.write("}\n")
-        if changed and not check_only:
-            temporary.replace(path)
-        else:
-            temporary.unlink(missing_ok=True)
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
-    return changed
-
-
-def _scrub_papers_json(path: Path, *, check_only: bool = False) -> int:
-    changed = 0
-    temporary = _atomic_temp_path(path)
-    try:
-        with path.open("rb") as source, temporary.open("w", encoding="utf-8", newline="\n") as output:
-            output.write("{")
-            first = True
-            for key, record in ijson.kvitems(source, "", use_float=True):
-                if isinstance(record, dict):
-                    for field in ("title", "abstract"):
-                        before = record.get(field)
-                        if isinstance(before, str):
-                            after = scrub_text_emails(before)
-                            if after != before:
-                                changed += 1
-                                record[field] = after
-                    for author in record.get("authors") or ():
-                        name = author.get("author_name") if isinstance(author, dict) else None
-                        if isinstance(name, str) and (cleaned := scrub_text_emails(name)) != name:
-                            changed += 1
-                            author["author_name"] = cleaned
-                if not first:
-                    output.write(",")
-                first = False
-                output.write(json.dumps(key) + ":" + json.dumps(record, ensure_ascii=False, separators=(",", ":")))
-            output.write("}\n")
-        if changed and not check_only:
-            temporary.replace(path)
-        else:
-            temporary.unlink(missing_ok=True)
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
-    return changed
 
 
 _TABLE_INDEX_KEYS = {"signatures": "signature_id", "papers": "paper_id", "paper_authors": "paper_id"}
@@ -564,25 +552,29 @@ def redact_source_tree(source_root: Path, *, scrub_free_text: bool = True, check
     }
     arrow_dirs: dict[Path, set[str]] = {}
     modified: list[Path] = []
+    redact_signature = partial(_redact_signature, scrub_free_text=scrub_free_text)
     for path in sorted(source_root.rglob("*")):
         if not path.is_file():
             continue
         name = path.name
-        changed = 0
         if name == "signatures.json" or name.endswith("_signatures.json"):
-            changed = _hash_source_json(path, scrub_free_text=scrub_free_text, check_only=check_only)
-            counts["signature_json_fields"] += changed
+            redact = partial(_redact_json, redact_record=redact_signature)
+            key = "signature_json_fields"
         elif scrub_free_text and (name == "papers.json" or name.endswith("_papers.json")):
-            changed = _scrub_papers_json(path, check_only=check_only)
-            counts["paper_json_fields"] += changed
+            redact = partial(_redact_json, redact_record=_redact_paper)
+            key = "paper_json_fields"
         elif path.suffix == ".arrow" and path.stem in _ARROW_EMAIL_POLICY:
-            changed = _redact_arrow(path, scrub_free_text=scrub_free_text, check_only=check_only)
-            if changed:
-                key = _ARROW_COUNT_FIELDS.get(path.stem, f"{path.stem}_arrow_values")
-                counts[key] = counts.get(key, 0) + changed
-                arrow_dirs.setdefault(path.parent, set()).add(path.stem)
+            redact = partial(_redact_arrow, scrub_free_text=scrub_free_text)
+            key = _ARROW_COUNT_FIELDS.get(path.stem, f"{path.stem}_arrow_values")
+        else:
+            continue
+        changed = redact(path, None) if check_only else _replace_redacted(path, redact)
         if changed:
-            modified.append(path)
+            counts[key] = counts.get(key, 0) + changed
+            if not check_only:
+                modified.append(path)
+                if path.suffix == ".arrow":
+                    arrow_dirs.setdefault(path.parent, set()).add(path.stem)
     if check_only:
         return counts
     for directory, tables in sorted(arrow_dirs.items()):

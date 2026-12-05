@@ -436,8 +436,6 @@ def _get_rust_feature_data(dataset: ANDData) -> Any:
         build_start = time.perf_counter()
         featurizer, build_timings = build_rust_featurizer(dataset)
         build_seconds = time.perf_counter() - build_start
-        if _rust_featurizer_build_inputs(dataset) != build_inputs:
-            raise RuntimeError(f"Rust featurizer inputs changed while it was being built (dataset={ds_log})")
 
         build_count = state.build_count + 1
         logger.info(

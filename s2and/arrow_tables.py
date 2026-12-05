@@ -13,7 +13,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Se
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import Any, cast
 
 import numpy as np
 
@@ -49,7 +49,6 @@ _ARROW_BATCH_LOOKUP_SORT_BUFFER_RECORDS = 16_000_000
 _ARROW_BATCH_LOOKUP_WRITE_BUFFER_BYTES = 1024 * 1024
 _FNV64_OFFSET = 14695981039346656037
 _FNV64_PRIME = 1099511628211
-_ARROW_BATCH_LOOKUP_INDEX_BUILD_ATTEMPTS = 2
 # One packed index record; matches _ARROW_BATCH_LOOKUP_INDEX_RECORD_STRUCT ("<QII").
 _ARROW_BATCH_LOOKUP_RECORD_DTYPE = np.dtype([("key_hash", "<u8"), ("batch_index", "<u4"), ("reserved", "<u4")])
 
@@ -546,14 +545,6 @@ def _decode_arrow_batch_lookup_index_header(index_path: Path, header: bytes) -> 
     }
 
 
-def _source_stats_match(before: os.stat_result, after: os.stat_result) -> bool:
-    return before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns
-
-
-def _raise_arrow_source_changed(path: Path, *, context: str) -> NoReturn:
-    raise ValueError(f"Arrow IPC file changed while {context}: {path!s}")
-
-
 def validate_arrow_batch_lookup_index(
     arrow_path: str | Path,
     index_path: str | Path,
@@ -584,19 +575,14 @@ def _validate_arrow_batch_lookup_index(
 ) -> dict[str, int | str]:
     """Stream and validate one Arrow table/index pair."""
 
-    context = "validating batch lookup index"
-    source_stat_before = arrow_path.stat()
-    source_size = int(source_stat_before.st_size)
+    source_size = int(arrow_path.stat().st_size)
 
     import pyarrow as pa
 
     with pa.memory_map(str(arrow_path), "r") as source:
         record_batch_count = int(pa.ipc.open_file(source).num_record_batches)
-    source_stat = arrow_path.stat()
-    if not _source_stats_match(source_stat_before, source_stat):
-        _raise_arrow_source_changed(arrow_path, context=context)
 
-    index_stat_before = index_path.stat()
+    index_size = int(index_path.stat().st_size)
     with index_path.open("rb") as infile:
         header_bytes = infile.read(_ARROW_BATCH_LOOKUP_INDEX_HEADER_STRUCT.size)
         header = _decode_arrow_batch_lookup_index_header(index_path, header_bytes)
@@ -622,9 +608,9 @@ def _validate_arrow_batch_lookup_index(
         expected_length = (
             _ARROW_BATCH_LOOKUP_INDEX_HEADER_STRUCT.size + record_count * _ARROW_BATCH_LOOKUP_INDEX_RECORD_STRUCT.size
         )
-        if int(index_stat_before.st_size) != expected_length:
+        if index_size != expected_length:
             raise ValueError(
-                f"Arrow batch lookup index '{index_path!s}' length {index_stat_before.st_size} does not match "
+                f"Arrow batch lookup index '{index_path!s}' length {index_size} does not match "
                 f"expected length {expected_length} (record_count={record_count})"
             )
 
@@ -648,18 +634,9 @@ def _validate_arrow_batch_lookup_index(
                 observed_count += 1
         if observed_count != record_count:
             raise ValueError(
-                f"Arrow batch lookup index '{index_path!s}' record count changed while validating: "
+                f"Arrow batch lookup index '{index_path!s}' record count mismatch: "
                 f"expected {record_count}, observed {observed_count}"
             )
-
-    index_stat_after = index_path.stat()
-    if int(index_stat_before.st_size) != int(index_stat_after.st_size) or int(index_stat_before.st_mtime_ns) != int(
-        index_stat_after.st_mtime_ns
-    ):
-        raise ValueError(f"Arrow batch lookup index changed while validating: {index_path!s}")
-    source_stat = arrow_path.stat()
-    if not _source_stats_match(source_stat_before, source_stat):
-        _raise_arrow_source_changed(arrow_path, context=context)
     return {
         "magic": str(header["magic"]),
         "record_count": record_count,
@@ -881,8 +858,6 @@ def write_arrow_batch_lookup_index(
         }
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    records: _ArrowBatchLookupRecords | None = None
-    source_stat: os.stat_result | None = None
     key_column_hash = _fnv64_bytes(str(key_column).encode("utf-8"))
     with ExitStack() as sort_dirs:
 
@@ -893,23 +868,15 @@ def write_arrow_batch_lookup_index(
                 )
             )
 
-        for _ in range(_ARROW_BATCH_LOOKUP_INDEX_BUILD_ATTEMPTS):
-            source_stat_before = arrow_path_obj.stat()
-            records = _read_arrow_batch_lookup_records(
-                arrow_path_obj,
-                key_column=key_column,
-                table_name=table_name,
-                max_record_batch_rows=max_record_batch_rows,
-                make_sort_run_dir=make_sort_run_dir,
-                max_records_in_memory=_ARROW_BATCH_LOOKUP_SORT_BUFFER_RECORDS,
-            )
-            source_stat = arrow_path_obj.stat()
-            if _source_stats_match(source_stat_before, source_stat):
-                break
-        else:
-            _raise_arrow_source_changed(arrow_path_obj, context="building batch lookup index")
-        if source_stat is None or records is None:
-            raise AssertionError("source stat and sorted records must be populated")
+        source_size = int(arrow_path_obj.stat().st_size)
+        records = _read_arrow_batch_lookup_records(
+            arrow_path_obj,
+            key_column=key_column,
+            table_name=table_name,
+            max_record_batch_rows=max_record_batch_rows,
+            make_sort_run_dir=make_sort_run_dir,
+            max_records_in_memory=_ARROW_BATCH_LOOKUP_SORT_BUFFER_RECORDS,
+        )
 
         incomplete_path: Path | None = None
         try:
@@ -932,7 +899,7 @@ def write_arrow_batch_lookup_index(
                     _ARROW_BATCH_LOOKUP_INDEX_HEADER_STRUCT.pack(
                         _ARROW_BATCH_LOOKUP_INDEX_MAGIC,
                         records.row_count,
-                        int(source_stat.st_size),
+                        source_size,
                         key_column_hash,
                     )
                 )
@@ -940,8 +907,6 @@ def write_arrow_batch_lookup_index(
                 if durable:
                     outfile.flush()
                     os.fsync(outfile.fileno())
-            if not _source_stats_match(source_stat, arrow_path_obj.stat()):
-                _raise_arrow_source_changed(arrow_path_obj, context="publishing batch lookup index")
             if durable:
                 incomplete_path.replace(output_path)
             incomplete_path = None

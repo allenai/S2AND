@@ -996,9 +996,6 @@ def convert_runtime_dataset_to_arrow(
                 sample = ", ".join(f"{item['path']} ({item['location']})" for item in findings)
                 raise ValueError(f"Publication scan failed for {dataset_name!r}: {sample}")
         with _root_manifest_lock(root_manifest_dir):
-            # Recheck under the lock, so two conversions cannot both publish without --overwrite.
-            if output_dir.exists() and any(output_dir.iterdir()) and not overwrite:
-                raise FileExistsError(f"output directory was filled by another conversion: {output_dir}")
             backup = _swap_into_place(staging, output_dir)
             try:
                 _write_root_manifest_entry(root_manifest_dir, dataset_name=dataset_name, dataset_dir=output_dir)

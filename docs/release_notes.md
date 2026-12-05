@@ -48,7 +48,10 @@
   target's `metrics` object is no longer validated. Conversion, EPS stamping, index rebinding,
   and linker finalization no longer re-hash or reload files to detect a change during the run.
   Block role files drop the constant `verification.cross_role_orcid_overlap`, and the linker
-  tuning report drops `linker_task_manifest_sha256`. [Release tooling](../scripts/release/README.md)
+  tuning report drops `linker_task_manifest_sha256`. Batch lookup index builds, featurizer builds,
+  and conversion publishing no longer check for a file changing during the call, and merged
+  incremental telemetry drops the `*_batch_conflict_count` keys.
+  [Release tooling](../scripts/release/README.md)
 - `verify_production_model_distributions.py` now checks only what the install smokes cannot:
   required data files, license notices, packaged models, and undeclared `s2and/data` files.
   `--with-rust-licenses` is removed; the notices are always checked.

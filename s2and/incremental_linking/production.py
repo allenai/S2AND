@@ -952,7 +952,6 @@ def merge_promoted_incremental_batch_telemetry(
     final_limits_history: Sequence[memory_budget.PromotedPhaseALimits] | None = None,
 ) -> dict[str, int | float | str]:
     merged: dict[str, int | float | str] = {}
-    conflict_counts: dict[str, int] = {}
     for telemetry in batch_telemetries:
         for key, value in telemetry.items():
             merge_policy = _PROMOTED_INCREMENTAL_TELEMETRY_MERGE_POLICY.get(key)
@@ -960,8 +959,6 @@ def merge_promoted_incremental_batch_telemetry(
                 previous = merged.get(key, 0)
                 if isinstance(previous, int | float) and not isinstance(previous, bool):
                     merged[key] = previous + value
-                else:
-                    conflict_counts[key] = conflict_counts.get(key, 0) + 1
                 continue
             if (
                 merge_policy in {"min_numeric", "max_numeric"}
@@ -976,13 +973,8 @@ def merge_promoted_incremental_batch_telemetry(
                     merged[key] = value
                 elif isinstance(previous, int | float) and not isinstance(previous, bool):
                     merged[key] = min(previous, value) if merge_policy == "min_numeric" else max(previous, value)
-                else:
-                    conflict_counts[key] = conflict_counts.get(key, 0) + 1
                 continue
-            if key not in merged:
-                merged[key] = value
-            elif merged[key] != value:
-                conflict_counts[key] = conflict_counts.get(key, 0) + 1
+            merged.setdefault(key, value)
 
     merged["query_batch_count"] = len(batch_sizes)
     merged["query_batch_size_configured"] = int(configured_batch_size or 0)
@@ -1004,8 +996,6 @@ def merge_promoted_incremental_batch_telemetry(
         merged["memory_final_predicted_peak_rss_bytes"] = max(
             int(item.predicted_peak_rss_bytes) for item in resolved_final_limits
         )
-    for key, count in conflict_counts.items():
-        merged[f"{key}_batch_conflict_count"] = int(count)
     return merged
 
 

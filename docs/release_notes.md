@@ -17,15 +17,15 @@
   affiliation with no other words, such as "Korea University", now has no affiliation
   overlap (NaN). On four Korean and Chinese giant blocks, ORCID false joins fell 10% and
   B-cubed F1 rose 0.33 points. Feature contract 4 now includes this list.
-- Pairwise search fits each trial up to 500 trees and 64 leaves and keeps the trial's
-  best tree count. The top eight distinct trials and the incumbent are refit at seed 101.
-  A challenger replaces the incumbent only if it gains at least 0.0001 mean per-dataset
-  AUC and passes the native speed checks. New `train_pairwise.py` flags: `--max-leaves`,
-  `--max-trees`, `--confirm-seeds`, `--confirm-top-k`, `--search-seed`. [Release runbook](release.md)
-- `train_linker_and_finalize.py --tune-ranker` searches linker recipes on the frozen fit
-  pool and writes a candidate target with provisional cutoffs. Linker fits now pin
-  LightGBM's `bagging_seed` to the fit seed, so the booster file differs from an earlier
-  refit of the same recipe. [1.5 next steps](v15_next_steps.md#2-retune-the-linker)
+- Release training refits a fixed recipe and stamps pinned linkage. `train_pairwise.py`
+  requires `--fixed-parameters` and removes `--incumbent-parameters` and `--n-iter`;
+  `pairwise_incumbent_h13.json` is removed. `release_pairwise.py calibrate-eps` requires
+  `--pin-eps` and `--pin-close-pair` and no longer searches an EPS grid. The experiment-only
+  `mine_pairwise_pairs.py`, the `review_packets.py` builder and scorer (use `judged_bank.py`),
+  and the `orcid_b3.py` command line are removed. `PairwiseModeler` keeps its `search_space`
+  and `n_iter` search. [Release runbook](release.md)
+- Linker fits now pin LightGBM's `bagging_seed` to the fit seed, so the booster file differs
+  from an earlier refit of the same recipe.
 - Every fresh linker fit is marked `PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json`, and release
   packaging rejects it until `apply_reviewed_eps --gate-cutoffs` stamps judged cutoffs. A
   refit of a published model with its own target and cutoffs needs no new review. The
@@ -47,8 +47,7 @@
   content digest, and `checksums.json`, and rejects files that no manifest lists. A linker
   target's `metrics` object is no longer validated. Conversion, EPS stamping, index rebinding,
   and linker finalization no longer re-hash or reload files to detect a change during the run.
-  Block role files drop the constant `verification.cross_role_orcid_overlap`, and the linker
-  tuning report drops `linker_task_manifest_sha256`. Batch lookup index builds, featurizer builds,
+  Block role files drop the constant `verification.cross_role_orcid_overlap`. Batch lookup index builds, featurizer builds,
   and conversion publishing no longer check for a file changing during the call, and merged
   incremental telemetry drops the `*_batch_conflict_count` keys.
   [Release tooling](../scripts/release/README.md)
@@ -73,9 +72,8 @@
   cuts linkage trees into the same cluster numbers as SciPy's `fcluster` and rejects the same invalid
   trees. `FastCluster` observation distances equal SciPy's `pdist` on x86-64 and are identical on
   every platform; observations must be real numbers.
-- Pairwise incumbent fits inherit the search's LightGBM defaults, including the `advanced`
-  method for monotone constraints, while honoring explicit recipe values in the incumbent file.
-  Both heads rank search trials and compare the winner with the incumbent by mean per-dataset validation ROC AUC.
+- Fixed-recipe pairwise fits use the search's LightGBM defaults, including the `advanced`
+  method for monotone constraints, while honoring explicit recipe values.
 - Removed `Clusterer.fit`, `Clusterer.set_params`, and the clustering optimizer
   options. Train pairwise heads with `train_pairwise.py` and choose EPS with
   `release_pairwise.py calibrate-eps`. Supply a configured `FastCluster` to set

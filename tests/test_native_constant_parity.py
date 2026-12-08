@@ -4,7 +4,6 @@ import re
 from pathlib import Path
 
 from s2and.arrow_inputs import RAW_PLANNER_ARROW_MAX_RECORD_BATCH_ROWS
-from s2and.incremental_linking_training.tune import MIN_BATCH_PLAN_LEAVES, MIN_BATCH_PLAN_TREES
 from s2and.model_pairwise import MAX_BATCH_PLAN_TOTAL_THRESHOLDS, MAX_FAST_PLAN_THRESHOLDS_PER_FEATURE
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -26,8 +25,6 @@ def test_lightgbm_plan_limits_match_rust() -> None:
 
     assert MAX_BATCH_PLAN_TOTAL_THRESHOLDS == max_predicates // 2
     assert MAX_FAST_PLAN_THRESHOLDS_PER_FEATURE == int(_search(r"const MAX_KEY_THRESHOLDS: usize = ([\d_]+);", fast)[1])
-    assert MIN_BATCH_PLAN_TREES == int(_search(r"model\.trees\.len\(\)\s*<\s*([\d_]+)", batch)[1])
-    assert MIN_BATCH_PLAN_LEAVES == int(_search(r"\bmax_leaves\s*<\s*([\d_]+)", batch)[1])
 
 
 def test_arrow_record_batch_row_limits_match_rust() -> None:

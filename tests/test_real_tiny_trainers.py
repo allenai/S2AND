@@ -5,7 +5,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import numpy as np
 import pytest
 
 from s2and._sha256 import sha256_file
@@ -138,105 +137,6 @@ def _preflight_plan(args: Any, datasets: dict[str, ModelDataset], work_dir: Path
         matrix_work_free_bytes=1_000_000_000,
         total_ram_bytes=args.total_ram_bytes,
     )
-
-
-def test_pairwise_bundle_adds_mined_pairs_to_both_heads_without_fitting_the_validation_fold(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from s2and.featurizer import resolve_selection_pairs
-    from tests.stage0_world import build_stage0_world
-
-    world = build_stage0_world(tmp_path, validation_negative=True)
-    name_counts = world.name_counts
-    args = pairwise_training_args(
-        tmp_path,
-        train_pairs_size=24,
-        validation_pairs_size=6,
-        block_inputs=world.inputs_path,
-        identity_evidence=world.evidence_path,
-        block_role_assignments=world.roles_path,
-        name_counts_index_root=name_counts,
-    )
-
-    benchmark, files = _arrow_plan_dataset(tmp_path / "data", "qian", tmp_path / "benchmarks", name_counts)
-    args.model_plan = tmp_path / "plan.json"
-    args.model_plan.write_text(
-        json.dumps(
-            {
-                "release_version": "9.9",
-                "datasets": {
-                    "qian": {
-                        key: {"path": str(path), "sha256": benchmark.sha256[key]}
-                        for key, path in benchmark.files.items()
-                    }
-                },
-                "eps": {"grid": [0.5], "minimum_dataset_f1": 0.0, "minimum_signature_weighted_f1": 0.0},
-            }
-        ),
-        encoding="utf-8",
-    )
-    expected = resolve_selection_pairs(_json_selection(files, "qian", args))
-    mined_labels = {"train": [1, 0, 0, 0, 0, 1], "val": [0, 0, 1]}
-    fit = train_pairwise._fit_pairwise_model
-    heads = []
-    winning_params: dict[str, dict[str, Any]] = {}
-    fitted_rows: dict[str, np.ndarray] = {}
-    incumbent = {"num_leaves": 7, "n_estimators": 5, "random_state": 7, "n_jobs": 20, "monotone_constraints": "0"}
-    args.incumbent_parameters = tmp_path / "incumbent.json"
-    args.incumbent_parameters.write_text(
-        json.dumps({"main": incumbent, "nameless": incumbent}), encoding="utf-8", newline="\n"
-    )
-    # Force ties so both fits select and record an incumbent.
-    monkeypatch.setattr("sklearn.metrics.roc_auc_score", lambda *_args: 0.5)
-
-    def confirm_union(*fit_args: Any, **kwargs: Any) -> Any:
-        prefix = kwargs["feature_prefix"]
-        heads.append(prefix)
-        for split, benchmark_pairs in zip(("train", "val"), expected, strict=True):
-            np.testing.assert_array_equal(
-                np.sort(np.load(fit_args[1][f"y_{split}"])[len(benchmark_pairs) :]), sorted(mined_labels[split])
-            )
-        np.testing.assert_array_equal(kwargs["validation_groups"], ["qian"] * len(expected[1]) + ["mined"] * 3)
-        model, auc, selection = fit(*fit_args, **kwargs)
-        assert selection["validation_roc_auc_by_dataset"] == {"qian": 0.5, "mined": 0.5}
-        params = model.classifier.get_params()
-        for key in (f"{prefix}X_train", f"{prefix}X_val", "y_train", "y_val"):
-            rows = np.load(fit_args[1][key])
-            if key in fitted_rows:
-                np.testing.assert_array_equal(rows, fitted_rows[key])
-            else:
-                fitted_rows[key] = rows
-        if kwargs["fixed"] is None:
-            assert selection["selected_source"] == "incumbent"
-            winning_params[prefix] = params
-        else:
-            assert selection["selected_source"] == "fixed"
-            assert params == winning_params[prefix]
-        return model, auc, selection
-
-    monkeypatch.setattr(train_pairwise, "_fit_pairwise_model", confirm_union)
-    result = train_pairwise.train_pairwise_bundle(args)
-    assert heads == ["", "nameless_"]
-    summary = result["training_summary"]
-    for head in ("main", "nameless"):
-        for split, benchmark_pairs in zip(("train", "val"), expected, strict=True):
-            assert summary[f"{head}_{split}_rows"] == len(benchmark_pairs) + len(mined_labels[split])
-    assert summary["mined_pairs_by_block"] == {
-        "a ross": {"split": "train", "labeled_pairs": 6, "unscored_pairs": 2},
-        "b crane": {"split": "val", "labeled_pairs": 3, "unscored_pairs": 0},
-    }
-    summary_path = args.output_dir / "reproducibility" / "pairwise_training_summary.json"
-    saved_summary = json.loads(summary_path.read_text(encoding="utf-8"))
-    args.fixed_parameters = tmp_path / "fixed.json"
-    args.fixed_parameters.write_text(
-        json.dumps({head: saved_summary[f"{head}_pairwise_best_params"] for head in ("main", "nameless")}),
-        encoding="utf-8",
-        newline="\n",
-    )
-    args.incumbent_parameters = None
-    args.output_dir = tmp_path / "replayed-pairwise"
-    train_pairwise.train_pairwise_bundle(args)
-    assert heads == ["", "nameless_", "", "nameless_"]
 
 
 @pytest.mark.parametrize(

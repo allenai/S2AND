@@ -3,22 +3,15 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Mapping, Set
+from collections.abc import Collection, Mapping
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from s2and._sha256 import is_lowercase_sha256, sha256_file
 from s2and.incremental_linking.contracts import canonical_json_digest
 from s2and.production_bundle_contract import PAIRWISE_FEATURE_CONTRACT_VERSION
 from scripts.common.block_roles import ROLE_SHA256_FIELD, BlockRoles
 from scripts.common.distance_policy import DISTANCE_POLICY_VERSION
-
-PairId = tuple[str, str]
-Fold = Literal["train", "val"]
-FitStratum = Literal["false_merge", "missed_link", "random"]
-PairStratum = Literal[FitStratum, "merged_unlabeled"]
-JUDGE_ONLY_STRATUM = "merged_unlabeled"
-PAIR_STRATA: tuple[PairStratum, ...] = ("false_merge", "missed_link", "random", JUDGE_ONLY_STRATUM)
 
 
 def require_fit_pool_coverage(roles: BlockRoles, blocks: Collection[str]) -> None:
@@ -49,39 +42,10 @@ def read_fit_pool_queries(path: Path, block: str, receipt: Mapping[str, object])
     return set(cast(list[str], queries))
 
 
-def require_assignment_coverage(block: str, assigned: Set[str], eligible: Set[str], queries: Set[str]) -> None:
-    """Require one assignment for each eligible non-query signature."""
-    if overlap := assigned & queries:
-        raise ValueError(
-            f"Query signatures in assignments for {block!r}: {sorted(overlap)[:5]}. Rebuild linker inputs."
-        )
-    if assigned != eligible - queries:
-        raise ValueError(f"Expected assignments for every eligible non-query signature in {block!r}")
-
-
 def require_intake_index(intake_sha256: str, index_sha256: object, *, context: str) -> None:
     """Require a name-counts index digest to match the intake index."""
     if not is_lowercase_sha256(index_sha256) or index_sha256 != intake_sha256:
         raise ValueError(f"{context} name-counts index does not match intake")
-
-
-def require_assignment_receipts(roles: BlockRoles, bindings: Mapping[str, object], *, intake_index_sha256: str) -> str:
-    """Require the frozen assignment receipts to agree on the model and index."""
-    model = None
-    for block, binding in sorted(bindings.items()):
-        context = f"{block!r} pairwise assignments"
-        if not isinstance(binding, dict):
-            raise ValueError(f"Missing assignment receipt for {block!r}")
-        receipt = cast(Mapping[str, object], binding)
-        roles.require_assignment(receipt, context=context)
-        roles.require_bindings(receipt, {block}, context=context)
-        require_intake_index(intake_index_sha256, receipt.get("index_sha256"), context=context)
-        digest = receipt.get("model_sha256")
-        if not is_lowercase_sha256(digest) or (model is not None and digest != model):
-            raise ValueError(f"{context} lack a shared model_sha256")
-        model = digest
-    assert model is not None  # Coverage requires a nonempty fit pool.
-    return model
 
 
 def require_linker_input_binding(
@@ -183,8 +147,3 @@ def require_linker_input_receipt(
     for path, digest in files.items():
         if not isinstance(digests, dict) or digests.get(path.name) != digest:
             raise ValueError(f"Linker input digest mismatch: {path}")
-
-
-def pairwise_fold(roles: BlockRoles, block: str) -> Fold:
-    """Return the fold chosen by the master assignment."""
-    return "val" if block in roles.pairwise_validation_blocks else "train"

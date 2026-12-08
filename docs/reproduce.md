@@ -19,22 +19,24 @@ uv run --offline --no-sync python -m scripts.release.verification.validate_local
 
 ## Refit the pairwise heads
 
-Save the `incumbent_parameters` object from the published
-`reproducibility/pairwise_training_config.json` as `incumbents.json`.
-Use the frozen model plan with its post-gate folds and reserved signature exclusions.
-The pairwise fit writes a pending model. Benchmark EPS calibration uses the plan's validation blocks.
+Save the `fixed_parameters` object from the published `reproducibility/pairwise_training_config.json`
+as `fixed.json`. It holds the effective parameters of both heads (`main` defaults to
+`DEFAULT_SEARCH_FIT_SEED = 42` when `random_state` is omitted), so replaying it without `--model-seed`
+repeats the release fit. Use the frozen model plan with its post-gate folds and reserved signature
+exclusions. The pairwise fit writes a pending model. EPS calibration pins the release linkage and still
+checks the plan's validation population and name-counts index digest.
 
 ~~~bash
 mkdir -p "$RUN/matrix-work"
 uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --model-plan "$ROOT/pairwise/model_plan.json" --name-counts-index-root "$ROOT/name_counts_index" \
-  --incumbent-parameters incumbents.json --matrix-work-dir "$RUN/matrix-work" \
-  --random-seed 1111 --n-iter 50 --train-pairs-size 100000 --validation-pairs-size 10000 \
+  --fixed-parameters fixed.json --matrix-work-dir "$RUN/matrix-work" \
+  --random-seed 1111 --train-pairs-size 100000 --validation-pairs-size 10000 \
   --output-dir "$RUN/pending-pairwise" --n-jobs "$N" --run-full
 uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate-eps \
   --source-bundle "$RUN/pending-pairwise" --model-plan "$ROOT/pairwise/model_plan.json" \
   --output-bundle "$RUN/calibrated-pairwise" --output-report "$RUN/benchmark-eps.json" \
-  --name-counts-index-root "$ROOT/name_counts_index" --n-jobs "$N"
+  --name-counts-index-root "$ROOT/name_counts_index" --n-jobs "$N" --pin-eps 0.38 --pin-close-pair 8 0.05
 ~~~
 
 ## Refit the linker against the published model

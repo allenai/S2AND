@@ -9,13 +9,21 @@ Freeze one role per canonical block in `assignments.json` and pass it unchanged 
 Score or sample an identity only when all assigned blocks holding its evidence share a role.
 Keep ineligible mentions as clustering context. Only verified, score-eligible Gold ORCID labels supply truth.
 
+Three roles carry the process. `eps_cal` is added only when an upgrade may move EPS.
+
 | Role | Block targets | Use |
 | --- | --- | --- |
 | `fit_pool` | About 110 | Fit the 53-feature linker ranker. The frozen validation fold is used by pairwise mining experiments. |
-| `eps_cal` | About 40 | Check the production clustering threshold (EPS) on blocks disjoint from `fit_pool`. Require a repeated scored ORCID per block. |
-| `gate_thresh` | 10–15 plus a non-ORCID blind sample | Review the operating point on natural incremental requests, including retrieval misses. Use production seeds and blind judgments. |
-| `dev_test` | About 40 fresh blocks plus pins, with at least 30 giants total | Iterate and check regressions. Pin the legacy 1.4 giants and the 27 Batch 1–6 blocks here. |
-| `final_test` | About 200 fresh blocks, including about 60 giants | Evaluate the frozen candidate with verified holdout labels, the sealed blind panel, and the classic outer-test regression report. |
+| `dev_test` | About 40 fresh blocks plus pins, with at least 30 giants total | Iterate, check regressions, and run upgrade experiments. Pin the legacy 1.4 giants and the 27 Batch 1–6 blocks here as named sentinels. |
+| `gate_thresh` | 10–15 plus a non-ORCID blind sample | Review the gate operating point on natural incremental requests exported with production seeds, including retrieval misses. It is a separate frozen role key in code (`block_roles.py`, `assign_block_roles.py`, and the ledger's gate veto), outside `fit_pool` and `dev_test`. |
+| `final_test` | About 200 fresh blocks, including about 60 giants | Take one sealed look at the frozen candidate with verified holdout labels, the blind panel, and the classic outer-test regression report. |
+| `eps_cal` (when EPS may move) | About 40 | Choose a moved EPS on blocks disjoint from `fit_pool` and `dev_test`, so EPS is not fit jointly with the upgrade on `dev_test` (internal report `ROLE_SIZING.md`). Include it in the initial freeze if an upgrade may move EPS (appending later changes the master assignment digest). Require a repeated scored ORCID per block. |
+
+Keep three guardrails that the November 24–26 sizing and cutoff studies showed are required:
+
+- **Giants:** Keep at least 30 giants in `dev_test` and about 60 in `final_test`.
+- **Strata:** `build_freeze_input.py` stratifies every size band (`<=1000`, `1001-15000`, `>15000`) by surname origin (most `<=1000` blocks map to `other`); always keep surname-origin stratification for `>1,000` blocks and cutoff diagnostics.
+- **Cutoffs:** Whenever the ranker or the cutoffs change, confirm `(t_full, t_init)` blind on `final_test`, judging only decisions where the candidate and 1.4 disagree. Never set release cutoffs by matching link rates.
 
 Draw development roles from Gold ORCID v2 development blocks across size and surname-origin strata.
 Draw `final_test` from the holdout split. Exclude `f matsen`. Pin leakage-test blocks with `--fit-pool-blocks`.
@@ -70,8 +78,8 @@ Benchmark IDs are dataset-local. See the [intake scripts](../scripts/README.md#1
 
 ## Freeze linker tasks
 
-The release fit uses benchmark and augmentation pairs and the incumbent recipes. Mining is a
-separate experiment. Feature contract 4 treats 1601 and 1800 as missing publication years, keeps
+The release fit replays the accepted pairwise recipe with `--fixed-parameters` on benchmark and
+augmentation pairs. Mining is a separate experiment. Feature contract 4 treats 1601 and 1800 as missing publication years, keeps
 missing features as NaN, and computes the pairwise SPECTER feature for usable English or undetected
 titles.
 
@@ -88,22 +96,40 @@ Public refits use `linker/tasks/manifest.json` and the complete model. The model
 `fit_pool_task_content_sha256` binds the projected tasks to the shipped ranker. Rebuild features or
 windows when their binding changes. A fit with `--max-query-groups-per-table` produces a diagnostic model.
 
-`--tune-ranker` searches linker recipes on `fit_pool` with surname-family grouped cross-validation and a
-whole-author-holdout false-link guard. Partition B confirmation is repeated cross-validation over the same
-`fit_pool` families with Bonferroni adjustment on the Top-1 lower bound for selecting among finalists (it
-corrects best-of-K confirmation, not the Partition-A search; independent validation comes from `gate_thresh`
-judging and fresh blocks). It writes a candidate target and provisional cutoffs and stops.
-A tuned target changes the score scale, so its bundle stays provisional until judged cutoffs are stamped.
-See [Retune the linker](v15_next_steps.md#2-retune-the-linker).
+A new linker target changes the score scale, so its bundle stays provisional until judged cutoffs are
+stamped. See [Retune the linker](v15_next_steps.md#2-retune-the-linker).
 
 ## Review production EPS
 
-Start at 0.38, the EPS shipped in 1.4. With new heads, keep 0.38 if the cluster count is within ±2% of
-1.4 on the same blocks. Cluster with 1.4 using `s2and` `1.0.0b14`. Otherwise blind-judge the marginal
-merges. To move EPS, judge the merges the new value adds or removes relative to 0.38. Require at most 15%
-wrong merges and a 95% Wilson upper bound of at most 25%. Keep the full clustering population with ORCID
-hidden. Use gold EPS curves as diagnostics. Merge review and pass bar (internal report
-`gate_shape_blind/PASS_BAR.md`)
+A routine refit pins EPS at 0.38, the EPS shipped in 1.4, and keeps it if the full-block cluster count
+passes the drift row of the [acceptance card](release.md#acceptance-card) against 1.4 on the same blocks. Cluster with 1.4 using `s2and`
+`1.0.0b14`. Otherwise blind-judge the marginal merges. To move EPS, judge the merges the new value adds
+or removes relative to 0.38. Require at most 15% wrong merges and a 95% Wilson upper bound of at most
+25%. Keep the full clustering population with ORCID hidden. Use gold EPS curves as diagnostics. Merge
+review and pass bar (internal report `gate_shape_blind/PASS_BAR.md`)
+
+## Model upgrade experiment
+
+Run this before an upgrade changes the recipe, training data, or blend. A passing upgrade then ships
+through the routine release with its pre-selected seed.
+
+1. Pre-register one primary metric and the release seed before any fit.
+2. Fit the candidate and the incumbent recipe at three paired seeds with
+   `train_pairwise --fixed-parameters ... --model-seed`.
+3. For each seed, find the nearest observed EPS on an extended grid (such as 0.30–0.58, never clamped)
+   whose full-block cluster count matches the incumbent's within tolerance on `dev_test`. If the matched
+   EPS moves away from 0.38, choose the release EPS on `eps_cal` instead. Check whether the fixed 0.05
+   close-pair distance distorts linkage at the shifted scale.
+4. Score each seed with `compare_assignments.py` on the [acceptance card](release.md#acceptance-card).
+   Accept only if all three seeds agree on the primary metric and pass every row.
+5. Replay at the matched EPS + 0.02 on `dev_test` and check the large-join census. A distinct large join
+   there shows how close the candidate sits to a merge like the 13,673-pair `a ferrari` join.
+6. Pass only the pre-selected seed through the routine release. Do not swap in a better-scoring seed.
+
+`sweep_eps_on_linking_gold.py --role dev_test` replays complete bundles on `dev_test` blocks for steps 3–5
+(build the complete bundle for each seed first, or compare bulk assignments from a pairwise-only script).
+With `--route bulk` and no `--max-subblocks`, it clusters every subblock, so `total_clusters` and
+`total_signatures` cover the full block.
 
 ## Judge and set the gate cutoffs
 
@@ -128,7 +154,7 @@ where the curve reaches 0.80. Give undecided items half credit and report both s
 
 1. Run `sweep_eps_on_linking_gold --capture-dir` with the production route and one explicit `--eps-values` value.
    It records attachments initiated by bulk subblocking. With frozen block roles, the sweep accepts only
-   `eps_cal` blocks. Replay natural `gate_thresh` requests from the frozen query lists and seed partitions at the
+   blocks in its `--role` (`eps_cal` by default, or `dev_test` or `final_test`), never `fit_pool`. Replay natural `gate_thresh` requests from the frozen query lists and seed partitions at the
    reviewed EPS with the same [decision recorder](../scripts/judging/decision_capture.py).
 2. Run `judged_bank build-package --captured`. Reserve 10–15% for planted same-person and different-person
    controls, including same-name different-person pairs. The bank matches query and block, then requires
@@ -153,16 +179,15 @@ Stamp reviewed EPS and cutoffs together on the complete model in [Stage 2](relea
 ## Validate on fresh blocks
 
 Reload the reviewed bundle and verify its EPS and cutoffs. Freeze it before comparing it with shipped 1.4
-on fresh blocks disjoint from the cutoff review. Run the 1.4 side with `s2and` `1.0.0b14`. Score every
-eligible signature with `orcid_b3`. Report B-cubed (B3) with and without singletons. Require pooled B3 F1
-≥ −0.30 points, every size band ≥ −1.0 F1 points, B3 precision ≥ −0.10 points, and cluster count within
-±2% of 1.4. Deltas are candidate minus shipped.
+on `final_test` blocks disjoint from the cutoff review. Run the 1.4 side with `s2and` `1.0.0b14`. Score
+both full-block assignment sets with `compare_assignments.py` and apply the four-row
+[acceptance card](release.md#acceptance-card). Deltas are candidate minus shipped.
 
-Keep the reviewed EPS at or below 0.38. The 13-word affiliation stop list makes the refit trust
-small affiliation overlaps more. Same-name people at one institution then merge sooner above
-0.38. Count distinct-ORCID false joins on the `t takeuchi`, `j oliveira`, and `m rossi` new
-blocks at the reviewed EPS. Compare them with a legacy-list refit. One of five refit seeds raised
-them by 1,935 pairs (about 80%) at EPS 0.38.
+Move EPS only by the count-match rule above, the acceptance card, and the large-join census. There is no
+fixed EPS ceiling. History on recipe `C`: the 13-word affiliation stop list makes the refit trust small
+affiliation overlaps more, so same-name people at one institution merge sooner above 0.38. One of five
+refit seeds raised distinct-ORCID false joins on the `t takeuchi`, `j oliveira`, and `m rossi` new blocks
+by 1,935 pairs (about 80%) at EPS 0.38 against a legacy-list refit. Check those blocks in the census.
 
 Apply the paired-cost rule (internal report `step6_compare/PASS_BAR.md`) to final runtime
 disagreements in both views. Match linked targets by shared decision-time seed members. Weight cost by

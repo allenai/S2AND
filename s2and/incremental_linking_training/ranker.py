@@ -11,7 +11,6 @@ import pandas as pd
 from lightgbm import Booster, LGBMClassifier
 
 from s2and.consts import MAX_FAST_PLAN_LEAVES
-from s2and.incremental_linking.contracts import DEFAULT_RETRIEVAL_TOP_K, canonical_json_digest
 from s2and.incremental_linking.features import PROMOTED_NON_PAIRWISE_FEATURE_COLUMNS
 from s2and.incremental_linking.linker_pairwise import promoted_pairwise_aggregate_columns
 from s2and.incremental_linking.logistic_gate import _RankedGateRows
@@ -225,33 +224,6 @@ def resolved_classic_classifier_params(
     if monotone_constraints is not None:
         resolved["monotone_constraints"] = [int(value) for value in monotone_constraints]
     return {key: resolved[key] for key in sorted(resolved)}
-
-
-def canonical_linker_params_digest(
-    params: Mapping[str, Any],
-    *,
-    features: Sequence[str],
-    retrieval_top_k: int = DEFAULT_RETRIEVAL_TOP_K,
-    monotone_constraints: Sequence[int] | None = None,
-    random_state: int = 13,
-    pairwise_bundle_binding_digest: str | None = None,
-    fit_pool_task_content_sha256: str | None = None,
-) -> str:
-    """Return the canonical SHA-256 digest binding a linker ranker recipe to calibrated cutoffs."""
-    payload: dict[str, Any] = {
-        "features": [str(name) for name in features],
-        "params": resolved_classic_classifier_params(
-            params,
-            monotone_constraints=monotone_constraints,
-            random_state=random_state,
-        ),
-        "retrieval_top_k": int(retrieval_top_k),
-    }
-    if pairwise_bundle_binding_digest is not None:
-        payload["pairwise_bundle_binding_digest"] = str(pairwise_bundle_binding_digest)
-    if fit_pool_task_content_sha256 is not None:
-        payload["fit_pool_task_content_sha256"] = str(fit_pool_task_content_sha256)
-    return canonical_json_digest(payload)
 
 
 def validate_linker_fast_plan_budgets(model: Any, *, min_trees: int = 1, min_max_leaves: int = 1) -> dict[str, int]:

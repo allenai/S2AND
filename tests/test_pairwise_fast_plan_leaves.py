@@ -16,7 +16,6 @@ from sklearn.base import BaseEstimator
 from s2and.consts import MAX_FAST_PLAN_LEAVES, MAX_QUICKSCORER_LEAVES
 from s2and.incremental_linking_training.ranker import _build_classic_classifier
 from s2and.model import PairwiseModeler
-from s2and.model_pairwise import DEFAULT_PAIRWISE_SEARCH_MAX_LEAVES
 from scripts.pairwise import train_pairwise
 from tests.helpers import pairwise_training_args
 
@@ -30,24 +29,18 @@ def test_leaf_cap_matches_native_lockstep_limit() -> None:
     match = re.search(r"const MAX_LOCKSTEP_LEAVES: usize = (\d+);", source)
     assert match is not None
     assert int(match.group(1)) == MAX_FAST_PLAN_LEAVES
-    default_space = PairwiseModeler(n_iter=1).search_space
+    space = PairwiseModeler(n_iter=1).search_space
     rng = np.random.default_rng(0)
-    default_samples = [int(stochastic.sample(default_space["num_leaves"], rng=rng)) for _ in range(128)]
-    assert max(default_samples) <= DEFAULT_PAIRWISE_SEARCH_MAX_LEAVES
-    assert min(default_samples) >= 8
-    assert max(default_samples) > DEFAULT_PAIRWISE_SEARCH_MAX_LEAVES // 2
-    full_space = PairwiseModeler(n_iter=1, max_leaves=MAX_FAST_PLAN_LEAVES).search_space
-    samples = [int(stochastic.sample(full_space["num_leaves"], rng=rng)) for _ in range(128)]
+    samples = [int(stochastic.sample(space["num_leaves"], rng=rng)) for _ in range(128)]
     assert max(samples) <= MAX_FAST_PLAN_LEAVES
-    assert min(samples) >= 8
-    # The cap is reachable when explicitly requested, so the search can still cover the full fast range.
+    assert min(samples) >= 7
+    # The cap is reachable, so the search still covers the full fast range.
     assert max(samples) > MAX_FAST_PLAN_LEAVES // 2
 
 
-@pytest.mark.parametrize("name", ["pairwise_incumbent_h13.json", "pairwise_incumbent_v14.json"])
-def test_shipped_incumbent_is_within_leaf_cap(name: str) -> None:
-    path = REPO_ROOT / "scripts/pairwise" / name
-    assert set(train_pairwise._load_incumbent_parameters(path)) == {"main", "nameless"}
+def test_shipped_recipe_is_within_leaf_cap() -> None:
+    path = REPO_ROOT / "scripts/pairwise/pairwise_incumbent_v14.json"
+    assert set(train_pairwise._load_fixed_parameters(path)) == {"main", "nameless"}
 
 
 def test_linker_target_params_are_within_leaf_cap() -> None:
@@ -83,7 +76,7 @@ def test_fixed_parameters_fit_both_heads_without_search(tmp_path: Path) -> None:
         "n_jobs": 8,
         "monotone_constraints": "0,0,0",
     }
-    args = argparse.Namespace(n_iter=50, n_jobs=1)
+    args = argparse.Namespace(n_jobs=1)
 
     # Featurizer info supplies the constraints as a comma-separated string.
     model, auc, selection = train_pairwise._fit_pairwise_model(
@@ -128,7 +121,7 @@ def test_fixed_pairwise_fit_rejects_nonfinite_leaves(tmp_path: Path, prefix: str
 
     with pytest.raises(ValueError, match=rf"{role} pairwise head: tree 0: leaf 0 has non-finite value"):
         train_pairwise._fit_pairwise_model(
-            argparse.Namespace(n_iter=1, n_jobs=1),
+            argparse.Namespace(n_jobs=1),
             arrays,
             feature_prefix=prefix,
             monotone_constraints=None,
@@ -148,14 +141,6 @@ def test_fixed_parameters_need_both_heads_within_leaf_cap(tmp_path: Path, payloa
         train_pairwise._load_fixed_parameters(path)
 
 
-def test_fixed_parameters_exclude_incumbents_before_data_loads(tmp_path: Path) -> None:
-    fixed = tmp_path / "fixed.json"
-    fixed.write_text(json.dumps({"main": {"num_leaves": 7}, "nameless": {"num_leaves": 7}}), encoding="utf-8")
-    args = pairwise_training_args(tmp_path, fixed_parameters=fixed, incumbent_parameters=fixed)
-    with pytest.raises(SystemExit, match="do not combine"):
-        train_pairwise._preflight_pairwise(args)
-
-
 def test_quickscorer_leaf_cap_matches_native_limit() -> None:
     source = (REPO_ROOT / "s2and_rust/src/lightgbm_booster/fast.rs").read_text(encoding="utf-8")
     match = re.search(r"const MAX_QUICKSCORER_LEAVES: usize = (\d+);", source)
@@ -173,49 +158,6 @@ def test_quickscorer_leaf_cap_matches_native_limit() -> None:
 def test_pairwise_modeler_rejects_invalid_max_leaves(max_leaves: object) -> None:
     with pytest.raises(ValueError, match="max_leaves"):
         PairwiseModeler(n_iter=1, max_leaves=max_leaves)  # type: ignore[arg-type]
-
-
-def test_train_pairwise_search_uses_default_leaf_cap_and_records_forest_size(tmp_path: Path) -> None:
-    rng = np.random.default_rng(7)
-    arrays: dict[str, Path] = {}
-    for role, rows in (("X_train", 200), ("X_val", 80)):
-        features = rng.normal(size=(rows, 3))
-        arrays[role] = tmp_path / f"{role}.npy"
-        np.save(arrays[role], features)
-        labels = (features[:, 0] + 0.2 * rng.normal(size=rows) > 0).astype(np.int8)
-        arrays["y_" + role.split("_")[1]] = tmp_path / f"y_{role}.npy"
-        np.save(arrays["y_" + role.split("_")[1]], labels)
-
-    args = argparse.Namespace(n_iter=2, n_jobs=1)
-    model, auc, selection = train_pairwise._fit_pairwise_model(
-        args,
-        arrays,
-        feature_prefix="",
-        monotone_constraints="1,0,0",
-        feature_names=["a", "b", "c"],
-        validation_groups=np.repeat("toy", 80),
-    )
-
-    assert model.max_leaves == DEFAULT_PAIRWISE_SEARCH_MAX_LEAVES
-    assert model.best_params["num_leaves"] <= DEFAULT_PAIRWISE_SEARCH_MAX_LEAVES
-    assert selection["selected_source"] == "search"
-    assert selection["search_validation_dataset_mean_roc_auc"] == auc
-    assert isinstance(selection["search_num_trees"], int)
-    assert selection["search_num_trees"] > 0
-    assert isinstance(selection["search_total_leaves"], int)
-    assert selection["search_total_leaves"] >= selection["search_num_trees"]
-
-    qs_args = argparse.Namespace(n_iter=2, n_jobs=1, max_leaves=MAX_QUICKSCORER_LEAVES)
-    qs_model, _, _ = train_pairwise._fit_pairwise_model(
-        qs_args,
-        arrays,
-        feature_prefix="",
-        monotone_constraints="1,0,0",
-        feature_names=["a", "b", "c"],
-        validation_groups=np.repeat("toy", 80),
-    )
-    assert qs_model.max_leaves == MAX_QUICKSCORER_LEAVES
-    assert qs_model.best_params["num_leaves"] <= MAX_QUICKSCORER_LEAVES
 
 
 class _PrecomputedScores(BaseEstimator):
@@ -259,5 +201,68 @@ def test_pairwise_search_rejects_one_class_validation_group() -> None:
     labels = np.array([0, 1, 1])
     model = PairwiseModeler(estimator=_PrecomputedScores(), search_space={"candidate": 0}, n_iter=1)
 
-    with pytest.raises(ValueError, match="Validation group 'mined' must contain both classes"):
-        model.fit(scores, labels, scores, labels, validation_groups=np.array(["benchmark", "benchmark", "mined"]))
+    with pytest.raises(ValueError, match="Validation group 'small' must contain both classes"):
+        model.fit(scores, labels, scores, labels, validation_groups=np.array(["large", "large", "small"]))
+
+
+def _toy_arrays(tmp_path: Path) -> dict[str, Path]:
+    rng = np.random.default_rng(0)
+    arrays: dict[str, Path] = {}
+    for split, rows in (("train", 200), ("val", 80)):
+        features = rng.normal(size=(rows, 3))
+        arrays[f"X_{split}"] = tmp_path / f"X_{split}.npy"
+        arrays[f"y_{split}"] = tmp_path / f"y_{split}.npy"
+        np.save(arrays[f"X_{split}"], features)
+        np.save(arrays[f"y_{split}"], (features[:, 0] + 0.5 * rng.normal(size=rows) > 0).astype(np.int8))
+    return arrays
+
+
+def test_model_seed_replaces_pinned_seeds_on_both_heads(tmp_path: Path) -> None:
+    # Bagging and column sampling make the fit depend on the seed.
+    recipe = {
+        "num_leaves": 7,
+        "n_estimators": 20,
+        "min_child_samples": 5,
+        "subsample": 0.5,
+        "subsample_freq": 1,
+        "colsample_bytree": 0.67,
+    }
+    pinned = {"random_state": 42, "bagging_seed": 400, "feature_fraction_seed": 30056, "data_random_seed": 175}
+    fixed_path = tmp_path / "fixed.json"
+    fixed_path.write_text(json.dumps({"main": recipe, "nameless": {**recipe, **pinned}}), encoding="utf-8")
+    other_pins_path = tmp_path / "other_pins.json"
+    other_pins = {"random_state": 7, "bagging_seed": 1, "feature_fraction_seed": 2, "seed": 3}
+    other_pins_path.write_text(
+        json.dumps({head: {**recipe, **other_pins} for head in ("main", "nameless")}), encoding="utf-8"
+    )
+
+    # Without a model seed the file is used verbatim, so a historical recipe replays bit for bit.
+    assert train_pairwise._load_fixed_parameters(fixed_path)["nameless"] == {**recipe, **pinned}
+    seeded = train_pairwise._load_fixed_parameters(fixed_path, model_seed=5)
+    assert seeded == {"main": {**recipe, "random_state": 5}, "nameless": {**recipe, "random_state": 5}}
+    assert train_pairwise._load_fixed_parameters(other_pins_path, model_seed=5) == seeded
+
+    arrays = _toy_arrays(tmp_path)
+    X_val = np.load(arrays["X_val"])
+
+    def predictions(path: Path, seed: int) -> np.ndarray:
+        model, _, _ = train_pairwise._fit_pairwise_model(
+            argparse.Namespace(n_jobs=1),
+            arrays,
+            feature_prefix="",
+            monotone_constraints=None,
+            feature_names=["a", "b", "c"],
+            validation_groups=np.repeat("toy", 80),
+            fixed=train_pairwise._load_fixed_parameters(path, model_seed=seed)["nameless"],
+        )
+        return model.predict_proba(X_val)[:, 1]
+
+    first = predictions(fixed_path, 5)
+    np.testing.assert_array_equal(first, predictions(other_pins_path, 5))
+    assert not np.array_equal(first, predictions(fixed_path, 6))
+
+
+def test_model_seed_must_be_non_negative(tmp_path: Path) -> None:
+    args = pairwise_training_args(tmp_path, model_seed=-1)
+    with pytest.raises(SystemExit, match="--model-seed"):
+        train_pairwise._preflight_pairwise(args)

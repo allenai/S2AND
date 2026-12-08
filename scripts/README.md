@@ -19,7 +19,7 @@ Follow the [release process](../docs/release.md) for production runs.
 | `intake/assign_block_roles.py` | Deterministically partition production blocks into 1.5 training, tuning, and test pools, and count the identities that span roles (the ledger excludes them from fitting and scoring) |
 | `intake/gate_public_snapshot.py` | Filter one dataset by S2AG paper availability and abstract rights, and scrub emails |
 | `intake/gate_prepared_benchmarks.py` | Gate prepared benchmark splits and augmentation, and write `population_corrections.json` for changed development populations |
-| `judging/review_packets.py` | Blind review packet builder, embedded ORCID control injector, and pre-launch validator; `judged_bank.py` reuses its renderer |
+| `judging/review_packets.py` | Blind packet sanitizer, validator, and Markdown renderer used by `judged_bank.py` |
 | `judging/decision_capture.py` | Record one final linker decision per signature during `sweep_eps_on_linking_gold --capture-dir` |
 | `judging/judged_bank.py` | [Assemble blind author-pair packages, merge frozen verdicts, and check planted controls](../docs/judged_bank.md) |
 | `intake/generate_canonical_name_tuples.py` | Deterministically generate the canonical tuple text file from the reviewed source artifact |
@@ -38,7 +38,6 @@ The [release runbook](../docs/release.md) gives the order and commands.
 | `intake/attach_manual_labels.py` | Re-attach corpus-keyed manual labels to a verified request snapshot |
 | `intake/build_v14_training_inventory.py` | Build the 1.4 training inventory from private, corpus-keyed ORCID labels |
 | `intake/check_v14_training_overlap.py` | Check the sealed test role against the 1.4 training signature inventory |
-| `pairwise/mine_pairwise_pairs.py` | Mine errors and random controls from frozen `fit_pool` blocks for experiments |
 | `linker/build_linker_inputs.py` | Build fitting query lists and seed memberships plus production seed assignments for gate requests |
 | `linker/build_linker_task_tables.py` | Freeze top-25 linker fitting windows and blind-review gate windows |
 | `eps/orcid_b3.py` | Keep giant-block ORCID references outside prediction and score known identities |
@@ -143,14 +142,12 @@ Look up a former path to find its current location.
 | `scripts/production/data/build_linker_task_tables.py` | [linker/build_linker_task_tables.py](linker/build_linker_task_tables.py) |
 | `scripts/production/data/check_v14_training_overlap.py` | [intake/check_v14_training_overlap.py](intake/check_v14_training_overlap.py) |
 | `scripts/production/data/gate_public_snapshot.py` | [intake/gate_public_snapshot.py](intake/gate_public_snapshot.py) |
-| `scripts/production/data/mine_pairwise_pairs.py` | [pairwise/mine_pairwise_pairs.py](pairwise/mine_pairwise_pairs.py) |
 | `scripts/production/data/prepare_pairwise_inputs.py` | [pairwise/prepare_pairwise_inputs.py](pairwise/prepare_pairwise_inputs.py) |
 | `scripts/production/data/review_packets.py` | [judging/review_packets.py](judging/review_packets.py) |
 | `scripts/production/data/write_release_bundles.py` | [release/write_release_bundles.py](release/write_release_bundles.py) |
 | `scripts/production/generate_canonical_name_tuples.py` | [intake/generate_canonical_name_tuples.py](intake/generate_canonical_name_tuples.py) |
 | `scripts/production/model/__init__.py` | [pairwise/__init__.py](pairwise/__init__.py) |
 | `scripts/production/model/augmented_leakage.py` | [pairwise/augmented_leakage.py](pairwise/augmented_leakage.py) |
-| `scripts/production/model/pairwise_incumbent_h13.json` | [pairwise/pairwise_incumbent_h13.json](pairwise/pairwise_incumbent_h13.json) |
 | `scripts/production/model/plan_datasets.py` | [common/plan_datasets.py](common/plan_datasets.py) |
 | `scripts/production/model/rebind_name_counts_index.py` | [release/rebind_name_counts_index.py](release/rebind_name_counts_index.py) |
 | `scripts/production/model/release_pairwise.py` | [pairwise/release_pairwise.py](pairwise/release_pairwise.py) |

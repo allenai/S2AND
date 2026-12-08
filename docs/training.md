@@ -4,8 +4,8 @@ Use the release commands to train S2AND models. Run
 [`train_pairwise.py`](../scripts/pairwise/train_pairwise.py) to fit the main and
 nameless pairwise heads, then run
 [`release_pairwise.py calibrate-eps`](../scripts/pairwise/release_pairwise.py) to
-choose the clustering distance threshold (EPS) and close-pair settings on the
-corrected fixed grid of validation blocks. The incremental linker has its own
+stamp the pinned clustering distance threshold (EPS) and close-pair setting
+after checking the validation blocks. The incremental linker has its own
 [training stage](release.md#stage-2-train-review-and-stamp).
 Follow the [reproduction guide](reproduce.md) for commands and published inputs
 and the [release process](release.md) for model acceptance and publication.

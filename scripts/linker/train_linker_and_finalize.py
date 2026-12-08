@@ -40,24 +40,12 @@ from s2and.incremental_linking.policy import (  # noqa: E402
 from s2and.incremental_linking.retrieval import build_linker_retrieval_batch_from_labeled_plan  # noqa: E402
 from s2and.incremental_linking.row_features import build_promoted_non_pairwise_row_features  # noqa: E402
 from s2and.incremental_linking.runtime import (  # noqa: E402
-    _constraint_disallow_veto_signal,
-    _constraint_row_signals,
     compute_candidate_batch_pairwise_model_and_aggregate_stats,
 )
 from s2and.incremental_linking_training.data_loading import load_clusterer  # noqa: E402
 from s2and.incremental_linking_training.fit import fit_linker  # noqa: E402
 from s2and.incremental_linking_training.gate import cutoff_gate_config  # noqa: E402
-from s2and.incremental_linking_training.ranker import (  # noqa: E402
-    PROMOTED_PAIRWISE_COLUMNS,
-    canonical_linker_params_digest,
-)
-from s2and.incremental_linking_training.tune import (  # noqa: E402
-    CONSTRAINT_DISALLOW_VETOED_COLUMN,
-    DEFAULT_LINKER_ARCHIVED_CUTOFFS,
-    DEFAULT_LINKER_CONFIRM_SEEDS,
-    DEFAULT_LINKER_MAX_TREES,
-    tune_linker_ranker,
-)
+from s2and.incremental_linking_training.ranker import PROMOTED_PAIRWISE_COLUMNS  # noqa: E402
 from s2and.model import Clusterer  # noqa: E402
 from s2and.production_bundle import finalize_production_bundle  # noqa: E402
 from s2and.production_bundle_contract import COMPLETE_MANIFEST_FILES  # noqa: E402
@@ -323,8 +311,6 @@ def _rows_with_materialized_target_features(
     output = rows.reset_index(drop=True).copy()
     for column in target_features:
         output[str(column)] = dataset_features[str(column)]
-    if CONSTRAINT_DISALLOW_VETOED_COLUMN in dataset_features:
-        output[CONSTRAINT_DISALLOW_VETOED_COLUMN] = dataset_features[CONSTRAINT_DISALLOW_VETOED_COLUMN]
     return output
 
 
@@ -477,9 +463,6 @@ def _materialize_arrow_rust_dataset_rows(
         non_pairwise_features=non_pairwise_features,
         pairwise_stats=fused_pairwise.pairwise_stats,
     )
-    vetoed = _constraint_disallow_veto_signal(_constraint_row_signals(batch, pair_labels), row_count)
-    if vetoed is not None:
-        feature_values[CONSTRAINT_DISALLOW_VETOED_COLUMN] = np.asarray(vetoed, dtype=bool)
     raw_plan_telemetry = dict(raw_plan.get("telemetry", {}) or {})
     summary = {
         "dataset": dataset_name,
@@ -713,104 +696,6 @@ def _matches_published_bundle(
     )
 
 
-def _require_target_inputs(
-    target: Mapping[str, Any],
-    *,
-    pairwise_bundle_binding_digest: str,
-    fit_pool_task_content_sha256: str,
-) -> None:
-    """Reject a tuned target used with other pairwise heads or another fit pool.
-
-    Args:
-        target: Promoted-linker target, possibly written by ``--tune-ranker``.
-        pairwise_bundle_binding_digest: Digest of the pairwise bundle the ranker reads.
-        fit_pool_task_content_sha256: Fit-pool content digest, shared by the private and projected task layouts.
-
-    Raises:
-        ValueError: If the target records a ``params_digest`` for other inputs.
-    """
-    tuning_meta = _tuning_metadata(target)
-    recorded_digest = tuning_meta.get("params_digest")
-    if recorded_digest is None:
-        return
-    expected_digest = canonical_linker_params_digest(
-        target["params"],
-        features=target["features"],
-        retrieval_top_k=DEFAULT_RETRIEVAL_TOP_K,
-        random_state=int(tuning_meta.get("primary_seed", 13)),
-        pairwise_bundle_binding_digest=pairwise_bundle_binding_digest,
-        fit_pool_task_content_sha256=fit_pool_task_content_sha256,
-    )
-    if recorded_digest != expected_digest:
-        raise ValueError(
-            "Target tuning_metadata.params_digest does not match resolved params/features/inputs: "
-            f"recorded={recorded_digest} expected={expected_digest}"
-        )
-
-
-def _validate_tune_arguments(args: argparse.Namespace) -> None:
-    """Reject flags that would make a tuning run look like a publishable finalize run."""
-    if args.gate_cutoffs is not None:
-        raise ValueError("--tune-ranker does not publish a bundle; omit --gate-cutoffs")
-    if args.max_query_groups_per_table is not None:
-        raise ValueError("--tune-ranker cannot be combined with --max-query-groups-per-table smoke mode")
-    cutoffs = tuple(float(value) for value in args.tune_archived_cutoffs)
-    if len(cutoffs) != 2 or any(not 0.0 <= value <= 1.0 for value in cutoffs):
-        raise ValueError(f"--tune-archived-cutoffs must be two probabilities in [0, 1], got {cutoffs!r}")
-
-
-def _run_tune_ranker(
-    args: argparse.Namespace,
-    *,
-    output_dir: Path,
-    target: Mapping[str, Any],
-    rows: pd.DataFrame,
-    featureization_summaries: list[dict[str, Any]],
-    pairwise_binding: Mapping[str, Any],
-    binding_digest: str,
-    content_digest: str,
-    roles_sha256: str,
-) -> dict[str, Any]:
-    """Search linker recipes on the fit pool and write a candidate target with provisional cutoffs."""
-    archived = tuple(float(value) for value in args.tune_archived_cutoffs)
-    candidate_target, tuning_report, provisional_cutoffs = tune_linker_ranker(
-        rows,
-        feature_columns=target["features"],
-        incumbent_params=target["params"],
-        archived_cutoffs=(archived[0], archived[1]),
-        n_iter=args.tune_n_iter,
-        max_trees=args.tune_max_trees,
-        confirm_seeds=tuple(args.tune_confirm_seeds),
-        confirm_top_k=args.tune_confirm_top_k,
-        search_seed=args.tune_search_seed,
-        n_jobs=args.n_jobs,
-        pairwise_bundle_binding_digest=binding_digest,
-        fit_pool_task_content_sha256=content_digest,
-        incumbent_variant=str(target.get("variant", "incumbent")),
-        incumbent_primary_seed=int(_tuning_metadata(target).get("primary_seed", 13)),
-    )
-    output_dir.mkdir(parents=True)
-    candidate_target_path = output_dir / "candidate_target.json"
-    provisional_cutoffs_path = output_dir / "provisional_cutoffs.json"
-    _write_json(candidate_target_path, candidate_target)
-    _write_json(provisional_cutoffs_path, provisional_cutoffs)
-    report = {
-        "mode": "tune-ranker",
-        "candidate_target_path": str(candidate_target_path),
-        "provisional_cutoffs_path": str(provisional_cutoffs_path),
-        "incumbent_target_json": str(args.target_json.resolve()),
-        "pairwise_bundle_binding": dict(pairwise_binding),
-        "pairwise_bundle_binding_digest": binding_digest,
-        "block_role_assignments_sha256": roles_sha256,
-        "fit_pool_task_content_sha256": content_digest,
-        "feature_materialization_summaries": featureization_summaries,
-        "feature_nan_policy": _feature_nan_policy_summary(),
-        **tuning_report,
-    }
-    _write_json(output_dir / "linker_tuning_report.json", report)
-    return report
-
-
 def run(args: argparse.Namespace) -> dict[str, Any]:
     """Fit and publish a complete model with its task-to-ranker provenance."""
     output_dir = args.output_dir.resolve()
@@ -821,26 +706,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         raise SystemExit("--output-dir must be outside --pairwise-model-path")
     smoke_limit = args.max_query_groups_per_table
     complete_model_dir = output_dir / ("smoke_model_DO_NOT_SHIP" if smoke_limit is not None else pairwise_path.name)
-    if args.tune_ranker:
-        _validate_tune_arguments(args)
-        gate_config = None
-    elif args.gate_cutoffs is None:
-        raise ValueError("--gate-cutoffs is required when finalizing a linker bundle")
-    else:
-        gate_config = cutoff_gate_config(*args.gate_cutoffs)
+    gate_config = cutoff_gate_config(*args.gate_cutoffs)
     target = _load_target(args.target_json)
     authority = load_packaged_artifact_authority(name_counts_index_root=args.name_counts_index_root)
     roles = load_block_roles(args.block_role_assignments, allow_fit_pool_projection=True)
     pairwise_binding = pairwise_bundle_binding(pairwise_path, expected_artifact_hashes=authority.hashes)
     binding_digest = canonical_json_digest(pairwise_binding)
     manifest, content_digest = _read_task_manifest(args.linker_task_manifest)
-    provisional = False
-    if gate_config is not None:
-        # Check the target before the expensive featurization.
-        _require_target_inputs(
-            target, pairwise_bundle_binding_digest=binding_digest, fit_pool_task_content_sha256=content_digest
-        )
-        provisional = not _matches_published_bundle(pairwise_path, target=target, gate_config=gate_config)
+    provisional = not _matches_published_bundle(pairwise_path, target=target, gate_config=gate_config)
     clusterer = load_clusterer(pairwise_path, n_jobs=args.n_jobs, expected_artifact_hashes=authority.hashes)
     started = time.perf_counter()
     rows, featureization_summaries = _materialize_frozen_linker_tasks(
@@ -855,18 +728,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         total_ram_bytes=args.total_ram_bytes,
         max_query_groups=smoke_limit,
     )
-    if gate_config is None:
-        return _run_tune_ranker(
-            args,
-            output_dir=output_dir,
-            target=target,
-            rows=rows,
-            featureization_summaries=featureization_summaries,
-            pairwise_binding=pairwise_binding,
-            binding_digest=binding_digest,
-            content_digest=content_digest,
-            roles_sha256=roles.sha256,
-        )
     calibrated = fit_linker(
         {
             "feature_columns": target["features"],
@@ -946,29 +807,8 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
         nargs=2,
         metavar=("T_FULL", "T_INIT"),
         type=float,
-        default=None,
-        help="Link above these ranker probabilities for full-name and initial-only queries (omit with --tune-ranker).",
-    )
-    parser.add_argument(
-        "--tune-ranker",
-        action="store_true",
-        help=(
-            "Search linker recipes on the frozen fit pool. Writes candidate_target.json, "
-            "provisional_cutoffs.json, and linker_tuning_report.json; never builds a bundle."
-        ),
-    )
-    parser.add_argument("--tune-n-iter", type=_positive_int, default=40, help="TPE trials for --tune-ranker.")
-    parser.add_argument("--tune-max-trees", type=_positive_int, default=DEFAULT_LINKER_MAX_TREES)
-    parser.add_argument("--tune-confirm-top-k", type=_positive_int, default=6)
-    parser.add_argument("--tune-search-seed", type=int, default=42)
-    parser.add_argument("--tune-confirm-seeds", nargs="+", type=int, default=list(DEFAULT_LINKER_CONFIRM_SEEDS))
-    parser.add_argument(
-        "--tune-archived-cutoffs",
-        nargs=2,
-        metavar=("T_FULL", "T_INIT"),
-        type=float,
-        default=list(DEFAULT_LINKER_ARCHIVED_CUTOFFS),
-        help="Incumbent cutoffs that anchor link-rate matching during --tune-ranker.",
+        required=True,
+        help="Link above these ranker probabilities for full-name and initial-only queries.",
     )
     parser.add_argument("--linker-task-manifest", type=Path, required=True, help="Manifest for frozen fit_pool tasks.")
     parser.add_argument("--block-role-assignments", type=Path, required=True, help="Roles used to build the tasks.")

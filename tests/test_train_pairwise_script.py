@@ -12,18 +12,15 @@ from typing import Any
 
 import numpy as np
 import pytest
-from hyperopt import hp
-from lightgbm import LGBMClassifier
-from sklearn.metrics import roc_auc_score
 
 from s2and import production_training_contract
 from s2and._sha256 import sha256_file
 from s2and.consts import _PACKAGE_DATA_DIR
-from s2and.model_pairwise import PairwiseModeler
+from s2and.model_pairwise import lightgbm_booster
 from s2and.name_counts_index import NameCountsIndex
 from s2and.name_tuple_artifact import NameTupleArtifact
 from s2and.orcid_prefix_counts import ORCID_PREFIX_DATA_FILENAME, LoadedOrcidPrefixCounts
-from scripts.pairwise import train_pairwise
+from scripts.pairwise import release_pairwise, train_pairwise
 from tests.fixture_templates import copy_template
 from tests.helpers import pairwise_training_args as _args
 
@@ -41,14 +38,13 @@ def test_documented_pairwise_refit_uses_the_released_recipe(document: str) -> No
     for command in commands:
         flags = ["1" if part == "$N" else part for part in shlex.split(command)]
         args = train_pairwise.build_parser().parse_args(flags)
-        assert args.block_inputs is None
-        assert args.incumbent_parameters == Path("incumbents.json")
-        assert (args.random_seed, args.n_iter, args.train_pairs_size, args.validation_pairs_size) == (
-            1111,
-            50,
-            100000,
-            10000,
-        )
+        assert (args.random_seed, args.train_pairs_size, args.validation_pairs_size) == (1111, 100000, 10000)
+    calibrations = re.findall(r"python -m scripts\.pairwise\.release_pairwise (calibrate-eps .+)", text)
+    assert calibrations
+    for command in calibrations:
+        flags = ["1" if part == "$N" else part for part in shlex.split(command)]
+        args = release_pairwise.build_parser().parse_args(flags)
+        assert (args.pin_eps, args.pin_close_pair) == (0.38, [8.0, 0.05])
 
 
 def _artifact_authority(*, tuple_hash: str = "a" * 64) -> train_pairwise.ProductionArtifactAuthority:
@@ -128,7 +124,8 @@ def test_preflight_loads_only_declared_arrow_datasets(tmp_path: Path, model_plan
     args = _args(tmp_path, model_plan=_select_datasets(model_plan, *dataset_names))
 
     plan = train_pairwise._preflight_pairwise(args)
-    config = train_pairwise._training_config(args, plan, artifact_hashes={})
+    fixed = train_pairwise._load_fixed_parameters(args.fixed_parameters)
+    config = train_pairwise._training_config(args, plan, artifact_hashes={}, fixed_parameters=fixed)
 
     assert plan.dataset_names == tuple(plan.arrow_dirs) == dataset_names
     assert config["source_dataset_names"] == list(dataset_names)
@@ -280,161 +277,15 @@ def test_selected_validation_roc_auc_must_be_finite() -> None:
         train_pairwise._finite_validation_roc_auc(np.nan)
 
 
-@pytest.mark.parametrize(
-    ("best_mean", "overrides", "selected"),
-    [
-        ("tie", {}, "incumbent"),
-        ("search", {}, "search"),
-        ("incumbent", {"monotone_constraints_method": "basic"}, "incumbent"),
-    ],
-    ids=["tie-keeps-incumbent", "search-better", "incumbent-better"],
-)
-def test_incumbent_parameters_compete_with_the_search_winner(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    best_mean: str,
-    overrides: dict[str, str],
-    selected: str,
-) -> None:
-    high_pooled = np.array([0.1, 0.9, 0.2, 0.8, 0.3, 0.7, 0.6, 0.4])
-    high_mean = np.array([0.1, 0.9, 0.2, 0.8, 0.65, 0.4, 0.05, 0.15])
-    groups = np.repeat(["large", "small"], [6, 2])
-    labels = np.tile([0, 1], 4)
-    features = np.column_stack((labels, np.arange(labels.size)))
-    arrays: dict[str, Path] = {}
-    for split in ("train", "val"):
-        for key, values in ((f"X_{split}", features), (f"y_{split}", labels)):
-            arrays[key] = tmp_path / f"{key}.npy"
-            np.save(arrays[key], values)
-    searched = {"num_leaves": 7, "n_estimators": 5, "monotone_penalty": 1, "min_child_samples": 5}
-
-    def one_trial(**kwargs: Any) -> PairwiseModeler:
-        assert kwargs["max_leaves"] == train_pairwise.DEFAULT_SEARCH_MAX_LEAVES
-        modeler = PairwiseModeler(**kwargs)
-        modeler.search_space = {**searched, "num_leaves": hp.choice("num_leaves", [searched["num_leaves"]])}
-        return modeler
-
-    fits: list[tuple[LGBMClassifier, dict[str, Any], dict[str, Any]]] = []
-    fit = LGBMClassifier.fit
-
-    def record_fit(estimator: LGBMClassifier, *args: Any, **kwargs: Any) -> LGBMClassifier:
-        fits.append((estimator, estimator.get_params(), kwargs))
-        return fit(estimator, *args, **kwargs)
-
-    incumbent_file = tmp_path / "incumbent.json"
-    incumbent = {**searched, **overrides, "n_jobs": 20, "random_state": 7, "monotone_constraints": "0,0"}
-    incumbent_file.write_text(json.dumps({"main": incumbent}), encoding="utf-8", newline="\n")
-    search_scores = high_pooled if best_mean == "incumbent" else high_mean
-    incumbent_scores = high_pooled if best_mean == "search" else high_mean
-
-    def predict(estimator: LGBMClassifier, *_args: Any) -> np.ndarray:
-        scores = incumbent_scores if len(fits) == 3 and estimator is fits[2][0] else search_scores
-        return np.column_stack((1 - scores, scores))
-
-    monkeypatch.setattr(train_pairwise, "PairwiseModeler", one_trial)
-    monkeypatch.setattr(LGBMClassifier, "predict_proba", predict)
-    monkeypatch.setattr(LGBMClassifier, "fit", record_fit)
-    args = _args(tmp_path, n_iter=1, n_jobs=1, confirm_seeds=(42,))
-
-    model, auc, selection = train_pairwise._fit_pairwise_model(
-        args,
-        arrays,
-        feature_prefix="",
-        monotone_constraints="1,0",
-        feature_names=["left", "right"],
-        validation_groups=groups,
-        incumbent=train_pairwise._load_incumbent_parameters(incumbent_file)["main"],
-    )
-
-    (_, trial_params, trial_fit), (refit, refit_params, refit_fit), (candidate, incumbent_params, incumbent_fit) = fits
-    assert trial_params == refit_params
-    # Only an explicit monotone_constraints_method can differ in this fixture.
-    assert incumbent_params == {**trial_params, **overrides}
-    assert (incumbent_params["n_jobs"], incumbent_params["random_state"], incumbent_params["monotone_constraints"]) == (
-        1,
-        42,
-        "1,0",
-    )
-    method = overrides.get("monotone_constraints_method", "advanced")
-    assert f"[monotone_constraints_method: {method}]" in candidate.booster_.model_to_string()
-    assert trial_fit == {}
-    assert refit_fit == incumbent_fit == {"feature_name": ["left", "right"]}
-    assert selection["selected_source"] == selected
-    scores_by_source = {"search": search_scores, "incumbent": incumbent_scores}
-    for source, scores in scores_by_source.items():
-        by_dataset = {
-            name: roc_auc_score(labels[groups == name], scores[groups == name]) for name in ("large", "small")
-        }
-        expected_mean = sum(by_dataset.values()) / len(by_dataset)
-        assert selection[f"{source}_validation_dataset_mean_roc_auc"] == expected_mean
-        if source == selected:
-            assert selection["validation_roc_auc_by_dataset"] == by_dataset
-            assert selection["validation_dataset_mean_roc_auc"] == expected_mean
-            assert auc == roc_auc_score(labels, scores)
-    if best_mean != "tie":
-        other = "incumbent" if selected == "search" else "search"
-        assert auc < roc_auc_score(labels, scores_by_source[other])
-    if selected == "incumbent":
-        assert model.classifier is candidate
-        assert model.best_params == {**searched, **overrides, "random_state": 42}
-    else:
-        assert model.classifier is refit
-        assert model.best_params == {**searched, "random_state": 42}
-
-
-def test_incumbent_parameters_accept_shipped_and_absent_inputs() -> None:
-    shipped = Path(train_pairwise.__file__).with_name("pairwise_incumbent_h13.json")
-    assert set(train_pairwise._load_incumbent_parameters(shipped)) == {"main", "nameless"}
-    assert train_pairwise._load_incumbent_parameters(None) == {}
-
-
-def test_pairwise_trainer_max_leaves_flag_and_preflight(tmp_path: Path, model_plan: Path) -> None:
-    parser = train_pairwise.build_parser()
-    base_argv = [
-        "--output-dir",
-        "output",
-        "--name-counts-index-root",
-        "name-counts",
-        "--matrix-work-dir",
-        "matrix-work",
-        "--model-plan",
-        "model-plan.json",
-        "--n-jobs",
-        "2",
-        "--run-full",
-    ]
-    default_args = parser.parse_args(base_argv)
-    assert default_args.max_leaves == 64
-    assert default_args.confirm_top_k == 8
-    override_args = parser.parse_args([*base_argv, "--max-leaves", "32"])
-    assert override_args.max_leaves == 32
-
-    plan_path = _select_datasets(model_plan, "qian")
-    for bad_leaves in (1, 257):
-        args = _args(tmp_path, model_plan=plan_path, max_leaves=bad_leaves)
-        with pytest.raises(SystemExit, match="--max-leaves"):
-            train_pairwise._preflight_pairwise(args)
-
-
-def test_train_pairwise_bundle_end_to_end_selects_each_head_by_auc(
+def test_train_pairwise_bundle_replays_its_recorded_parameters(
     tmp_path: Path, model_plan: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     plan_path = _select_datasets(model_plan, "qian")
-    incumbent_file = tmp_path / "incumbents.json"
-    incumbent_recipe = {"num_leaves": 8, "n_estimators": 6, "learning_rate": 0.1, "min_child_samples": 10}
-    incumbent_file.write_text(
-        json.dumps({"main": incumbent_recipe, "nameless": incumbent_recipe}), encoding="utf-8", newline="\n"
-    )
-    args = _args(
-        tmp_path,
-        model_plan=plan_path,
-        incumbent_parameters=incumbent_file,
-        n_iter=1,
-        n_jobs=1,
-        max_trees=6,
-        confirm_seeds=(101, 202),
-        confirm_top_k=1,
-    )
+    # Bagging makes the fit depend on the seed.
+    recipe = {"num_leaves": 8, "n_estimators": 6, "min_child_samples": 10, "subsample": 0.5, "subsample_freq": 1}
+    recipe_file = tmp_path / "recipe.json"
+    recipe_file.write_text(json.dumps({"main": recipe, "nameless": recipe}), encoding="utf-8")
+    args = _args(tmp_path, model_plan=plan_path, fixed_parameters=recipe_file, model_seed=101, n_jobs=1)
     rng = np.random.default_rng(21)
     n_main = len(
         train_pairwise.FeaturizationInfo(
@@ -483,12 +334,23 @@ def test_train_pairwise_bundle_end_to_end_selects_each_head_by_auc(
     )
     monkeypatch.setattr(train_pairwise, "_publish_result", fake_publish)
 
-    result = train_pairwise.train_pairwise_bundle(args)
-    summary = result["training_summary"]
-    # Each head keeps its own AUC-confirmed winner; no joint blend gate overrides it.
-    assert "joint_blend_selection" not in summary
+    def boosters() -> list[str]:
+        clusterer = published["clusterer"]
+        return [
+            lightgbm_booster(model).model_to_string() for model in (clusterer.classifier, clusterer.nameless_classifier)
+        ]
+
+    summary = train_pairwise.train_pairwise_bundle(args)["training_summary"]
+    assert published["config"]["model_random_seeds_by_head"] == {"main": 101, "nameless": 101}
+    first = boosters()
+    # Replaying the recorded parameters verbatim, seeds included, repeats both fits.
+    replay_file = tmp_path / "replay.json"
+    replay_file.write_text(
+        json.dumps({head: summary[f"{head}_pairwise_best_params"] for head in ("main", "nameless")}), encoding="utf-8"
+    )
+    args.fixed_parameters, args.model_seed, args.output_dir = replay_file, None, tmp_path / "replay"
+    replayed = train_pairwise.train_pairwise_bundle(args)["training_summary"]
+    assert boosters() == first
     for head in ("main", "nameless"):
-        confirmation = summary[f"{head}_confirmation_summary"]
-        assert confirmation["selected_candidate"] in confirmation["candidates"]
-        assert "incumbent" in confirmation["candidates"]
-    assert published["summary"] is summary
+        assert replayed[f"{head}_selected_source"] == "fixed"
+        assert replayed[f"{head}_pairwise_best_params"] == summary[f"{head}_pairwise_best_params"]

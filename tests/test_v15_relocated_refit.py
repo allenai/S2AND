@@ -352,6 +352,11 @@ def test_refit_from_relocated_release(tmp_path: Path, monkeypatch: pytest.Monkey
         stage2 / "benchmark-eps.json",
         "--name-counts-index-root",
         counts,
+        "--pin-eps",
+        "0.38",
+        "--pin-close-pair",
+        "8",
+        "0.05",
     )
     evidence = work / "linker/evidence/manifest.json"
     roles = work / "linker/freeze/assignments.json"

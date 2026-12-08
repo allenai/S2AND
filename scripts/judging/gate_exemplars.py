@@ -1,9 +1,9 @@
-"""Resolve blind gate papers from the frozen Arrow dataset and production seeds."""
+"""Load blind review papers from the frozen Arrow dataset."""
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +12,9 @@ import pyarrow.compute as pc
 
 from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
-from scripts.common.arrow_roots import generic_dataset_manifests, read_json_object
-from scripts.common.block_roles import BlockRoles, normalize_block_key
-from scripts.common.identity_ledger import IdentityEvidence, IdentityLedger, evidence_identities
-from scripts.common.linker_seeds import PRODUCTION_MAX_EXEMPLARS, members_by_component, read_frozen_seeds
+from scripts.common.arrow_roots import generic_dataset_manifests
+from scripts.common.block_roles import normalize_block_key
+from scripts.common.identity_ledger import IdentityEvidence
 
 
 def _paper_items(arrow: ArrowDataset, signature_ids: set[str]) -> dict[str, dict[str, Any]]:
@@ -78,61 +77,3 @@ def frozen_packet_papers(
         with ArrowDataset.open(manifest.parent) as arrow:
             papers.update(((block, sid), paper) for sid, paper in _paper_items(arrow, signatures).items())
     return papers
-
-
-def resolve_gate_exemplars(
-    items: Sequence[Mapping[str, Any]],
-    roles: BlockRoles,
-    task_manifest_path: Path | None,
-    *,
-    control_ledger: IdentityLedger | None = None,
-) -> tuple[list[Mapping[str, Any]], dict[str, str]]:
-    """Resolve frozen seed membership and prefer verified control exemplar references."""
-    by_block: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
-    for item in items:
-        block = normalize_block_key(item["block_key"])
-        if roles.role_for(block) == "gate_thresh":
-            by_block[block].append(item)
-    if not by_block:
-        return list(items), {}
-    if task_manifest_path is None:
-        raise ValueError("Ledger-backed gate packets require --linker-task-manifest")
-    manifest = read_json_object(task_manifest_path)
-    # The role digest pins the whole assignment, including each block's evidence and eligibility.
-    roles.require_assignment(manifest, context="Frozen gate tasks")
-    blocks = manifest["tables"]["gate_thresh"]["blocks"]
-    resolved: dict[int, Mapping[str, Any]] = {}
-    seed_digests = {}
-    for block, block_items in by_block.items():
-        spec = blocks[block]
-        dataset_dir = task_manifest_path.parent / spec["arrow_dir"]
-        members = members_by_component(read_frozen_seeds(spec, manifest_dir=task_manifest_path.parent))
-        keys = {str(candidate["candidate_key"]) for item in block_items for candidate in item["candidates"]}
-        if missing := keys - members.keys():
-            raise ValueError(f"Gate candidates have no frozen seed members in {block!r}: {sorted(missing)}")
-        if control_ledger is None:
-            exemplar_ids = {key: members[key][:PRODUCTION_MAX_EXEMPLARS] for key in keys}
-        else:
-            rows = control_ledger.for_block(block, dataset_dir=dataset_dir).rows
-            # Eligible controls have one component identity. Preserve seed order within each group.
-            exemplar_ids = {
-                key: sorted(members[key], key=lambda sid: not evidence_identities(rows[sid]))[:PRODUCTION_MAX_EXEMPLARS]
-                for key in keys
-            }
-        with ArrowDataset.open(dataset_dir) as arrow:
-            if arrow.generation_id != spec["arrow_generation_id"]:
-                raise ValueError(f"Frozen linker Arrow generation changed for {block!r}")
-        for item in block_items:
-            candidates = []
-            for candidate in item["candidates"]:
-                key = str(candidate["candidate_key"])
-                candidates.append(
-                    {
-                        "candidate_key": key,
-                        "member_signature_ids": members[key],
-                        "exemplars": [{"signature_id": sid} for sid in exemplar_ids[key]],
-                    }
-                )
-            resolved[id(item)] = {**item, "candidates": candidates}
-        seed_digests[block] = spec["seeds_sha256"]
-    return [resolved.get(id(item), item) for item in items], seed_digests

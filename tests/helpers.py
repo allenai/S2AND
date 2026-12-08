@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import json
 import math
 import os
 import shutil
@@ -43,10 +44,13 @@ def pairwise_training_args(
 
     matrix_work_dir = tmp_path / "matrix_work"
     matrix_work_dir.mkdir(exist_ok=True)
+    fixed_parameters = tmp_path / "fixed_parameters.json"
+    recipe = {"num_leaves": 4, "n_estimators": 5, "min_child_samples": 1}
+    fixed_parameters.write_text(json.dumps({"main": recipe, "nameless": recipe}), encoding="utf-8")
     values = {
         "run_full": True,
         "output_dir": output_dir or tmp_path / "production_model_v9.9",
-        "n_iter": 1,
+        "fixed_parameters": fixed_parameters,
         "n_jobs": 1,
         "chunk_size": 8,
         "train_pairs_size": 4,

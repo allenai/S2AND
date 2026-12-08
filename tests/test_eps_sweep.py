@@ -424,3 +424,64 @@ def test_eps_sweep_rejects_sealed_dataset_before_reference_collection(
     monkeypatch.setattr(orcid_b3, "read_reference", reject_read)
     with pytest.raises(ValueError, match="^Dataset 'dummy' is not in the frozen eps_cal pool$"):
         sweep.run(args)
+
+
+@pytest.mark.parametrize(
+    ("extra", "error"),
+    [
+        (("--role=dev_test",), None),
+        (("--role=final_test", "--eps-values", "0.38"), None),
+        (("--role=final_test", "--eps-values", "0.38", "0.40"), "--role final_test is one sealed look"),
+    ],
+    ids=["dev-test-grid", "final-test-one-eps", "final-test-grid"],
+)
+def test_sweep_role_accepts_evaluation_roles_and_seals_final_test(extra: tuple[str, ...], error: str | None) -> None:
+    args = sweep.parse_args(_cli(*extra))
+    if error is None:
+        sweep._validate_args(args)
+        # A sealed look never adds the model's own EPS to the requested value.
+        if args.role == "final_test":
+            assert sweep._eps_values(args, 0.5) == [0.38]
+    else:
+        with pytest.raises(ValueError, match=error):
+            sweep._validate_args(args)
+
+
+def test_sweep_role_rejects_fit_pool_and_blocks_from_another_role(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(SystemExit):
+        sweep.parse_args(_cli("--role=fit_pool"))
+    roles = tmp_path / "roles.json"
+    write_json(roles, assign_block_roles([BlockSpec("dummy", 2)], {"final_test": 1}))
+    args = sweep.parse_args(
+        _cli(f"--block-role-assignments={roles}", f"--output-dir={tmp_path / 'out'}", "--role=dev_test")
+    )
+    monkeypatch.setattr(orcid_b3, "read_reference", lambda *a, **k: pytest.fail("reached reference collection"))
+    with pytest.raises(ValueError, match="not in the frozen dev_test pool"):
+        sweep.run(args)
+
+
+@pytest.mark.parametrize("max_subblocks", [None, 1], ids=["full-block", "smoke-limit"])
+def test_bulk_totals_count_subblocks_without_gold(max_subblocks: int | None) -> None:
+    args = argparse.Namespace(route="bulk", max_subblocks=max_subblocks)
+    selected = {"a|subblock=x": ["s1", "s2"]}
+    every = {**selected, "a|subblock=y": ["s3", "s4"]}
+    clustered = sweep._clustered_subblocks(args, selected, every)
+    labels = {"a|subblock=x": [0, 1], "a|subblock=y": [0, 0]}
+    blocks = {key: sweep.CachedBlockClusters(key, members, {0.4: labels[key]}) for key, members in clustered.items()}
+    assignments = sweep._cluster_assignments_for_eps(eps=0.4, cluster_blocks=blocks)
+    totals = sweep._full_block_totals(assignments, limited=max_subblocks is not None)
+    if max_subblocks is None:
+        assert totals == {"total_clusters": 3, "total_signatures": 4}
+    else:
+        assert set(clustered) == set(selected)
+        assert totals == {"total_clusters": None, "total_signatures": None}
+
+
+def test_unscored_zero_gold_row_preserves_full_block_totals() -> None:
+    row = sweep._score_or_empty({}, {"s1": "c0", "s2": "c1"}, 0.38)
+    totals = sweep._full_block_totals({"s1": "c0", "s2": "c1"}, limited=False)
+    assert row["f1"] is None
+    assert row["reference_signatures"] == 0
+    assert totals == {"total_clusters": 2, "total_signatures": 2}

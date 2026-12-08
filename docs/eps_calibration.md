@@ -1,15 +1,18 @@
 # Giant-block EPS review
 
-For 1.5, run the standalone `sweep_eps_on_linking_gold.py` on the frozen calibration blocks.
-Review the clustering threshold (EPS), then use `apply_reviewed_eps.py` to stamp the complete model.
+For 1.5, a routine release pins EPS at 0.38. Run the standalone `sweep_eps_on_linking_gold.py` when
+an upgrade may move EPS, or to replay full-block assignments for the acceptance card. Then use
+`apply_reviewed_eps.py` to stamp the complete model.
 [Production EPS review](v15_training_design.md#review-production-eps) · [Release runbook](release.md#stage-2-train-review-and-stamp)
 
 ## Freeze the inputs
 
 Use a complete calibrated candidate model, an Arrow collection that directly declares each
 calibration dataset, and the frozen block-role assignments. Pass the identity evidence manifest
-for ledger-backed assignments. Run the sweep for datasets in the `eps_cal` role. The identity
-ledger supplies eligible ORCID labels and excludes records assigned to other roles from scoring.
+for ledger-backed assignments. `--role` names the frozen role every dataset must hold: `eps_cal`
+(the default) to choose a moved EPS, `dev_test` for upgrade experiments, or `final_test` for the one
+sealed look. A `final_test` run takes exactly one `--eps-values` value. The sweep never scores `fit_pool`.
+The identity ledger supplies eligible ORCID labels and excludes records assigned to other roles from scoring.
 
 The primary B3 curve uses repeated ORCID identities. The singleton-inclusive curve adds
 one-record identities and reveals additional merge errors. Unknown identities still participate
@@ -17,9 +20,7 @@ in clustering. ORCIDs stay hidden from pairwise features, constraints, subblocki
 
 ## Run the sweep
 
-Set `$Dataset` to an `eps_cal` dataset key from the Arrow root manifest and use fresh output
-directories. Set `$N` and `$RamBytes` to the approved allocations and `$BatchingThreshold` to
-the production limit.
+Set `$Dataset` to a dataset key matching `--role` (`eps_cal`, `dev_test`, or `final_test`) from the Arrow root manifest and use fresh output directories. Set `$N` and `$RamBytes` to the approved allocations and `$BatchingThreshold` to the production limit.
 
 ~~~powershell
 uv run --offline --no-sync python scripts/eps/sweep_eps_on_linking_gold.py `
@@ -40,6 +41,30 @@ The production route reuses native bulk linkage trees across EPS values before r
 corrections and linker attachment. The candidate's close-pair bonus applies throughout the sweep.
 Use `plot_b3_eps_sweeps.py` to inspect `eps_b3.tsv` and `eps_b3_with_singletons.tsv`.
 `eps_b3_bulk_only.tsv` shows the production run before linker attachment.
+
+Both curves end with `total_clusters` and `total_signatures`, the predicted clusters and signatures of
+the full block at each EPS. Use them to match cluster counts between models. A bulk-route run without
+`--max-subblocks` clusters subblocks that hold no gold too, so the totals cover the full block. A
+`--max-subblocks` smoke run leaves both columns empty.
+
+## Compare two models
+
+Write full-block assignments with `--write-assignments` for both models on the same requests. Because
+per-dataset sweeps share the `assignments_eps_*.parquet` filename, build a `{"blocks": {block: file}}`
+manifest for each arm (or place `<block>.parquet` files in one directory) and score them with
+`compare_assignments.py`, which checks that both sides hold the exact frozen block set and signature IDs
+and reports the [acceptance card](release.md#acceptance-card) rows pooled and per freeze size band.
+
+~~~powershell
+uv run --offline --no-sync python -m scripts.eps.compare_assignments `
+  --candidate $CandidateManifest --incumbent $IncumbentManifest `
+  --identity-evidence $Evidence --block-role-assignments $Roles --role dev_test `
+  --arrow-root $ArrowRoot --output-json "$EpsRun/compare.json"
+~~~
+
+Pass `--external-labels` instead of the ledger to score a parquet of `signature_id` and `orcid`.
+`--large-merge-pairs` (default 5,000) and `--min-fragment-size` (default 20) configure the large-join and
+snowball-merge census.
 
 ## Apply the reviewed settings
 

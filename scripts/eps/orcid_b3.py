@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
-import json
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -16,9 +14,9 @@ import pyarrow.ipc as ipc
 
 from s2and.arrow_inputs import ArrowDataset
 from s2and.text import normalize_orcid
-from scripts.common.block_roles import BLOCK_BINDINGS_FIELD, BlockRoles, load_block_roles, normalize_block_key
+from scripts.common.block_roles import BLOCK_BINDINGS_FIELD, BlockRoles, normalize_block_key
 from scripts.common.block_roles import ROLE_SHA256_FIELD as BLOCK_ROLE_SHA256_FIELD
-from scripts.common.identity_ledger import IdentityLedger, ledger_for_roles
+from scripts.common.identity_ledger import IdentityLedger
 from scripts.common.orcid_references import EXCLUDED_ORCID_GROUPS, read_external_reference_identity_evidence
 
 REFERENCE_POLICY_ALL_IDENTITIES = "all_reference_identities_block_disjoint"
@@ -178,80 +176,3 @@ def score_assignments(reference: Mapping[str, str], assignments: Mapping[str, st
         "reference_coverage": count / len(reference),
         "scored_reference_groups": len(truth_sizes),
     }
-
-
-def score_block_role(
-    arrow_dataset: ArrowDataset,
-    block: str,
-    *,
-    roles_path: Path,
-    role: str,
-    assignments: Mapping[str, str],
-    eps: float,
-    external_labels: Mapping[str, str] | None = None,
-    identity_evidence: Path | None = None,
-) -> dict[str, Any]:
-    """Score B3 on the frozen role reference for one assigned block."""
-    roles = load_block_roles(roles_path)
-    ledger = ledger_for_roles(identity_evidence, roles)
-    if roles.role_for(block) != role:
-        raise ValueError(f"Block {block!r} is outside role {role!r}")
-    reference = read_reference(
-        arrow_dataset,
-        block,
-        external_labels=external_labels,
-        block_roles=roles,
-        require_repeated=False,
-        ledger=ledger,
-    )
-    if unmatched := reference.stats.get("external_labels_unmatched", 0):
-        raise ValueError(f"Unmatched external ORCID labels for {block!r}: {unmatched}")
-    if missing := reference.with_singletons.keys() - assignments.keys():
-        raise ValueError(f"Incomplete ORCID reference coverage for {block!r}: missing {len(missing)} assignments")
-    return {
-        "block": normalize_block_key(block),
-        "role": role,
-        "reference": reference.stats,
-        "repeated": (score_assignments(reference.repeated, assignments, eps) if reference.repeated else None),
-        "with_singletons": score_assignments(reference.with_singletons, assignments, eps),
-    }
-
-
-def main(argv: list[str] | None = None) -> int:
-    """Score stored assignments against a frozen-role reference."""
-    parser = argparse.ArgumentParser(description=main.__doc__)
-    parser.add_argument("--identity-evidence", type=Path)
-    parser.add_argument("--block-role-assignments", type=Path, required=True)
-    parser.add_argument("--role", required=True)
-    parser.add_argument("--block", required=True)
-    parser.add_argument("--arrow-dir", type=Path, required=True)
-    parser.add_argument("--assignments-json", type=Path, required=True, help="Map signature IDs to predicted clusters.")
-    parser.add_argument("--external-labels", type=Path)
-    parser.add_argument("--eps", type=float, required=True)
-    args = parser.parse_args(argv)
-    assignments = json.loads(args.assignments_json.read_text(encoding="utf-8"))
-    if not isinstance(assignments, dict) or any(
-        not key or not isinstance(value, str) or not value for key, value in assignments.items()
-    ):
-        raise ValueError("Expected a JSON object mapping signature IDs to nonempty cluster IDs")
-    with ArrowDataset.open(args.arrow_dir) as arrow:
-        report = score_block_role(
-            arrow,
-            args.block,
-            roles_path=args.block_role_assignments,
-            role=args.role,
-            assignments=assignments,
-            eps=args.eps,
-            identity_evidence=args.identity_evidence,
-            external_labels=(
-                load_external_reference_labels(args.external_labels, dataset=args.block)
-                if args.external_labels
-                else None
-            ),
-        )
-    print(json.dumps(report, sort_keys=True, indent=2, allow_nan=False))
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

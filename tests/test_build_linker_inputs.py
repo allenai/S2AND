@@ -17,7 +17,6 @@ from s2and.production_model import pairwise_bundle_binding
 from scripts.common.bundle_hashes import hash_directory
 from scripts.common.distance_policy import DISTANCE_POLICY_VERSION
 from scripts.linker import build_linker_inputs
-from scripts.pairwise.mine_pairwise_pairs import mine_pairs, read_fit_pool_inputs
 from tests.stage0_world import build_stage0_world
 from tests.test_giant_eps_release import _complete_model
 from tests.test_production_model import _write_json_and_refresh_checksum
@@ -96,17 +95,6 @@ def test_fit_pool_predicts_only_non_queries_and_rejects_stale_assignments(
     calls.clear()
     assert build_linker_inputs.build_linker_inputs(*args, **settings) == counts
     assert not calls
-
-    output_pairs = tmp_path / "pairs.csv"
-    mine_pairs(
-        world.roles_path,
-        read_fit_pool_inputs(world.ledger, inputs),
-        output_pairs,
-        identity_evidence=world.evidence_path,
-    )
-    pairs = pd.read_csv(output_pairs)
-    assert not pairs.empty
-    assert queries.isdisjoint(set(pairs["signature_id_1"]) | set(pairs["signature_id_2"]))
 
     pd.concat([rows, pd.DataFrame({"signature_id": sorted(queries), "component_key": "fixture"})]).to_parquet(partition)
     receipt_path = partition.with_name("manifest.json")

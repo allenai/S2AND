@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import csv
 import json
 import os
 import tarfile
-from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from types import ModuleType
@@ -18,23 +16,20 @@ import pytest
 from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
 from s2and.arrow_tables import write_cluster_seeds_arrow, write_name_counts_index
-from s2and.incremental_linking.contracts import canonical_json_digest
 from s2and.incremental_linking.feature_block import write_arrow_ipc_table
 from s2and.production_model import load_production_model
-from scripts.common.block_roles import BLOCK_BINDINGS_FIELD, ROLE_SHA256_FIELD, load_block_roles
+from scripts.common.block_roles import ROLE_SHA256_FIELD, load_block_roles
 from scripts.common.identity_ledger import IdentityLedger, ledger_for_roles, load_identity_evidence
-from scripts.common.linker_seeds import GATE_SEED_DIGESTS, members_by_component
-from scripts.eps import apply_reviewed_eps, orcid_b3, sweep_eps_on_linking_gold
+from scripts.common.linker_seeds import members_by_component
+from scripts.eps import apply_reviewed_eps, sweep_eps_on_linking_gold
 from scripts.intake import (
     assign_block_roles,
     build_freeze_input,
     build_identity_evidence,
     requests_to_datasets,
 )
-from scripts.judging import gate_exemplars, review_packets
 from scripts.linker import build_linker_inputs, build_linker_task_tables
 from scripts.linker.train_linker_and_finalize import _validate_frozen_task_bindings
-from scripts.pairwise import mine_pairwise_pairs
 from tests.helpers import request_bundle
 from tests.test_giant_eps_release import _complete_model
 from tests.test_identity_ledger import DEPOSITED, GOLD, HOLDOUT
@@ -169,320 +164,6 @@ def gate_packet_inputs(tmp_path: Path) -> tuple[str, IdentityLedger, Path]:
         },
     )
     return block, ledger, task
-
-
-def test_gate_controls_show_verified_identity(
-    tmp_path: Path, gate_packet_inputs: tuple[str, IdentityLedger, Path]
-) -> None:
-    block, ledger, task = gate_packet_inputs
-    view = ledger.for_block(block)
-    natural = {
-        "block_key": block,
-        "source_id": "natural",
-        "query": {"signature_id": "13-0", "title": "Study 13"},
-        "candidates": [{"candidate_key": "other"}],
-    }
-    controls = [
-        {
-            **natural,
-            "source_id": f"control-{i}",
-            "query": {"signature_id": "14-0" if i % 2 else "13-0", "title": "Study"},
-        }
-        for i in range(10)
-    ]
-    controls.append({**controls[0], "source_id": "mixed", "candidates": [{"candidate_key": "mixed"}]})
-    key = tmp_path / "key.json"
-    summary = review_packets.build_blind_linker_packets(
-        queries=[natural],
-        control_queries=controls,
-        block_roles=ledger.roles,
-        ledger=ledger,
-        allowed_roles={"gate_thresh"},
-        linker_task_manifest=task,
-        output_dir=tmp_path / "packets",
-        answer_key_path=key,
-    )
-    assert summary["control_items"] == 10
-    assert summary["excluded_controls"] == 1
-    assert view.eligibility("25-0").score_orcid is None
-    for item, line in zip(
-        json.loads(key.read_text())["items"],
-        next((tmp_path / "packets/packets").glob("*.jsonl")).read_text().splitlines(),
-        strict=True,
-    ):
-        exemplars = json.loads(line)["candidates"][0]["exemplars"]
-        expected = [25, 11, 21, 22] if item["is_control"] else [21, 22, 23, 24]
-        assert [paper["title"] for paper in exemplars] == [f"Study {pid}" for pid in expected]
-
-
-def test_gate_control_exemplars_check_the_frozen_dataset(
-    gate_packet_inputs: tuple[str, IdentityLedger, Path],
-) -> None:
-    block, ledger, task = gate_packet_inputs
-    manifest = json.loads(task.read_text(encoding="utf-8"))
-    spec = manifest["tables"]["gate_thresh"]["blocks"][block]
-    datasets = ledger.evidence.snapshot_root / "datasets"
-    foreign_dir = next(path for path in datasets.iterdir() if path != Path(spec["arrow_dir"]))
-    with ArrowDataset.open(foreign_dir) as foreign:
-        spec.update(arrow_dir=str(foreign_dir), arrow_generation_id=foreign.generation_id)
-    _json(task, manifest)
-    items = [{"block_key": block, "candidates": [{"candidate_key": "other"}]}]
-    with pytest.raises(ValueError, match="Identity evidence was built for a different dataset generation"):
-        review_packets.resolve_gate_exemplars(items, ledger.roles, task, control_ledger=ledger)
-
-
-def test_mixed_role_packet_resolves_fit_controls_from_frozen_papers(
-    tmp_path: Path, gate_packet_inputs: tuple[str, IdentityLedger, Path]
-) -> None:
-    gate, ledger, task = gate_packet_inputs
-    natural = {
-        "block_key": gate,
-        "source_id": "gate",
-        "query": {"signature_id": "13-0"},
-        "candidates": [{"candidate_key": "other"}],
-    }
-    controls = [
-        {
-            "block_key": "a lovelace",
-            "source_id": f"fit-{index}",
-            "query": {"signature_id": "3-0" if index % 2 else "2-0", "title": "Caller query"},
-            "candidates": [
-                {
-                    "candidate_key": "fit",
-                    "member_signature_ids": ["1-0"],
-                    "exemplars": [{"signature_id": "1-0", "title": "Caller exemplar"}],
-                }
-            ],
-        }
-        for index in range(10)
-    ]
-    output = tmp_path / "mixed"
-    review_packets.build_blind_linker_packets(
-        queries=[natural],
-        control_queries=controls,
-        block_roles=ledger.roles,
-        ledger=ledger,
-        allowed_roles={"gate_thresh", "fit_pool"},
-        linker_task_manifest=task,
-        output_dir=output,
-    )
-    records = [
-        json.loads(line) for path in (output / "packets").glob("*.jsonl") for line in path.read_text().splitlines()
-    ]
-    fit = [record for record in records if record["block_key"] == "a lovelace"]
-    assert len(fit) == 10
-    for record in fit:
-        assert record["query"]["title"] == "Study"
-        assert record["candidates"][0]["exemplars"][0]["title"] == "Study"
-
-
-def test_gate_scorer_rejects_old_votes_for_swapped_query_display(
-    tmp_path: Path, gate_packet_inputs: tuple[str, IdentityLedger, Path]
-) -> None:
-    block, ledger, task = gate_packet_inputs
-    output = tmp_path / "packet"
-    report = review_packets.build_blind_linker_packets(
-        queries=[
-            {
-                "block_key": block,
-                "source_id": "swapped-query",
-                "query": {
-                    "signature_id": "13-0",
-                    "paper_id": "11",
-                    "title": "Study 11",
-                    "venue": "Venue 11",
-                    "year": 2011,
-                    "authors": ["G Schneider 11"],
-                    "coauthors": ["Caller input"],
-                    "abstract": "Caller input",
-                },
-                "candidates": [{"candidate_key": "other"}],
-            }
-        ],
-        block_roles=ledger.roles,
-        ledger=ledger,
-        allowed_roles={"gate_thresh"},
-        linker_task_manifest=task,
-        output_dir=output,
-        control_fraction=0,
-    )
-    key = Path(report["answer_key_path"])
-    display = json.loads((output / report["shards"][0]).read_text(encoding="utf-8"))
-    assert display["query"] == {
-        "title": "Study 13",
-        "venue": "Venue 13",
-        "year": 2013,
-        "authors": ["G Schneider 13"],
-        "author_name": "g schneider",
-        "affiliations": [],
-    }
-    wrong_display = {**display, "query": {**display["query"], "title": "Study 11"}}
-    votes = {"item_id": display["item_id"], "candidate_verdicts": {"C1": "same"}}
-    judges = [(family, tmp_path / f"{family}.jsonl", key) for family in ("one", "two")]
-    for payload in (votes, {**votes, "display_sha256": canonical_json_digest(wrong_display)}):
-        for _, path, _ in judges:
-            _json(path, payload)
-        with pytest.raises(ValueError, match="display hash"):
-            review_packets.score_judges(judges, ledger=ledger)
-    for _, path, _ in judges:
-        _json(path, {**votes, "display_sha256": canonical_json_digest(display)})
-    assert len(review_packets.score_judges(judges, ledger=ledger)["cross_family_agreement"]) == 1
-
-
-def test_gate_scorer_rejects_keys_from_different_frozen_seeds(
-    tmp_path: Path, gate_packet_inputs: tuple[str, IdentityLedger, Path]
-) -> None:
-    # A candidate key names different members under another seed set, so votes would not be comparable.
-    block, ledger, task = gate_packet_inputs
-    output = tmp_path / "packet"
-    report = review_packets.build_blind_linker_packets(
-        queries=[
-            {
-                "block_key": block,
-                "source_id": "gate",
-                "query": {"signature_id": "13-0"},
-                "candidates": [{"candidate_key": "other"}],
-            }
-        ],
-        block_roles=ledger.roles,
-        ledger=ledger,
-        allowed_roles={"gate_thresh"},
-        linker_task_manifest=task,
-        output_dir=output,
-        control_fraction=0,
-    )
-    key = Path(report["answer_key_path"])
-    payload = json.loads(key.read_text(encoding="utf-8"))
-    assert set(payload[GATE_SEED_DIGESTS]) == {block}
-    other_key = _json(key.with_name("other-key.json"), {**payload, GATE_SEED_DIGESTS: {block: "0" * 64}})
-    display = json.loads((output / report["shards"][0]).read_text(encoding="utf-8"))
-    votes = {
-        "item_id": display["item_id"],
-        "display_sha256": canonical_json_digest(display),
-        "candidate_verdicts": {"C1": "same"},
-    }
-    judges = [
-        ("one", _json(tmp_path / "one.jsonl", votes), key),
-        ("two", _json(tmp_path / "two.jsonl", votes), other_key),
-    ]
-    with pytest.raises(ValueError, match="same frozen seed assignments"):
-        review_packets.score_judges(judges, ledger=ledger)
-    assert len(review_packets.score_judges([*judges[:1], ("two", judges[1][1], key)], ledger=ledger)["judges"]) == 2
-
-
-@pytest.mark.parametrize("control", [False, True])
-def test_gate_builder_rejects_query_hidden_in_candidate_members(
-    tmp_path: Path, gate_packet_inputs: tuple[str, IdentityLedger, Path], control: bool
-) -> None:
-    block, ledger, task = gate_packet_inputs
-    natural = {
-        "block_key": block,
-        "source_id": "natural",
-        "query": {"signature_id": "13-0"},
-        "candidates": [{"candidate_key": "other"}],
-    }
-    overlap = {**natural, "source_id": "overlap", "query": {"signature_id": "25-0"}}
-    with pytest.raises(ValueError, match="query.*member of candidate"):
-        review_packets.build_blind_linker_packets(
-            queries=[natural if control else overlap],
-            control_queries=[overlap] if control else (),
-            block_roles=ledger.roles,
-            ledger=ledger,
-            allowed_roles={"gate_thresh"},
-            linker_task_manifest=task,
-            output_dir=tmp_path / "packet",
-            control_fraction=0,
-        )
-
-
-def test_score_gate_key_after_unrelated_control_change(
-    tmp_path: Path, gate_packet_inputs: tuple[str, IdentityLedger, Path]
-) -> None:
-    block, ledger, task = gate_packet_inputs
-    control_block = "a lovelace"
-    fit_block = "p dirac"
-    key = tmp_path / "key.json"
-    review_packets.build_blind_linker_packets(
-        queries=[
-            {
-                "block_key": block,
-                "source_id": "gate",
-                "query": {"signature_id": "13-0"},
-                "candidates": [{"candidate_key": "other"}],
-            }
-        ],
-        block_roles=ledger.roles,
-        ledger=ledger,
-        allowed_roles={"gate_thresh"},
-        linker_task_manifest=task,
-        output_dir=tmp_path / "packets",
-        answer_key_path=key,
-        control_fraction=0,
-    )
-    roles = replace(
-        ledger.roles,
-        block_to_role={**ledger.roles.block_to_role, fit_block: "fit_pool"},
-        source_splits={**ledger.roles.source_splits, fit_block: "development"},
-        evidence_blocks={**ledger.roles.evidence_blocks, fit_block: "d" * 64, control_block: "a" * 64},
-        block_orcids={**ledger.roles.block_orcids, fit_block: frozenset(), control_block: frozenset({DEPOSITED})},
-        identity_roles={**ledger.roles.identity_roles, DEPOSITED: frozenset({"fit_pool"})},
-    )
-    payload = json.loads(key.read_text())
-    gate_item = payload["items"][0]
-    control = {
-        **gate_item,
-        "item_id": "control",
-        "source_id": "control",
-        "block_key": control_block,
-        "is_control": True,
-        "metadata": {"gold_candidate_keys": []},
-    }
-    payload["items"].append(control)
-    payload[BLOCK_BINDINGS_FIELD] = roles.bindings_for({block, control_block})
-    _json(key, payload)
-    judges = []
-    for family in ("one", "two"):
-        verdicts = tmp_path / f"{family}.jsonl"
-        verdicts.write_text(
-            "".join(
-                json.dumps(
-                    {
-                        "item_id": row["item_id"],
-                        "display_sha256": row["display_sha256"],
-                        "candidate_verdicts": {"C1": "different"},
-                    }
-                )
-                + "\n"
-                for row in (gate_item, control)
-            ),
-            encoding="utf-8",
-        )
-        judges.append((family, verdicts, key))
-    before = review_packets.score_judges(judges, ledger=replace(ledger, roles=roles))
-    assert before["judges"][0]["overall"]["control_requests"] == 1
-    changed = replace(roles, evidence_blocks={**roles.evidence_blocks, control_block: "b" * 64})
-    after = review_packets.score_judges(judges, ledger=replace(ledger, roles=changed))
-    assert after["judges"][0]["overall"]["control_requests"] == 0
-
-    fit_key = _json(
-        tmp_path / "fit-key.json",
-        {
-            "packet_type": "linker",
-            "shards": payload["shards"],
-            "items": [{**gate_item, "block_key": fit_block, "source_id": "fit"}, control],
-            BLOCK_BINDINGS_FIELD: roles.bindings_for({fit_block, control_block}),
-        },
-    )
-    fit_judges = []
-    for family, original, _ in judges:
-        path = tmp_path / f"{family}-fit.jsonl"
-        path.write_bytes(original.read_bytes())
-        fit_judges.append((family, path, fit_key))
-    combined = review_packets.score_judges([*judges, *fit_judges], ledger=replace(ledger, roles=changed))
-    assert [judge["overall"]["control_requests"] for judge in combined["judges"]] == [0, 0, 0, 0]
-    changed_fit = replace(changed, evidence_blocks={**changed.evidence_blocks, fit_block: "e" * 64})
-    with pytest.raises(ValueError, match="judging key block provenance"):
-        review_packets.score_judges([*judges, *fit_judges], ledger=replace(ledger, roles=changed_fit))
 
 
 def test_stage_zero_commands_use_one_ledger_and_production_requests(
@@ -720,110 +401,9 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     assert all(
         row["label"] is None and not row["candidate_gold_scored"] and not row["query_gold_scored"] for row in rows
     )
-    genuine = next(row for row in rows if row["candidate_component_key"] == "mixed")
-    candidate = genuine["candidate_component_key"]
-    query = genuine["query_signature_id"]
-    exemplar = "501-0"
-    assert not ledger.for_block(gate).eligibility(exemplar).fit_ok
+    assert any(row["candidate_component_key"] == "mixed" for row in rows)
+    assert not ledger.for_block(gate).eligibility("501-0").fit_ok
     vetoed_components = {"seed-502", "seed-503"}
-    other = next(
-        row["candidate_component_key"]
-        for row in rows
-        if row["query_signature_id"] == query and row["candidate_component_key"] not in vetoed_components | {candidate}
-    )
-    other_exemplar = next(sid for sid, component in seed_map.items() if component == other)
-    blind_items = _json(
-        tmp_path / "blind-items.json",
-        [
-            {
-                "source_id": "request",
-                "block_key": gate,
-                "query": {"signature_id": query, "paper_id": query.split("-")[0], "title": "Study"},
-                "candidates": [
-                    {
-                        "candidate_key": candidate,
-                        "exemplars": [
-                            {"signature_id": query, "paper_id": query.split("-")[0], "title": "Mislabeled exemplar"}
-                        ],
-                    },
-                    {
-                        "candidate_key": other,
-                        "exemplars": [
-                            {"signature_id": other_exemplar, "paper_id": other_exemplar.split("-")[0], "title": "Study"}
-                        ],
-                    },
-                ],
-            }
-        ],
-    )
-    natural_item = json.loads(blind_items.read_text())[0]
-    resolved, _ = gate_exemplars.resolve_gate_exemplars(
-        [natural_item], roles, tasks / build_linker_task_tables.TASK_MANIFEST
-    )
-    assert resolved[0]["candidates"][0]["member_signature_ids"] == ("501-0", "500-0")
-    assert resolved[0]["candidates"][0]["exemplars"] == [{"signature_id": "501-0"}, {"signature_id": "500-0"}]
-    for sid in ("502-0", "503-0"):
-        vetoed_key = seed_map[sid]
-        bad_candidate = {"candidate_key": vetoed_key, "member_signature_ids": [], "exemplars": []}
-        with pytest.raises(ValueError, match="vetoed identity"):
-            review_packets.build_blind_linker_packets(
-                queries=[{**natural_item, "candidates": [bad_candidate]}],
-                ledger=ledger,
-                block_roles=roles,
-                allowed_roles={"gate_thresh"},
-                linker_task_manifest=tasks / build_linker_task_tables.TASK_MANIFEST,
-                output_dir=tmp_path / "vetoed-packet",
-            )
-    blind_key_path = tmp_path / "gate-key.json"
-    _run(
-        review_packets,
-        "build",
-        *binding,
-        "--allowed-role",
-        "gate_thresh",
-        "--packet-type",
-        "linker",
-        "--items-json",
-        blind_items,
-        "--linker-task-manifest",
-        tasks / build_linker_task_tables.TASK_MANIFEST,
-        "--output-dir",
-        tmp_path / "gate-packets",
-        "--answer-key-path",
-        blind_key_path,
-        "--control-fraction",
-        "0",
-    )
-    packet = json.loads(next((tmp_path / "gate-packets/packets").glob("*.jsonl")).read_text())
-    assert all(paper["title"] != "Mislabeled exemplar" for c in packet["candidates"] for paper in c["exemplars"])
-    answer_key = json.loads(blind_key_path.read_text())
-    (item,) = answer_key["items"]
-    verdicts = {
-        slot: "same" if key == candidate else "different" for slot, key in item["slot_to_candidate_key"].items()
-    }
-    audit_slots = {slot: key for slot, key in item["slot_to_candidate_key"].items() if key == other}
-    audit_key = _json(
-        tmp_path / "audit-key.json", {**answer_key, "items": [{**item, "slot_to_candidate_key": audit_slots}]}
-    )
-    blind_judges = []
-    display_hash = canonical_json_digest(packet)
-    for family in ("sol", "claude"):
-        verdict_path = _json(
-            tmp_path / f"gate-{family}.jsonl",
-            {"item_id": item["item_id"], "display_sha256": display_hash, "candidate_verdicts": verdicts},
-        )
-        blind_judges.extend(["--judge", family, verdict_path, blind_key_path])
-    audit_verdict = _json(
-        tmp_path / "gate-audit.jsonl",
-        {
-            "item_id": item["item_id"],
-            "display_sha256": display_hash,
-            "candidate_verdicts": {slot: verdicts[slot] for slot in audit_slots},
-        },
-    )
-    blind_judges.extend(["--judge", "audit", audit_verdict, audit_key])
-    judged_path = tmp_path / "gate-judgments.json"
-    _run(review_packets, "score", *binding, *blind_judges, "--output-json", judged_path)
     gate_table = pq.read_table(tasks / "gate_thresh.parquet").to_pandas()
     task_manifest = json.loads((tasks / build_linker_task_tables.TASK_MANIFEST).read_text())
     assert set(task_manifest["tables"]) == {"fit_pool", "gate_thresh"}
@@ -833,73 +413,10 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     assert gate_table["candidate_has_vetoed_identity"].equals(
         gate_table["candidate_component_key"].isin(vetoed_components)
     )
-    # Both judged requests reach the frozen table, and both candidates that mix gold identities stay marked.
+    # Both requested queries reach the frozen table, and both candidates that mix gold identities stay marked.
     gate_counts = task_manifest["tables"]["gate_thresh"]["blocks"][gate]["counts"]
     assert gate_counts["requested_queries"] == 2
     assert int(gate_table["candidate_gold_mixed"].sum()) == gate_counts["mixed_candidate_rows"] == 2
-
-    pairs = tmp_path / "pairs.csv"
-    _run(
-        mine_pairwise_pairs,
-        *binding,
-        "--block-inputs",
-        inputs / "inputs.json",
-        "--pairs-per-block",
-        "10",
-        "--output",
-        pairs,
-    )
-    with pairs.open(encoding="utf-8", newline="") as handle:
-        mined = list(csv.DictReader(handle))
-    assert not mined
-
-    paper = {"paper_id": "201", "signature_id": "201-0", "name": "B Ross", "title": "Study"}
-    items = _json(
-        tmp_path / "items.json",
-        [
-            {
-                "source_id": "comparison",
-                "block_key": "b ross",
-                "paper_a": paper,
-                "paper_b": {**paper, "signature_id": "202-0"},
-            }
-        ],
-    )
-    review = tmp_path / "review"
-    answer_key = tmp_path / "key.json"
-    _run(
-        review_packets,
-        "build",
-        *binding,
-        "--allowed-role",
-        "eps_cal",
-        "--packet-type",
-        "pair",
-        "--items-json",
-        items,
-        "--output-dir",
-        review,
-        "--answer-key-path",
-        answer_key,
-        "--control-fraction",
-        "0",
-    )
-    key = json.loads(answer_key.read_text())
-    assert {row["source_id"] for row in key["items"]} == {"comparison"}
-    judge_paths = []
-    for family in ("sol", "claude"):
-        verdict = tmp_path / f"{family}.jsonl"
-        _json(
-            verdict,
-            {
-                "item_id": key["items"][0]["item_id"],
-                "display_sha256": key["items"][0]["display_sha256"],
-                "verdict": "same",
-            },
-        )
-        judge_paths.extend(["--judge", family, verdict, answer_key])
-    mixed_report = tmp_path / "gate-and-pair-judgments.json"
-    _run(review_packets, "score", *binding, *blind_judges, *judge_paths, "--output-json", mixed_report)
 
     eps_root = tmp_path / "eps"
     eps_output = eps_root / "b_ross"
@@ -926,21 +443,6 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         "0.38",
     )
     assert set(pq.read_table(eps_output / "orcid_reference.parquet")["signature_id"].to_pylist()) == {"201-0", "202-0"}
-    b3_assignments = _json(tmp_path / "prediction.json", {"201-0": "cluster", "202-0": "cluster"})
-    _run(
-        orcid_b3,
-        *binding,
-        "--role",
-        "eps_cal",
-        "--block",
-        "b ross",
-        "--arrow-dir",
-        snapshot / "datasets" / "b_ross",
-        "--eps",
-        "0.38",
-        "--assignments-json",
-        b3_assignments,
-    )
     reviewed_model = tmp_path / "reviewed-model"
     _run(apply_reviewed_eps, "--source-model", model, "--output-model", reviewed_model, "--eps", "0.38")
     assert load_production_model(reviewed_model).cluster_model.eps == 0.38
@@ -993,18 +495,6 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     assert {path: sha256_file(path) for path in filenames} == old_files
     with pytest.raises(ValueError, match="master block role assignment"):
         _validate_frozen_task_bindings(task_manifest, newer_roles)
-    newer_judged = tmp_path / "gate-judgments-after-append.json"
-    _run(
-        review_packets,
-        "score",
-        "--identity-evidence",
-        evidence,
-        "--block-role-assignments",
-        appended_path,
-        *blind_judges,
-        "--output-json",
-        newer_judged,
-    )
     raised_targets = _json(
         tmp_path / "raised-targets.json",
         {"fit_pool": 2, "eps_cal": 1, "final_test": 3},

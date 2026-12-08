@@ -1,10 +1,9 @@
-"""Calibrate EPS on validation blocks and score a model on the model plan's outer test."""
+"""Stamp pinned EPS after checking validation blocks, and score a model on the model plan's outer test."""
 
 from __future__ import annotations
 
 import argparse
 import csv
-import gc
 import json
 import math
 import sys
@@ -280,67 +279,6 @@ def _b3_report(
     }
     _validated_unit_interval_metrics(report, label="B3 metric")
     return report
-
-
-class _B3Scorer:
-    """`_b3_report` of many predicted partitions of the same signatures.
-
-    The true partition and unknown-signature mask are prepared once. Both sum
-    per-signature ratios with ``math.fsum`` and neither rounds: EPS selection
-    compares settings that differ by less than a three-decimal step.
-    """
-
-    def __init__(
-        self,
-        true_clusters: Mapping[str, Sequence[str]],
-        signatures: Sequence[str],
-        unknown_signature_ids: frozenset[str] = frozenset(),
-    ) -> None:
-        true_members = _validated_cluster_partition_coverage(dict(true_clusters), dict(true_clusters))[0]
-        if true_members != set(signatures) or len(signatures) != len(true_members):
-            raise ValueError("Predictions do not cover all the signatures!")
-        true_index = {
-            signature: cluster_index
-            for cluster_index, members in enumerate(true_clusters.values())
-            for signature in members
-        }
-        self.known = np.fromiter(
-            (signature not in unknown_signature_ids for signature in signatures), dtype=bool, count=len(signatures)
-        )
-        self.require_known = bool(unknown_signature_ids)
-        self.true_ids = np.fromiter(
-            (true_index[signature] for signature in signatures), dtype=np.int64, count=len(signatures)
-        )[self.known]
-        self.true_cluster_count = len(true_clusters)
-        self.true_sizes = np.bincount(self.true_ids, minlength=self.true_cluster_count)[self.true_ids]
-
-    def report(self, predicted_ids: np.ndarray) -> dict[str, Any]:
-        predicted = np.asarray(predicted_ids, dtype=np.int64)[self.known]
-        count = len(predicted)
-        if count == 0:
-            if self.require_known:
-                raise ValueError("B3 requires at least one known signature")
-            precision = recall = f1 = 0.0
-        else:
-            _, predicted_index = np.unique(predicted, return_inverse=True)
-            predicted_sizes = np.bincount(predicted_index)[predicted_index]
-            _, pair_index, pair_counts = np.unique(
-                predicted_index.astype(np.int64) * self.true_cluster_count + self.true_ids,
-                return_inverse=True,
-                return_counts=True,
-            )
-            intersections = pair_counts[pair_index]
-            precision = math.fsum((intersections / predicted_sizes).tolist()) / count
-            recall = math.fsum((intersections / self.true_sizes).tolist()) / count
-            f1 = 0.0 if precision == 0 or recall == 0 else 2 * precision * recall / (precision + recall)
-        report = {
-            "precision": float(precision),
-            "recall": float(recall),
-            "f1": float(f1),
-            "signature_count": count,
-        }
-        _validated_unit_interval_metrics(report, label="B3 metric")
-        return report
 
 
 def _aggregate_b3(dataset_metrics: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
@@ -662,153 +600,112 @@ def _calibration_preflight(
     return source_bundle, output_bundle, output_report, plan, config, manifest_sha256
 
 
-# Close-pair (bonus, distance) settings that calibration compares; (0, 0) is plain average linkage.
-# Validation B3 is nearly flat across bonus sizes, so the list stays short to avoid fitting noise.
-CLOSE_PAIR_CANDIDATES: tuple[tuple[float, float], ...] = ((0.0, 0.0), (8.0, 0.05))
+def _validation_datasets(plan: ModelPlan) -> list[tuple[str, ModelDataset]]:
+    datasets = [
+        (name, dataset) for name, dataset in sorted(plan.datasets.items()) if dataset.split_mode == "random_blocks"
+    ]
+    if not datasets:
+        raise ValueError("EPS calibration found no random-block validation datasets")
+    return datasets
 
 
-def _compute_eps_calibration_report(
+def _checked_unknown_source(name: str, dataset_spec: ModelDataset, config: Mapping[str, Any]) -> Any:
+    """Return the plan's unknown-signature sidecar after checking it matches the training run."""
+    unknown_source = plan_unknown_signatures(dataset_spec)
+    unknown_bindings = config.get("unknown_signature_inputs")
+    if unknown_bindings is None:
+        if unknown_source.ids:
+            raise ValueError("EPS calibration requires a bundle trained with unknown-signature exclusions")
+    elif not same_unknown_content(unknown_bindings.get(name), unknown_source):
+        raise ValueError(f"Unknown-signature sidecar changed after training for {name!r}")
+    return unknown_source
+
+
+def _checked_validation_blocks(
+    args: argparse.Namespace,
+    name: str,
+    dataset_spec: ModelDataset,
+    arrow_dataset: Any,
+    config: Mapping[str, Any],
+    recorded: Mapping[str, Any],
+    artifacts: ProductionArtifactAuthority,
+    clusterer: Any,
+) -> tuple[Any, dict[str, Any]]:
+    """Load one dataset, check its population matches training, and return its scorable validation blocks."""
+    dataset = load_development_dataset(
+        name,
+        dataset_spec,
+        arrow_dataset,
+        name_tuples=artifacts.name_tuples.pairs,
+        random_seed=int(config["data_random_seed"]),
+        n_jobs=int(args.n_jobs),
+    )
+    require_recorded_population(recorded.get(name), dataset.get_blocks(), name=name)
+    _, val_blocks, _ = dataset.split_cluster_signatures()
+    return dataset, clusterer.filter_blocks(val_blocks)
+
+
+def _pinned_eps_report(
     args: argparse.Namespace,
     source_bundle: Path,
     plan: ModelPlan,
     config: Mapping[str, Any],
     artifacts: ProductionArtifactAuthority,
 ) -> dict[str, Any]:
-    """Score and select a linkage setting on random-block validation data."""
+    """Run every calibration input check, then report the pinned linkage without scoring a grid."""
+    from s2and.production_model import MAX_CLOSE_PAIR_BONUS
+
+    eps = _unit_float(args.pin_eps, label="--pin-eps")
+    bonus, distance = args.pin_close_pair
+    bonus = _number(bonus, label="--pin-close-pair bonus")
+    distance = _unit_float(distance, label="--pin-close-pair distance")
+    if bonus < 0 or bonus > MAX_CLOSE_PAIR_BONUS:
+        raise ValueError(f"--pin-close-pair bonus must be in [0, {MAX_CLOSE_PAIR_BONUS:g}], got {bonus!r}")
+    if bonus == 0:
+        distance = 0.0
+    elif distance <= 0:
+        raise ValueError(f"--pin-close-pair distance must be in (0, 1] when bonus > 0, got {distance!r}")
     recorded = _recorded_populations(source_bundle)
     clusterer = _load_pairwise_staging_model(
         source_bundle,
         expected_eps_calibration="pending",
         expected_artifact_hashes=artifacts.hashes,
     )
-    clusterer.n_jobs = args.n_jobs
-    datasets = [
-        (name, dataset) for name, dataset in sorted(plan.datasets.items()) if dataset.split_mode == "random_blocks"
-    ]
-    if not datasets:
-        raise ValueError("EPS calibration found no random-block validation datasets")
-
+    expected_counts_sha = artifacts.name_counts_index.manifest_sha256
     identities: dict[str, Any] = {}
-    metrics_by_setting: dict[tuple[tuple[float, float], float], dict[str, Any]] = {
-        (close_pair, eps): {} for close_pair in CLOSE_PAIR_CANDIDATES for eps in plan.eps.grid
-    }
-    original_eps = _unit_float(clusterer.cluster_model.eps, label="Source EPS")
-    original_close_pair = (clusterer.cluster_model.close_pair_bonus, clusterer.cluster_model.close_pair_distance)
-    try:
-        for name, dataset_spec in datasets:
-            unknown_source = plan_unknown_signatures(dataset_spec)
-            unknown_bindings = config.get("unknown_signature_inputs")
-            if unknown_bindings is None:
-                if unknown_source.ids:
-                    raise ValueError("EPS calibration requires a bundle trained with unknown-signature exclusions")
-            elif not same_unknown_content(unknown_bindings.get(name), unknown_source):
-                raise ValueError(f"Unknown-signature sidecar changed after training for {name!r}")
-            with open_plan_arrow(dataset_spec) as arrow_dataset:
-                dataset = load_development_dataset(
-                    name,
-                    dataset_spec,
-                    arrow_dataset,
-                    name_tuples=artifacts.name_tuples.pairs,
-                    random_seed=int(config["data_random_seed"]),
-                    n_jobs=int(args.n_jobs),
+    for name, dataset_spec in _validation_datasets(plan):
+        _checked_unknown_source(name, dataset_spec, config)
+        with open_plan_arrow(dataset_spec) as arrow_dataset:
+            arrow_counts = arrow_dataset.name_counts_index
+            observed_counts = None if arrow_counts is None else arrow_counts.manifest_sha256
+            if observed_counts != expected_counts_sha:
+                raise ValueError(
+                    f"Arrow data for {name!r} uses the wrong name-count index: "
+                    f"expected={expected_counts_sha!r} arrow={observed_counts!r}"
                 )
-                require_recorded_population(recorded.get(name), dataset.get_blocks(), name=name)
-                _, val_blocks, _ = dataset.split_cluster_signatures()
-                val_blocks = clusterer.filter_blocks(val_blocks)
-                true_clusters = dataset.construct_cluster_to_signatures(val_blocks)
-                rust_featurizer = build_verified_rust_featurizer(
-                    dataset,
-                    arrow_dataset,
-                    signature_ids={signature for signatures in val_blocks.values() for signature in signatures},
-                    name_counts_manifest_sha256=artifacts.name_counts_index.manifest_sha256,
-                    num_threads=int(args.n_jobs),
-                )
-                seeded = rust_featurizer.with_cluster_seeds(
-                    dataset.cluster_seeds_require, dataset.cluster_seeds_disallow
-                )
-                distances = clusterer.make_distance_matrices_from_rust_featurizer(
-                    val_blocks, seeded, total_ram_bytes=args.total_ram_bytes
-                )
-                identities[name] = {
-                    "block_count": len(val_blocks),
-                    "signature_count": sum(len(signatures) for signatures in val_blocks.values()),
-                }
-                # Each block is linked once per close-pair setting and cut at every EPS, as predict would cut it.
-                # The corrections read their facts from the featurizer that built the distances, as in production.
-                scorer = None
-                for close_pair in CLOSE_PAIR_CANDIDATES:
-                    clusterer.cluster_model.close_pair_bonus, clusterer.cluster_model.close_pair_distance = close_pair
-                    signatures, ids_by_eps = clusterer.predict_eps_grid_from_rust_featurizer(
-                        val_blocks, seeded, distances, plan.eps.grid
-                    )
-                    scorer = scorer or _B3Scorer(true_clusters, signatures, unknown_source.ids)
-                    for eps in plan.eps.grid:
-                        metrics_by_setting[(close_pair, eps)][name] = scorer.report(ids_by_eps[float(eps)])
-                del distances, seeded, rust_featurizer, dataset, val_blocks, true_clusters
-            gc.collect()
-    finally:
-        clusterer.cluster_model.eps = original_eps
-        clusterer.cluster_model.close_pair_bonus, clusterer.cluster_model.close_pair_distance = original_close_pair
-
-    trials: list[dict[str, Any]] = [
-        {
-            "eps": eps,
-            "close_pair_bonus": close_pair[0],
-            "close_pair_distance": close_pair[1],
-            "datasets": metrics,
-            **_aggregate_b3(metrics),
+            _, val_blocks = _checked_validation_blocks(
+                args, name, dataset_spec, arrow_dataset, config, recorded, artifacts, clusterer
+            )
+        identities[name] = {
+            "block_count": len(val_blocks),
+            "signature_count": sum(len(signatures) for signatures in val_blocks.values()),
         }
-        for (close_pair, eps), metrics in metrics_by_setting.items()
-    ]
-    eligible = [
-        trial
-        for trial in trials
-        if trial["signature_weighted"]["f1"] >= plan.eps.minimum_signature_weighted_f1
-        and all(metrics["f1"] >= plan.eps.minimum_dataset_f1 for metrics in trial["datasets"].values())
-    ]
-    if not eligible:
-        raise RuntimeError("No EPS calibration trial met all quality floors")
-    if plan.eps.precision_f1_tolerance > 0:
-        best_f1 = max(trial["signature_weighted"]["f1"] for trial in eligible)
-        # A small F1 loss buys precision: with the close-pair bonus, F1 is flat near its best.
-        selected = max(
-            (
-                trial
-                for trial in eligible
-                if trial["signature_weighted"]["f1"] >= best_f1 - plan.eps.precision_f1_tolerance
-            ),
-            key=lambda trial: (
-                trial["signature_weighted"]["precision"],
-                trial["signature_weighted"]["f1"],
-                -trial["close_pair_bonus"],
-                -trial["eps"],
-            ),
-        )
-        selection_rule = f"highest precision within {plan.eps.precision_f1_tolerance:g} of the best F1 ({best_f1:.6f})"
-    else:
-        # Ties go to the smaller bonus, then the smaller EPS.
-        selected = max(
-            eligible,
-            key=lambda trial: (trial["signature_weighted"]["f1"], -trial["close_pair_bonus"], -trial["eps"]),
-        )
-        selection_rule = "highest signature-weighted F1"
     return {
-        "source_eps": original_eps,
-        "selected_eps": float(selected["eps"]),
-        "selected_close_pair_bonus": float(selected["close_pair_bonus"]),
-        "selected_close_pair_distance": float(selected["close_pair_distance"]),
-        "selection_rule": selection_rule,
-        "precision_f1_tolerance": plan.eps.precision_f1_tolerance,
+        "selection_mode": "pinned",
+        "source_eps": _unit_float(clusterer.cluster_model.eps, label="Source EPS"),
+        "selected_eps": eps,
+        "selected_close_pair_bonus": bonus,
+        "selected_close_pair_distance": distance,
+        "selection_rule": "pinned by --pin-eps and --pin-close-pair; no validation grid was scored",
         "validation_identities": identities,
-        "trials": trials,
     }
 
 
 def calibrate_eps(args: argparse.Namespace) -> dict[str, Any]:
-    """Select EPS and close-pair settings, then write a calibrated bundle and report."""
+    """Check the calibration inputs, then write a bundle and report with the pinned EPS and close-pair settings."""
     source_bundle, output_bundle, output_report, plan, config, manifest_sha256 = _calibration_preflight(args)
     artifacts = _load_release_artifacts(args)
-    report = _compute_eps_calibration_report(args, source_bundle, plan, config, artifacts)
+    report = _pinned_eps_report(args, source_bundle, plan, config, artifacts)
 
     finalize_pairwise_eps(
         source_bundle_dir=source_bundle,
@@ -834,14 +731,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
 
-    calibrate = commands.add_parser("calibrate-eps", help="Calibrate EPS and write a fresh pairwise bundle.")
+    calibrate = commands.add_parser("calibrate-eps", help="Stamp pinned EPS into a fresh pairwise bundle.")
     calibrate.add_argument("--source-bundle", type=Path, required=True)
     calibrate.add_argument("--model-plan", type=Path, required=True)
     calibrate.add_argument("--output-bundle", type=Path, required=True)
     calibrate.add_argument("--output-report", type=Path, required=True)
     calibrate.add_argument("--name-counts-index-root", type=Path, required=True)
     calibrate.add_argument("--n-jobs", type=_positive_int, default=1)
-    calibrate.add_argument("--total-ram-bytes", type=_positive_int)
+    calibrate.add_argument("--pin-eps", type=float, required=True, help="Stamp this EPS.")
+    calibrate.add_argument(
+        "--pin-close-pair",
+        type=float,
+        nargs=2,
+        required=True,
+        metavar=("BONUS", "DISTANCE"),
+        help="Stamp this close-pair bonus and distance; 0 0 is plain average linkage.",
+    )
     calibrate.set_defaults(handler=calibrate_eps)
 
     heldout = commands.add_parser("evaluate-heldout", help="Score the model plan's outer test without a baseline.")

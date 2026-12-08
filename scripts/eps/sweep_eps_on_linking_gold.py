@@ -1,8 +1,8 @@
 """Sweep FastCluster EPS values against an ORCID-masked identity B3 reference.
 
-Load Arrow datasets from the frozen EPS calibration pool, plan target-bearing blocks, and compute
-pairwise distances through the native Arrow featurizer. Reuse each subblock
-linkage across the EPS grid.
+Load Arrow datasets from one frozen block role (``eps_cal`` by default), plan target-bearing blocks,
+and compute pairwise distances through the native Arrow featurizer. Reuse each subblock linkage
+across the EPS grid. A ``final_test`` replay takes exactly one EPS.
 
 """
 
@@ -71,7 +71,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--arrow-root", type=Path, required=True)
     parser.add_argument("--model-path", type=Path, required=True, help="Complete native production bundle path.")
     parser.add_argument("--score-mode", choices=["orcid-b3"], default="orcid-b3")
-    parser.add_argument("--block-role-assignments", type=Path, required=True, help="Frozen eps_cal block roles.")
+    parser.add_argument("--block-role-assignments", type=Path, required=True, help="Frozen block roles.")
+    parser.add_argument(
+        "--role",
+        choices=SWEEP_ROLES,
+        default="eps_cal",
+        help="Frozen role the dataset must hold. final_test is one sealed look and takes one --eps-values value.",
+    )
     parser.add_argument(
         "--reference-labels",
         type=Path,
@@ -131,6 +137,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 BULK_ONLY_CURVE = "eps_b3_bulk_only.tsv"
+# Roles a sweep may replay. fit_pool trained the model, so it is never scored.
+SWEEP_ROLES = ("eps_cal", "dev_test", "final_test")
 
 
 def _signature_ids_digest(signature_ids: Iterable[str]) -> str:
@@ -159,7 +167,8 @@ def _eps_values(args: argparse.Namespace, model_eps: float | None) -> list[float
         values = [round(args.eps_start + i * args.eps_step, 10) for i in range(count + 1)]
         values = [value for value in values if value <= args.eps_stop + 1e-9]
     capturing = getattr(args, "capture_dir", None) is not None
-    if model_eps is not None and not capturing and args.eps_start <= model_eps <= args.eps_stop:
+    sealed = getattr(args, "role", "eps_cal") == "final_test"
+    if model_eps is not None and not capturing and not sealed and args.eps_start <= model_eps <= args.eps_stop:
         values.append(round(float(model_eps), 10))
     return sorted(set(values))
 
@@ -195,6 +204,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         args.route != "production" or args.dry_run or len(args.eps_values or ()) != 1
     ):
         raise ValueError("--capture-dir requires a production sweep with one explicit --eps-values value")
+    if getattr(args, "role", "eps_cal") == "final_test" and len(args.eps_values or ()) != 1:
+        raise ValueError("--role final_test is one sealed look; pass exactly one --eps-values value")
 
 
 def _output_dir(args: argparse.Namespace) -> Path:
@@ -222,6 +233,12 @@ def _read_target_blocks(
         raise ValueError(f"Arrow signatures table is missing planning columns: {missing}")
 
     table = table.select(["signature_id", "author_block"])
+    if not target_signature_ids:
+        data = table.to_pydict()
+        block_dict: dict[str, list[str]] = defaultdict(list)
+        for signature_id, block_key in zip(data["signature_id"], data["author_block"], strict=True):
+            block_dict[arrow_block_name(block_key)].append(str(signature_id))
+        return dict(block_dict)
     pc_any = cast(Any, pc)
     target_values = pa.array(sorted(target_signature_ids), type=table["signature_id"].type)
     target_table = table.filter(pc_any.is_in(table["signature_id"], value_set=target_values))
@@ -234,7 +251,7 @@ def _read_target_blocks(
     block_column = pc.fill_null(table["author_block"], arrow_block_name(None))
     block_values = pa.array(target_blocks, type=block_column.type)
     data = table.filter(pc_any.is_in(block_column, value_set=block_values)).to_pydict()
-    block_dict: dict[str, list[str]] = defaultdict(list)
+    block_dict = defaultdict(list)
     for signature_id, block_key in zip(data["signature_id"], data["author_block"], strict=True):
         block_dict[arrow_block_name(block_key)].append(str(signature_id))
     return dict(block_dict)
@@ -288,7 +305,7 @@ def _build_arrow_subblocked_block_dict(
     telemetry_rows: list[dict[str, Any]] = []
     for block_key, signature_ids in sorted(block_dict.items()):
         signature_ids = [str(signature_id) for signature_id in signature_ids]
-        if not (target_signature_ids & set(signature_ids)):
+        if target_signature_ids and not (target_signature_ids & set(signature_ids)):
             continue
         if len(signature_ids) <= threshold:
             subblocked[str(block_key)] = signature_ids
@@ -364,7 +381,7 @@ def _plan_subblocks(
         for signature_id in signature_ids:
             signature_to_subblock[signature_id] = block_key
         target_count = len(target_signature_ids & set(signature_ids))
-        if target_count == 0:
+        if target_signature_ids and target_count == 0:
             continue
         pair_count = len(signature_ids) * (len(signature_ids) - 1) // 2
         selected[block_key] = signature_ids
@@ -407,6 +424,8 @@ def _plan_subblocks(
 
     selected_signature_ids = {sig_id for signature_ids in selected.values() for sig_id in signature_ids}
     covered_target_signature_ids = target_signature_ids & selected_signature_ids
+    executed_subblocks = _clustered_subblocks(args, selected, subblocked)
+    executed_pair_count = sum(len(ids) * (len(ids) - 1) // 2 for ids in executed_subblocks.values())
     plan = {
         "dataset": args.dataset,
         "batching_threshold": int(args.batching_threshold),
@@ -419,6 +438,9 @@ def _plan_subblocks(
         "selected_subblock_count": len(selected),
         "selected_signature_count": int(sum(len(ids) for ids in selected.values())),
         "selected_pair_count": int(sum(row["pair_count"] for row in selected_rows)),
+        "executed_subblock_count": len(executed_subblocks),
+        "executed_signature_count": int(sum(len(ids) for ids in executed_subblocks.values())),
+        "executed_pair_count": int(executed_pair_count),
         "subblock_selection": args.subblock_selection,
         "subblocking_backend": "arrow-rust-native-graph",
         "subblocking_telemetry": subblocking_telemetry,
@@ -881,6 +903,45 @@ def _cache_order(
     return ordered
 
 
+def _clustered_subblocks(
+    args: argparse.Namespace,
+    selected_subblocks: Mapping[str, list[str]],
+    all_subblocks: Mapping[str, list[str]],
+) -> dict[str, list[str]]:
+    """Return the subblocks to cluster: every subblock unless a bulk smoke run limits them.
+
+    Production attaches records across every subblock of a block. A full bulk run also clusters
+    subblocks without gold, so its cluster and signature totals cover the whole block.
+    """
+    full = args.route == "production" or args.max_subblocks is None
+    return _cache_order(selected_subblocks, all_subblocks if full else None)
+
+
+def _full_block_totals(assignments: Mapping[str, str], *, limited: bool) -> dict[str, int | None]:
+    """Count predicted clusters and signatures, or ``None`` when a smoke limit left out subblocks."""
+    if limited:
+        return {"total_clusters": None, "total_signatures": None}
+    return {"total_clusters": len(set(assignments.values())), "total_signatures": len(assignments)}
+
+
+def _score_or_empty(reference: Mapping[str, str], assignments: Mapping[str, str], eps: float) -> dict[str, Any]:
+    """Score B3 when gold references exist, or emit an unscored row for zero-gold replay blocks."""
+    from scripts.eps.orcid_b3 import score_assignments
+
+    if not reference:
+        return {
+            "eps": eps,
+            "precision": None,
+            "recall": None,
+            "f1": None,
+            "reference_signatures": 0,
+            "scored_signatures": 0,
+            "reference_coverage": None,
+            "scored_reference_groups": 0,
+        }
+    return score_assignments(reference, assignments, eps)
+
+
 def _production_assignments_for_eps(
     *,
     eps: float,
@@ -959,12 +1020,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         load_external_reference_labels,
         planning_targets,
         read_reference,
-        score_assignments,
     )
 
     block_roles = load_block_roles(args.block_role_assignments)
-    if block_roles.role_for(args.dataset) != "eps_cal":
-        raise ValueError(f"Dataset {args.dataset!r} is not in the frozen eps_cal pool")
+    role = getattr(args, "role", "eps_cal")
+    if block_roles.role_for(args.dataset) != role:
+        raise ValueError(f"Dataset {args.dataset!r} is not in the frozen {role} pool")
     ledger = ledger_for_roles(args.identity_evidence, block_roles)
     dataset_root = arrow_dataset_dir(args.arrow_root.resolve(), args.dataset)
     with ArrowDataset.open(
@@ -994,7 +1055,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             load_external_reference_labels(external_path, dataset=args.dataset) if external_path is not None else None
         )
         reference = read_reference(
-            arrow_dataset, args.dataset, external_labels=external_labels, block_roles=block_roles, ledger=ledger
+            arrow_dataset,
+            args.dataset,
+            external_labels=external_labels,
+            block_roles=block_roles,
+            require_repeated=(role == "eps_cal"),
+            ledger=ledger,
         )
         if unmatched := reference.stats.get("external_labels_unmatched", 0):
             raise ValueError(f"Unmatched external ORCID labels for {args.dataset!r}: {unmatched}")
@@ -1027,6 +1093,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         if ledger is not None:
             plan[BLOCK_BINDINGS_FIELD] = ledger.roles.bindings_for({args.dataset})
         plan["limited_run"] = args.max_subblocks is not None
+        plan["role"] = role
         plan["gold_selection"] = dict.fromkeys(("task_splits", "max_queries_per_dataset", "target_kind"))
         plan["use_orcid_subblocking"] = bool(args.use_orcid_subblocking)
         plan["suppress_orcid_constraints"] = bool(args.suppress_orcid_constraints)
@@ -1050,8 +1117,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             return {"plan": plan, "outputs": {"plan": str(output_dir / "plan.json")}}
 
         cache_dir = args.distance_cache_dir.resolve() if args.distance_cache_dir else output_dir / "distance_caches"
-        # The production route attaches records across every subblock of a block, so it caches all of them.
-        cache_subblocks = _cache_order(selected_subblocks, all_subblocks if args.route == "production" else None)
+        cache_subblocks = _clustered_subblocks(args, selected_subblocks, all_subblocks)
         cache_rows = _ensure_distance_caches(args, clusterer, cache_subblocks, cache_dir, arrow_dataset)
         pd.DataFrame(cache_rows).to_csv(output_dir / "distance_caches.tsv", sep="\t", index=False)
         cluster_blocks, linkage_rows = _cluster_cached_blocks(
@@ -1087,13 +1153,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         attach_reuse = None if production_dataset is None else production_stack.enter_context(AttachReuse())
         for eps in _eps_values(args, model_eps):
             started = time.perf_counter()
-            bulk_assignments = _cluster_assignments_for_eps(
-                eps=eps,
-                cluster_blocks=selected_cluster_blocks,
+            bulk_assignments = (
+                _cluster_assignments_for_eps(eps=eps, cluster_blocks=selected_cluster_blocks)
+                if production_dataset is not None
+                else None
             )
             with capture.patched() if capture_dir is not None else contextlib.nullcontext():
                 assignments = (
-                    bulk_assignments
+                    _cluster_assignments_for_eps(eps=eps, cluster_blocks=cluster_blocks)
                     if production_dataset is None
                     else _production_assignments_for_eps(
                         eps=eps,
@@ -1108,12 +1175,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             seconds = time.perf_counter() - started
             if capture_dir is not None:
                 capture.write(capture_dir, blocks=block_dict, eps=eps)
-            b3_row = score_assignments(identity_reference, assignments, eps)
+            totals = _full_block_totals(assignments, limited=args.max_subblocks is not None)
+            b3_row = _score_or_empty(identity_reference, assignments, eps)
             b3_row["cluster_seconds"] = round(seconds, 6)
-            b3_rows.append(b3_row)
-            diagnostic_rows.append(score_assignments(diagnostic_reference, assignments, eps))
-            if production_dataset is not None:
-                bulk_b3_rows.append(score_assignments(identity_reference, bulk_assignments, eps))
+            b3_rows.append(b3_row | totals)
+            diagnostic_rows.append(_score_or_empty(diagnostic_reference, assignments, eps) | totals)
+            if production_dataset is not None and bulk_assignments is not None:
+                bulk_b3_rows.append(_score_or_empty(identity_reference, bulk_assignments, eps))
             logging.info("eps=%s orcid_b3=%s coverage=%s", eps, b3_row["f1"], b3_row["reference_coverage"])
             if args.write_assignments:
                 assignment_path = assignment_dir / f"assignments_eps_{str(eps).replace('.', 'p')}.parquet"

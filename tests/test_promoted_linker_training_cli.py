@@ -14,7 +14,6 @@ import pytest
 from s2and._sha256 import sha256_file
 from s2and.incremental_linking.contracts import canonical_json_digest
 from s2and.incremental_linking.features import promoted_linker_feature_columns
-from s2and.incremental_linking_training.ranker import canonical_linker_params_digest
 from s2and.production_bundle import finalize_production_bundle
 from s2and.production_bundle_contract import COMPLETE_MANIFEST_FILES
 from s2and.production_model import load_production_model, pairwise_bundle_binding
@@ -174,27 +173,3 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
     assert not (Path(public_refit["complete_model_path"]) / marker).exists()
     other_cutoffs = Namespace(**(vars(public_args) | {"gate_cutoffs": [0.64, 0.81], "output_dir": tmp_path / "other"}))
     assert (Path(train_linker_and_finalize.run(other_cutoffs)["complete_model_path"]) / marker).exists()
-
-    # A tuned target binds its recipe to fit-pool content, so a byte-level manifest rewrite still matches.
-    params_digest = canonical_linker_params_digest(
-        target["params"],
-        features=features,
-        pairwise_bundle_binding_digest=canonical_json_digest(source_binding),
-        fit_pool_task_content_sha256=content_digest,
-    )
-    candidate = target | {
-        "status": "candidate",
-        "variant": "tuned_linker_search_1",
-        "tuning_metadata": {"params_digest": params_digest, "primary_seed": 13},
-    }
-    manifest_path.write_text(json.dumps(tasks, indent=1), encoding="utf-8")
-    candidate_path = tmp_path / "candidate_target.json"
-    candidate_args = Namespace(**(vars(args) | {"target_json": candidate_path, "output_dir": tmp_path / "tuned"}))
-    stale = candidate | {"tuning_metadata": {"params_digest": "0" * 64, "primary_seed": 13}}
-    candidate_path.write_text(json.dumps(stale), encoding="utf-8")
-    with pytest.raises(ValueError, match=r"tuning_metadata\.params_digest"):
-        train_linker_and_finalize.run(candidate_args)
-    assert not (tmp_path / "tuned").exists()
-    candidate_path.write_text(json.dumps(candidate), encoding="utf-8")
-    tuned = train_linker_and_finalize.run(candidate_args)
-    assert (Path(tuned["complete_model_path"]) / marker).exists()

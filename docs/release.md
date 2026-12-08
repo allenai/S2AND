@@ -37,26 +37,30 @@ Keep the benchmarks, augmentation, model plan, and common index at the same path
 
 ## Stage 2 Train, review, and stamp
 
-Fit both pairwise heads from the gated plan and select a benchmark EPS using only its validation population.
-Use the shipped 1.4 parameters as incumbents and retain the selected recipes and selection report.
+A routine release refits the accepted recipe on the corrected data. It runs no hyperparameter search
+and no EPS grid search. Refit both pairwise heads with the accepted recipe, `pairwise_incumbent_v14.json`
+unless a [model upgrade experiment](v15_training_design.md#model-upgrade-experiment) accepted another.
+Pin the shipped linkage: EPS 0.38 with the close-pair bonus 8 below distance 0.05.
 
 ~~~bash
-cp scripts/pairwise/pairwise_incumbent_v14.json incumbents.json
 mkdir -p "$RUN/matrix-work"
 uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --model-plan "$WORK/pairwise/model_plan.json" --name-counts-index-root "$WORK/name_counts_index" \
-  --incumbent-parameters incumbents.json --matrix-work-dir "$RUN/matrix-work" \
-  --random-seed 1111 --n-iter 50 --train-pairs-size 100000 --validation-pairs-size 10000 \
+  --fixed-parameters scripts/pairwise/pairwise_incumbent_v14.json --matrix-work-dir "$RUN/matrix-work" \
+  --random-seed 1111 --train-pairs-size 100000 --validation-pairs-size 10000 \
   --output-dir "$RUN/pending-pairwise" --n-jobs "$N" --run-full
 uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate-eps \
   --source-bundle "$RUN/pending-pairwise" --model-plan "$WORK/pairwise/model_plan.json" \
   --output-bundle "$RUN/calibrated/production_model_v1.5" --output-report "$RUN/benchmark-eps.json" \
-  --name-counts-index-root "$WORK/name_counts_index" --n-jobs "$N"
+  --name-counts-index-root "$WORK/name_counts_index" --n-jobs "$N" --pin-eps 0.38 --pin-close-pair 8 0.05
 ~~~
 
-Each head's search fits forests of at most 500 trees and 64 leaves and keeps each trial's best tree count.
-The top eight distinct trials and the incumbent are refit at seed 101 and ranked by mean per-dataset validation ROC AUC.
-A challenger replaces the incumbent only if it gains at least 0.0001 AUC and passes the native speed checks.
+Without `--model-seed`, the recipe file is used verbatim (with `main` falling back to `DEFAULT_SEARCH_FIT_SEED = 42` when it omits `random_state`). That is the pre-chosen seed of a routine refit. After an upgrade experiment, pass its pre-selected release seed with `--model-seed`. It replaces every seed the file pins on both heads. Never rerun with another seed after a failed check. The bundle records the effective parameters under `fixed_parameters`.
+
+`calibrate-eps` requires `--pin-eps` and `--pin-close-pair`. It checks the plan binding, the training population, the unknown-signature sidecars, the validation Arrow name-counts index digest, and the artifact hashes. It records `"selection_mode": "pinned"` in the report.
+
+A new recipe or linkage setting comes from a [model upgrade experiment](v15_training_design.md#model-upgrade-experiment),
+not from this stage. Pass an accepted recipe with `--fixed-parameters` and accepted linkage with the pins.
 
 Use the calibrated heads to cluster the fitting seeds. Reuse production seeds for `gate_thresh`.
 Freeze the fitting and gate candidate windows, then materialize the fitting features and train the linker.
@@ -85,18 +89,19 @@ uv run --offline --no-sync python -m scripts.linker.train_linker_and_finalize \
   --gate-cutoffs "$T_FULL" "$T_INIT" --n-jobs "$N"
 ~~~
 
-To search for a new linker recipe, replace `--gate-cutoffs` with `--tune-ranker`. It writes
-`candidate_target.json` and provisional cutoffs, not a bundle. Fit that target with its provisional
-`--gate-cutoffs` for cutoff judging, then stamp the judged cutoffs. The target records a `params_digest`,
-so it fits only the pairwise heads and fit pool it was tuned on.
+A routine release keeps the accepted linker target. A new target needs new cutoffs: fit it with
+provisional `--gate-cutoffs` for cutoff judging, then stamp the judged cutoffs.
 
 Set `GATE_REQUESTS` to a directory containing only selected gate archives. Set `ARRIVALS` to
 the arrivals Parquet, `ARRIVAL_CUTOFF` to the inclusive UTC start, and `LINKER_TARGET` to the
 reviewed training target JSON. Inspect seed coverage, request shortfalls, and the fit report.
 [Linker fit design](v15_training_design.md#freeze-linker-tasks)
 
-Review production EPS with the standalone giant-block sweep and review the two gate cutoffs on
-frozen requests. Use `REVIEWED_EPS`, `REVIEWED_FULL`, and `REVIEWED_INIT` for the approved values.
+Judge the two gate cutoffs on frozen requests for every new ranker, and rehearse the acceptance card
+on `dev_test` (`--role dev_test`) before stamping. Keep `REVIEWED_EPS` at 0.38 unless the `dev_test`
+check trips the ±2% cluster-count drift trigger and blind marginal-merge judging on `eps_cal` / `dev_test`
+authorizes moving it. Never use `final_test` to move EPS. Use `REVIEWED_EPS`, `REVIEWED_FULL`, and
+`REVIEWED_INIT` for the approved values.
 [EPS sweep](eps_calibration.md) · [Cutoff review](v15_training_design.md#judge-and-set-the-gate-cutoffs)
 
 ~~~bash
@@ -106,7 +111,45 @@ uv run --offline --no-sync python -m scripts.eps.apply_reviewed_eps \
   --eps "$REVIEWED_EPS" --gate-cutoffs "$REVIEWED_FULL" "$REVIEWED_INIT"
 ~~~
 
-Run the sealed acceptance checks on the reviewed model before publication.
+### Acceptance card
+
+Freeze the reviewed model. Replay it once on every `final_test` block with
+`sweep_eps_on_linking_gold.py --route production --role final_test --eps-values "$REVIEWED_EPS"
+--write-assignments` and the [full-run flags](eps_calibration.md#run-the-sweep). Score the
+full-block assignments against archived `1.0.0b14` assignments of the same requests. Because per-dataset
+sweeps share the `assignments_eps_*.parquet` filename, pass `CANDIDATE` and `INCUMBENT` as
+`{"blocks": {block: file}}` manifests mapping every frozen `final_test` block to its Parquet file (a
+directory works when files are named `<block>.parquet` or `<block>.json`).
+
+~~~bash
+uv run --offline --no-sync python -m scripts.eps.compare_assignments \
+  --candidate "$CANDIDATE" --incumbent "$INCUMBENT" --identity-evidence "$EVIDENCE" \
+  --block-role-assignments "$ROLES" --role final_test --arrow-root "$ARROW_ROOT" \
+  --output-json "$RUN/acceptance.json"
+~~~
+
+The comparator requires the exact frozen block set for `--role` and identical signature IDs in both
+assignments and the full request. Blocks without gold still count toward clusters and joins. It reports
+each row pooled and per freeze size band (`<=1000`, `1001-15000`, `>15000` signatures), in points
+(+0.30 pts = +0.003).
+
+| Row | Bar | On `final_test` failure |
+| --- | --- | --- |
+| Full-block cluster count | Drift within ±2%, pooled and per band | Stop the release; blind-judge the marginal merges before attempting another candidate. |
+| Mention-weighted B3 (`repeated`; `with_singletons` alongside) | Pooled F1 ≥ −0.30 pts, pooled precision ≥ −0.10 pts, every band F1 ≥ −1.0 pts | Stop the release. |
+| Author unhappiness (`with_singletons`, mixed weight 2) | Pooled ≤ +0.30 pts, every band ≤ +1.0 pts | Stop the release. |
+| Large new joins | No fragment join > 5,000 new pairs (`min_fragment_size ≥ 20`) and no snowball cluster > 5,000 new pairs | Stop the release until every listed join/snowball is audited; run `EPS + 0.02` sensitivity on `dev_test` only, never `final_test`. |
+
+These choices are fixed for 1.5:
+
+- **Linker change:** When the ranker or the cutoffs change, also run the blind 4:1 paired-cost check on
+  `final_test` decisions where the candidate and 1.4 disagree. [Paired-cost rule](v15_training_design.md#validate-on-fresh-blocks)
+- **Large joins:** Flag fragment joins above 5,000 new pairs (with smaller fragment ≥ 20) and snowball
+  clusters above 5,000 new pairs, labeled or unlabeled. Run the `EPS + 0.02` sensitivity check on `dev_test` during upgrades.
+- **Bands:** Use the three freeze size bands. Keep the pooled precision bar next to the ±2% drift trigger.
+- **Seed:** Use one pre-chosen seed for a routine refit. Never retry another seed after a failure.
+
+Run the sealed release checks on the reviewed model before publication.
 [Fresh-block release bars](v15_training_design.md#validate-on-fresh-blocks) · [Release checks](../scripts/release/README.md#acceptance-checks)
 
 ## Stage 3 Publish and smoke

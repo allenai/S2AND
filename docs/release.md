@@ -180,13 +180,16 @@ Pre-register every tolerance before the first fit.
   signature pairs that the candidate and `C` cluster differently, at the deployment EPS and at matched
   cluster count. Sample from both directions: pairs only the candidate merges and pairs only `C` merges.
   Give every within-cluster pair a known, equal inclusion probability, or sample merge events in proportion
-  to their pair volume. Score disagreements with the **4:1 asymmetric paired cost** (4× penalty for a false
-  join vs 1× for a false split, matching the linker gate and `author_unhappiness` `mixed_weight = 2`, with
-  3:1 reported as a sensitivity and raw per-direction win rates alongside), aggregated both per-block
-  pair-volume-weighted and event/block-balanced. Inspect the two highest-volume new merges by hand. Plant
-  controls, state the ORCID eligibility rule, and rejudge a subset with a second judge or at medium effort.
-  Pass only if the block-bootstrap 95% upper bound of candidate-minus-`C` 4:1 paired cost is below 0 (giving
-  `cannot_tell` half credit, with both sensitivities reported).
+  to their pair volume. Score disagreements with the **4:1 asymmetric paired cost** (matching the linker
+  gate and `author_unhappiness` `mixed_weight = 2`): per judged pair, a candidate-only merge judged
+  `different` charges the candidate 4 and judged `same` charges `C` 1; a `C`-only merge judged `different`
+  charges `C` 4 and judged `same` charges the candidate 1; `cannot_tell` charges half of each (net +1.5 to
+  whichever model merged it, with `cannot_tell` excluded and `cannot_tell`-as-wrong-merge reported as
+  sensitivities). Inspect the two highest-volume new merges by hand. Plant controls, state the ORCID
+  eligibility rule, and rejudge a subset with a second judge or at medium effort. Pass only if the
+  block-bootstrap 95% upper bound of candidate-minus-`C` 4:1 paired cost is below 0 on the per-block
+  pair-volume-weighted aggregate at the deployment EPS; report the event/block-balanced aggregate, the
+  matched-count comparison, the 3:1 cost, and raw per-direction win rates alongside.
 - **Sealed promotion holdout:** Open the stratified sealed promotion holdout from the fresh export once,
   for the pre-selected finalist, after every development gate passes. [Freeze block roles](v15_training_design.md#freeze-block-roles)
   *(Tooling note: `compare_assignments.py` currently emits `delta_author_f1_pts` and `delta_unhappiness_pts`;

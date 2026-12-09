@@ -3,6 +3,19 @@
 Follow the [release runbook](release.md) for the three stages and fit commands.
 Use the [public refit guide](reproduce.md) with the published bundles.
 
+## Locked 1.5 recipe
+
+The routine 1.5 refresh refits recipe `C` with no other change:
+
+- **Pairwise:** 801,682 training pairs (the seven benchmarks plus `augmented`) for both `main` and `nameless`.
+- **Blend and linkage:** the linear `0.5/0.5` blend, EPS 0.38, and the close-pair bonus 8 below distance 0.05.
+- **Linker:** the incumbent `G0` ranker with fresh web-judged `(t_full, t_init)` cutoffs. On 16 fresh
+  blocks, the 1.4-head `t_full = 0.868` cutoff beat shipped 1.4 by 5.15 cost per 100 full-name decisions
+  [2.26, 6.49]; rejudge both cutoffs on the release ranker.
+
+Do not carry the `c3` linker negatives into the fresh-data retrain. Other recipe changes need a passing
+[model upgrade experiment](#model-upgrade-experiment). [Rejected ideas](negative_results.md) · [Open items](v15_next_steps.md)
+
 ## Freeze block roles
 
 Freeze one role per canonical block in `assignments.json` and pass it unchanged to every stage.
@@ -28,6 +41,11 @@ Keep three guardrails that the November 24–26 sizing and cutoff studies showed
 Draw development roles from Gold ORCID v2 development blocks across size and surname-origin strata.
 Draw `final_test` from the holdout split. Exclude `f matsen`. Pin leakage-test blocks with `--fit-pool-blocks`.
 Reserve fresh blocks for final validation. The 28 recreation blocks are spent for tuning.
+During the fresh corpus-database (RDS) export, also reserve a separate upgrade promotion holdout (outside
+`final_test` and the current `ALLOWED_ROLES` freeze roles) for future recipe upgrades. Stratify it across
+the upgrade size bands (`50–6k`, `6k–15k`, `15k+` signatures) and keep it fully disjoint from every
+training, tuning, and evaluation block. The 64 small sealed blocks of the December 2026 pilot informed
+model selection and are spent.
 
 Export full Arrow requests for all candidate blocks and incremental requests with production `cluster_seeds`
 for `gate_thresh`, from one snapshot. Save model and name-counts index digests. Use its Semantic Scholar
@@ -116,18 +134,22 @@ through the routine release with its pre-selected seed.
 1. Pre-register one primary metric and the release seed before any fit.
 2. Fit the candidate and the incumbent recipe at three paired seeds with
    `train_pairwise --fixed-parameters ... --model-seed`.
-3. For each seed, find the nearest observed EPS on an extended grid (such as 0.30–0.58, never clamped)
-   whose full-block cluster count matches the incumbent's within tolerance on `dev_test`. If the matched
-   EPS moves away from 0.38, choose the release EPS on `eps_cal` instead. Check whether the fixed 0.05
-   close-pair distance distorts linkage at the shifted scale.
-4. Score each seed with `compare_assignments.py` on the [acceptance card](release.md#acceptance-card).
-   Accept only if all three seeds agree on the primary metric and pass every row.
+3. For each seed, match cluster counts in both directions on `dev_test` over an extended EPS grid (such as
+   0.20–0.58, never clamped): the incumbent at the candidate's count, and the candidate at the incumbent's
+   count at EPS 0.38. If the matched EPS moves beyond tolerance from 0.38, choose the release EPS on
+   `eps_cal` instead. Check whether the fixed 0.05 close-pair distance distorts linkage at the shifted scale.
+4. Score each seed and direction with `compare_assignments.py` on the [acceptance card](release.md#acceptance-card),
+   and apply the [promotion gates](release.md#promotion-gates-for-recipe-upgrades). Accept only if all three
+   seeds agree on the primary metric and pass every row and gate.
 5. Replay at the matched EPS + 0.02 on `dev_test` and check the large-join census. A distinct large join
    there shows how close the candidate sits to a merge like the 13,673-pair `a ferrari` join.
-6. Pass only the pre-selected seed through the routine release. Do not swap in a better-scoring seed.
+6. Run the blind cluster-disagreement audit from the promotion gates on a pre-selected seed. Then open the
+   separate upgrade promotion holdout once for the pre-selected finalist.
+7. Pass only the pre-selected seed through the routine release. Do not swap in a better-scoring seed.
 
 `sweep_eps_on_linking_gold.py --role dev_test` replays complete bundles on `dev_test` blocks for steps 3–5
-(build the complete bundle for each seed first, or compare bulk assignments from a pairwise-only script).
+(and produces the `dev_test` assignments used by step 6's blind audit; never pass a sealed holdout through
+`dev_test`). Build the complete bundle for each seed first, or compare bulk assignments from a pairwise-only script.
 With `--route bulk` and no `--max-subblocks`, it clusters every subblock, so `total_clusters` and
 `total_signatures` cover the full block.
 
@@ -156,11 +178,12 @@ where the curve reaches 0.80. Give undecided items half credit and report both s
    It records attachments initiated by bulk subblocking. With frozen block roles, the sweep accepts only
    blocks in its `--role` (`eps_cal` by default, or `dev_test` or `final_test`), never `fit_pool`. Replay natural `gate_thresh` requests from the frozen query lists and seed partitions at the
    reviewed EPS with the same [decision recorder](../scripts/judging/decision_capture.py).
-2. Run `judged_bank build-package --captured`. Reserve 10–15% for planted same-person and different-person
-   controls, including same-name different-person pairs. The bank matches query and block, then requires
+2. Run `judged_bank build-package --captured` with the four [packet hygiene checks](judged_bank.md#web-assisted-judging-and-packet-hygiene).
+   Reserve 10–15% for planted same-person and different-person controls, including same-name different-person pairs. The bank matches query and block, then requires
    all previously shown signatures to remain and form a [strict majority of the evidence](judged_bank.md#build-a-package).
 3. Give Fable and Neon the blind package in separate folders. Neon replaced Astra after Astra failed
-   the planted-control check. Freeze both verdict files before unblinding.
+   the planted-control check. Prefer [web-assisted judging](judged_bank.md#web-assisted-judging-and-packet-hygiene)
+   with a medium-effort retry on `cannot_tell`. Freeze both verdict files before unblinding.
 4. Run `merge-verdicts` and then `judge-check`. Stop if a judge fails the fixed bar. Freeze the control
    rules up front and keep every planted control in the check.
 

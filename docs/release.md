@@ -41,6 +41,9 @@ A routine release refits the accepted recipe on the corrected data. It runs no h
 and no EPS grid search. Refit both pairwise heads with the accepted recipe, `pairwise_incumbent_v14.json`
 unless a [model upgrade experiment](v15_training_design.md#model-upgrade-experiment) accepted another.
 Pin the shipped linkage: EPS 0.38 with the close-pair bonus 8 below distance 0.05.
+For 1.5 the accepted recipe is `C` (`pairwise_incumbent_v14.json` trained on the 801,682 benchmark plus
+`augmented` pairs, 0.5/0.5 linear blend, EPS 0.38, close-pair bonus 8 below 0.05) with the incumbent `G0`
+linker (no `c3` negatives) and fresh web-judged cutoffs. [Locked 1.5 recipe](v15_training_design.md#locked-15-recipe)
 
 ~~~bash
 mkdir -p "$RUN/matrix-work"
@@ -151,6 +154,40 @@ These choices are fixed for 1.5:
 
 Run the sealed release checks on the reviewed model before publication.
 [Fresh-block release bars](v15_training_design.md#validate-on-fresh-blocks) · [Release checks](../scripts/release/README.md#acceptance-checks)
+
+### Promotion gates for recipe upgrades
+
+The acceptance card compares a routine refit with shipped 1.4. A recipe upgrade (new training data, blend,
+or linkage) must also pass these gates against `C` in the [model upgrade experiment](v15_training_design.md#model-upgrade-experiment).
+Pre-register every tolerance before the first fit.
+
+- **Matched cluster count in both directions, three paired seeds:** Compare the candidate with `C` matched
+  to the candidate's cluster count. Also compare the candidate matched to the count of `C` at EPS 0.38.
+  Report B3 F1, author F1, and author unhappiness with paired block × seed bootstrap intervals. Compute the
+  author rows from `s2and.metrics.author_b3_sums` and `author_b3_metrics`; `compare_assignments.py` reports
+  `delta_author_f1_pts` and `delta_unhappiness_pts`. Cap cluster expansion explicitly. More clusters raise
+  every precision-leaning metric, so a fixed-EPS gain is not evidence.
+- **Total and same-name false joins:** Gate **both** total distinct-ORCID false joins and
+  `same_name_false_joins` (distinct-ORCID false-join pairs whose two signatures share an identical,
+  non-initial canonical first name) in both count-matching directions. Use one canonical first-name
+  normalization in every suite (switching raw vs canonical first names materially shifts reported
+  `same_name_false_joins` deltas). A rise beyond pre-registered tolerance at matched count on any seed fails.
+- **Sentinel merges:** Record the merge height of the namesake pairs in `a ferrari`, `a kruk`, and
+  `p wojciechowski` on every seed. Fail if any merges at or below the candidate's matched EPS in that
+  sentinel's suite. `C` never merges `a kruk` anywhere on the grid, so any `a kruk` merge also fails.
+- **Blind cluster-disagreement audit:** On a pre-selected seed (never chosen after seeing scores), judge
+  signature pairs that the candidate and `C` cluster differently, at the deployment EPS and at matched
+  cluster count. Sample from both directions: pairs only the candidate merges and pairs only `C` merges.
+  Give every within-cluster pair a known, equal inclusion probability, or sample merge events in proportion
+  to their pair volume. Report the per-block pair-volume-weighted win rate, not only per-direction rates.
+  Inspect the two highest-volume new merges by hand. Plant controls, state the ORCID eligibility rule, and
+  rejudge a subset with a second judge or at medium effort. Pass only if the block-bootstrap 95% lower
+  bound of the win rate exceeds 50%.
+- **Sealed promotion holdout:** Open the stratified sealed promotion holdout from the fresh export once,
+  for the pre-selected finalist, after every development gate passes. [Freeze block roles](v15_training_design.md#freeze-block-roles)
+  *(Tooling note: `compare_assignments.py` currently emits `delta_author_f1_pts` and `delta_unhappiness_pts`;
+  `same_name_false_joins`, sentinel merge heights, and per-block bootstrap sums live in upgrade scripts until
+  ported.)*
 
 ## Stage 3 Publish and smoke
 

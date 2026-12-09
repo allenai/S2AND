@@ -1,7 +1,8 @@
 """Score a candidate's full-block assignments against an incumbent's on the same blocks and gold.
 
 The scorecard has four rows, pooled and per freeze size band: full-block cluster count drift,
-mention-weighted ORCID B3, author unhappiness, and a census of large newly joined fragments.
+mention-weighted ORCID B3, author unhappiness (with author-weighted B3 F1 alongside), and a census
+of large newly joined fragments.
 Deltas are candidate minus incumbent in percentage points (+0.30 pts = +0.003 raw).
 """
 
@@ -27,6 +28,9 @@ ALLOWED_ROLES = ("eps_cal", "dev_test", "final_test")
 METADATA_JSON_FILES = frozenset({"plan.json", "summary.json", "manifest.json"})
 B3_KEYS = ("b3_precision", "b3_recall", "b3_f1")
 AUTHOR_KEYS = (
+    "author_precision",
+    "author_recall",
+    "author_f1",
     "author_unhappiness",
     "author_mixed",
     "author_split",
@@ -184,7 +188,10 @@ def _section(row: Mapping[str, int], sums: Mapping[tuple[str, str], Counter]) ->
         b3: dict[str, Any] = {side: pick(side, view, B3_KEYS) for side in SIDES}
         section[f"b3_{view}"] = b3 | {"delta_pts": {key: delta(view, key) for key in B3_KEYS}}
     author: dict[str, Any] = {side: pick(side, "with_singletons", AUTHOR_KEYS) for side in SIDES}
-    section["author"] = author | {"delta_unhappiness_pts": delta("with_singletons", "author_unhappiness")}
+    section["author"] = author | {
+        "delta_unhappiness_pts": delta("with_singletons", "author_unhappiness"),
+        "delta_author_f1_pts": delta("with_singletons", "author_f1"),
+    }
     return section
 
 
@@ -383,8 +390,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         f"Units: {report['units']}.",
         "",
         "| Scope | Blocks | Signatures | Clusters cand / inc | Drift % | B3 F1 | B3 P | B3 R | "
-        "Singleton B3 F1 | Unhappiness cand / inc | Unhappiness | New join pairs |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "Singleton B3 F1 | Author F1 | Unhappiness cand / inc | Unhappiness | New join pairs |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for scope, section in [("pooled", report["pooled"]), *report["bands"].items()]:
         b3 = section["b3_repeated"]["delta_pts"]
@@ -397,7 +404,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"{section['candidate_clusters']} / {section['incumbent_clusters']} | "
             f"{_pts(section['cluster_drift_pct'])} | {_pts(b3['b3_f1'])} | {_pts(b3['b3_precision'])} | "
             f"{_pts(b3['b3_recall'])} | {_pts(section['b3_with_singletons']['delta_pts']['b3_f1'])} | "
-            f"{levels} | {_pts(author['delta_unhappiness_pts'])} | {section['new_join_pairs']} |"
+            f"{_pts(author.get('delta_author_f1_pts'))} | {levels} | {_pts(author['delta_unhappiness_pts'])} | "
+            f"{section['new_join_pairs']} |"
         )
     lines += ["", "| Block | Fragments | New pairs | Large | Distinct gold | Samples |", "|---|---:|---:|---|---|---|"]
     for event in report["top_joins"]:

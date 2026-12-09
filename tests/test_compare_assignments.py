@@ -40,7 +40,33 @@ def test_author_unhappiness_charges_a_crossed_swap_150_points() -> None:
     report = compare.compare(candidate, incumbent, gold)
     assert report["pooled"]["author"]["delta_unhappiness_pts"] == pytest.approx(150.0)
     assert report["pooled"]["b3_repeated"]["delta_pts"]["b3_f1"] == pytest.approx(-50.0)
+    assert report["pooled"]["author"]["delta_author_f1_pts"] == pytest.approx(-50.0)
     assert any("author unhappiness rose" in flag for flag in report["flags"])
+
+
+def test_author_f1_distinguishes_unequal_authors_and_renders_legacy_json() -> None:
+    gold = {"b": {"a1": "A", "a2": "A", "b1": "B"}}
+    incumbent = {"b": {"a1": "x", "a2": "x", "b1": "y"}}
+    candidate = {"b": {"a1": "x", "a2": "x", "b1": "x"}}
+    report = compare.compare(candidate, incumbent, gold)
+    assert report["pooled"]["author"]["delta_author_f1_pts"] == pytest.approx(-100.0 / 3.0)
+    assert report["pooled"]["b3_with_singletons"]["delta_pts"]["b3_f1"] == pytest.approx(-200.0 / 7.0)
+    legacy = {
+        **report,
+        "pooled": {
+            **report["pooled"],
+            "author": {k: v for k, v in report["pooled"]["author"].items() if k != "delta_author_f1_pts"},
+        },
+        "bands": {
+            band: {
+                **sec,
+                "author": {k: v for k, v in sec["author"].items() if k != "delta_author_f1_pts"},
+            }
+            for band, sec in report["bands"].items()
+        },
+    }
+    rendered = compare.render_markdown(legacy)
+    assert "| n/a |" in rendered
 
 
 def test_bands_pool_every_block_and_census_finds_labeled_and_unlabeled_joins() -> None:

@@ -122,3 +122,37 @@ the experiment. `review_packets.py` supplies the blind validation and Markdown r
 - **Shard packages above ~1,000 items.** `review_packets.py` compiles a single alternation regex over all `private_ids` in a package, so multi-thousand-item packages stall in Python `re`. Split large labeling panels into 500–1,000 item shards (each with its own `key.json`) and merge each completed shard incrementally with `merge-verdicts`.
 - **Reuse rules across metadata refreshes.** `judged_bank.py` builds `pair_id` by hashing `[query_signature_id, sorted(shown_group_signature_ids)]` (excluding `block`, metadata, and the full `target_signature_ids`). Reuse is direct for an embedding-only refresh after verifying that `corpus_paper_id-position` endpoints still refer to the same author slots. However, `cannot_tell` verdicts depend on the text originally shown, materially revised affiliations/author slots require checking what the original judgment covered, and linker component judgments remain bound to the bank's strict-majority shown-member coverage rule against the new component.
 - **Sampling and control hygiene.** For hard non-ORCID slices (initial-only, same-name topical collisions), top-K SPECTER2 cosine neighbors yield far more decisive positives than random in-block pairs (though `cannot_tell` still runs 50–67% on initial-only pairs). Always store stratum pool sizes for population reweighting, show the nearest/highest-evidence members rather than a different random subset than the one scored, and plant controls through the *same* confusability sampler using only fully verified shown members screened for duplicate and mis-assigned ORCIDs (random controls underestimate judge error on hard collisions, partially verified cluster controls confound impurity with judge error, and unscreened hard distinct-ORCID controls enrich heavily for duplicate ORCIDs and mis-assigned single signatures). Register planted controls through `judged_bank`'s own control mechanism—not only external metadata—so downstream consumers do not accidentally train or evaluate on them.
+
+## Web-assisted judging and packet hygiene
+
+Prefer web-assisted judging (low effort with web search, retrying `cannot_tell` items at medium effort)
+over paper-only judging when evaluating uncertain non-ORCID pairs.
+On the December 2026 stratified pilot (3,000 natural boundary pair packets and 300 planted controls), a
+combined cascade—two paper-only judges first (resolving 810 decisive natural pairs), followed by a single
+web-assisted judge at low effort with a medium-effort retry on `cannot_tell` (resolving 2,114 decisive
+natural pairs)—cut residual `cannot_tell` from 36.1% to 2.5%. That cascade scored 98.0% (294/300) on the
+planted controls, with 98/100 in each class (`same`, `different`, `different_same_name`), whereas paper-only
+judges alone abstained on 39–54% of the planted `different` and `different_same_name` controls and decided
+correctly on only 43–54% of them (and missed 20–23% of high-confidence giant `different` controls in the
+linker review; see [Retune the linker](v15_next_steps.md#2-retune-the-linker)). Note two caveats: planted
+controls carry ORCIDs on both sides (so web search can look them up, making 98% an upper bound for
+unlabeled pairs), and web-first judging on cutoff packages needs its own judge-check rather than reusing
+these pair-cascade rates. Keep the pre-registered judge-check bars and report paper-only and web-assisted
+control scores separately.
+
+Apply these four hygiene checks across the packet lifecycle:
+
+1. **Before sampling — filter by S2AG paper eligibility and redact restricted abstracts.** Keep only
+   papers on the release's Semantic Scholar Academic Graph (S2AG) allowlist before drawing strata, and
+   redact abstracts absent from the abstract-sharing allowlist rather than dropping those eligible papers,
+   so quotas and inclusion probabilities reflect the full shareable paper pool.
+2. **When rendering packets — scrub ORCID identifiers from all text.** Remove `orcid.org` URLs and bare
+   `0000-0000-0000-000X` IDs from `author_affiliations` and every free-text field. The pilot found 38
+   rendered items (28 natural, 10 controls) with leaked IDs even when built with `use_orcid_id=False`.
+3. **When reading/writing JSONL — read line by line and strip Unicode line separators.** Strip `U+2028`,
+   `U+2029`, `U+0085`, `U+000B` (`\x0b`), and `U+000C` (`\x0c`) from every field. Never split packet or
+   verdict files with `str.splitlines()`, which breaks records at those characters and shifts item numbers.
+4. **After verdicts arrive — audit packet rotation automatically on every batch.** Flag any item whose
+   `reason` names a different batch surname and omits its own item's surname, and rejudge every item of a
+   flagged packet. (Because `reason` may be empty and same-surname swaps evade surname matching, treat this
+   as a necessary catch rather than a complete proof of alignment.)

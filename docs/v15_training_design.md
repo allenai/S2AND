@@ -3,9 +3,10 @@
 Follow the [release runbook](release.md) for the three stages and fit commands.
 Use the [public refit guide](reproduce.md) with the published bundles.
 
-## Locked 1.5 recipe
+## Default 1.5 baseline
 
-The routine 1.5 refresh refits recipe `C` with no other change:
+Pending the fresh-export refresh (and until an upgrade passes the [model upgrade experiment](#model-upgrade-experiment)),
+the default 1.5 baseline refits recipe `C` with no other change:
 
 - **Pairwise:** 801,682 training pairs (the seven benchmarks plus `augmented`) for both `main` and `nameless`.
 - **Blend and linkage:** the linear `0.5/0.5` blend, EPS 0.38, and the close-pair bonus 8 below distance 0.05.

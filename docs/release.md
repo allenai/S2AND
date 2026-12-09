@@ -41,9 +41,10 @@ A routine release refits the accepted recipe on the corrected data. It runs no h
 and no EPS grid search. Refit both pairwise heads with the accepted recipe, `pairwise_incumbent_v14.json`
 unless a [model upgrade experiment](v15_training_design.md#model-upgrade-experiment) accepted another.
 Pin the shipped linkage: EPS 0.38 with the close-pair bonus 8 below distance 0.05.
-For 1.5 the accepted recipe is `C` (`pairwise_incumbent_v14.json` trained on the 801,682 benchmark plus
-`augmented` pairs, 0.5/0.5 linear blend, EPS 0.38, close-pair bonus 8 below 0.05) with the incumbent `G0`
-linker (no `c3` negatives) and fresh web-judged cutoffs. [Locked 1.5 recipe](v15_training_design.md#locked-15-recipe)
+For 1.5 the default baseline pending the fresh-export refresh is `C` (`pairwise_incumbent_v14.json` trained on
+the 801,682 benchmark plus `augmented` pairs, 0.5/0.5 linear blend, EPS 0.38, close-pair bonus 8 below 0.05)
+with the incumbent `G0` linker (no `c3` negatives) and fresh web-judged cutoffs.
+[Default 1.5 baseline](v15_training_design.md#default-15-baseline)
 
 ~~~bash
 mkdir -p "$RUN/matrix-work"
@@ -179,10 +180,13 @@ Pre-register every tolerance before the first fit.
   signature pairs that the candidate and `C` cluster differently, at the deployment EPS and at matched
   cluster count. Sample from both directions: pairs only the candidate merges and pairs only `C` merges.
   Give every within-cluster pair a known, equal inclusion probability, or sample merge events in proportion
-  to their pair volume. Report the per-block pair-volume-weighted win rate, not only per-direction rates.
-  Inspect the two highest-volume new merges by hand. Plant controls, state the ORCID eligibility rule, and
-  rejudge a subset with a second judge or at medium effort. Pass only if the block-bootstrap 95% lower
-  bound of the win rate exceeds 50%.
+  to their pair volume. Score disagreements with the **4:1 asymmetric paired cost** (4× penalty for a false
+  join vs 1× for a false split, matching the linker gate and `author_unhappiness` `mixed_weight = 2`, with
+  3:1 reported as a sensitivity and raw per-direction win rates alongside), aggregated both per-block
+  pair-volume-weighted and event/block-balanced. Inspect the two highest-volume new merges by hand. Plant
+  controls, state the ORCID eligibility rule, and rejudge a subset with a second judge or at medium effort.
+  Pass only if the block-bootstrap 95% upper bound of candidate-minus-`C` 4:1 paired cost is below 0 (giving
+  `cannot_tell` half credit, with both sensitivities reported).
 - **Sealed promotion holdout:** Open the stratified sealed promotion holdout from the fresh export once,
   for the pre-selected finalist, after every development gate passes. [Freeze block roles](v15_training_design.md#freeze-block-roles)
   *(Tooling note: `compare_assignments.py` currently emits `delta_author_f1_pts` and `delta_unhappiness_pts`;

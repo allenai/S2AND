@@ -132,13 +132,17 @@ combined cascade—two paper-only judges first (resolving 810 decisive natural p
 web-assisted judge at low effort with a medium-effort retry on `cannot_tell` (resolving 2,114 decisive
 natural pairs)—cut residual `cannot_tell` from 36.1% to 2.5%. That cascade scored 98.0% (294/300) on the
 planted controls, with 98/100 in each class (`same`, `different`, `different_same_name`), whereas paper-only
-judges alone abstained on 39–54% of the planted `different` and `different_same_name` controls and decided
-correctly on only 43–54% of them (and missed 20–23% of high-confidence giant `different` controls in the
-linker review; see [Retune the linker](v15_next_steps.md#2-retune-the-linker)). Note two caveats: planted
-controls carry ORCIDs on both sides (so web search can look them up, making 98% an upper bound for
-unlabeled pairs), and web-first judging on cutoff packages needs its own judge-check rather than reusing
-these pair-cascade rates. Keep the pre-registered judge-check bars and report paper-only and web-assisted
-control scores separately.
+judges alone abstained on 39–54% of the planted `different` and `different_same_name` controls and decided correctly on only 43–54% of them (and missed 20–23% of high-confidence giant `different`
+controls in the linker review; see [Retune the linker](v15_next_steps.md#2-retune-the-linker)). On the second
+stratified batch (3,000 natural pairs and 200 planted controls, web-first at low effort with medium-effort
+retry), residual `cannot_tell` was 1.8% (55/3,000; 131/6,000 = 2.18% combined across both batches) and planted
+controls scored 200/200. Note three caveats: planted controls carry ORCIDs on both sides (making 98–100% an
+optimistic upper bound for unlabeled pairs), web-first judging on cutoff packages needs its own judge-check
+rather than reusing pair-cascade rates, and because the web-assisted judge resolved 987 of 1,082 natural-pair
+offline abstentions to `different` versus 45 to `same` (50 unresolved), audit a random sample of web-resolved
+natural `different` calls with a judge from a different model family or source-backed human review—especially
+when training labels and blind audits come from the same judge family. Keep the pre-registered judge-check
+bars and report paper-only and web-assisted control scores separately.
 
 Apply these four hygiene checks across the packet lifecycle:
 
@@ -151,7 +155,9 @@ Apply these four hygiene checks across the packet lifecycle:
    rendered items (28 natural, 10 controls) with leaked IDs even when built with `use_orcid_id=False`.
 3. **When reading/writing JSONL — read line by line and strip Unicode line separators.** Strip `U+2028`,
    `U+2029`, `U+0085`, `U+000B` (`\x0b`), and `U+000C` (`\x0c`) from every field. Never split packet or
-   verdict files with `str.splitlines()`, which breaks records at those characters and shifts item numbers.
+   verdict files with `str.splitlines()`: in repo code (`judged_bank.py` `read_verdicts`) a split record
+   fails loudly on malformed or missing `item` keys, whereas scratch scripts relying on positional lines can
+   silently shift item numbers.
 4. **After verdicts arrive — audit packet rotation automatically on every batch.** Flag any item whose
    `reason` names a different batch surname and omits its own item's surname, and rejudge every item of a
    flagged packet. (Because `reason` may be empty and same-surname swaps evade surname matching, treat this

@@ -166,8 +166,10 @@ Pre-register every tolerance before the first fit.
   to the candidate's cluster count. Also compare the candidate matched to the count of `C` at EPS 0.38.
   Report B3 F1, author F1, and author unhappiness with paired block × seed bootstrap intervals. Compute the
   author rows from `s2and.metrics.author_b3_sums` and `author_b3_metrics`; `compare_assignments.py` reports
-  `delta_author_f1_pts` and `delta_unhappiness_pts`. Cap cluster expansion explicitly. More clusters raise
-  every precision-leaning metric, so a fixed-EPS gain is not evidence.
+  `delta_author_f1_pts` and `delta_unhappiness_pts`. Report the cluster-count change against `C` at EPS 0.38;
+  it is not a gate, because the blind audit charges every wrong split. Check per-surname-origin cluster drift
+  alongside the freeze size bands (matched totals can hide opposite per-origin shifts), noting sparse origin
+  groups. More clusters raise every precision-leaning metric, so a fixed-EPS gain is not evidence.
 - **Total and same-name false joins:** Gate **both** total distinct-ORCID false joins and
   `same_name_false_joins` (distinct-ORCID false-join pairs whose two signatures share an identical,
   non-initial canonical first name) in both count-matching directions. Use one canonical first-name
@@ -177,24 +179,35 @@ Pre-register every tolerance before the first fit.
   `p wojciechowski` on every seed. Fail if any merges at or below the candidate's matched EPS in that
   sentinel's suite. `C` never merges `a kruk` anywhere on the grid, so any `a kruk` merge also fails.
 - **Blind cluster-disagreement audit:** On a pre-selected seed (never chosen after seeing scores), judge
-  signature pairs that the candidate and `C` cluster differently, at the deployment EPS and at matched
-  cluster count. Sample from both directions: pairs only the candidate merges and pairs only `C` merges.
+  signature pairs that the candidate at the deployment EPS clusters differently from two versions of `C`:
+  `C` at EPS 0.38, and `C` at the grid EPS whose cluster count is closest to the candidate's. The second
+  comparison separates a gain from the recipe from a gain from a tighter cut. Judge a pair once when both
+  comparisons include it. Sample disagreements across every freeze size band (with giants replayed on the
+  production route) and from both directions: pairs only the candidate merges and pairs only `C` merges.
   Give every within-cluster pair a known, equal inclusion probability, or sample merge events in proportion
   to their pair volume. Score disagreements with the **4:1 asymmetric paired cost** (matching the linker
   gate and `author_unhappiness` `mixed_weight = 2`): per judged pair, a candidate-only merge judged
   `different` charges the candidate 4 and judged `same` charges `C` 1; a `C`-only merge judged `different`
   charges `C` 4 and judged `same` charges the candidate 1; `cannot_tell` charges half of each (net +1.5 to
   whichever model merged it, with `cannot_tell` excluded and `cannot_tell`-as-wrong-merge reported as
-  sensitivities). Inspect the two highest-volume new merges by hand. Plant controls, state the ORCID
-  eligibility rule, and rejudge a subset with a second judge or at medium effort. Pass only if the
-  block-bootstrap 95% upper bound of candidate-minus-`C` 4:1 paired cost is below 0 on the per-block
-  pair-volume-weighted aggregate at the deployment EPS; report the event/block-balanced aggregate, the
-  matched-count comparison, the 3:1 cost, and raw per-direction win rates alongside.
+  sensitivities). Inspect the two highest-volume disagreements in each direction by hand. Plant controls,
+  state the ORCID eligibility rule, and rejudge a subset with a judge from a different model family—or a
+  person—when the candidate trained on judged labels (plus medium-effort retries on `cannot_tell`). Pass
+  only if the audit clears the [packet hygiene and judge-check bars](judged_bank.md#web-assisted-judging-and-packet-hygiene)
+  (complete medium retries, full rejudging of flagged packets, resolved rotation flags, and passing planted
+  controls) and the block-bootstrap 95% upper bound of candidate-minus-`C` 4:1 paired cost is below 0 on the
+  per-block pair-volume-weighted aggregate in both comparisons. If only the comparison with `C` at EPS 0.38
+  passes, an advantage over tightened `C` remains unproven; test a lower EPS for `C` through
+  [Review production EPS](v15_training_design.md#review-production-eps) (including blind judging of splits
+  induced on small blocks) before adding training data (note: this wording does not alter in-flight
+  pre-registered rounds). Report the event/block-balanced aggregate, the result after dropping the
+  highest-disagreement-volume block per comparator, the 3:1 cost, and raw per-direction win rates alongside.
 - **Sealed promotion holdout:** Open the stratified sealed promotion holdout from the fresh export once,
   for the pre-selected finalist, after every development gate passes. [Freeze block roles](v15_training_design.md#freeze-block-roles)
-  *(Tooling note: `compare_assignments.py` currently emits `delta_author_f1_pts` and `delta_unhappiness_pts`;
-  `same_name_false_joins`, sentinel merge heights, and per-block bootstrap sums live in upgrade scripts until
-  ported.)*
+  *(Tooling note: `compare_assignments.py` currently emits `delta_author_f1_pts` and `delta_unhappiness_pts`,
+  and its `ALLOWED_ROLES` exclude the separate promotion holdout—preserve that holdout's manifest separately
+  rather than relabeling it `dev_test`. `same_name_false_joins`, sentinel merge heights, paired-cost audit
+  scoring, and per-block bootstrap sums live in upgrade scripts until ported.)*
 
 ## Stage 3 Publish and smoke
 

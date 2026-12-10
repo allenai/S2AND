@@ -10,9 +10,8 @@ the default 1.5 baseline refits recipe `C` with no other change:
 
 - **Pairwise:** 801,682 training pairs (the seven benchmarks plus `augmented`) for both `main` and `nameless`.
 - **Blend and linkage:** the linear `0.5/0.5` blend, EPS 0.38, and the close-pair bonus 8 below distance 0.05.
-- **Linker:** the incumbent `G0` ranker with fresh web-judged `(t_full, t_init)` cutoffs. On 16 fresh
-  blocks, the 1.4-head `t_full = 0.868` cutoff beat shipped 1.4 by 5.15 cost per 100 full-name decisions
-  [2.26, 6.49]; rejudge both cutoffs on the release ranker.
+- **Linker:** the incumbent `G0` ranker with fresh web-assisted `(t_full, t_init)` cutoffs (still owed on
+  the final 1.5 ranker; see [cutoff confirmation](#judge-and-set-the-gate-cutoffs)).
 
 Do not carry the `c3` linker negatives into the fresh-data retrain. Other recipe changes need a passing
 [model upgrade experiment](#model-upgrade-experiment). [Rejected ideas](negative_results.md) · [Open items](v15_next_steps.md)
@@ -134,7 +133,9 @@ through the routine release with its pre-selected seed.
 
 1. Pre-register one primary metric and the release seed before any fit.
 2. Fit the candidate and the incumbent recipe at three paired seeds with
-   `train_pairwise --fixed-parameters ... --model-seed`.
+   `train_pairwise --fixed-parameters ... --model-seed`. Pre-register extra seeds if a sentinel margin sits
+   within one grid step (under independent draws, three seeds catch a 1-in-8-seed cliff merge only ~33% of
+   the time).
 3. For each seed, match cluster counts in both directions on `dev_test` over an extended EPS grid (such as
    0.20–0.58, never clamped): the incumbent at the candidate's count, and the candidate at the incumbent's
    count at EPS 0.38. If the matched EPS moves beyond tolerance from 0.38, choose the release EPS on
@@ -144,8 +145,9 @@ through the routine release with its pre-selected seed.
    seeds agree on the primary metric and pass every row and gate.
 5. Replay at the matched EPS + 0.02 on `dev_test` and check the large-join census. A distinct large join
    there shows how close the candidate sits to a merge like the 13,673-pair `a ferrari` join.
-6. Run the blind cluster-disagreement audit from the promotion gates on a pre-selected seed. Then open the
-   separate upgrade promotion holdout once for the pre-selected finalist.
+6. Run the blind cluster-disagreement audit from the promotion gates on a pre-selected seed, completing
+   small-block blind disagreements and production-route `G0` giant replay before opening the separate upgrade
+   promotion holdout once for the pre-selected finalist.
 7. Pass only the pre-selected seed through the routine release. Do not swap in a better-scoring seed.
 
 `sweep_eps_on_linking_gold.py --role dev_test` replays complete bundles on `dev_test` blocks for steps 3–5
@@ -163,9 +165,12 @@ arithmetic and expected-cost comparison as [production inference](production_inf
 
 Set `t_full` for full-name queries and `t_init` for initial-only queries after training. Rejudge these
 probability cutoffs for each release ranker. With the 1.4 heads and the refit ranker, `t_init` is 0.792
-and judged cost is flat from 0.74 to 0.89. `t_full` is 0.868, the isotonic 0.80 crossing on held-out
-full-name requests. On 16 fresh blocks it beat shipped 1.4 by 5.15 cost per 100 full-name decisions
-[2.26, 6.49]. Refit probabilities are overconfident on fresh full names. Use probability alone.
+and judged cost is flat from 0.74 to 0.89 (fresh-block confirmation of `t_init` remains owed). `t_full` is
+0.868, the isotonic 0.80 crossing on held-out full-name requests. On 16 fresh blocks (offline two-judge
+confirmation with the 1.4 heads), it beat shipped 1.4 by 5.15 [2.26, 6.49] cost per 100 full-name decisions
+(`−5.15 [−6.49, −2.26]` candidate minus shipped; `t nguyen` supplied 41% of decisions, excluding it gave
+`−4.12`, and planted same-control consensus was 17/20 = 85%). Web-assisted judging of both cutoffs on the
+final 1.5 ranker remains owed. Refit probabilities are overconfident on fresh full names. Use probability alone.
 Full-name holdout (internal report `fullname_holdout/RESULT.md`) · Confirmation (internal report `fullname_confirm/RESULT.md`)
 A top-two score margin failed independent confirmation. Cutoff result (internal report `gate_cutoff_blind/RESULT.md`) · Margin result (internal report `margin_confirm/RESULT.md`)
 
@@ -182,9 +187,10 @@ where the curve reaches 0.80. Give undecided items half credit and report both s
 2. Run `judged_bank build-package --captured` with the four [packet hygiene checks](judged_bank.md#web-assisted-judging-and-packet-hygiene).
    Reserve 10–15% for planted same-person and different-person controls, including same-name different-person pairs. The bank matches query and block, then requires
    all previously shown signatures to remain and form a [strict majority of the evidence](judged_bank.md#build-a-package).
-3. Give Fable and Neon the blind package in separate folders. Neon replaced Astra after Astra failed
-   the planted-control check. Prefer [web-assisted judging](judged_bank.md#web-assisted-judging-and-packet-hygiene)
-   with a medium-effort retry on `cannot_tell`. Freeze both verdict files before unblinding.
+3. Give two judges from different model families (not same-family judges) the blind package in separate
+   folders. Prefer [web-assisted judging](judged_bank.md#web-assisted-judging-and-packet-hygiene) with a
+   medium-effort retry on `cannot_tell` and a cutoff-package-specific judge check. Freeze both verdict files
+   before unblinding.
 4. Run `merge-verdicts` and then `judge-check`. Stop if a judge fails the fixed bar. Freeze the control
    rules up front and keep every planted control in the check.
 

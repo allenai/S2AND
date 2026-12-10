@@ -158,7 +158,8 @@ Apply these four hygiene checks across the packet lifecycle:
    verdict files with `str.splitlines()`: in repo code (`judged_bank.py` `read_verdicts`) a split record
    fails loudly on malformed or missing `item` keys, whereas scratch scripts relying on positional lines can
    silently shift item numbers.
-4. **After verdicts arrive — audit packet rotation automatically on every batch.** Flag any item whose
-   `reason` names a different batch surname and omits its own item's surname, and rejudge every item of a
-   flagged packet. (Because `reason` may be empty and same-surname swaps evade surname matching, treat this
-   as a necessary catch rather than a complete proof of alignment.)
+4. **After verdicts arrive — audit packet rotation automatically on every batch.** Strip URLs from `reason`
+   text before matching (otherwise URL slugs like `hoc-phan` falsely trip surname regexes), flag any item
+   whose prose `reason` names a different batch surname and omits its own item's surname, and rejudge every
+   item of a flagged packet. (Because `reason` may be empty and same-surname swaps evade surname matching,
+   treat this as a necessary catch rather than a complete proof of alignment.)

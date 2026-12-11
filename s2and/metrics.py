@@ -1,6 +1,7 @@
 """Pure clustering metrics shared by training and evaluation."""
 
 import itertools
+import math
 from collections import Counter
 from collections.abc import Hashable, Mapping
 from typing import TypeVar
@@ -317,6 +318,9 @@ def author_b3_sums(
     the author's signatures. ``author_mixed`` adds the share of that profile that belongs to
     other authors. ``author_split`` adds the share of the author's signatures outside it.
     Merging two whole authors adds 1.0 of mixed in total, mostly to the smaller author.
+    The ``log1p_*`` keys accumulate the same quantities weighted by ``ln(1 + n_author)`` for
+    ``U_log1p`` (``log1p_author_unhappiness`` in ``author_b3_metrics``), and
+    ``singleton_*`` tracks ``n = 1`` authors and how many are swallowed (``purity < 0.5``).
 
     A single-number score at a fixed EPS confuses better ranking with a shifted score scale.
     Compare models at matched cluster count or matched split, or read both parts with the cluster count.
@@ -349,8 +353,13 @@ def author_b3_sums(
             "author_recall",
             "author_mixed",
             "author_split",
+            "log1p_weight",
+            "log1p_mixed",
+            "log1p_split",
             "clean_authors",
             "swallowed_authors",
+            "singleton_authors",
+            "singleton_swallowed_authors",
         ),
         0.0,
     )
@@ -362,6 +371,9 @@ def author_b3_sums(
         # The author's main cluster is where most of its signatures land; ties go to the purer cluster.
         main_cluster, main_count = max(counts.items(), key=lambda item: (item[1], -pred_sizes[item[0]]))
         purity = main_count / pred_sizes[main_cluster]
+        mixed = (pred_sizes[main_cluster] - main_count) / pred_sizes[main_cluster]
+        split = (size - main_count) / size
+        log1p_weight = math.log1p(size)
         sums["mentions"] += size
         sums["mention_precision"] += size * precision
         sums["mention_recall"] += size * recall
@@ -370,29 +382,46 @@ def author_b3_sums(
         if size >= 2:
             sums["multi_authors"] += 1
             sums["author_recall"] += recall
-        sums["author_mixed"] += (pred_sizes[main_cluster] - main_count) / pred_sizes[main_cluster]
-        sums["author_split"] += (size - main_count) / size
+        else:
+            sums["singleton_authors"] += 1
+            sums["singleton_swallowed_authors"] += purity < 0.5
+        sums["author_mixed"] += mixed
+        sums["author_split"] += split
+        sums["log1p_weight"] += log1p_weight
+        sums["log1p_mixed"] += log1p_weight * mixed
+        sums["log1p_split"] += log1p_weight * split
         sums["clean_authors"] += purity >= 0.9 and main_count / size >= 0.8
         sums["swallowed_authors"] += purity < 0.5
     return sums
 
 
-def author_b3_metrics(sums: Mapping[str, float], *, mixed_weight: float = 2.0) -> dict[str, float]:
+def author_b3_metrics(
+    sums: Mapping[str, float],
+    *,
+    mixed_weight: float = 2.0,
+    log1p_mixed_weight: float = 1.5,
+) -> dict[str, float]:
     """Turn pooled ``author_b3_sums`` into rates.
 
     Args:
         sums: Output of ``author_b3_sums``, summed key by key across blocks.
-        mixed_weight: How much worse a mixed profile is than a split one for one author. A false
-            join mixes two authors and a missed join splits one, so the default 2 charges a false
-            join about four times a missed join.
+        mixed_weight: How much worse a mixed profile is than a split one for one author in
+            unweighted ``author_unhappiness``. A false join mixes two authors and a missed join
+            splits one, so the default 2 charges a false join about four times a missed join.
+        log1p_mixed_weight: Weight ``λ`` on ``mixed`` in ``log1p_author_unhappiness`` (``U_log1p``),
+            where each author with ``n`` gold signatures gets weight ``ln(1 + n)``. The default
+            ``1.5`` targets roughly 2:1 merge-to-split aversion on typical author sizes.
 
     Returns:
-        Mention-weighted B3, author-weighted B3, clean and swallowed author rates, and counts.
-        ``clean_author_rate`` counts authors whose main cluster is at least 90% theirs and holds
-        at least 80% of their signatures. ``swallowed_author_rate`` counts authors whose main
-        cluster is mostly someone else's. ``author_mixed`` and ``author_split`` average the main
-        profile's foreign share and the author's share outside it, one vote per author.
-        ``author_unhappiness`` is ``mixed_weight * author_mixed + author_split``; lower is better.
+        Mention-weighted B3, author-weighted B3, ``log1p``-weighted unhappiness (``U_log1p``),
+        clean and swallowed author rates, and counts. ``clean_author_rate`` counts authors whose
+        main cluster is at least 90% theirs and holds at least 80% of their signatures.
+        ``swallowed_author_rate`` counts authors whose main cluster is mostly someone else's, and
+        ``singleton_swallowed_rate`` tracks that rate over ``n = 1`` authors. ``author_mixed`` and
+        ``author_split`` average the main profile's foreign share and the author's share outside it,
+        one vote per author. ``author_unhappiness`` is ``mixed_weight * author_mixed + author_split``
+        and ``log1p_author_unhappiness`` is
+        ``log1p_mixed_weight * log1p_author_mixed + log1p_author_split``; lower is better.
     """
     if not sums.get("authors"):
         raise ValueError("No gold-labeled signatures to score")
@@ -402,10 +431,18 @@ def author_b3_metrics(sums: Mapping[str, float], *, mixed_weight: float = 2.0) -
     author_r = sums["author_recall"] / sums["multi_authors"] if sums["multi_authors"] else 1.0
     author_mixed = sums["author_mixed"] / sums["authors"]
     author_split = sums["author_split"] / sums["authors"]
+    log1p_weight = sums.get("log1p_weight", 0.0)
+    log1p_mixed = sums["log1p_mixed"] / log1p_weight if log1p_weight else 0.0
+    log1p_split = sums["log1p_split"] / log1p_weight if log1p_weight else 0.0
+    singleton_authors = sums.get("singleton_authors", 0.0)
+    singleton_swallowed_rate = (
+        sums["singleton_swallowed_authors"] / singleton_authors if singleton_authors else 0.0
+    )
     return {
         "mentions": sums["mentions"],
         "authors": sums["authors"],
         "multi_authors": sums["multi_authors"],
+        "singleton_authors": singleton_authors,
         "clusters": sums["clusters"],
         "b3_precision": mention_p,
         "b3_recall": mention_r,
@@ -416,6 +453,10 @@ def author_b3_metrics(sums: Mapping[str, float], *, mixed_weight: float = 2.0) -
         "author_mixed": author_mixed,
         "author_split": author_split,
         "author_unhappiness": mixed_weight * author_mixed + author_split,
+        "log1p_author_mixed": log1p_mixed,
+        "log1p_author_split": log1p_split,
+        "log1p_author_unhappiness": log1p_mixed_weight * log1p_mixed + log1p_split,
         "clean_author_rate": sums["clean_authors"] / sums["authors"],
         "swallowed_author_rate": sums["swallowed_authors"] / sums["authors"],
+        "singleton_swallowed_rate": singleton_swallowed_rate,
     }

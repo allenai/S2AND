@@ -34,11 +34,16 @@ AUTHOR_KEYS = (
     "author_unhappiness",
     "author_mixed",
     "author_split",
+    "log1p_author_unhappiness",
+    "log1p_author_mixed",
+    "log1p_author_split",
     "clean_author_rate",
     "swallowed_author_rate",
+    "singleton_swallowed_rate",
     "mentions",
     "authors",
     "multi_authors",
+    "singleton_authors",
 )
 # Pre-registered release bars, in points except the cluster drift percentage.
 BARS = {
@@ -190,6 +195,7 @@ def _section(row: Mapping[str, int], sums: Mapping[tuple[str, str], Counter]) ->
     author: dict[str, Any] = {side: pick(side, "with_singletons", AUTHOR_KEYS) for side in SIDES}
     section["author"] = author | {
         "delta_unhappiness_pts": delta("with_singletons", "author_unhappiness"),
+        "delta_log1p_unhappiness_pts": delta("with_singletons", "log1p_author_unhappiness"),
         "delta_author_f1_pts": delta("with_singletons", "author_f1"),
     }
     return section
@@ -390,8 +396,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         f"Units: {report['units']}.",
         "",
         "| Scope | Blocks | Signatures | Clusters cand / inc | Drift % | B3 F1 | B3 P | B3 R | "
-        "Singleton B3 F1 | Author F1 | Unhappiness cand / inc | Unhappiness | New join pairs |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "Singleton B3 F1 | Author F1 | U_log1p | Unhappiness cand / inc | Unhappiness | New join pairs |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for scope, section in [("pooled", report["pooled"]), *report["bands"].items()]:
         b3 = section["b3_repeated"]["delta_pts"]
@@ -404,7 +410,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"{section['candidate_clusters']} / {section['incumbent_clusters']} | "
             f"{_pts(section['cluster_drift_pct'])} | {_pts(b3['b3_f1'])} | {_pts(b3['b3_precision'])} | "
             f"{_pts(b3['b3_recall'])} | {_pts(section['b3_with_singletons']['delta_pts']['b3_f1'])} | "
-            f"{_pts(author.get('delta_author_f1_pts'))} | {levels} | {_pts(author['delta_unhappiness_pts'])} | "
+            f"{_pts(author.get('delta_author_f1_pts'))} | {_pts(author.get('delta_log1p_unhappiness_pts'))} | "
+            f"{levels} | {_pts(author['delta_unhappiness_pts'])} | "
             f"{section['new_join_pairs']} |"
         )
     lines += ["", "| Block | Fragments | New pairs | Large | Distinct gold | Samples |", "|---|---:|---:|---|---|---|"]

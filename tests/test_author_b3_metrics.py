@@ -1,5 +1,7 @@
 """Check the author-weighted B3 diagnostic against hand-computed cases."""
 
+import math
+
 import pytest
 
 from s2and.metrics import author_b3_metrics, author_b3_sums, b3_precision_recall_fscore
@@ -73,7 +75,7 @@ def test_block_sums_pool_exactly_and_mention_weighting_matches_standard_b3() -> 
             pooled[key] = pooled.get(key, 0.0) + value
     joint_gold = {**block_1[0], **block_2[0]}
     joint_predicted = {**block_1[1], **block_2[1]}
-    assert pooled == author_b3_sums(joint_gold, joint_predicted)
+    assert pooled == pytest.approx(author_b3_sums(joint_gold, joint_predicted))
     metrics = author_b3_metrics(pooled)
     precision, recall, f1, *_ = b3_precision_recall_fscore(_clusters(joint_gold), _clusters(joint_predicted))
     assert metrics["b3_precision"] == pytest.approx(precision, abs=5e-4)
@@ -90,3 +92,23 @@ def test_unlabeled_predictions_are_ignored_and_missing_gold_is_rejected() -> Non
         author_b3_sums(gold, {"a1": "c"})
     with pytest.raises(ValueError, match="No gold-labeled"):
         author_b3_metrics(author_b3_sums({}, {}))
+
+
+def test_log1p_author_unhappiness_weights_by_log1p_and_tracks_swallowed_singletons() -> None:
+    # Author A (4 papers): 3 in c1 with singleton B (swallowed), 1 split into c2. Singleton C is clean.
+    gold = {"a0": "A", "a1": "A", "a2": "A", "a3": "A", "b0": "B", "c0": "C"}
+    predicted = {"a0": "c1", "a1": "c1", "a2": "c1", "a3": "c2", "b0": "c1", "c0": "c3"}
+    sums = author_b3_sums(gold, predicted)
+    metrics = author_b3_metrics(sums)
+    w_a, w_b, w_c = math.log1p(4), math.log1p(1), math.log1p(1)
+    w_tot = w_a + w_b + w_c
+    exp_mixed = (w_a * (1 / 4) + w_b * (3 / 4)) / w_tot
+    exp_split = (w_a * (1 / 4)) / w_tot
+    assert metrics["log1p_author_mixed"] == pytest.approx(exp_mixed)
+    assert metrics["log1p_author_split"] == pytest.approx(exp_split)
+    assert metrics["log1p_author_unhappiness"] == pytest.approx(1.5 * exp_mixed + exp_split)
+    assert author_b3_metrics(sums, log1p_mixed_weight=2.0)["log1p_author_unhappiness"] == pytest.approx(
+        2.0 * exp_mixed + exp_split
+    )
+    assert metrics["singleton_authors"] == 2
+    assert metrics["singleton_swallowed_rate"] == pytest.approx(0.5)

@@ -44,7 +44,7 @@ from s2and.corrections.name_conflict_repair import (
 from s2and.corrections.orcid_spelling_split import might_split, split_orcid_spellings
 from s2and.corrections.year_gap_split import SMALL_SURNAME_BLOCK, split_year_gaps, split_years
 from s2and.feature_port import _get_rust_featurizer
-from s2and.model_pairwise import FastCluster
+from s2and.model_pairwise import FastCluster, validate_large_merge_params
 from s2and.pair_codes import HARD_CODE, certain_close_code, quantize_distances
 from s2and.runtime import require_arrow_backed_dataset
 from s2and.rust_calls import get_constraints_matrix_indexed_rust
@@ -281,6 +281,13 @@ def _repair_settings(clusterer: Any) -> dict[str, Any] | None:
             bonus_max_plain_average=BONUS_MAX_PLAIN_AVERAGE,
             bonus_min_side_mentions=BONUS_MIN_SIDE_MENTIONS,
         )
+    cluster_model = getattr(clusterer, "cluster_model", None)
+    large_merge = validate_large_merge_params(
+        getattr(cluster_model, "large_merge_eps", None),
+        getattr(cluster_model, "large_merge_min_size", None),
+    )
+    if large_merge is not None:
+        settings.update(large_merge_eps=large_merge[0], large_merge_min_size=large_merge[1])
     return settings
 
 

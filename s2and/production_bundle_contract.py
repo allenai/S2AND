@@ -22,6 +22,8 @@ CALIBRATED_EPS_CALIBRATION: EpsCalibration = "calibrated"
 PENDING_PAIRWISE_EPS = 0.5
 # Optional cluster_model fields, written as a pair by bundles calibrated with the close-pair bonus.
 CLOSE_PAIR_FIELDS = ("close_pair_bonus", "close_pair_distance")
+# Optional cluster_model fields, written as a pair by bundles calibrated with Large-Merge Cut (LMC_piece).
+LARGE_MERGE_FIELDS = ("large_merge_eps", "large_merge_min_size")
 
 VALID_BUNDLE_STATES: frozenset[tuple[BundleKind, EpsCalibration]] = frozenset(
     {

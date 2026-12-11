@@ -15,6 +15,8 @@ def test_get_and_set_params_follow_the_scikit_learn_contract() -> None:
         "close_pair_distance": 0.0,
         "eps": 0.3,
         "input_as_observation_matrix": False,
+        "large_merge_eps": None,
+        "large_merge_min_size": None,
         "linkage": "single",
         "preserve_input": True,
     }

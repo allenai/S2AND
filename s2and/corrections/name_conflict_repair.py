@@ -187,6 +187,8 @@ class NameConflictRepair:
     bonus_min_close_share: float | None = None
     bonus_max_plain_average: float | None = None
     bonus_min_side_mentions: int | None = None
+    large_merge_eps: float | None = None
+    large_merge_min_size: int | None = None
     joined_readings: Mapping[str, str] = field(default_factory=dict)
     reading_spellers: Mapping[str, Set[str]] = field(default_factory=dict)
 
@@ -212,6 +214,29 @@ class NameConflictRepair:
             or self.bonus_min_side_mentions < 1
         ):
             raise ValueError("bonus_min_side_mentions must be an integer of at least 1")
+        if (self.large_merge_eps is None) != (self.large_merge_min_size is None):
+            raise ValueError("large_merge_eps and large_merge_min_size must be set together")
+        if self.large_merge_eps is not None and (
+            isinstance(self.large_merge_eps, bool)
+            or not (math.isfinite(self.large_merge_eps) and 0 <= self.large_merge_eps <= 1)
+        ):
+            raise ValueError("large_merge_eps must be finite and lie in [0, 1]")
+        if self.large_merge_min_size is not None and (
+            not isinstance(self.large_merge_min_size, int)
+            or isinstance(self.large_merge_min_size, bool)
+            or self.large_merge_min_size < 2
+        ):
+            raise ValueError("large_merge_min_size must be an integer of at least 2")
+
+    def merge_height_limit(self, base_limit: float, smaller_side: int) -> float:
+        """Return the effective merge height limit, honoring Large-Merge Cut when both sides are large."""
+        if (
+            self.large_merge_eps is not None
+            and self.large_merge_min_size is not None
+            and smaller_side >= self.large_merge_min_size
+        ):
+            return min(base_limit, self.large_merge_eps)
+        return base_limit
 
 
 def has_full_first_name(first: str | None) -> bool:
@@ -492,10 +517,11 @@ def _reading_merge_bound(
         if smaller < MIN_SIDE or repair.lacks_full_name(kept_a) or repair.lacks_full_name(kept_b):
             return None
         bound = _height_bound(code_sum, close_count, count, repair, smaller)
-        return bound if bound <= repair.max_average_distance else None
+        return bound if bound <= repair.merge_height_limit(repair.max_average_distance, smaller) else None
     # Only set-aside pairs kept the clusters apart: merge where linkage would have.
     bound = ((code_sum - repair.close_pair_bonus * SCALE * close_count) / count + 1) / SCALE
-    return bound if bound <= cut_height else None
+    limit = repair.merge_height_limit(cut_height, min(len(side_a), len(side_b)))
+    return bound if bound <= limit else None
 
 
 def _name_rules_explain_every_pair(
@@ -782,8 +808,9 @@ def _repair_round(
         # Codes round down, so the true average is at most one step above the coded one.
         # Merge only when the height is certainly under the limit.
         count = len(ids_a) * len(ids_b)
-        bound = _height_bound(code_sum, close_count, count, repair, min(len(ids_a), len(ids_b)))
-        if bound > repair.max_average_distance:
+        smaller = min(len(ids_a), len(ids_b))
+        bound = _height_bound(code_sum, close_count, count, repair, smaller)
+        if bound > repair.merge_height_limit(repair.max_average_distance, smaller):
             continue
         if repair.lacks_full_name(ids_a) or repair.lacks_full_name(ids_b):
             continue

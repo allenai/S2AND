@@ -25,11 +25,12 @@ from s2and.model import (
     _orcid_name_waiver_setting,
     _selected_feature_indices,
 )
-from s2and.model_pairwise import _validated_classifier_features, lightgbm_booster
+from s2and.model_pairwise import _validated_classifier_features, lightgbm_booster, validate_large_merge_params
 from s2and.production_bundle_contract import (
     CALIBRATED_EPS_CALIBRATION,
     CLOSE_PAIR_FIELDS,
     COMPLETE_BUNDLE_KIND,
+    LARGE_MERGE_FIELDS,
     PAIRWISE_FEATURE_CONTRACT_VERSION,
     PAIRWISE_ONLY_BUNDLE_KIND,
     PAIRWISE_ONLY_MANIFEST_FILES,
@@ -109,9 +110,16 @@ def _cluster_model_payload(clusterer: Clusterer) -> dict[str, Any]:
         "eps": float(cluster_model.eps),
         "linkage": str(cluster_model.linkage),
     }
-    # Written only when on, so bundles without the bonus keep their exact bytes.
+    # Written only when on, so bundles without the bonus or large-merge cut keep their exact bytes.
     if float(getattr(cluster_model, "close_pair_bonus", 0.0)) > 0:
         payload.update({field: float(getattr(cluster_model, field)) for field in CLOSE_PAIR_FIELDS})
+    large_merge = validate_large_merge_params(
+        getattr(cluster_model, "large_merge_eps", None),
+        getattr(cluster_model, "large_merge_min_size", None),
+    )
+    if large_merge is not None:
+        payload["large_merge_eps"] = large_merge[0]
+        payload["large_merge_min_size"] = large_merge[1]
     return payload
 
 
@@ -378,11 +386,13 @@ def finalize_pairwise_eps(
     new_eps: float,
     close_pair_bonus: float = 0.0,
     close_pair_distance: float = 0.0,
+    large_merge_eps: float | None = None,
+    large_merge_min_size: int | None = None,
     expected_artifact_hashes: Mapping[str, Any] | None = None,
 ) -> ProductionBundleSummary:
     """Write a fresh pairwise stage whose only semantic change is the linkage cut.
 
-    The cut is EPS and, when ``close_pair_bonus`` is positive, the close-pair bonus selected with it.
+    The cut is EPS and, when enabled, the close-pair bonus and Large-Merge Cut selected with it.
     """
 
     source_bundle_dir = Path(source_bundle_dir)
@@ -409,17 +419,25 @@ def finalize_pairwise_eps(
         raise ValueError(f"Pending pairwise source EPS must be {PENDING_PAIRWISE_EPS}, got {observed_eps}")
     if not np.isfinite(float(new_eps)) or not 0.0 <= float(new_eps) <= 1.0:
         raise ValueError(f"new_eps must be finite and in [0, 1], got {new_eps!r}")
+    large_merge = validate_large_merge_params(large_merge_eps, large_merge_min_size)
+    if large_merge is not None and not large_merge[0] < float(new_eps):
+        raise ValueError(
+            f"large_merge_eps must be strictly below new_eps, got {large_merge[0]!r} >= {float(new_eps)!r}"
+        )
 
     output_bundle_dir.parent.mkdir(parents=True, exist_ok=True)
     with _staged_production_bundle(output_bundle_dir) as staging_dir:
         _copy_path(source_bundle_dir, staging_dir)
         config["cluster_model"]["eps"] = float(new_eps)
-        # The selected linkage replaces the source's: plain linkage drops a bonus the source carried.
-        for name in CLOSE_PAIR_FIELDS:
+        # The selected linkage replaces the source's: plain linkage drops optional rules the source carried.
+        for name in (*CLOSE_PAIR_FIELDS, *LARGE_MERGE_FIELDS):
             config["cluster_model"].pop(name, None)
         if float(close_pair_bonus) > 0:
             config["cluster_model"]["close_pair_bonus"] = float(close_pair_bonus)
             config["cluster_model"]["close_pair_distance"] = float(close_pair_distance)
+        if large_merge is not None:
+            config["cluster_model"]["large_merge_eps"] = large_merge[0]
+            config["cluster_model"]["large_merge_min_size"] = large_merge[1]
         _write_json(staging_dir / "clusterer.json", config)
         staged_summary = write_production_manifest(
             staging_dir,

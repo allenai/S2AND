@@ -933,6 +933,54 @@ def test_eps_finalization_writes_the_close_pair_bonus_and_the_loader_applies_it(
     assert _read_json(rewritten / "clusterer.json")["cluster_model"] == bonus_config["cluster_model"]
 
 
+def test_eps_finalization_and_loader_roundtrip_large_merge_cut(
+    tmp_path: Path,
+    pending_pairwise_bundle: Path,
+) -> None:
+    source_bundle = pending_pairwise_bundle
+    manifest_sha256 = hashlib.sha256((source_bundle / "manifest.json").read_bytes()).hexdigest()
+    lmc_bundle = tmp_path / "lmc" / "production_model_v9.9"
+
+    finalize_pairwise_eps(
+        source_bundle_dir=source_bundle,
+        output_bundle_dir=lmc_bundle,
+        expected_manifest_sha256=manifest_sha256,
+        new_eps=0.38,
+        close_pair_bonus=8.0,
+        close_pair_distance=0.05,
+        large_merge_eps=0.32,
+        large_merge_min_size=20,
+    )
+
+    lmc_config = _read_json(lmc_bundle / "clusterer.json")
+    assert lmc_config["cluster_model"] == {
+        "close_pair_bonus": 8.0,
+        "close_pair_distance": 0.05,
+        "eps": 0.38,
+        "large_merge_eps": 0.32,
+        "large_merge_min_size": 20,
+        "linkage": "average",
+    }
+    loaded = _load_pairwise_staging_model(lmc_bundle)
+    assert (loaded.cluster_model.large_merge_eps, loaded.cluster_model.large_merge_min_size) == (0.32, 20)
+    assert loaded.best_params == lmc_config["cluster_model"]
+
+    rewritten = tmp_path / "lmc_rewritten" / "production_model_v9.9"
+    write_pairwise_production_bundle(loaded, rewritten)
+    assert _read_json(rewritten / "clusterer.json")["cluster_model"] == lmc_config["cluster_model"]
+
+    # Reject misconfigured bundles where large_merge_eps >= eps.
+    with pytest.raises(ValueError, match="large_merge_eps"):
+        finalize_pairwise_eps(
+            source_bundle_dir=source_bundle,
+            output_bundle_dir=tmp_path / "bad_lmc" / "production_model_v9.9",
+            expected_manifest_sha256=manifest_sha256,
+            new_eps=0.32,
+            large_merge_eps=0.32,
+            large_merge_min_size=20,
+        )
+
+
 def test_bundle_export_rejects_unrecordable_correction_settings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

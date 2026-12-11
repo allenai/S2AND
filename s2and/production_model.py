@@ -36,6 +36,7 @@ from s2and.production_bundle_contract import (
     CLOSE_PAIR_FIELDS,
     COMPLETE_BUNDLE_KIND,
     COMPLETE_MANIFEST_FILES,
+    LARGE_MERGE_FIELDS,
     PAIRWISE_FEATURE_CONTRACT_VERSION,
     PAIRWISE_ONLY_BUNDLE_KIND,
     PAIRWISE_ONLY_MANIFEST_FILES,
@@ -476,10 +477,12 @@ def _validate_clusterer_config(
             f"extra={sorted(set(payload) - _CLUSTERER_CONFIG_FIELDS)}"
         )
     cluster_model = payload.get("cluster_model")
-    # The close-pair fields come as a pair, and only in bundles calibrated with the bonus.
+    # Optional close-pair and large-merge fields each come as a pair when calibrated with those rules.
     if not isinstance(cluster_model, dict) or set(cluster_model) not in (
         {"eps", "linkage"},
         {"eps", "linkage", *CLOSE_PAIR_FIELDS},
+        {"eps", "linkage", *LARGE_MERGE_FIELDS},
+        {"eps", "linkage", *CLOSE_PAIR_FIELDS, *LARGE_MERGE_FIELDS},
     ):
         raise ValueError("Production cluster_model must contain the exact FastCluster runtime configuration")
     eps = _require_finite_number(cluster_model["eps"], field="cluster_model.eps")
@@ -493,6 +496,19 @@ def _validate_clusterer_config(
                 "Production cluster_model close-pair bonus needs average linkage, a close_pair_bonus in "
                 f"(0, {MAX_CLOSE_PAIR_BONUS:g}], and close_pair_distance in (0, 1], "
                 f"got {bonus!r}, {close!r}, {cluster_model['linkage']!r}"
+            )
+    if "large_merge_eps" in cluster_model:
+        low_eps = _require_finite_number(cluster_model["large_merge_eps"], field="cluster_model.large_merge_eps")
+        min_size = cluster_model["large_merge_min_size"]
+        if (
+            not 0.0 <= low_eps < eps
+            or not isinstance(min_size, int)
+            or isinstance(min_size, bool)
+            or min_size < 2
+        ):
+            raise ValueError(
+                "Production cluster_model large-merge cut needs large_merge_eps in [0, eps) and an integer "
+                f"large_merge_min_size >= 2, got {low_eps!r}, {min_size!r} (eps={eps!r})"
             )
     if cluster_model["linkage"] not in {
         "average",
@@ -719,11 +735,19 @@ def _load_bundle_clusterer(
     close_pair = {
         field: float(cluster_model_config[field]) for field in CLOSE_PAIR_FIELDS if field in cluster_model_config
     }
+    large_merge: dict[str, Any] = {}
+    if "large_merge_eps" in cluster_model_config:
+        large_merge = {
+            "large_merge_eps": float(cluster_model_config["large_merge_eps"]),
+            "large_merge_min_size": int(cluster_model_config["large_merge_min_size"]),
+        }
     cluster_model = FastCluster(
         linkage=str(cluster_model_config["linkage"]),
         eps=effective_eps,
         close_pair_bonus=close_pair.get("close_pair_bonus", 0.0),
         close_pair_distance=close_pair.get("close_pair_distance", 0.0),
+        large_merge_eps=large_merge.get("large_merge_eps"),
+        large_merge_min_size=large_merge.get("large_merge_min_size"),
     )
     clusterer = Clusterer(
         featurizer_info=featurizer_info,
@@ -744,6 +768,7 @@ def _load_bundle_clusterer(
             "eps": effective_eps,
             "linkage": str(cluster_model_config["linkage"]),
             **close_pair,
+            **large_merge,
         }
         if manifest["eps_calibration"] == CALIBRATED_EPS_CALIBRATION
         else None

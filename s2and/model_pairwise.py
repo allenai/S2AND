@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 # The bonus is subtracted from every merge height, the hard-negative barrier included.
 # Under this cap the barrier keeps two clusters apart up to about ten billion cross pairs.
 MAX_CLOSE_PAIR_BONUS = 100.0
+# Reviewed global Large-Merge Cut (LMC_piece) settings from the 2026-12-10 U_log1p + 2:1 blind audit.
+RECOMMENDED_LARGE_MERGE_EPS = 0.32
+RECOMMENDED_LARGE_MERGE_MIN_SIZE = 20
 
 # Giant blocks can hold hard negatives in most pairs; scan in bounded chunks so
 # the temporary mask stays small, not one byte or index per pair.
@@ -75,21 +78,67 @@ def _linkage_in_place(condensed: np.ndarray, method: str) -> np.ndarray:
     return tree
 
 
-def cut_linkage(tree: np.ndarray, eps: float) -> np.ndarray:
+def validate_large_merge_params(
+    large_merge_eps: float | None,
+    large_merge_min_size: int | None,
+) -> tuple[float, int] | None:
+    """Validate optional Large-Merge Cut (``LMC_piece``) parameters.
+
+    Both parameters must be ``None`` (disabled) or both set, with
+    ``large_merge_eps`` a finite float in ``[0, 1]`` and ``large_merge_min_size``
+    an integer of at least 2.
+    """
+    if large_merge_eps is None and large_merge_min_size is None:
+        return None
+    if large_merge_eps is None or large_merge_min_size is None:
+        raise ValueError("large_merge_eps and large_merge_min_size must be set together")
+    if isinstance(large_merge_eps, bool) or not isinstance(large_merge_eps, (int, float, np.number)):
+        raise ValueError(f"large_merge_eps must be a finite number in [0, 1], got {large_merge_eps!r}")
+    low_eps = float(large_merge_eps)
+    if not np.isfinite(low_eps) or not 0.0 <= low_eps <= 1.0:
+        raise ValueError(f"large_merge_eps must be finite and within [0, 1], got {large_merge_eps!r}")
+    if isinstance(large_merge_min_size, bool) or not isinstance(large_merge_min_size, (int, np.integer)):
+        raise ValueError(f"large_merge_min_size must be an integer of at least 2, got {large_merge_min_size!r}")
+    min_size = int(large_merge_min_size)
+    if min_size < 2:
+        raise ValueError(f"large_merge_min_size must be an integer of at least 2, got {large_merge_min_size!r}")
+    return low_eps, min_size
+
+
+def cut_linkage(
+    tree: np.ndarray,
+    eps: float,
+    *,
+    large_merge_eps: float | None = None,
+    large_merge_min_size: int | None = None,
+) -> np.ndarray:
     """Number the flat clusters of a linkage tree cut at EPS.
 
-    Numbers match SciPy's ``fcluster(tree, eps, criterion="distance")``.
+    When ``large_merge_eps`` and ``large_merge_min_size`` are set, applies the
+    Large-Merge Cut (``LMC_piece``) rule: inside any ``eps`` cluster that holds at
+    least two ``large_merge_eps`` pieces of size ``>= large_merge_min_size``, each
+    such large piece becomes its own cluster and smaller pieces attach to the
+    largest piece. When disabled or when no cluster splits, numbers match SciPy's
+    ``fcluster(tree, eps, criterion="distance")``.
 
     Args:
         tree: Linkage matrix with at least one merge.
         eps: Highest merge height inside a cluster.
+        large_merge_eps: Optional stricter cutoff for splitting large merged pieces.
+        large_merge_min_size: Minimum mentions per piece required to split at ``large_merge_eps``.
 
     Returns:
         One int32 cluster number per observation, starting at 1.
     """
     from s2and.runtime import load_s2and_rust_extension
 
-    return load_s2and_rust_extension().cut_linkage_at_distance(np.ascontiguousarray(tree, dtype=np.float64), float(eps))
+    large_merge = validate_large_merge_params(large_merge_eps, large_merge_min_size)
+    contiguous = np.ascontiguousarray(tree, dtype=np.float64)
+    if large_merge is None:
+        return load_s2and_rust_extension().cut_linkage_at_distance(contiguous, float(eps))
+    return load_s2and_rust_extension().cut_linkage_with_large_merge(
+        contiguous, float(eps), large_merge[0], large_merge[1]
+    )
 
 
 def euclidean_condensed(observations: np.ndarray) -> np.ndarray:
@@ -560,6 +609,12 @@ class FastCluster:
             distances. See ``constrained_linkage``.
         close_pair_distance: float (default=0.0)
             Model distances under this value are close pairs.
+        large_merge_eps: float | None (default=None)
+            Optional stricter cut for splitting large merged pieces (``LMC_piece``).
+            Must be set together with ``large_merge_min_size``.
+        large_merge_min_size: int | None (default=None)
+            Minimum mentions per ``large_merge_eps`` piece required to split an ``eps``
+            cluster into multiple clusters (at least 2).
         input_as_observation_matrix: bool (default=False)
             If True, the input to fit/transform must be a 2-D array
             of observation vectors (N by d). If False input to fit/transform
@@ -576,6 +631,8 @@ class FastCluster:
     # Class defaults keep objects pickled before these parameters existed usable.
     close_pair_bonus: float = 0.0
     close_pair_distance: float = 0.0
+    large_merge_eps: float | None = None
+    large_merge_min_size: int | None = None
 
     def __init__(
         self,
@@ -585,6 +642,8 @@ class FastCluster:
         input_as_observation_matrix: bool = False,
         close_pair_bonus: float = 0.0,
         close_pair_distance: float = 0.0,
+        large_merge_eps: float | None = None,
+        large_merge_min_size: int | None = None,
     ):
         if linkage not in {
             "complete",
@@ -606,6 +665,8 @@ class FastCluster:
         self.input_as_observation_matrix = input_as_observation_matrix
         self.close_pair_bonus = close_pair_bonus
         self.close_pair_distance = close_pair_distance
+        self.large_merge_eps = large_merge_eps
+        self.large_merge_min_size = large_merge_min_size
         self.labels_ = None
 
     @classmethod
@@ -662,7 +723,13 @@ class FastCluster:
         -------
         self
         """
-        self.labels_ = cut_linkage(self.linkage_matrix(X), self.eps)
+        large_merge = validate_large_merge_params(self.large_merge_eps, self.large_merge_min_size)
+        self.labels_ = cut_linkage(
+            self.linkage_matrix(X),
+            self.eps,
+            large_merge_eps=None if large_merge is None else large_merge[0],
+            large_merge_min_size=None if large_merge is None else large_merge[1],
+        )
         return self
 
     def linkage_matrix(self, X: np.ndarray) -> np.ndarray:

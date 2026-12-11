@@ -19,7 +19,7 @@ from s2and.corrections.profile_exclusions import (
 from s2and.corrections.seed_merging import seed_disallow_adjacency
 from s2and.data import ANDData
 from s2and.incremental_linking.policy import require_dataset_name_counts_binding_for_clusterer
-from s2and.model_pairwise import clone_cluster_model, cut_linkage
+from s2and.model_pairwise import clone_cluster_model, cut_linkage, validate_large_merge_params
 from s2and.prediction_state import PredictionState
 from s2and.runtime import RuntimeContext, build_runtime_context, require_arrow_backed_dataset
 from s2and.supervision import normalize_partial_supervision, validate_seed_group_separations
@@ -342,6 +342,10 @@ def predict_eps_grid(
     corrections = corrections_from_dataset(self, block_dict, dataset, small_block_signatures=small_block_signatures)
     seed_groups = self._repair_seed_groups(dataset, prediction_state)
     split_seed_groups = self._seeds_in_sight(dataset, prediction_state)
+    large_merge = validate_large_merge_params(
+        getattr(self.cluster_model, "large_merge_eps", None),
+        getattr(self.cluster_model, "large_merge_min_size", None),
+    )
     signatures: list[str] = []
     ids_by_eps: dict[float, list[np.ndarray]] = {float(eps): [] for eps in eps_grid}
     next_id = 0
@@ -369,7 +373,12 @@ def predict_eps_grid(
         )
         del block_distances
         for eps, ids in ids_by_eps.items():
-            cut = cut_linkage(linkage_matrix, eps)
+            cut = cut_linkage(
+                linkage_matrix,
+                eps,
+                large_merge_eps=None if large_merge is None else large_merge[0],
+                large_merge_min_size=None if large_merge is None else large_merge[1],
+            )
             labels = self._finish_block_labels(
                 block_signatures,
                 cut,

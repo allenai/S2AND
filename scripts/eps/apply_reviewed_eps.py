@@ -29,6 +29,7 @@ def apply_reviewed_eps(
     eps: float,
     *,
     close_pair: tuple[float, float] | None = None,
+    large_merge: tuple[float, int] | None = None,
     release_version: str | None = None,
     gate_cutoffs: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
@@ -40,6 +41,16 @@ def apply_reviewed_eps(
         bonus, close = close_pair
         if not math.isfinite(bonus) or bonus <= 0 or not 0 < close <= 1:
             raise ValueError("The close-pair bonus must be positive and its distance within (0, 1]")
+    if large_merge is not None:
+        low_eps, min_size = large_merge
+        if (
+            not math.isfinite(low_eps)
+            or not 0 <= low_eps < eps
+            or isinstance(min_size, bool)
+            or not isinstance(min_size, int)
+            or min_size < 2
+        ):
+            raise ValueError("The large-merge cut requires low_eps in [0, eps) and an integer min_size >= 2")
     if output.exists():
         raise FileExistsError("Use a new model path")
     if source in output.parents or output in source.parents:
@@ -56,6 +67,8 @@ def apply_reviewed_eps(
         config["cluster_model"]["eps"] = eps
         if close_pair is not None:
             config["cluster_model"]["close_pair_bonus"], config["cluster_model"]["close_pair_distance"] = close_pair
+        if large_merge is not None:
+            config["cluster_model"]["large_merge_eps"], config["cluster_model"]["large_merge_min_size"] = large_merge
         if release_version is not None:
             manifest["release_version"] = release_version
         _write_json(staging / "clusterer.json", config)
@@ -99,6 +112,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         metavar=("BONUS", "DISTANCE"),
         help="Reviewed close-pair bonus and distance",
     )
+    parser.add_argument(
+        "--large-merge",
+        nargs=2,
+        metavar=("LOW_EPS", "MIN_SIZE"),
+        help="Reviewed Large-Merge Cut (LMC_piece) low_eps and integer min_size (e.g. 0.32 20)",
+    )
     parser.add_argument("--release-version", help="Version of a model that differs from its source only in linkage")
     parser.add_argument(
         "--gate-cutoffs",
@@ -108,11 +127,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Reviewed ranker-probability gate cutoffs for full-name and initial-only queries.",
     )
     args = parser.parse_args(argv)
+    large_merge = (float(args.large_merge[0]), int(args.large_merge[1])) if args.large_merge else None
     report = apply_reviewed_eps(
         args.source_model,
         args.output_model,
         args.eps,
         close_pair=(args.close_pair[0], args.close_pair[1]) if args.close_pair else None,
+        large_merge=large_merge,
         release_version=args.release_version,
         gate_cutoffs=(args.gate_cutoffs[0], args.gate_cutoffs[1]) if args.gate_cutoffs else None,
     )

@@ -146,12 +146,14 @@ def test_large_merge_cut_matches_python_reference_and_fastcluster() -> None:
     assert model.fit_transform(condensed).tolist() == rust_labels.tolist()
 
     # No-op when eps <= large_merge_eps or min_size exceeds cluster/tree size (including huge ints).
-    assert cut_linkage(tree, 0.30, large_merge_eps=0.32, large_merge_min_size=3).tolist() == cut_linkage(
-        tree, 0.30
-    ).tolist()
-    assert cut_linkage(tree, 0.38, large_merge_eps=0.32, large_merge_min_size=2**64).tolist() == cut_linkage(
-        tree, 0.38
-    ).tolist()
+    assert (
+        cut_linkage(tree, 0.30, large_merge_eps=0.32, large_merge_min_size=3).tolist()
+        == cut_linkage(tree, 0.30).tolist()
+    )
+    assert (
+        cut_linkage(tree, 0.38, large_merge_eps=0.32, large_merge_min_size=2**64).tolist()
+        == cut_linkage(tree, 0.38).tolist()
+    )
 
 
 @pytest.mark.parametrize(

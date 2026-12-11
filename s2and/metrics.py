@@ -435,9 +435,7 @@ def author_b3_metrics(
     log1p_mixed = sums["log1p_mixed"] / log1p_weight if log1p_weight else 0.0
     log1p_split = sums["log1p_split"] / log1p_weight if log1p_weight else 0.0
     singleton_authors = sums["singleton_authors"]
-    singleton_swallowed_rate = (
-        sums["singleton_swallowed_authors"] / singleton_authors if singleton_authors else 0.0
-    )
+    singleton_swallowed_rate = sums["singleton_swallowed_authors"] / singleton_authors if singleton_authors else 0.0
     return {
         "mentions": sums["mentions"],
         "authors": sums["authors"],

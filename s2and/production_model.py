@@ -500,12 +500,7 @@ def _validate_clusterer_config(
     if "large_merge_eps" in cluster_model:
         low_eps = _require_finite_number(cluster_model["large_merge_eps"], field="cluster_model.large_merge_eps")
         min_size = cluster_model["large_merge_min_size"]
-        if (
-            not 0.0 <= low_eps < eps
-            or not isinstance(min_size, int)
-            or isinstance(min_size, bool)
-            or min_size < 2
-        ):
+        if not 0.0 <= low_eps < eps or not isinstance(min_size, int) or isinstance(min_size, bool) or min_size < 2:
             raise ValueError(
                 "Production cluster_model large-merge cut needs large_merge_eps in [0, eps) and an integer "
                 f"large_merge_min_size >= 2, got {low_eps!r}, {min_size!r} (eps={eps!r})"

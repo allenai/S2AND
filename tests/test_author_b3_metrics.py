@@ -75,7 +75,20 @@ def test_block_sums_pool_exactly_and_mention_weighting_matches_standard_b3() -> 
             pooled[key] = pooled.get(key, 0.0) + value
     joint_gold = {**block_1[0], **block_2[0]}
     joint_predicted = {**block_1[1], **block_2[1]}
-    assert pooled == pytest.approx(author_b3_sums(joint_gold, joint_predicted))
+    joint = author_b3_sums(joint_gold, joint_predicted)
+    count_keys = (
+        "mentions",
+        "authors",
+        "multi_authors",
+        "singleton_authors",
+        "singleton_swallowed_authors",
+        "clusters",
+        "clean_authors",
+        "swallowed_authors",
+    )
+    for key in count_keys:
+        assert pooled[key] == joint[key]
+    assert pooled == pytest.approx(joint)
     metrics = author_b3_metrics(pooled)
     precision, recall, f1, *_ = b3_precision_recall_fscore(_clusters(joint_gold), _clusters(joint_predicted))
     assert metrics["b3_precision"] == pytest.approx(precision, abs=5e-4)
@@ -92,6 +105,10 @@ def test_unlabeled_predictions_are_ignored_and_missing_gold_is_rejected() -> Non
         author_b3_sums(gold, {"a1": "c"})
     with pytest.raises(ValueError, match="No gold-labeled"):
         author_b3_metrics(author_b3_sums({}, {}))
+    stale = author_b3_sums(gold, {"a1": "c", "a2": "c"})
+    stale.pop("log1p_weight")
+    with pytest.raises(KeyError):
+        author_b3_metrics(stale)
 
 
 def test_log1p_author_unhappiness_weights_by_log1p_and_tracks_swallowed_singletons() -> None:

@@ -255,8 +255,18 @@ def test_missing_seed_restoration_respects_ordinary_occupants_and_reserved_ids()
     assert clusters == {"existing": ["a", "occupant"], "collision": ["other"], "allowed": ["d"]}
 
 
-@pytest.mark.parametrize("close_pair", [(0.0, 0.0), (2.0, 0.3)], ids=["plain", "close-pair-bonus"])
-def test_predict_eps_grid_matches_predict_at_each_eps(close_pair: tuple[float, float]) -> None:
+@pytest.mark.parametrize(
+    ("close_pair", "large_merge"),
+    [
+        ((0.0, 0.0), (None, None)),
+        ((2.0, 0.3), (None, None)),
+        ((2.0, 0.3), (0.35, 2)),
+    ],
+    ids=["plain", "close-pair-bonus", "large-merge-cut"],
+)
+def test_predict_eps_grid_matches_predict_at_each_eps(
+    close_pair: tuple[float, float], large_merge: tuple[float | None, int | None]
+) -> None:
     """One linkage per block, cut at each EPS, gives predict's clusters, seed joins included."""
 
     raw = json.loads(Path("tests/dummy/signatures.json").read_text())
@@ -274,7 +284,13 @@ def test_predict_eps_grid_matches_predict_at_each_eps(close_pair: tuple[float, f
     clusterer = Clusterer(
         FeaturizationInfo(features_to_use=["year_diff", "misc_features"]),
         constant_distance_classifier(0.9, features=6),
-        cluster_model=FastCluster(linkage="average", close_pair_bonus=close_pair[0], close_pair_distance=close_pair[1]),
+        cluster_model=FastCluster(
+            linkage="average",
+            close_pair_bonus=close_pair[0],
+            close_pair_distance=close_pair[1],
+            large_merge_eps=large_merge[0],
+            large_merge_min_size=large_merge[1],
+        ),
         n_jobs=1,
     )
     # predict(..., dists=...) skips the corrections; the grid runs them, and the year-gap split

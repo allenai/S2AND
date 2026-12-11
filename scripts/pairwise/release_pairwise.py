@@ -28,6 +28,7 @@ from s2and.feature_port import (  # noqa: E402
     read_arrow_signature_ids,
 )
 from s2and.metrics import _validated_cluster_partition_coverage  # noqa: E402
+from s2and.model_pairwise import validate_large_merge_params  # noqa: E402
 from s2and.production_bundle import finalize_pairwise_eps  # noqa: E402
 from s2and.production_model import (  # noqa: E402
     _load_pairwise_staging_model,
@@ -665,6 +666,24 @@ def _pinned_eps_report(
         distance = 0.0
     elif distance <= 0:
         raise ValueError(f"--pin-close-pair distance must be in (0, 1] when bonus > 0, got {distance!r}")
+    large_merge_arg = getattr(args, "pin_large_merge", None)
+    large_merge: tuple[float, int] | None = None
+    if large_merge_arg is not None:
+        raw_low, raw_min = large_merge_arg
+        try:
+            low_eps_val = float(raw_low)
+            min_size_val = int(raw_min)
+        except ValueError as exc:
+            raise ValueError(
+                f"--pin-large-merge expects LOW_EPS (float) and MIN_SIZE (int), got {large_merge_arg!r}"
+            ) from exc
+        if not (low_eps_val == 0.0 and min_size_val == 0):
+            large_merge = validate_large_merge_params(low_eps_val, min_size_val)
+            assert large_merge is not None
+            if not large_merge[0] < eps:
+                raise ValueError(
+                    f"--pin-large-merge low_eps must be strictly below --pin-eps, got {large_merge[0]!r} >= {eps!r}"
+                )
     recorded = _recorded_populations(source_bundle)
     clusterer = _load_pairwise_staging_model(
         source_bundle,
@@ -690,19 +709,27 @@ def _pinned_eps_report(
             "block_count": len(val_blocks),
             "signature_count": sum(len(signatures) for signatures in val_blocks.values()),
         }
-    return {
+    report: dict[str, Any] = {
         "selection_mode": "pinned",
         "source_eps": _unit_float(clusterer.cluster_model.eps, label="Source EPS"),
         "selected_eps": eps,
         "selected_close_pair_bonus": bonus,
         "selected_close_pair_distance": distance,
-        "selection_rule": "pinned by --pin-eps and --pin-close-pair; no validation grid was scored",
+        "selection_rule": (
+            "pinned by --pin-eps, --pin-close-pair, and --pin-large-merge; no validation grid was scored"
+            if large_merge is not None
+            else "pinned by --pin-eps and --pin-close-pair; no validation grid was scored"
+        ),
         "validation_identities": identities,
     }
+    if large_merge is not None:
+        report["selected_large_merge_eps"] = large_merge[0]
+        report["selected_large_merge_min_size"] = large_merge[1]
+    return report
 
 
 def calibrate_eps(args: argparse.Namespace) -> dict[str, Any]:
-    """Check the calibration inputs, then write a bundle and report with the pinned EPS and close-pair settings."""
+    """Check the calibration inputs, then write a bundle and report with the pinned linkage settings."""
     source_bundle, output_bundle, output_report, plan, config, manifest_sha256 = _calibration_preflight(args)
     artifacts = _load_release_artifacts(args)
     report = _pinned_eps_report(args, source_bundle, plan, config, artifacts)
@@ -714,6 +741,8 @@ def calibrate_eps(args: argparse.Namespace) -> dict[str, Any]:
         new_eps=report["selected_eps"],
         close_pair_bonus=report["selected_close_pair_bonus"],
         close_pair_distance=report["selected_close_pair_distance"],
+        large_merge_eps=report.get("selected_large_merge_eps"),
+        large_merge_min_size=report.get("selected_large_merge_min_size"),
         expected_artifact_hashes=artifacts.hashes,
     )
     write_fresh_json(output_report, report, private=True)
@@ -746,6 +775,12 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         metavar=("BONUS", "DISTANCE"),
         help="Stamp this close-pair bonus and distance; 0 0 is plain average linkage.",
+    )
+    calibrate.add_argument(
+        "--pin-large-merge",
+        nargs=2,
+        metavar=("LOW_EPS", "MIN_SIZE"),
+        help="Stamp this Large-Merge Cut (LMC_piece) low_eps and integer min_size; omit or pass 0 0 to disable.",
     )
     calibrate.set_defaults(handler=calibrate_eps)
 

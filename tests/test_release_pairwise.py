@@ -379,3 +379,24 @@ def test_calibrate_eps_stamps_pinned_linkage_after_input_checks(
     assert report["selection_mode"] == "pinned"
     assert report["validation_identities"]["random"]["signature_count"] == 2
     assert json.loads(args.output_report.read_bytes()) == report
+
+
+def test_calibrate_eps_pins_and_validates_large_merge_cut(
+    calibration_args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = calibration_args
+    finalizations, _ = _patch_calibration(monkeypatch, _StubCalibrationClusterer())
+    base_cli = ["calibrate-eps", "--pin-eps", "0.38", "--pin-close-pair", "8", "0.05"]
+    for name in ("source_bundle", "model_plan", "output_bundle", "output_report", "name_counts_index_root"):
+        base_cli.extend((f"--{name.replace('_', '-')}", str(getattr(args, name))))
+
+    bad = release_pairwise.build_parser().parse_args([*base_cli, "--pin-large-merge", "0.38", "20"])
+    with pytest.raises(ValueError, match="--pin-large-merge"):
+        release_pairwise.calibrate_eps(bad)
+    assert not finalizations
+
+    good = release_pairwise.build_parser().parse_args([*base_cli, "--pin-large-merge", "0.32", "20"])
+    report = release_pairwise.calibrate_eps(good)
+    (finalized,) = finalizations
+    assert (finalized["large_merge_eps"], finalized["large_merge_min_size"]) == (0.32, 20)
+    assert (report["selected_large_merge_eps"], report["selected_large_merge_min_size"]) == (0.32, 20)

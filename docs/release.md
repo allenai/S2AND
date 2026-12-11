@@ -42,7 +42,8 @@ and no EPS grid search. Refit both pairwise heads with the accepted recipe, `pai
 unless a [model upgrade experiment](v15_training_design.md#model-upgrade-experiment) accepted another.
 Pin the shipped linkage: EPS 0.38 with the close-pair bonus 8 below distance 0.05.
 For 1.5 the default baseline pending the fresh-export refresh is `C` (`pairwise_incumbent_v14.json` trained on
-the 801,682 benchmark plus `augmented` pairs, 0.5/0.5 linear blend, EPS 0.38, close-pair bonus 8 below 0.05)
+the 801,682 benchmark plus `augmented` pairs, 0.5/0.5 linear blend, EPS 0.38, close-pair bonus 8 below 0.05,
+Large-Merge Cut `LMC_piece` at 0.32 for pieces of size `>= 20`)
 with the incumbent `G0` linker (no `c3` negatives) and fresh web-judged cutoffs.
 [Default 1.5 baseline](v15_training_design.md#default-15-baseline)
 
@@ -56,12 +57,13 @@ uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
 uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate-eps \
   --source-bundle "$RUN/pending-pairwise" --model-plan "$WORK/pairwise/model_plan.json" \
   --output-bundle "$RUN/calibrated/production_model_v1.5" --output-report "$RUN/benchmark-eps.json" \
-  --name-counts-index-root "$WORK/name_counts_index" --n-jobs "$N" --pin-eps 0.38 --pin-close-pair 8 0.05
+  --name-counts-index-root "$WORK/name_counts_index" --n-jobs "$N" --pin-eps 0.38 --pin-close-pair 8 0.05 \
+  --pin-large-merge 0.32 20
 ~~~
 
 Without `--model-seed`, the recipe file is used verbatim (with `main` falling back to `DEFAULT_SEARCH_FIT_SEED = 42` when it omits `random_state`). That is the pre-chosen seed of a routine refit. After an upgrade experiment, pass its pre-selected release seed with `--model-seed`. It replaces every seed the file pins on both heads. Never rerun with another seed after a failed check. The bundle records the effective parameters under `fixed_parameters`.
 
-`calibrate-eps` requires `--pin-eps` and `--pin-close-pair`. It checks the plan binding, the training population, the unknown-signature sidecars, the validation Arrow name-counts index digest, and the artifact hashes. It records `"selection_mode": "pinned"` in the report.
+`calibrate-eps` requires `--pin-eps` and `--pin-close-pair` (and accepts `--pin-large-merge LOW_EPS MIN_SIZE`; omit or pass `0 0` to disable). It checks the plan binding, the training population, the unknown-signature sidecars, the validation Arrow name-counts index digest, and the artifact hashes. It records `"selection_mode": "pinned"` in the report.
 
 A new recipe or linkage setting comes from a [model upgrade experiment](v15_training_design.md#model-upgrade-experiment),
 not from this stage. Pass an accepted recipe with `--fixed-parameters` and accepted linkage with the pins.

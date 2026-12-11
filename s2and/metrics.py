@@ -431,10 +431,10 @@ def author_b3_metrics(
     author_r = sums["author_recall"] / sums["multi_authors"] if sums["multi_authors"] else 1.0
     author_mixed = sums["author_mixed"] / sums["authors"]
     author_split = sums["author_split"] / sums["authors"]
-    log1p_weight = sums.get("log1p_weight", 0.0)
+    log1p_weight = sums["log1p_weight"]
     log1p_mixed = sums["log1p_mixed"] / log1p_weight if log1p_weight else 0.0
     log1p_split = sums["log1p_split"] / log1p_weight if log1p_weight else 0.0
-    singleton_authors = sums.get("singleton_authors", 0.0)
+    singleton_authors = sums["singleton_authors"]
     singleton_swallowed_rate = (
         sums["singleton_swallowed_authors"] / singleton_authors if singleton_authors else 0.0
     )

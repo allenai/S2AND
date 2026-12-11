@@ -499,13 +499,15 @@ def _canonical_pairwise_clusterer_bytes(clusterer_path: Path) -> bytes:
             for key, value in payload.items()
             if key not in {"incremental_linker", "production_model_release_version"}
         }
+        cut_only_fields = {"eps", "large_merge_eps", "large_merge_min_size"}
         if isinstance(filtered.get("best_params"), dict):
-            filtered["best_params"] = {k: v for k, v in filtered["best_params"].items() if k != "eps"}
+            filtered["best_params"] = {k: v for k, v in filtered["best_params"].items() if k not in cut_only_fields}
         if isinstance(filtered.get("cluster_model"), dict):
             cm = dict(filtered["cluster_model"])
             if isinstance(cm.get("params"), dict):
-                cm["params"] = {k: v for k, v in cm["params"].items() if k != "eps"}
-            cm.pop("eps", None)
+                cm["params"] = {k: v for k, v in cm["params"].items() if k not in cut_only_fields}
+            for field in cut_only_fields:
+                cm.pop(field, None)
             filtered["cluster_model"] = cm
         return json.dumps(filtered, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return clusterer_path.read_bytes()

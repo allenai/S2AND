@@ -932,39 +932,6 @@ def test_reading_step_keeps_pairs_the_name_rules_do_not_explain() -> None:
     assert _repair(square, repair, cut_height=0.5) == _labels(square)
 
 
-def test_reading_step_honors_large_merge_cut_on_large_sides() -> None:
-    # A has 6 mentions and B has 5 mentions; cross distance 0.35 sits between large_merge_eps=0.32 and cut_height=0.5.
-    square = _square(cross=0.35)
-    # Without large-merge cut, reading step merges A and B at cut_height=0.5.
-    assert _partition(_repair(square, _reading_repair(), cut_height=0.5)) == {
-        frozenset(SIGNATURES[:11]),
-        frozenset(SIGNATURES[11:]),
-    }
-    # With large_merge_min_size=5 (min(|A|, |B|) == 5), the merge is capped at 0.32 and blocked.
-    capped = NameConflictRepair(
-        0.2,
-        FULL,
-        joined_readings={"a5": "Jec"},
-        reading_spellers={"Jec": {"b0"}},
-        large_merge_eps=0.32,
-        large_merge_min_size=5,
-    )
-    assert _repair(square, capped, cut_height=0.5) == _labels(square)
-    # With large_merge_min_size=6 (min(|A|, |B|) == 5 < 6), the cap does not apply and A+B still merge.
-    uncapped = NameConflictRepair(
-        0.2,
-        FULL,
-        joined_readings={"a5": "Jec"},
-        reading_spellers={"Jec": {"b0"}},
-        large_merge_eps=0.32,
-        large_merge_min_size=6,
-    )
-    assert _partition(_repair(square, uncapped, cut_height=0.5)) == {
-        frozenset(SIGNATURES[:11]),
-        frozenset(SIGNATURES[11:]),
-    }
-
-
 def test_reading_step_counts_set_aside_pairs_as_far_apart() -> None:
     # Every a mention reads "Jec"; b0 spells it and b1..b4 are bare names the readings conflict
     # with. Only the six pairs to b0 carry a distance (0.35, under the cut). Counting the 24

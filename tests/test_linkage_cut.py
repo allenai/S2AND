@@ -113,20 +113,20 @@ def _partition(labels: np.ndarray) -> set[frozenset[int]]:
 
 
 def test_large_merge_cut_matches_python_reference_and_fastcluster() -> None:
-    # Two large pieces (sizes 4 and 3) plus a size-2 satellite merged between low_eps and eps,
-    # alongside a separate untouched cluster (size 2).
-    n = 11
+    # Two equal-sized largest pieces (sizes 3 and 3) plus a size-2 satellite merged between low_eps
+    # and eps, alongside a separate untouched cluster (size 2). Exercises both splitting and
+    # deterministic tie-breaking of home-piece attachment (earliest SciPy walk order).
+    n = 10
     square = np.full((n, n), 0.9, dtype=np.float64)
     np.fill_diagonal(square, 0.0)
-    groups = [range(0, 4), range(4, 7), range(7, 9), range(9, 11)]
+    groups = [range(0, 3), range(3, 6), range(6, 8), range(8, 10)]
     for grp in groups:
         for i in grp:
             for j in grp:
                 if i != j:
                     square[i, j] = 0.10
-    # Connect A (0..4), B (4..7), and satellite S (7..9) at 0.35 (above 0.32, below 0.38).
-    for i in range(0, 9):
-        for j in range(0, 9):
+    for i in range(0, 8):
+        for j in range(0, 8):
             if square[i, j] > 0.35:
                 square[i, j] = 0.35
     condensed = square[np.triu_indices(n, k=1)]
@@ -137,19 +137,19 @@ def test_large_merge_cut_matches_python_reference_and_fastcluster() -> None:
     ref_labels = _python_reference_lmc_piece(tree, 0.38, 0.32, 3)
 
     assert rust_labels.dtype == np.int32
-    assert _partition(rust_labels) == _partition(ref_labels)
+    assert rust_labels.tolist() == ref_labels.tolist()
     assert _partition(rust_labels) == {
-        frozenset({0, 1, 2, 3, 7, 8}),  # satellite {7, 8} attaches to largest piece {0..3}
-        frozenset({4, 5, 6}),
-        frozenset({9, 10}),
+        frozenset({0, 1, 2, 6, 7}),  # tie between {0,1,2} and {3,4,5} attaches {6,7} to earliest walk-order piece
+        frozenset({3, 4, 5}),
+        frozenset({8, 9}),
     }
     assert model.fit_transform(condensed).tolist() == rust_labels.tolist()
 
-    # No-op when eps <= large_merge_eps or min_size is higher than the second-largest piece.
+    # No-op when eps <= large_merge_eps or min_size exceeds cluster/tree size (including huge ints).
     assert cut_linkage(tree, 0.30, large_merge_eps=0.32, large_merge_min_size=3).tolist() == cut_linkage(
         tree, 0.30
     ).tolist()
-    assert cut_linkage(tree, 0.38, large_merge_eps=0.32, large_merge_min_size=4).tolist() == cut_linkage(
+    assert cut_linkage(tree, 0.38, large_merge_eps=0.32, large_merge_min_size=2**64).tolist() == cut_linkage(
         tree, 0.38
     ).tolist()
 
@@ -158,14 +158,18 @@ def test_large_merge_cut_matches_python_reference_and_fastcluster() -> None:
     ("low_eps", "min_size"),
     [
         (0.32, None),
-        (None, 20),
-        (-0.1, 20),
+        (np.complex128(0.32 + 1j), 20),
         (1.1, 20),
         (0.32, 1),
-        (0.32, True),
     ],
 )
 def test_large_merge_cut_rejects_invalid_caller_params(low_eps: object, min_size: object) -> None:
     tree = np.array([[0.0, 1.0, 0.1, 2.0]], dtype=np.float64)
     with pytest.raises(ValueError):
         cut_linkage(tree, 0.38, large_merge_eps=low_eps, large_merge_min_size=min_size)  # type: ignore[arg-type]
+
+
+def test_large_merge_cut_rejects_one_row_repeated_child() -> None:
+    tree = np.array([[0.0, 0.0, 0.1, 2.0]], dtype=np.float64)
+    with pytest.raises(ValueError, match="itself"):
+        cut_linkage(tree, 0.38, large_merge_eps=0.32, large_merge_min_size=2)

@@ -74,7 +74,8 @@ uv run --offline --no-sync python scripts/eps/apply_reviewed_eps.py `
   --gate-cutoffs $ReviewedFull $ReviewedInit
 ~~~
 
-Use `--close-pair BONUS DISTANCE` to set reviewed linkage settings,
+Use `--close-pair BONUS DISTANCE` to set reviewed close-pair settings, `--large-merge LOW_EPS MIN_SIZE` to set
+or `--no-large-merge` to remove Large-Merge Cut (`LMC_piece`) settings (inherited from the source model when omitted),
 `--gate-cutoffs T_FULL T_INIT` to set reviewed linker cutoffs, and `--release-version` to set the
 bundle version. The command reloads the staged complete model, verifies the original booster hashes,
 and prints a summary of the changed settings. Stamped cutoffs remove the provisional-cutoffs marker. Repeat the affected evaluations

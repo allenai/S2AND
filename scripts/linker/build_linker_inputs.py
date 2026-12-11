@@ -186,6 +186,11 @@ def build_linker_inputs(
     }
     if "close_pair_bonus" in cluster_model:
         common_binding["seeding_close_pair"] = {field: float(cluster_model[field]) for field in CLOSE_PAIR_FIELDS}
+    if "large_merge_eps" in cluster_model:
+        common_binding["seeding_large_merge"] = {
+            "large_merge_eps": float(cluster_model["large_merge_eps"]),
+            "large_merge_min_size": int(cluster_model["large_merge_min_size"]),
+        }
     output_dir = output_dir.resolve()
     work = fit_work_path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)

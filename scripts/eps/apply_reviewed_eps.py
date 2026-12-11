@@ -18,7 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.incremental_linking_training.gate import cutoff_gate_config  # noqa: E402
 from s2and.production_bundle import _staged_production_bundle, _write_json  # noqa: E402
-from s2and.production_bundle_contract import COMPLETE_MANIFEST_FILES  # noqa: E402
+from s2and.production_bundle_contract import COMPLETE_MANIFEST_FILES, LARGE_MERGE_FIELDS  # noqa: E402
 from s2and.production_model import load_production_model  # noqa: E402
 from scripts.common.arrow_roots import read_json_object  # noqa: E402
 
@@ -30,6 +30,7 @@ def apply_reviewed_eps(
     *,
     close_pair: tuple[float, float] | None = None,
     large_merge: tuple[float, int] | None = None,
+    clear_large_merge: bool = False,
     release_version: str | None = None,
     gate_cutoffs: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
@@ -41,6 +42,8 @@ def apply_reviewed_eps(
         bonus, close = close_pair
         if not math.isfinite(bonus) or bonus <= 0 or not 0 < close <= 1:
             raise ValueError("The close-pair bonus must be positive and its distance within (0, 1]")
+    if large_merge is not None and clear_large_merge:
+        raise ValueError("Pass either large_merge or clear_large_merge, not both")
     if large_merge is not None:
         low_eps, min_size = large_merge
         if (
@@ -67,7 +70,10 @@ def apply_reviewed_eps(
         config["cluster_model"]["eps"] = eps
         if close_pair is not None:
             config["cluster_model"]["close_pair_bonus"], config["cluster_model"]["close_pair_distance"] = close_pair
-        if large_merge is not None:
+        if clear_large_merge:
+            for field in LARGE_MERGE_FIELDS:
+                config["cluster_model"].pop(field, None)
+        elif large_merge is not None:
             config["cluster_model"]["large_merge_eps"], config["cluster_model"]["large_merge_min_size"] = large_merge
         if release_version is not None:
             manifest["release_version"] = release_version
@@ -112,11 +118,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         metavar=("BONUS", "DISTANCE"),
         help="Reviewed close-pair bonus and distance",
     )
-    parser.add_argument(
+    large_merge_group = parser.add_mutually_exclusive_group()
+    large_merge_group.add_argument(
         "--large-merge",
         nargs=2,
         metavar=("LOW_EPS", "MIN_SIZE"),
         help="Reviewed Large-Merge Cut (LMC_piece) low_eps and integer min_size (e.g. 0.32 20)",
+    )
+    large_merge_group.add_argument(
+        "--no-large-merge",
+        action="store_true",
+        help="Remove any Large-Merge Cut settings inherited from the source model",
     )
     parser.add_argument("--release-version", help="Version of a model that differs from its source only in linkage")
     parser.add_argument(
@@ -127,13 +139,19 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Reviewed ranker-probability gate cutoffs for full-name and initial-only queries.",
     )
     args = parser.parse_args(argv)
-    large_merge = (float(args.large_merge[0]), int(args.large_merge[1])) if args.large_merge else None
+    large_merge: tuple[float, int] | None = None
+    if args.large_merge:
+        try:
+            large_merge = (float(args.large_merge[0]), int(args.large_merge[1]))
+        except ValueError:
+            parser.error("--large-merge expects LOW_EPS (float) and MIN_SIZE (integer)")
     report = apply_reviewed_eps(
         args.source_model,
         args.output_model,
         args.eps,
         close_pair=(args.close_pair[0], args.close_pair[1]) if args.close_pair else None,
         large_merge=large_merge,
+        clear_large_merge=bool(args.no_large_merge),
         release_version=args.release_version,
         gate_cutoffs=(args.gate_cutoffs[0], args.gate_cutoffs[1]) if args.gate_cutoffs else None,
     )

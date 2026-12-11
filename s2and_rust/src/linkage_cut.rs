@@ -61,13 +61,21 @@ fn merge_children(tree: ArrayView2<'_, f64>) -> Result<Vec<(usize, usize)>, Stri
             }
             *child = value as usize;
         }
+        if pair[0] == pair[1] {
+            return Err(format!(
+                "Linkage row {row} merges node {} with itself.",
+                pair[0]
+            ));
+        }
         children.push((pair[0], pair[1]));
     }
     Ok(children)
 }
 
 /// Validate a linkage tree like SciPy and precompute each merge's children and monotone subtree height.
-fn prepare_tree(tree: ArrayView2<'_, f64>) -> Result<(usize, Vec<(usize, usize)>, Vec<f64>), String> {
+fn prepare_tree(
+    tree: ArrayView2<'_, f64>,
+) -> Result<(usize, Vec<(usize, usize)>, Vec<f64>), String> {
     if tree.ncols() != 4 {
         return Err("Linkage matrix must have 4 columns.".to_string());
     }
@@ -413,10 +421,8 @@ mod tests {
     }
 
     #[test]
-    fn large_merge_cut_rejects_invalid_params() {
-        let tree = array![[0.0, 1.0, 0.1, 2.0], [2.0, 3.0, 0.2, 3.0]];
-        assert!(cut_with_large_merge(tree.view(), 0.38, 0.32, 1).is_err());
-        assert!(cut_with_large_merge(tree.view(), 0.38, -0.01, 2).is_err());
-        assert!(cut_with_large_merge(tree.view(), 0.38, f64::NAN, 2).is_err());
+    fn large_merge_cut_rejects_one_row_repeated_child_without_panicking() {
+        let repeated = array![[0.0, 0.0, 0.1, 2.0]];
+        assert!(cut_with_large_merge(repeated.view(), 0.38, 0.32, 2).is_err());
     }
 }

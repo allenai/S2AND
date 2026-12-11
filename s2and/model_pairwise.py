@@ -24,9 +24,6 @@ if TYPE_CHECKING:
 # The bonus is subtracted from every merge height, the hard-negative barrier included.
 # Under this cap the barrier keeps two clusters apart up to about ten billion cross pairs.
 MAX_CLOSE_PAIR_BONUS = 100.0
-# Reviewed global Large-Merge Cut (LMC_piece) settings from the 2026-12-10 U_log1p + 2:1 blind audit.
-RECOMMENDED_LARGE_MERGE_EPS = 0.32
-RECOMMENDED_LARGE_MERGE_MIN_SIZE = 20
 
 # Giant blocks can hold hard negatives in most pairs; scan in bounded chunks so
 # the temporary mask stays small, not one byte or index per pair.
@@ -92,7 +89,7 @@ def validate_large_merge_params(
         return None
     if large_merge_eps is None or large_merge_min_size is None:
         raise ValueError("large_merge_eps and large_merge_min_size must be set together")
-    if isinstance(large_merge_eps, bool) or not isinstance(large_merge_eps, (int, float, np.number)):
+    if isinstance(large_merge_eps, bool) or not isinstance(large_merge_eps, (int, float, np.integer, np.floating)):
         raise ValueError(f"large_merge_eps must be a finite number in [0, 1], got {large_merge_eps!r}")
     low_eps = float(large_merge_eps)
     if not np.isfinite(low_eps) or not 0.0 <= low_eps <= 1.0:
@@ -134,7 +131,7 @@ def cut_linkage(
 
     large_merge = validate_large_merge_params(large_merge_eps, large_merge_min_size)
     contiguous = np.ascontiguousarray(tree, dtype=np.float64)
-    if large_merge is None:
+    if large_merge is None or (contiguous.ndim == 2 and large_merge[1] > contiguous.shape[0] + 1):
         return load_s2and_rust_extension().cut_linkage_at_distance(contiguous, float(eps))
     return load_s2and_rust_extension().cut_linkage_with_large_merge(
         contiguous, float(eps), large_merge[0], large_merge[1]
@@ -723,12 +720,11 @@ class FastCluster:
         -------
         self
         """
-        large_merge = validate_large_merge_params(self.large_merge_eps, self.large_merge_min_size)
         self.labels_ = cut_linkage(
             self.linkage_matrix(X),
             self.eps,
-            large_merge_eps=None if large_merge is None else large_merge[0],
-            large_merge_min_size=None if large_merge is None else large_merge[1],
+            large_merge_eps=self.large_merge_eps,
+            large_merge_min_size=self.large_merge_min_size,
         )
         return self
 

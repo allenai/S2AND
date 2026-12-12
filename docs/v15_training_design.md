@@ -5,16 +5,11 @@ Use the [public refit guide](reproduce.md) with the published bundles.
 
 ## Default 1.5 baseline
 
-Pending the fresh-export refresh (and until an upgrade passes the [model upgrade experiment](#model-upgrade-experiment)),
-the default 1.5 baseline refits recipe `C` with no other change:
-
-- **Pairwise:** 801,682 training pairs (the seven benchmarks plus `augmented`) for both `main` and `nameless`.
-- **Blend and linkage:** the linear `0.5/0.5` blend, EPS 0.38, and the close-pair bonus 8 below distance 0.05.
-- **Linker:** the incumbent `G0` ranker with fresh web-assisted `(t_full, t_init)` cutoffs (still owed on
-  the final 1.5 ranker; see [cutoff confirmation](#judge-and-set-the-gate-cutoffs)).
-
-Do not carry the `c3` linker negatives into the fresh-data retrain. Other recipe changes need a passing
-[model upgrade experiment](#model-upgrade-experiment). [Rejected ideas](negative_results.md) · [Open items](v15_next_steps.md)
+Use the full [Stage 2 baseline](release.md#stage-2-train-review-and-stamp) for both heads, blend,
+linkage and linker until a [model upgrade experiment](#model-upgrade-experiment) passes. Do not
+carry `c3` negatives into the fresh-data retrain. [Judge both cutoffs](#judge-and-set-the-gate-cutoffs)
+on the final 1.5 ranker; this is still outstanding.
+[Rejected ideas](negative_results.md) · [Open items](v15_next_steps.md)
 
 ## Freeze block roles
 
@@ -119,36 +114,46 @@ stamped. See [Retune the linker](v15_next_steps.md#2-retune-the-linker).
 
 ## Review production EPS
 
-A routine refit pins EPS at 0.38, the EPS shipped in 1.4, and keeps it if the full-block cluster count
-passes the drift row of the [acceptance card](release.md#acceptance-card) against 1.4 on the same blocks. Cluster with 1.4 using `s2and`
-`1.0.0b14`. Otherwise blind-judge the marginal merges. To move EPS, judge the merges the new value adds
-or removes relative to 0.38. Require at most 15% wrong merges and a 95% Wilson upper bound of at most
-25%. Keep the full clustering population with ORCID hidden. Use gold EPS curves as diagnostics. Merge
-review and pass bar (internal report `gate_shape_blind/PASS_BAR.md`)
+For a routine refit keep the [Stage 2 pins](release.md#stage-2-train-review-and-stamp) if full-block
+counts on `dev_test` pass the [drift check](release.md#acceptance-card) against shipped 1.4 (`s2and`
+`1.0.0b14`) on the same blocks. Otherwise blind-judge marginal merges on `eps_cal` / `dev_test`,
+never `final_test`. Judge the merges added or removed relative to the baseline EPS. Require at most
+15% wrong merges and a 95% Wilson upper bound of at most 25%. Keep the full clustering population
+with ORCID hidden. Use gold EPS curves as diagnostics. Merge review and pass bar (internal report
+`gate_shape_blind/PASS_BAR.md`)
 
 ## Model upgrade experiment
 
-Run this before an upgrade changes the recipe, training data, or blend. A passing upgrade then ships
-through the routine release with its pre-selected seed.
+Use the [runbook's upgrade path](release.md) for recipe or assignment-rule changes, not record
+corrections. Compare with the full [Stage 2 baseline](release.md#stage-2-train-review-and-stamp),
+including the large-merge cut. Plain `C` is not the incumbent.
 
-1. Pre-register one primary metric and the release seed before any fit.
-2. Fit the candidate and the incumbent recipe at three paired seeds with
-   `train_pairwise --fixed-parameters ... --model-seed`. Pre-register extra seeds if a sentinel margin sits
-   within one grid step (under independent draws, three seeds catch a 1-in-8-seed cliff merge only ~33% of
-   the time).
-3. For each seed, match cluster counts in both directions on `dev_test` over an extended EPS grid (such as
-   0.20–0.58, never clamped): the incumbent at the candidate's count, and the candidate at the incumbent's
-   count at EPS 0.38. If the matched EPS moves beyond tolerance from 0.38, choose the release EPS on
-   `eps_cal` instead. Check whether the fixed 0.05 close-pair distance distorts linkage at the shifted scale.
-4. Score each seed and direction with `compare_assignments.py` on the [acceptance card](release.md#acceptance-card),
-   and apply the [promotion gates](release.md#promotion-gates-for-recipe-upgrades). Accept only if all three
-   seeds agree on the primary metric and pass every row and gate.
-5. Replay at the matched EPS + 0.02 on `dev_test` and check the large-join census. A distinct large join
-   there shows how close the candidate sits to a merge like the 13,673-pair `a ferrari` join.
-6. Run the blind cluster-disagreement audit from the promotion gates on a pre-selected seed, completing
-   small-block blind disagreements and production-route `G0` giant replay before opening the separate upgrade
-   promotion holdout once for the pre-selected finalist.
-7. Pass only the pre-selected seed through the routine release. Do not swap in a better-scoring seed.
+1. Before fitting, pre-register the choices in the [promotion gates](release.md#promotion-gates-for-recipe-upgrades),
+   including the release and blind seeds. Pre-register extra seeds if a sentinel margin sits within
+   one grid step (three independent draws catch a 1-in-8-seed cliff merge only ~33% of the time).
+2. Pair candidate and incumbent at each of three seeds. For new fits use
+   `train_pairwise --fixed-parameters ... --model-seed`. Reuse unchanged heads only with verified
+   model, task and seed bindings. If `fit_pool` or `cluster_seeds` changes, rebuild affected downstream inputs.
+3. Match all-signature counts both ways per seed on `dev_test` over an extended EPS grid (e.g. 0.20–0.58,
+   never clamped). Select by matching the candidate to the incumbent's deployed count per cohort.
+   Also report the pooled match and the reverse (incumbent at the candidate's count) as diagnostics.
+   If matched EPS moves beyond the registered tolerance, choose release EPS on `eps_cal`. Check for
+   distortion from the fixed close-pair distance at the shifted scale.
+4. Score every [acceptance card](release.md#acceptance-card) row for each seed and direction with
+   `compare_assignments.py`. Require every row and promotion gate to pass. All three seeds must agree
+   on the primary direction; a reverse-match gain cannot replace a forward win.
+5. On `dev_test` only, compare each recipe at its matched EPS + 0.02 with itself at that matched EPS.
+   Separate new large joins from existing flags for both recipes. Stop on unresolved flags.
+6. Complete both blind comparisons on the preselected seed, including small-block disagreements and
+   production-route `G0` giant replay. Only after all development gates pass, open the separate
+   promotion holdout once for the preselected finalist. Apply the registered criteria.
+7. Advance only the passing recipe and preselected release seed to final acceptance against shipped
+   1.4. Do not substitute a better-scoring seed.
+
+For a new post-link rule, agree on latency and peak memory limits with the owner before testing.
+Measure both recipes on the same workload. Match installed results to the reference by signature
+membership, not cluster ID, including routed giants, attachment and corrections. Check standalone
+incremental calls separately. Matching pins or passing a three-signature smoke is not enough.
 
 `sweep_eps_on_linking_gold.py --role dev_test` replays complete bundles on `dev_test` blocks for steps 3–5
 (and produces the `dev_test` assignments used by step 6's blind audit; never pass a sealed holdout through
@@ -219,8 +224,9 @@ affiliation overlaps more, so same-name people at one institution merge sooner a
 refit seeds raised distinct-ORCID false joins on the `t takeuchi`, `j oliveira`, and `m rossi` new blocks
 by 1,935 pairs (about 80%) at EPS 0.38 against a legacy-list refit. Check those blocks in the census.
 
-Apply the paired-cost rule (internal report `step6_compare/PASS_BAR.md`) to final runtime
-disagreements in both views. Match linked targets by shared decision-time seed members. Weight cost by
-volume and report paired block-bootstrap intervals and the undecided sensitivities. The 28-block replay
-and the 20-block gold holdout used the 1.4 heads. Complete the fresh comparison with the release bundle.
+When the ranker or cutoffs change, apply the blind `4:1` paired-cost rule (internal report
+`step6_compare/PASS_BAR.md`) to final runtime disagreements in both views. Match linked targets
+by shared decision-time seed members. Weight cost by volume and report paired block-bootstrap intervals
+and the undecided sensitivities. The 28-block replay and the 20-block gold holdout used the 1.4 heads.
+Complete the fresh comparison with the release bundle.
 Recreation replay (internal report `step6_compare/RESULT.md`) · Gold holdout (internal report `untouched_holdout/RESULT.md`) · [Release acceptance](release.md#stage-3-publish-and-smoke)

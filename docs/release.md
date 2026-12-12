@@ -1,13 +1,25 @@
 # S2AND 1.5 release runbook
 
 Use this runbook to prepare the private work root, train and review the complete model, and publish the two bundles.
-Use one Git revision and record the runtime version, input digests, and resource allocations with the run.
-Start large jobs with a bounded sample and retain the command, logs, and process ID.
+
+Choose the release path **before fitting**:
+
+- **Routine refit:** correct records under the accepted rules. Use one preselected seed and no search.
+  An implementation change with demonstrated assignment parity does not change the recipe.
+- **Upgrade first:** change the training sources or recipe, blend, linkage, or how identical inputs are
+  assigned, even by a wheel-only post-link correction. Pass the [promotion gates](#promotion-gates-for-recipe-upgrades)
+  before the release fit. Ask the release owner to resolve ambiguous cases before starting.
+
+Both paths use the same [final acceptance card](#acceptance-card) against shipped 1.4. Never tune on
+`final_test` or retry a failed check with a different seed. Record the path, recipe, Git revision,
+runtime version, input digests and resource allocations. Start large jobs with a bounded sample and retain
+the command, logs and process ID.
 The [data guide](data.md) defines the published layout. The [public refit guide](reproduce.md) starts from the two bundles.
 
 The commands use Bash and start at the repository root with the [development environment](install.md#repo-checkout) installed.
-Set `N` to the approved thread budget. Use fresh output paths. In the examples, `WORK` starts as a path
-that does not exist, and `RUN` is a separate directory for the training and review outputs.
+Set `N` to the approved thread budget. Use absolute paths outside the checkout: `WORK` must not exist
+at the start, and `RUN` is a separate directory for outputs. Stop on any command failure; preserve
+failed attempts and use fresh output paths.
 
 ## Stage 1 Prepare
 
@@ -32,22 +44,26 @@ label corrections, or reserved incremental scope before drawing splits.
    `WORK/linker/freeze/assignments.json`. [Request intake and freeze commands](v15_training_design.md#freeze-block-roles)
 
 Check preparation counts, retained folds, permission digests, identity joins, and freeze shortfalls.
+Stop on leakage, missing evidence, digest mismatches or unexplained shortfalls.
 Keep the private ledger, gate requests, and full role assignments available through review and publication.
 Keep the benchmarks, augmentation, model plan, and common index at the same paths through the fit.
 
 ## Stage 2 Train, review, and stamp
 
-A routine release refits the accepted recipe on the corrected data. It runs no hyperparameter search
-and no EPS grid search. Refit both pairwise heads with the accepted recipe, `pairwise_incumbent_v14.json`
-unless a [model upgrade experiment](v15_training_design.md#model-upgrade-experiment) accepted another.
-Pin the shipped linkage: EPS 0.38 with the close-pair bonus 8 below distance 0.05.
-For 1.5 the default baseline pending the fresh-export refresh is `C` (`pairwise_incumbent_v14.json` trained on
-the 801,682 benchmark plus `augmented` pairs, 0.5/0.5 linear blend, EPS 0.38, close-pair bonus 8 below 0.05,
-Large-Merge Cut `LMC_piece` at 0.32 for pieces of size `>= 20`)
-with the incumbent `G0` linker (no `c3` negatives) and fresh web-judged cutoffs.
+**Current 1.5 baseline (`C`)** pending fresh exports:
+
+- Fit both heads with `pairwise_incumbent_v14.json` on the seven benchmarks plus `augmented`
+  (801,682 training pairs). Blend linearly with equal weights (0.5/0.5).
+- Pin average linkage at EPS 0.38, with close-pair bonus 8 below distance 0.05 and Large-Merge Cut
+  (`LMC_piece`) at 0.32 for pieces of size ≥ 20.
+- Use the incumbent `G0` linker without `c3` negatives and [judge fresh cutoffs](v15_training_design.md#judge-and-set-the-gate-cutoffs).
+
+Refit the accepted recipe without a hyperparameter or EPS search. Substitute a different recipe or
+pins only after a passing [model upgrade experiment](v15_training_design.md#model-upgrade-experiment).
 [Default 1.5 baseline](v15_training_design.md#default-15-baseline)
 
 ~~~bash
+CALIBRATED="$RUN/calibrated/production_model_v1.5"
 mkdir -p "$RUN/matrix-work"
 uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --model-plan "$WORK/pairwise/model_plan.json" --name-counts-index-root "$WORK/name_counts_index" \
@@ -56,17 +72,21 @@ uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --output-dir "$RUN/pending-pairwise" --n-jobs "$N" --run-full
 uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate-eps \
   --source-bundle "$RUN/pending-pairwise" --model-plan "$WORK/pairwise/model_plan.json" \
-  --output-bundle "$RUN/calibrated/production_model_v1.5" --output-report "$RUN/benchmark-eps.json" \
+  --output-bundle "$CALIBRATED" --output-report "$RUN/benchmark-eps.json" \
   --name-counts-index-root "$WORK/name_counts_index" --n-jobs "$N" --pin-eps 0.38 --pin-close-pair 8 0.05 \
   --pin-large-merge 0.32 20
 ~~~
 
-Without `--model-seed`, the recipe file is used verbatim (with `main` falling back to `DEFAULT_SEARCH_FIT_SEED = 42` when it omits `random_state`). That is the pre-chosen seed of a routine refit. After an upgrade experiment, pass its pre-selected release seed with `--model-seed`. It replaces every seed the file pins on both heads. Never rerun with another seed after a failed check. The bundle records the effective parameters under `fixed_parameters`.
+For a routine refit, omit `--model-seed` to keep the recipe's seeds (`main` defaults to
+`DEFAULT_SEARCH_FIT_SEED = 42` without `random_state`). For a promoted recipe, pass its preselected
+release seed with `--model-seed` to replace all pinned seeds on both heads. The bundle records the
+effective parameters in `fixed_parameters`.
 
 `calibrate-eps` requires `--pin-eps` and `--pin-close-pair` (and accepts `--pin-large-merge LOW_EPS MIN_SIZE`; omit or pass `0 0` to disable). It checks the plan binding, the training population, the unknown-signature sidecars, the validation Arrow name-counts index digest, and the artifact hashes. It records `"selection_mode": "pinned"` in the report.
 
-A new recipe or linkage setting comes from a [model upgrade experiment](v15_training_design.md#model-upgrade-experiment),
-not from this stage. Pass an accepted recipe with `--fixed-parameters` and accepted linkage with the pins.
+If calibration fails, keep `pending-pairwise` and the logs. Resolve input mismatches before proceeding.
+For a storage failure, rerun only `calibrate-eps` with identical inputs, a new report path and a fresh
+parent for `CALIBRATED`. Keep the basename `production_model_v1.5` for finalization and stamping.
 
 Use the calibrated heads to cluster the fitting seeds. Reuse production seeds for `gate_thresh`.
 Freeze the fitting and gate candidate windows, then materialize the fitting features and train the linker.
@@ -76,7 +96,6 @@ rejects it until `apply_reviewed_eps --gate-cutoffs` stamps the judged cutoffs.
 
 ~~~bash
 LINKER="$WORK/linker"
-CALIBRATED="$RUN/calibrated/production_model_v1.5"
 TASKS="$RUN/linker-tasks/linker_tasks.json"
 ROLES="$LINKER/freeze/assignments.json"
 EVIDENCE="$LINKER/evidence/manifest.json"
@@ -104,7 +123,7 @@ reviewed training target JSON. Inspect seed coverage, request shortfalls, and th
 [Linker fit design](v15_training_design.md#freeze-linker-tasks)
 
 Judge the two gate cutoffs on frozen requests for every new ranker, and rehearse the acceptance card
-on `dev_test` (`--role dev_test`) before stamping. Keep `REVIEWED_EPS` at 0.38 unless the `dev_test`
+against shipped 1.4 on `dev_test` (`--role dev_test`) before stamping. Keep the accepted EPS unless the `dev_test`
 check trips the ±2% cluster-count drift trigger and blind marginal-merge judging on `eps_cal` / `dev_test`
 authorizes moving it. Never use `final_test` to move EPS. Use `REVIEWED_EPS`, `REVIEWED_FULL`, and
 `REVIEWED_INIT` for the approved values.
@@ -119,7 +138,9 @@ uv run --offline --no-sync python -m scripts.eps.apply_reviewed_eps \
 
 ### Acceptance card
 
-Freeze the reviewed model. Replay it once on every `final_test` block with
+Before opening `final_test`, have the release owner confirm the release path and the large-join
+definitions below. Reload and verify the reviewed settings. Freeze the model. Replay it once on every
+`final_test` block with
 `sweep_eps_on_linking_gold.py --route production --role final_test --eps-values "$REVIEWED_EPS"
 --write-assignments` and the [full-run flags](eps_calibration.md#run-the-sweep). Score the
 full-block assignments against archived `1.0.0b14` assignments of the same requests. Because per-dataset
@@ -144,41 +165,58 @@ each row pooled and per freeze size band (`<=1000`, `1001-15000`, `>15000` signa
 | Full-block cluster count | Drift within ±2%, pooled and per band | Stop the release; blind-judge the marginal merges before attempting another candidate. |
 | Mention-weighted B3 (`repeated`; `with_singletons` alongside) | Pooled F1 ≥ −0.30 pts, pooled precision ≥ −0.10 pts, every band F1 ≥ −1.0 pts | Stop the release. |
 | Author unhappiness (`with_singletons`, mixed weight 2) | Pooled ≤ +0.30 pts, every band ≤ +1.0 pts | Stop the release. |
-| Large new joins | No fragment join > 5,000 new pairs (`min_fragment_size ≥ 20`) and no snowball cluster > 5,000 new pairs | Stop the release until every listed join/snowball is audited; run `EPS + 0.02` sensitivity on `dev_test` only, never `final_test`. |
+| Large new joins | No flagged fragment joins or snowballs (definitions below) | Stop until every flag is audited. Run `EPS + 0.02` sensitivity on `dev_test` only, never `final_test`. |
 
 These choices are fixed for 1.5:
 
 - **Linker change:** When the ranker or the cutoffs change, also run the blind 4:1 paired-cost check on
   `final_test` decisions where the candidate and 1.4 disagree. [Paired-cost rule](v15_training_design.md#validate-on-fresh-blocks)
-- **Large joins:** Flag fragment joins above 5,000 new pairs (with smaller fragment ≥ 20) and snowball
-  clusters above 5,000 new pairs, labeled or unlabeled. Run the `EPS + 0.02` sensitivity check on `dev_test` during upgrades.
+- **Large joins:** Split each candidate cluster into pieces by incumbent membership. Flag a fragment
+  join when two pieces create **more than 5,000** pairs and the smaller has ≥ 20 signatures. Flag a
+  snowball when the cluster creates **more than 5,000** pairs in total, no fragment join was flagged
+  and ≥ 20 signatures lie outside the largest piece. Audit every flag, labeled or unlabeled.
+  For example, `260 + 10 + 10` is a snowball; `1,000 + 3 + 3` is exempt. [Census options](eps_calibration.md#compare-two-models)
 - **Bands:** Use the three freeze size bands. Keep the pooled precision bar next to the ±2% drift trigger.
 - **Seed:** Use one pre-chosen seed for a routine refit. Never retry another seed after a failure.
 
-Run the sealed release checks on the reviewed model before publication.
+Run the sealed release checks on the reviewed model before publication. After acceptance, continue
+to [Stage 3](#stage-3-publish-and-smoke). The promotion gates below are for upgrades only.
 [Fresh-block release bars](v15_training_design.md#validate-on-fresh-blocks) · [Release checks](../scripts/release/README.md#acceptance-checks)
 
 ### Promotion gates for recipe upgrades
 
-The acceptance card compares a routine refit with shipped 1.4. A recipe upgrade (new training data, blend,
-or linkage) must also pass these gates against `C` in the [model upgrade experiment](v15_training_design.md#model-upgrade-experiment).
-Pre-register every tolerance before the first fit.
+For every upgrade gate, including both blind comparisons, `C` means the [current 1.5 baseline](#stage-2-train-review-and-stamp).
+Plain `C` without the large-merge cut is diagnostic only. Keep historical comparisons under their
+original definitions. Final acceptance still compares with shipped 1.4.
+
+Before the first fit, agree with the owner on the [experiment](v15_training_design.md#model-upgrade-experiment).
+Record the primary metric, three paired seeds, blind and release seed choices, cohorts, count grid,
+tolerances, sweep averaging and failure actions. Freeze the separate promotion holdout's comparator,
+seed scope and pass criteria now, not after development scores arrive.
 
 - **Central ORCID selection metric (`U_log1p`, `λ = 1.5`) at matched cluster count, three paired seeds:**
   Select and screen recipe upgrades on `log1p_author_unhappiness` (`U_log1p = 100 · Σ_a ln(1 + n_a) · (λ · mixed_a + split_a) / Σ_a ln(1 + n_a)`,
   ORCID-labeled signatures with singletons included, summed across blocks within each cohort, `λ = 1.5` for `~2:1` merge aversion; report `λ = 2.0` and `1.0` as sensitivities) from `s2and.metrics.author_b3_sums` and `author_b3_metrics` (`compare_assignments.py` emits `delta_log1p_unhappiness_pts`, `delta_author_f1_pts`, and `delta_unhappiness_pts`).
-  **Never compare at fixed EPS** — match the candidate's all-signature cluster count within `±1%` of `C` at its deployed EPS (0.38) per cohort (and report the pooled-match cut and reverse/tighten-`C` diagnostic alongside; direction matters). Score small, bulk, and giants separately across three paired seeds with paired block bootstraps: a win requires 3-seed mean `ΔU_log1p < 0`, 95% CI excluding `0` on `≥ 2/3` seeds for small or bulk, no cohort significantly worse (treat giants as a no-harm check), and the same sign averaged over `0.97–1.08×` the incumbent's cluster count. Keep B3 F1, author F1, and unweighted `author_unhappiness` alongside as diagnostics. For any EPS nomination on one model, `U_log1p` only nominates inside a `+8%` all-signature cluster cap; the blind audit decides.
+  On `dev_test`, match **counts, not EPS**. For each seed match the candidate's all-signature count to
+  `C` at EPS 0.38 within `±1%` per cohort. Report the pooled cut and reverse match separately; neither
+  replaces this forward test. Report small, bulk and giants separately with paired block bootstraps.
+  Require all three seeds to agree on the primary direction, mean `ΔU_log1p < 0`, a 95% upper bound
+  below zero on ≥ 2/3 seeds in small or bulk, no significant regression in any cohort (giants are a
+  no-harm check), and a mean gain over `0.97–1.08×` the incumbent's count. Report B3 F1, author F1
+  and unweighted `author_unhappiness` as diagnostics. On one model, `U_log1p` can nominate EPS only
+  within a `+8%` all-signature cluster cap; the blind audit decides.
 - **Slice drift, false joins, and swallowed singletons (at the matched cut):**
   Keep per-slice all-signature cluster counts (`East Asian` bulk, `Slavic` bulk, `small ≤1k`, `small 1k–6k`, `giants`) within `±3%` of the incumbent (matched totals can hide opposite per-origin shifts), keep **both** total distinct-ORCID false joins and `same_name_false_joins` (distinct-ORCID false-join pairs whose two signatures share an identical, non-initial canonical first name under one canonical convention) at `≤ +10%` pooled and per slice, and keep the `n = 1` `singleton_swallowed_rate` non-increasing. A rise beyond tolerance on any seed fails.
 - **Sentinel merges:** Record the merge height of the namesake pairs in `a ferrari`, `a kruk`, and
   `p wojciechowski` on every seed. Fail if any merges at or below the candidate's matched EPS in that
   sentinel's suite, or if its merge-height margin shrinks. `C` never merges `a kruk` anywhere on the grid, so any `a kruk` merge also fails.
 - **Blind cluster-disagreement audit (`2:1` asymmetric paired cost, binding gate):** On a pre-selected seed (never chosen after seeing scores), judge
-  signature pairs that the candidate at the deployment EPS clusters differently from two versions of `C`:
+  signature pairs that the candidate at the deployment EPS clusters differently from `C` at two cuts:
   `C` at EPS 0.38, and `C` at the grid EPS whose cluster count is closest to the candidate's. The second
-  comparison separates a gain from the recipe from a gain from a tighter cut. Judge a pair once when both
-  comparisons include it. Sample disagreements across every freeze size band (with giants replayed on the
-  production route) and from both directions: pairs only the candidate merges and pairs only `C` merges.
+  comparison separates a recipe gain from a tighter cut. If the comparisons coincide, use only a
+  pre-approved finer grid or contingency; otherwise stop. Never count one result twice or substitute
+  a previous audit. Judge overlapping pairs once. Sample across every freeze size band (replay giants
+  on the production route) and both directions: candidate-only merges and `C`-only merges.
   Give every within-cluster pair a known, equal inclusion probability, or sample merge events in proportion
   to their pair volume. Score disagreements with the **`2:1` asymmetric paired cost** (matching `U_log1p` at
   `λ = 1.5`): per judged pair, a candidate-only merge judged
@@ -219,25 +257,132 @@ uv run --offline --no-sync python -m scripts.release.write_release_bundles \
   --linker-tasks "$TASKS" --block-role-assignments "$ROLES"
 ~~~
 
-The writer validates the merged layout before returning. Merge `inference/` and `dataset/` into
-a fresh directory for the held-out evaluation and the candidate wheel's bulk and incremental
-prediction smoke. [Held-out evaluation](reproduce.md#evaluate-held-out-benchmarks) · [Installed release smoke](../scripts/release/README.md#installed-release-smoke)
+### Accept the local copy
 
-After acceptance, publish each bundle under its own immutable prefix at
-`s3://ai2-s2-research-public/s2and/1.5/`. Follow the [download and verify commands](reproduce.md#download-and-verify)
-with a fresh `ROOT` to check the public transfer. Match the verified download to the accepted bundles.
+The writer validates the merged layout and scans for plaintext email. Freeze both the inputs and
+bundles: the writer may hardlink them. Make an independent copy outside the checkout. Only the
+identical `LICENSE.txt` files overlap.
 
 ~~~bash
-cmp "$RUN/bundles/dataset/manifest.json" "$ROOT/manifest.json" &&
-  cmp "$RUN/bundles/dataset/checksums.json" "$ROOT/checksums.json" &&
-  cmp "$RUN/bundles/inference/production_model_v1.5/manifest.json" "$MODEL/manifest.json"
+LOCAL_ROOT="$RUN/accepted-root"
+LOCAL_MODEL="$LOCAL_ROOT/production_model_v1.5"
+(
+  set -eu
+  mkdir "$LOCAL_ROOT"
+  cp -R "$RUN/bundles/inference/." "$LOCAL_ROOT/"
+  cp -Rf "$RUN/bundles/dataset/." "$LOCAL_ROOT/"
+)
 ~~~
 
-After the comparisons pass, approve the protected PyPI environment for the run whose commit SHA
-matches the accepted wheel.
+Run [held-out evaluation](reproduce.md#evaluate-held-out-benchmarks) with `ROOT="$LOCAL_ROOT"` and
+`MODEL="$LOCAL_MODEL"`. Then run the [installed wheel smoke](../scripts/release/README.md#installed-release-smoke)
+on that same copy. Keep the accepted root, reports, workflow `RUN_ID` and full commit SHA. If setup
+fails, keep the logs and retry with fresh paths and a clean environment. Do not upload on failure.
 
-Record the package, model, and data versions, exact Git ref, manifest hashes, and acceptance
-decision in the [release notes](release_notes.md). Tag the reviewed source commit.
+### Publish the two bundles
+
+**First upload only.** Get release-owner approval and exclusive write access to both reserved prefixes.
+Listing is not a lock. Check both are empty before either write. Never upload the merged root, use
+`--delete` or repeat this block after an interrupted upload. See [recovery](#recover-a-failed-publication).
+
+~~~bash
+(
+  set -eu
+  : "${RUN:?}" "${LOCAL_ROOT:?}" "${LOCAL_MODEL:?}"
+  BUCKET=ai2-s2-research-public
+  PREFIX="s3://$BUCKET/s2and/1.5"
+  cmp "$RUN/bundles/dataset/manifest.json" "$LOCAL_ROOT/manifest.json"
+  cmp "$RUN/bundles/dataset/checksums.json" "$LOCAL_ROOT/checksums.json"
+  cmp "$RUN/bundles/inference/production_model_v1.5/manifest.json" "$LOCAL_MODEL/manifest.json"
+  for part in inference dataset; do
+    count=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "s2and/1.5/$part/" \
+      --no-paginate --max-keys 1 --query KeyCount --output text)
+    test "$count" = 0
+  done
+  aws s3 sync "$RUN/bundles/inference/" "$PREFIX/inference/" --no-follow-symlinks
+  aws s3 sync "$RUN/bundles/dataset/" "$PREFIX/dataset/" --no-follow-symlinks
+)
+~~~
+
+Set `ROOT="$RUN/public-download"` and `unset MODEL`. Run [download and verify](reproduce.md#download-and-verify)
+to create the new root, set `MODEL` and validate the public files. **Only after validation succeeds**,
+compare against the independent local acceptance record:
+
+~~~bash
+(
+  set -eu
+  test "$ROOT" != "$LOCAL_ROOT"
+  test "$MODEL" = "$ROOT/production_model_v1.5"
+  cmp "$LOCAL_ROOT/manifest.json" "$ROOT/manifest.json"
+  cmp "$LOCAL_ROOT/checksums.json" "$ROOT/checksums.json"
+  cmp "$LOCAL_MODEL/manifest.json" "$MODEL/manifest.json"
+)
+~~~
+
+After all three comparisons pass, keep the prefixes immutable. Approve the protected PyPI environment
+only for the accepted `main` run and SHA. Record package, model and data versions, exact Git ref,
+manifest hashes, decision, pooled held-out pair metrics, benchmark B-cubed F1 and population counts
+in the [release notes](release_notes.md). Tag the reviewed commit after publication.
+
+### Recover a failed publication
+
+Stop and preserve logs and both roots. For a download error, repeat download, validation and comparison
+in a new directory. For a mismatch, withhold approval and escalate to the release owner.
+
+**Interrupted upload.** Confirm transfers have stopped and retain exclusive control. Inventory both
+prefixes with pagination enabled. Use a fresh inventory directory for each attempt.
+
+~~~bash
+(
+  set -eu
+  mkdir "$RUN/recovery-inventory"
+  for part in inference dataset; do
+    aws s3api list-objects-v2 --bucket ai2-s2-research-public --prefix "s2and/1.5/$part/" \
+      --query 'Contents[].Key' --output json > "$RUN/recovery-inventory/$part.json"
+  done
+)
+~~~
+
+Match each list to its frozen `$RUN/bundles/<part>/` tree, including both licenses. Download existing
+objects separately and `cmp` each against its source. Stop on extra keys, different bytes or uncertain
+ownership. For **one owner-approved missing key**, set `part` and `relative` from the staged file list:
+
+~~~bash
+(
+  set -eu
+  : "${RUN:?}" "${part:?}" "${relative:?}"
+  case "$part" in inference|dataset) ;; *) exit 1 ;; esac
+  source_file="$RUN/bundles/$part/$relative"
+  test -f "$source_file"
+  test "$(wc -c < "$source_file")" -lt 5000000000
+  aws s3api put-object --bucket ai2-s2-research-public --key "s2and/1.5/$part/$relative" \
+    --body "$source_file" --if-none-match '*'
+)
+~~~
+
+Re-inventory an uncertain write. Stop on conflict, unsupported conditions or oversized files;
+ask the owner for a conditional multipart plan or a new version. After repair, repeat the full
+public download, validation and comparisons before approval.
+
+**PyPI failure.** Do not upload the data again. Set `RUN_ID` to the accepted workflow run ID and
+inspect the artifacts from its exact checkout:
+
+~~~bash
+(
+  set -eu
+  version=$(tr -d '[:space:]' < VERSION)
+  recovery="$RUN/pypi-check-$RUN_ID"
+  mkdir "$recovery"
+  gh run download "$RUN_ID" --pattern 'dist-s2and-*' --dir "$recovery/tested"
+  curl -sS -o "$recovery/version.json" -w '%{http_code}\n' "https://pypi.org/pypi/s2and/$version/json"
+)
+~~~
+
+- **200:** Compare `urls` filenames and `digests.sha256` with every tested wheel and source archive.
+  Exact match: reconcile with the owner without republishing. Partial or conflicting set: stop for a
+  new package version and repeat acceptance. A workflow rerun or beta upload cannot repair it.
+- **Confirmed 404:** Only the owner may resume protected publication of the same tested files.
+- **Unknown status or missing evidence:** Stop and preserve evidence.
 
 ### Publish a beta before merge
 

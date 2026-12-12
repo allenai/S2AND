@@ -140,55 +140,74 @@ Keep command logs beside the report.
 
 ## Installed release smoke
 
-Place the candidate wheel for your platform and Python 3.11 in `$DistRoot`.
-Install it into an empty environment and run outside the checkout.
-Set the path config to the downloaded public-data root before Python imports `s2and`.
+Before upload, use the [local acceptance copy](../../docs/release.md#accept-the-local-copy), not a
+public download. Start a fresh Windows PowerShell session at the clean checkout of the accepted `main` commit.
+Use the release workflow run awaiting approval. Replace `REVIEWED_DATASET` with a benchmark from
+`accepted-root/manifest.json` and the three placeholders with distinct `signature_id` values from
+that benchmark's `signatures.arrow`: two seeds, then the query. The smoke uses an 8 GiB budget.
 
-The smoke command uses an 8 GiB budget.
-
-```powershell
-$PublicDataRoot = $Root
-$SmokeVenv = "$RunRoot\stages\installed-smoke-venv"
-$SmokePython = "$SmokeVenv\Scripts\python.exe"
-$PathConfig = "$RunRoot\stages\installed-smoke-path-config.json"
+~~~powershell
+$ErrorActionPreference = 'Stop'
 $Repo = (Resolve-Path .).Path
+$RunRoot = (Resolve-Path (Read-Host 'Absolute path to RUN')).Path
+$Root = (Resolve-Path (Join-Path $RunRoot 'accepted-root')).Path
+$RunId = Read-Host 'Release workflow run ID'
+$ExpectedSHA = git rev-parse HEAD
+if ($LASTEXITCODE -ne 0) { throw 'Check the source checkout' }
+$RunInfo = gh run view $RunId --json headBranch,headSha | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $RunInfo.headBranch -ne 'main' -or
+    $RunInfo.headSha -ne $ExpectedSHA) { throw 'Check the release run and checkout' }
 
-# Write UTF-8 without a BOM; Windows PowerShell's `-Encoding utf8` adds one,
-# which the S2AND config loader rejects.
-$PathConfigJson = @{ main_data_dir = (Resolve-Path $PublicDataRoot).Path } | ConvertTo-Json
+$Attempt = Join-Path $RunRoot "smoke-$RunId-$([guid]::NewGuid())"
+New-Item -ItemType Directory -Path $Attempt | Out-Null
+$DistRoot = Join-Path $Attempt 'dist'
+gh run download $RunId --name dist-s2and-windows-py3.11 --dir $DistRoot
+if ($LASTEXITCODE -ne 0) { throw 'Wheel download failed' }
+$Wheels = @(Get-ChildItem "$DistRoot\*.whl")
+if ($Wheels.Count -ne 1) { throw 'Expected one tested Windows 3.11 wheel' }
+
+$SmokeVenv = Join-Path $Attempt 'venv'
+$SmokePython = "$SmokeVenv\Scripts\python.exe"
+$PathConfig = Join-Path $Attempt 'path-config.json'
+$PathConfigJson = @{ main_data_dir = $Root } | ConvertTo-Json
 [IO.File]::WriteAllText($PathConfig, $PathConfigJson, (New-Object System.Text.UTF8Encoding($false)))
-
 uv venv --python 3.11 $SmokeVenv
-uv pip install --python $SmokePython `
-  (Get-ChildItem "$DistRoot\*.whl").FullName
+if ($LASTEXITCODE -ne 0) { throw 'Environment creation failed' }
+uv pip install --python $SmokePython $Wheels[0].FullName
+if ($LASTEXITCODE -ne 0) { throw 'Wheel installation failed' }
 
 $env:S2AND_PATH_CONFIG = $PathConfig
-Push-Location $RunRoot
-uv run --no-project --python $SmokePython python `
-  "$Repo\scripts\release\verification\smoke_installed_incremental_arrow.py" `
-  release-candidate `
-  --model-dir "$Root/production_model_v1.5" `
-  --data-root $PublicDataRoot `
-  --dataset REVIEWED_DATASET `
-  --signature-ids REVIEWED_SEED_1 REVIEWED_SEED_2 REVIEWED_QUERY
-Pop-Location
-```
+Push-Location $Attempt
+try {
+  & $SmokePython -I "$Repo\scripts\release\verification\smoke_installed_incremental_arrow.py" `
+    release-candidate `
+    --model-dir "$Root/production_model_v1.5" `
+    --data-root $Root `
+    --dataset REVIEWED_DATASET `
+    --signature-ids REVIEWED_SEED_1 REVIEWED_SEED_2 REVIEWED_QUERY
+  if ($LASTEXITCODE -ne 0) { throw 'Installed release smoke failed' }
+} finally {
+  Pop-Location
+}
+~~~
 
 Success reports `bulk_pair_count: 3`, `bulk_signature_count: 3`,
 `arrow_promoted_incremental: 1`, `query_view: raw_arrow`, and
-`signature_count: 3`. To smoke the public packages instead of candidate
-wheels, use a second empty environment with the same script and arguments:
+`signature_count: 3`. After publication, optionally repeat the smoke against PyPI
+in a second empty environment:
 
 ```powershell
-$PublicSmokeVenv = "$RunRoot\stages\public-smoke-venv"
+$PublicSmokeVenv = Join-Path $Attempt 'public-venv'
 $PublicSmokePython = "$PublicSmokeVenv\Scripts\python.exe"
 $Version = (Get-Content -Raw (Join-Path $Repo 'VERSION')).Trim()
 uv venv --python 3.11 $PublicSmokeVenv
+if ($LASTEXITCODE -ne 0) { throw 'Environment creation failed' }
 uv pip install --python $PublicSmokePython `
   --refresh `
   --default-index https://pypi.org/simple `
   "s2and==$Version"
+if ($LASTEXITCODE -ne 0) { throw 'Package installation failed' }
 ```
 
-Use `$PublicSmokePython` in the `uv run --no-project --python ...` invocation
-above; keep the same path config, model, data root, dataset, and signature IDs.
+Repeat the `Push-Location` through `Pop-Location` block with `$PublicSmokePython` in place of
+`$SmokePython`. Keep the same path config, model, data root, dataset and signature IDs.

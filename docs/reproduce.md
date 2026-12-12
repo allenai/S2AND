@@ -1,43 +1,74 @@
 # Refit the 1.5 model from public data
 
 Use the source revision that accompanies the 1.5 release and install its development environment.
-Only the two published bundles are needed. The example uses Bash, a fresh merged root `ROOT`,
-and a separate output directory `RUN`. Set `N` to the approved thread allocation.
+Only the two published bundles are needed. In Bash, set `ROOT` to a new path and create a separate
+output directory `RUN` outside `ROOT`. Set `N` to the approved thread allocation.
 Use the [release runbook](release.md) for the private preparation and review stages.
 
 ## Download and verify
 
-When 1.5 is published, sync both S3 prefixes into the same new directory. The model is the complete
-`production_model_v1.5` bundle and the shared index sits beside it.
+When 1.5 is published, sync both S3 prefixes into the same new directory. Stop on any failure.
+Require the complete model and linker tasks: the validator also accepts a dataset-only release.
 
 ~~~bash
-aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.5/inference/ "$ROOT/"
-aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.5/dataset/ "$ROOT/"
 MODEL="$ROOT/production_model_v1.5"
-uv run --offline --no-sync python -m scripts.release.verification.validate_local_arrow_release --release-root "$ROOT"
+(
+  set -eu
+  mkdir "$ROOT"
+  aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.5/inference/ "$ROOT/"
+  aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.5/dataset/ "$ROOT/"
+  test -d "$MODEL"
+  test -f "$ROOT/linker/tasks/manifest.json"
+  uv run --offline --no-sync python -m scripts.release.verification.validate_local_arrow_release --release-root "$ROOT"
+)
 ~~~
 
 ## Refit the pairwise heads
 
-Save the `fixed_parameters` object from the published `reproducibility/pairwise_training_config.json`
-as `fixed.json`. It holds the effective parameters of both heads (`main` defaults to
-`DEFAULT_SEARCH_FIT_SEED = 42` when `random_state` is omitted), so replaying it without `--model-seed`
-repeats the release fit. Use the frozen model plan with its post-gate folds and reserved signature
-exclusions. The pairwise fit writes a pending model. EPS calibration pins the release linkage and still
-checks the plan's validation population and name-counts index digest.
+The commands show the [1.5 baseline](release.md#stage-2-train-review-and-stamp). **Use the published
+settings if they differ.** Review can change the linkage after the initial fit.
+
+1. From `$MODEL/reproducibility/pairwise_training_config.json` save `fixed_parameters` as
+   `$RUN/fixed.json`. These are the effective parameters for both heads; omit `--model-seed`.
+   Use `data_random_seed` for `--random-seed` and `train_pairs_size` and `validation_pairs_size`
+   for the two pair limits. Keep the plan's post-gate folds and reserved signature exclusions.
+2. From `$MODEL/clusterer.json` read `cluster_model`. Pass `eps` to `--pin-eps`,
+   `close_pair_bonus close_pair_distance` to `--pin-close-pair` (`0 0` if absent), and
+   `large_merge_eps large_merge_min_size` to `--pin-large-merge` (omit if absent).
+   A zero lower cut with a valid size is enabled. Stop if the release revision cannot reproduce
+   the linkage or other clusterer settings. Set `--total-ram-bytes` on the fit if needed.
 
 ~~~bash
 mkdir -p "$RUN/matrix-work"
 uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --model-plan "$ROOT/pairwise/model_plan.json" --name-counts-index-root "$ROOT/name_counts_index" \
-  --fixed-parameters fixed.json --matrix-work-dir "$RUN/matrix-work" \
+  --fixed-parameters "$RUN/fixed.json" --matrix-work-dir "$RUN/matrix-work" \
   --random-seed 1111 --train-pairs-size 100000 --validation-pairs-size 10000 \
   --output-dir "$RUN/pending-pairwise" --n-jobs "$N" --run-full
 uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate-eps \
   --source-bundle "$RUN/pending-pairwise" --model-plan "$ROOT/pairwise/model_plan.json" \
   --output-bundle "$RUN/calibrated-pairwise" --output-report "$RUN/benchmark-eps.json" \
-  --name-counts-index-root "$ROOT/name_counts_index" --n-jobs "$N" --pin-eps 0.38 --pin-close-pair 8 0.05
+  --name-counts-index-root "$ROOT/name_counts_index" --n-jobs "$N" --pin-eps 0.38 --pin-close-pair 8 0.05 \
+  --pin-large-merge 0.32 20
 ~~~
+
+### Check the pairwise refit
+
+Compare parsed JSON in `$RUN/calibrated-pairwise` and `$MODEL`. The refit is pairwise-only:
+use it for this comparison, not for the linker or held-out evaluation.
+
+- In `clusterer.json` match the effective `cluster_model`, including linkage and both optional rules.
+- In `reproducibility/pairwise_training_config.json` first match `fixed_parameters` and
+  `model_random_seeds_by_head`. Report `n_jobs` and `fixed_parameters_model_seed` separately:
+  replaying the saved seeds need not repeat the original override. Match all remaining fields,
+  including plan and input digests.
+- In `reproducibility/pairwise_training_summary.json` match `cluster_test_splits` (including block
+  digests and test IDs), `main_train_rows`, `main_val_rows`, `nameless_train_rows` and `nameless_val_rows`.
+  Report `main_validation_roc_auc` and `nameless_validation_roc_auc` deltas (refit minus published)
+  without a pass threshold. Equal counts or scores do not prove identical predictions.
+
+Investigate mismatches. `$ROOT/pairwise/population_corrections.json` records population history when
+present. If records changed **after** fitting, report the difference rather than claiming exact replay.
 
 ## Refit the linker against the published model
 
@@ -62,7 +93,8 @@ intake and freeze inputs. [Linker fit design](v15_training_design.md#freeze-link
 ## Evaluate held-out benchmarks
 
 Score the published complete model against the frozen outer test. The report includes pairwise
-metrics, benchmark B-cubed scores, and population counts.
+metrics, benchmark B-cubed scores, and population counts. Compare them with the
+[release notes](release_notes.md) for that version.
 
 ~~~bash
 uv run --offline --no-sync python -m scripts.pairwise.release_pairwise evaluate-heldout \

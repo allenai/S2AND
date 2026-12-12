@@ -45,6 +45,7 @@ def test_documented_pairwise_refit_uses_the_released_recipe(document: str) -> No
         flags = ["1" if part == "$N" else part for part in shlex.split(command)]
         args = release_pairwise.build_parser().parse_args(flags)
         assert (args.pin_eps, args.pin_close_pair) == (0.38, [8.0, 0.05])
+        assert args.pin_large_merge == ["0.32", "20"]
 
 
 def _artifact_authority(*, tuple_hash: str = "a" * 64) -> train_pairwise.ProductionArtifactAuthority:

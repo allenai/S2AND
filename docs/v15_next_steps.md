@@ -1,7 +1,7 @@
 # S2AND 1.5 next steps
 
 Open items for the 1.5 release run on fresh exports.
-See the [1.5 runbook](v15_training_design.md) for commands and [negative results](negative_results.md) for rejected ideas.
+See the [1.5 release runbook](release.md) for commands, the [training design](v15_training_design.md) for review methods and [negative results](negative_results.md) for rejected ideas.
 
 ## Decision rule
 
@@ -11,11 +11,11 @@ See the [1.5 runbook](v15_training_design.md) for commands and [negative results
 
 ## 1. Validate the release on fresh exports
 
-- Refit the [default 1.5 baseline](v15_training_design.md#default-15-baseline) pending the fresh-export refresh: pure `C` (801,682 pairs, linear `0.5/0.5` blend, EPS 0.38, close-pair bonus 8 below 0.05) with the incumbent `G0` linker. `c3` is dropped and is not carried into the fresh-data retrain.
+- Refit the [Stage 2 baseline](release.md#stage-2-train-review-and-stamp) on fresh exports. Keep the incumbent linker without `c3` negatives. [Training design](v15_training_design.md#default-15-baseline)
 - Re-judge both gate cutoffs `(t_full, t_init)` on the final release ranker with the [cutoff method](v15_training_design.md#judge-and-set-the-gate-cutoffs) (fresh web-assisted judging of both cutoffs on the final 1.5 ranker remains owed). Use [web-assisted judging and the four packet hygiene checks](judged_bank.md#web-assisted-judging-and-packet-hygiene). Never reuse cutoffs from an earlier ranker.
 - Freeze the cutoffs, then compare against 1.4 on `final_test` in both query views with the [acceptance card](release.md#acceptance-card) (`scripts/eps/compare_assignments.py`). Pre-register the judge bars from [judged_bank](judged_bank.md#freeze-verdicts-and-check-judges): planted same-person control consensus ≥ 85%, planted different-person (including same-name) control accuracy ≥ 80% per judge / ≥ 70% consensus (with fully verified shown members screened for duplicate and mis-assigned ORCIDs, using the `judged_bank judge-check` scoring rule), and a rule for non-consensus items.
 - Watch small European, Japanese, and Korean blocks, which leaned slightly worse on 4–8 sampled decisions, and `t_full` on natural full-name incremental requests.
-- A routine refit pins EPS 0.38 with the close-pair bonus (`calibrate-eps --pin-eps 0.38 --pin-close-pair 8 0.05`); the card's ±2% cluster-count drift trigger sends marginal merges to blind judging. If a training or blend change shifts the score scale (such as `R05`, hard judged pairs, or `w ≠ 0.5`), run the [model upgrade experiment](v15_training_design.md#model-upgrade-experiment) first.
+- Keep the full Stage 2 linkage for a routine refit. The card's ±2% count drift trigger sends marginal merges to [blind review](v15_training_design.md#review-production-eps) on development data. Run the [model upgrade experiment](v15_training_design.md#model-upgrade-experiment) before changing the recipe or assignment rules.
 - Only if `t_full` fails on fresh data, test the pre-registered two-input gate (`logit(probability)` and `log1p(cluster_size)`). Do not restore the 120-feature gate.
 
 ## 2. Retune the linker
@@ -51,7 +51,7 @@ See the [1.5 runbook](v15_training_design.md) for commands and [negative results
 Three-seed bulk-block experiments on 12 ORCID-hidden H blocks and 6 clean newblocks (`2026-12-05`; plus 8 native-subblock giants in Exp 1) ruled out log-odds blending at C's operating point, dropping the nameless head, larger main-head capacity (`500/32` and `250/56`), and classic anti-chaining guards on bulk blocks (see [negative results](negative_results.md)). Remaining live candidates:
 
 - **Pairwise training additions (`R05`, `Sol-Hard`, post-hoc recalibration, and IPW on existing `10k+` data — Exps B, D, E–I, `2026-12-06`–`2026-12-08`):**
-  - **Current default 1.5 baseline (nothing locked until fresh exports land):** pure **`C`** (`801,682` train pairs = 7 benchmarks + `augmented`, identically for both `main` and `nameless`, linear `0.5/0.5` blend, `EPS = 0.38`, `close_pair = 8 @ 0.05`) paired with incumbent **`G0`** and fresh web-judged cutoffs. Pairwise training additions remain open for v1.5/v1.6 only if they clear the upgraded promotion gates.
+  - **Current 1.5 baseline:** See [Stage 2](release.md#stage-2-train-review-and-stamp). Historical comparisons below retain their original settings. Training additions must clear the [promotion gates](release.md#promotion-gates-for-recipe-upgrades).
   - **`R05_noleak` (5% random verified-ORCID pairs):** Neutral on bulk B3 (+0.04 F1), shifts matched EPS to `0.44–0.45`, and when quantile-mapped onto `C`'s scale in Exp B its native-subblock giant gain shrank to `+0.04 [−0.16, +0.18]`; as `main` in `M_R05nl__N_SH_hi_clean@0.48` (Exp F) it failed benchmark & small-block gates and merged `a ferrari` on seed 505.
   - **Exps B & D (`Sol-Hard` both-head & Exp 3 guard) — NO-GO:** Both-head `Sol-Hard` pushed matched EPS by +0.15–0.23 and merged Modena/Turin "Anna Maria Ferrari" (13,673 FJ pairs); applying the Exp 3 guard (`m=30, s=0.03, tau=0.45`) lost −0.86 to −1.00 H-block F1 on raw distances and failed to block the merge on `qmap`.
   - **Exps E–G (`M_C__N_SH_hi_clean@0.44` nameless-only + 215-item blind judging) — NO-GO:** Cleared every gold bar across 8 bulk seeds (+0.367 F1, −24.9% FJ, 0/8 Ferrari merges) and 3 giant seeds (+0.349 F1, −5,331 FJ), **but failed Exp G blind marginal-merge judging catastrophically**: 55.6% consensus wrong on `≤1,000`, 72.7% on `1,001–6,099`, 74.4% on East Asian blocks (`t phan` 13/14 = 92.9% wrong), and 71.9% on `0.44→0.45`. Raising `close_pair_distance` to `0.07/0.08` added +31–34% FJ and lost 0.09–0.13 F1.

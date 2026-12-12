@@ -63,8 +63,11 @@ uv run --offline --no-sync python -m scripts.eps.compare_assignments `
 ~~~
 
 Pass `--external-labels` instead of the ledger to score a parquet of `signature_id` and `orcid`.
-`--large-merge-pairs` (default 5,000) and `--min-fragment-size` (default 20) configure the large-join and
-snowball-merge census.
+Both [large-join checks](release.md#acceptance-card) require **more than** `--large-merge-pairs`
+(default 5,000) new pairs. `--min-fragment-size` (default 20) applies to the smaller piece for a
+fragment join and to all signatures outside the largest piece for a snowball. Only clusters without
+a flagged fragment join can be snowballs. Changing the floor changes both lists. Use a distinct
+`--output-json` path per comparison; the command overwrites an existing report.
 
 ## Apply the reviewed settings
 

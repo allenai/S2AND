@@ -3,27 +3,20 @@
 from __future__ import annotations
 
 import time
-import warnings
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from dataclasses import dataclass
-from pathlib import Path
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Literal
 
 import numpy as np
 
-from s2and import feature_port
-from s2and.arrow_inputs import normalize_arrow_paths, require_arrow_artifacts, validate_arrow_prediction_artifacts
+from s2and import feature_port, memory_budget
+from s2and.arrow_inputs import ArrowDataset
 from s2and.consts import LARGE_DISTANCE, LARGE_INTEGER
 from s2and.data import ANDData
 from s2and.featurizer import FeaturizationInfo
-from s2and.incremental_linking.array_validation import as_uint32_1d
 from s2and.incremental_linking.artifact import IncrementalLinkingArtifact
-from s2and.incremental_linking.feature_block import (
-    read_incremental_query_signatures_arrow,
-)
 from s2and.incremental_linking.features import LinkerFeatureMatrix, assemble_linker_feature_matrix
-from s2and.incremental_linking.gate_buckets import validate_query_view
 from s2and.incremental_linking.linker_pairwise import (
     PROMOTED_PAIRWISE_AGG_BASE_FEATURE_NAMES,
     PROMOTED_PAIRWISE_AGG_FEATURE_COLUMNS,
@@ -32,75 +25,37 @@ from s2and.incremental_linking.linker_pairwise import (
     PairwiseAggregateStats,
     compute_candidate_batch_pairwise_aggregate_stats_rust,
     compute_linker_pair_chunk_plan,
-    iter_candidate_batch_pair_feature_chunks_rust,
+    iter_candidate_batch_scored_chunks_rust,
     resolve_linker_pairwise_featurizer,
 )
 from s2and.incremental_linking.logistic_gate import (
-    NumpyLogisticGate,
-    build_runtime_logistic_gate_matrix,
-    load_logistic_gate_config,
+    LinkerCandidateRanking,
+    LinkerDecisionStatus,
+    _build_logistic_gate_matrix,
+    _validate_selected_feature_sources,
+    feature_values_from_runtime,
+    rank_linker_candidates,
 )
 from s2and.incremental_linking.policy import (
-    clusterer_uses_embedding_features,
-    clusterer_uses_name_count_features,
+    PROMOTED_LINKER_MODEL_SUPPRESS_ORCID,
+    promoted_linker_orcid_force_link_enabled,
     require_arrow_name_counts_index_for_clusterer,
 )
-from s2and.incremental_linking.policy import (
-    resolve_load_name_counts_policy as _resolve_load_name_counts_policy,
-)
 from s2and.incremental_linking.retrieval import (
-    RAW_CANDIDATE_PLAN_PAIR_ID_KEYS,
-    RAW_CANDIDATE_PLAN_ROW_KEYS,
     LinkerRetrievalBatch,
     RawArrowPlanBundle,
-    _query_author_for_retrieval_row_signal,
-    build_linker_retrieval_batch_from_raw_candidate_plan,
-    build_linker_retrieval_batch_rust,
-    validate_raw_candidate_plan_schema,
+    build_linker_retrieval_batch_from_raw_plan_bundle,
 )
 from s2and.incremental_linking.row_features import build_promoted_non_pairwise_row_features_with_telemetry
-from s2and.runtime import (
-    RUST_CAPABILITY_RAW_ARROW_QUERY_SIGNATURE_PLANNER_V1,
-    build_runtime_context,
-    detect_rust_runtime_capabilities,
-)
+from s2and.model_pairwise import native_pairwise_scorers
+from s2and.runtime import build_runtime_context
 from s2and.thread_config import resolve_n_jobs
 
 LinkAction = Literal["link", "abstain"]
-SeedSetup = (
-    tuple[
-        Mapping[str, int | str],
-        Mapping[str, int | str],
-        Mapping[str, Sequence[str]],
-    ]
-    | tuple[
-        Mapping[str, int | str],
-        Mapping[str, int | str],
-        Mapping[str, Sequence[str]],
-        Mapping[str, Sequence[str]],
-    ]
-)
 
-# Production 1.2 dense output semantics. The pairwise distance model preserves
-# NaNs internally; only the exported pw_* aggregate features are zero-filled.
-_PAIRWISE_MODEL_NAN_VALUE: float = float("nan")
-_PAIRWISE_AGGREGATE_NAN_VALUE: float = 0.0
-
-
-def _unpack_seed_setup(
-    seed_setup: SeedSetup,
-) -> tuple[
-    Mapping[str, int | str],
-    Mapping[str, int | str],
-    Mapping[str, Sequence[str]],
-    Mapping[str, Sequence[str]] | None,
-]:
-    seed_setup_values: Sequence[Any] = list(seed_setup)
-    if len(seed_setup_values) == 3:
-        return seed_setup_values[0], seed_setup_values[1], seed_setup_values[2], None
-    if len(seed_setup_values) == 4:
-        return seed_setup_values[0], seed_setup_values[1], seed_setup_values[2], seed_setup_values[3]
-    raise ValueError(f"seed_setup must have 3 or 4 elements, got {len(seed_setup_values)}")
+# LightGBM handles NaN natively, so every model input keeps missing values as NaN:
+# pairwise model features, pw_* aggregates (which skip missing pair values), and row features.
+_MISSING: float = float("nan")
 
 
 @dataclass(frozen=True)
@@ -115,7 +70,8 @@ class CandidateBatchPairwiseModelResult:
 def signature_id_to_index_map(featurizer: Any) -> dict[str, int]:
     """Return the Rust signature index map for candidate-batch construction."""
 
-    return {str(signature_id): index for index, signature_id in enumerate(featurizer.signature_ids())}
+    signature_ids = featurizer.signature_ids()
+    return dict(zip(map(str, signature_ids), range(len(signature_ids)), strict=True))
 
 
 @dataclass(frozen=True)
@@ -129,6 +85,10 @@ class LinkOrAbstainDecision:
     score: float | None
     runner_up_score: float | None
     score_margin: float | None
+    # True when require or ORCID evidence chose the row.
+    forced: bool = False
+    # True when the attach name check turned a link into this abstain.
+    name_conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -137,6 +97,7 @@ class LinkOrAbstainCompactResult:
 
     probabilities: np.ndarray
     decisions: tuple[LinkOrAbstainDecision, ...]
+    decision_telemetry: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -150,60 +111,12 @@ class LinkOrAbstainRetrievedCandidatesResult:
 
 @dataclass(frozen=True)
 class LinkOrAbstainProductionResult(LinkOrAbstainRetrievedCandidatesResult):
-    """Private end-to-end result for the M3a production slice."""
+    """Private end-to-end production result."""
 
     retrieval_batch: LinkerRetrievalBatch
     pairwise_model_result: CandidateBatchPairwiseModelResult
     linked_signature_clusters: dict[str, Any]
-
-
-def _ordered_group_indices(query_indices: np.ndarray) -> tuple[np.ndarray, ...]:
-    groups_by_query: dict[Any, list[int]] = {}
-    for row_index, query_index in enumerate(query_indices.tolist()):
-        groups_by_query.setdefault(query_index, []).append(row_index)
-    return tuple(np.asarray(indices, dtype=np.int64) for indices in groups_by_query.values())
-
-
-def _best_row_for_group(
-    group: np.ndarray,
-    *,
-    probabilities: np.ndarray,
-    retrieval_ranks: np.ndarray | None,
-    component_keys: tuple[object, ...] | None,
-) -> int:
-    def sort_key(row_index: int) -> tuple[float, int, str]:
-        rank = 0 if retrieval_ranks is None else int(retrieval_ranks[row_index])
-        component_key = "" if component_keys is None else str(component_keys[row_index])
-        return (-float(probabilities[row_index]), rank, component_key)
-
-    return min((int(row_index) for row_index in group), key=sort_key)
-
-
-def _forced_runner_up_score(
-    forced_rows: np.ndarray,
-    *,
-    best_row: int,
-    probabilities: np.ndarray,
-    retrieval_ranks: np.ndarray | None,
-    component_keys: tuple[object, ...] | None,
-) -> float:
-    eligible = np.asarray([int(row) for row in forced_rows if int(row) != best_row], dtype=np.int64)
-    if len(eligible) == 0:
-        return float("nan")
-    runner_up = _best_row_for_group(
-        eligible,
-        probabilities=probabilities,
-        retrieval_ranks=retrieval_ranks,
-        component_keys=component_keys,
-    )
-    return float(probabilities[runner_up])
-
-
-def _artifact_logistic_gate(artifact: IncrementalLinkingArtifact) -> NumpyLogisticGate:
-    gate_model = getattr(artifact, "gate_model", None)
-    if gate_model is not None:
-        return gate_model
-    return load_logistic_gate_config(artifact.metadata.gate_config)
+    decision_row_signals: dict[str, Any] = field(default_factory=dict)
 
 
 def _orcid_match_signal(row_signals: Mapping[str, Any] | None, row_count: int) -> np.ndarray | None:
@@ -291,7 +204,20 @@ def _validate_single_constraint_require_target(
         )
 
 
-def _constraint_row_signals(candidate_batch: LinkerCandidateBatch, pair_labels: np.ndarray) -> dict[str, np.ndarray]:
+def _constraint_row_signals(
+    candidate_batch: LinkerCandidateBatch,
+    pair_labels: np.ndarray,
+    *,
+    distance_override_mask: np.ndarray | None = None,
+    name_check_pair_mask: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Count hard-constraint labels per candidate row.
+
+    ``name_check_pair_mask`` selects the pairs whose member the attach name
+    check covers. When it is given, the result also holds
+    ``constraint_name_check_disallow_count``, the hard negatives among those
+    pairs.
+    """
     row_count = int(candidate_batch.row_count)
     labels = np.asarray(pair_labels, dtype=np.float64)
     pair_count = int(candidate_batch.pair_count)
@@ -310,7 +236,10 @@ def _constraint_row_signals(candidate_batch: LinkerCandidateBatch, pair_labels: 
         finite_rows = row_indices[finite]
         distances = labels[finite] + float(LARGE_INTEGER)
         hit_counts += np.bincount(finite_rows, minlength=row_count).astype(np.float32, copy=False)
-        require_rows = finite_rows[np.isclose(distances, 0.0)]
+        require_pairs = np.isclose(distances, 0.0)
+        if distance_override_mask is not None:
+            require_pairs &= ~distance_override_mask[finite]
+        require_rows = finite_rows[require_pairs]
         if len(require_rows):
             require_counts += np.bincount(require_rows, minlength=row_count).astype(np.float32, copy=False)
         disallow_rows = finite_rows[distances >= float(LARGE_DISTANCE)]
@@ -319,66 +248,48 @@ def _constraint_row_signals(candidate_batch: LinkerCandidateBatch, pair_labels: 
 
     disallow_fraction = np.zeros(row_count, dtype=np.float32)
     np.divide(disallow_counts, pair_counts, out=disallow_fraction, where=pair_counts > 0)
-    return {
+    signals = {
         "constraint_pair_count": pair_counts,
         "constraint_hit_count": hit_counts,
         "constraint_require_count": require_counts,
         "constraint_disallow_count": disallow_counts,
         "constraint_disallow_fraction": disallow_fraction,
     }
+    if name_check_pair_mask is not None:
+        checked = np.asarray(name_check_pair_mask, dtype=bool)
+        if checked.shape != (pair_count,):
+            raise ValueError(f"name_check_pair_mask must have shape ({pair_count},), got {checked.shape}")
+        checked_disallow = np.zeros(pair_count, dtype=bool)
+        checked_disallow[finite] = labels[finite] + float(LARGE_INTEGER) >= float(LARGE_DISTANCE)
+        checked_disallow &= checked
+        signals["constraint_name_check_disallow_count"] = np.bincount(
+            row_indices[checked_disallow], minlength=row_count
+        ).astype(np.float32, copy=False)
+    return signals
 
 
-def _subset_row_signals(
-    row_signals: Mapping[str, Any] | None,
-    row_indices: np.ndarray,
-    row_count: int,
-) -> dict[str, Any] | None:
-    if row_signals is None:
-        return None
-    subset: dict[str, Any] = {}
-    for name, values in row_signals.items():
-        array = np.asarray(values)
-        if array.ndim != 1 or len(array) != row_count:
-            raise ValueError(f"row signal {name!r} must be 1D with row_count={row_count}, got {array.shape}")
-        subset[name] = array[row_indices]
-    return subset
-
-
-def _subset_feature_matrix_for_rows(
-    feature_matrix: LinkerFeatureMatrix,
-    row_indices: np.ndarray,
-) -> LinkerFeatureMatrix:
-    candidate_batch = feature_matrix.candidate_batch
-    row_indices = np.asarray(row_indices, dtype=np.int64)
-    row_component_keys = (
-        None
-        if candidate_batch.row_component_keys is None
-        else tuple(candidate_batch.row_component_keys[int(row_index)] for row_index in row_indices)
+def _raise_if_require_rows_excluded(
+    *,
+    excluded_rows: np.ndarray,
+    constraint_requires: np.ndarray | None,
+    component_keys: tuple[object, ...] | None,
+    query_signature_index: int,
+) -> None:
+    if constraint_requires is None or len(excluded_rows) == 0:
+        return
+    excluded_require_rows = excluded_rows[constraint_requires[excluded_rows]]
+    if len(excluded_require_rows) == 0:
+        return
+    required_components = (
+        tuple(sorted({str(component_keys[int(row_index)]) for row_index in excluded_require_rows}))
+        if component_keys is not None
+        else ()
     )
-    retrieval_scores = (
-        None if candidate_batch.retrieval_scores is None else np.asarray(candidate_batch.retrieval_scores)[row_indices]
-    )
-    retrieval_ranks = (
-        None if candidate_batch.retrieval_ranks is None else np.asarray(candidate_batch.retrieval_ranks)[row_indices]
-    )
-    row_query_signature_indices = np.asarray(candidate_batch.row_query_signature_indices, dtype=np.uint32)[row_indices]
-    subset_batch = LinkerCandidateBatch(
-        row_count=len(row_indices),
-        left_signature_indices=np.zeros(0, dtype=np.uint32),
-        right_signature_indices=np.zeros(0, dtype=np.uint32),
-        pair_row_indices=np.zeros(0, dtype=np.uint32),
-        row_query_signature_indices=row_query_signature_indices,
-        row_component_keys=row_component_keys,
-        retrieval_scores=retrieval_scores,
-        retrieval_ranks=retrieval_ranks,
-    )
-    return LinkerFeatureMatrix(
-        matrix=np.asarray(feature_matrix.matrix)[row_indices],
-        feature_columns=feature_matrix.feature_columns,
-        candidate_batch=subset_batch,
-        # Pairwise aggregate columns are already materialized in matrix; keeping
-        # pairwise_stats would only overlay the same feature values during gating.
-        pairwise_stats=None,
+    raise ValueError(
+        "cluster_seed_disallow_conflicts_with_require_constraint: "
+        f"query_signature_index={query_signature_index} component_keys={required_components} "
+        "(a require constraint targets a candidate component that is excluded because a "
+        "mutually-disallowed signature already linked to it)"
     )
 
 
@@ -387,140 +298,152 @@ def _predict_incremental_link_or_abstain_compact(
     feature_matrix: LinkerFeatureMatrix,
     *,
     row_signals: Mapping[str, Any] | None = None,
+    num_threads: int | None = None,
+    hard_excluded_rows: np.ndarray | None = None,
+    scorer_max_rows_per_chunk: int | None = None,
+    capture_choices: Callable[[np.ndarray, np.ndarray, tuple[object, ...] | None, LinkerCandidateRanking], None]
+    | None = None,
 ) -> LinkOrAbstainCompactResult:
     """Score artifact-ordered rows and apply the artifact's logistic gate.
 
-    This is intentionally not a public API. It exists to keep the first vertical
-    slice concrete while retrieval policy, constraint handling, and telemetry are
-    still private implementation details.
+    ``hard_excluded_rows`` removes candidate rows from consideration entirely,
+    as if the raw planner had excluded them at retrieval time; it carries
+    cluster-seed-disallow exclusions against components that a mutually
+    disallowed query linked to in an earlier batch. When ``row_signals``
+    holds ``constraint_name_check_disallow_count``, a link to a row with a
+    checked name conflict becomes an abstain unless forced by require or ORCID.
     """
 
     candidate_batch = feature_matrix.candidate_batch
     if candidate_batch.row_query_signature_indices is None:
         raise ValueError("candidate_batch.row_query_signature_indices is required for compact decisions")
-    probabilities = artifact.predict_probabilities(feature_matrix.matrix)
+    if scorer_max_rows_per_chunk is None:
+        probabilities = artifact.predict_probabilities(feature_matrix.matrix, num_threads=num_threads)
+    else:
+        probabilities = artifact.predict_probabilities(
+            feature_matrix.matrix,
+            num_threads=num_threads,
+            max_rows_per_chunk=scorer_max_rows_per_chunk,
+        )
     if len(probabilities) != candidate_batch.row_count:
         raise ValueError("artifact probability count must match candidate row_count")
     query_indices = np.asarray(candidate_batch.row_query_signature_indices, dtype=np.uint32)
     component_keys = candidate_batch.row_component_keys
-    gate = _artifact_logistic_gate(artifact)
-    gate_matrix, gate_query_rows = build_runtime_logistic_gate_matrix(
-        gate,
-        feature_matrix,
-        np.asarray(probabilities, dtype=np.float64),
-        row_signals=row_signals,
-    )
-    gate_links = gate.predict_link(gate_matrix)
+    gate = artifact.gate_model
+    feature_values = feature_values_from_runtime(feature_matrix, row_signals)
+    _validate_selected_feature_sources(gate.feature_names, feature_values)
     orcid_matches = _orcid_match_signal(row_signals, candidate_batch.row_count)
     constraint_requires = _constraint_require_signal(row_signals, candidate_batch.row_count)
     constraint_vetoes = _constraint_disallow_veto_signal(row_signals, candidate_batch.row_count)
-    decisions: list[LinkOrAbstainDecision] = []
-    for query_pos, group in enumerate(gate_query_rows.groups):
-        best_row = int(gate_query_rows.best_rows[query_pos])
-        forced_orcid_rows = np.asarray([], dtype=np.int64)
-        if orcid_matches is not None:
-            forced_orcid_rows = group[orcid_matches[group]]
-        forced_constraint_rows = np.asarray([], dtype=np.int64)
-        if constraint_requires is not None:
-            forced_constraint_rows = group[constraint_requires[group]]
-        # Runner-up score for forced (require/ORCID) branches is reported against the
-        # eligible (non-vetoed) subset of the query group, so a constraint-disallowed
-        # competitor cannot inflate or deflate the reported margin.
-        eligible_group = group
-        if constraint_vetoes is not None:
-            eligible_mask = ~constraint_vetoes[group]
-            if not bool(np.all(eligible_mask)):
-                eligible_group = group[eligible_mask]
-        if len(forced_constraint_rows):
-            # An explicit require constraint is the user's hard contract; it takes
-            # precedence over the ORCID heuristic and over the disallow veto branch.
+    name_check_disallow_counts = _optional_float_row_signal(
+        row_signals, "constraint_name_check_disallow_count", candidate_batch.row_count
+    )
+    name_conflict_rows = None if name_check_disallow_counts is None else name_check_disallow_counts > 0
+    excluded_rows_mask: np.ndarray | None = None
+    if hard_excluded_rows is not None:
+        excluded_rows_mask = np.asarray(hard_excluded_rows, dtype=bool)
+        if excluded_rows_mask.shape != (int(candidate_batch.row_count),):
+            raise ValueError(
+                "hard_excluded_rows must be 1D with "
+                f"row_count={candidate_batch.row_count}, got {excluded_rows_mask.shape}"
+            )
+    probabilities = np.asarray(probabilities, dtype=np.float64)
+    retrieval_ranks = candidate_batch.retrieval_ranks
+    if retrieval_ranks is None and "retrieval_rank" in feature_values:
+        retrieval_ranks = np.asarray(feature_values["retrieval_rank"])
+    ranking = rank_linker_candidates(
+        query_indices,
+        probabilities,
+        retrieval_ranks=retrieval_ranks,
+        component_keys=component_keys,
+        required=constraint_requires,
+        orcid=orcid_matches,
+        vetoed=constraint_vetoes,
+        name_conflict=name_conflict_rows,
+        excluded=excluded_rows_mask,
+    )
+    all_rows = ranking.all_rows
+    query_ids = query_indices[all_rows.rows[all_rows.offsets[:-1]]]
+    for pos in np.flatnonzero((ranking.required_counts > 1) | (ranking.excluded_counts > 0)):
+        group = all_rows.rows[all_rows.offsets[pos] : all_rows.offsets[pos + 1]]
+        if excluded_rows_mask is not None and ranking.excluded_counts[pos]:
+            _raise_if_require_rows_excluded(
+                excluded_rows=group[excluded_rows_mask[group]],
+                constraint_requires=constraint_requires,
+                component_keys=component_keys,
+                query_signature_index=int(query_ids[pos]),
+            )
+        if constraint_requires is not None and ranking.required_counts[pos] > 1:
             _validate_single_constraint_require_target(
-                forced_constraint_rows=forced_constraint_rows,
+                forced_constraint_rows=group[constraint_requires[group]],
                 component_keys=component_keys,
-                query_signature_index=int(query_indices[best_row]),
+                query_signature_index=int(query_ids[pos]),
             )
-            best_row = _best_row_for_group(
-                forced_constraint_rows,
-                probabilities=probabilities,
-                retrieval_ranks=candidate_batch.retrieval_ranks,
-                component_keys=component_keys,
-            )
-            runner_up_score = _forced_runner_up_score(
-                eligible_group,
-                best_row=best_row,
-                probabilities=probabilities,
-                retrieval_ranks=candidate_batch.retrieval_ranks,
-                component_keys=component_keys,
-            )
-            margin = None if np.isnan(runner_up_score) else float(probabilities[best_row] - runner_up_score)
-            action: LinkAction = "link"
-        elif len(forced_orcid_rows):
-            best_row = _best_row_for_group(
-                forced_orcid_rows,
-                probabilities=probabilities,
-                retrieval_ranks=candidate_batch.retrieval_ranks,
-                component_keys=component_keys,
-            )
-            runner_up_score = _forced_runner_up_score(
-                eligible_group,
-                best_row=best_row,
-                probabilities=probabilities,
-                retrieval_ranks=candidate_batch.retrieval_ranks,
-                component_keys=component_keys,
-            )
-            margin = None if np.isnan(runner_up_score) else float(probabilities[best_row] - runner_up_score)
-            action = "link"
-        elif constraint_vetoes is not None and np.any(constraint_vetoes[group]):
-            eligible_original_rows = group[~constraint_vetoes[group]]
-            if len(eligible_original_rows) == 0:
-                runner_up_score = float(gate_query_rows.runner_up_scores[query_pos])
-                margin = None if np.isnan(runner_up_score) else float(gate_query_rows.score_margins[query_pos])
-                action = "abstain"
-            else:
-                eligible_matrix = _subset_feature_matrix_for_rows(feature_matrix, eligible_original_rows)
-                eligible_row_signals = _subset_row_signals(
-                    row_signals,
-                    eligible_original_rows,
-                    candidate_batch.row_count,
-                )
-                eligible_gate_matrix, eligible_gate_rows = build_runtime_logistic_gate_matrix(
-                    gate,
-                    eligible_matrix,
-                    np.asarray(probabilities[eligible_original_rows], dtype=np.float64),
-                    row_signals=eligible_row_signals,
-                )
-                eligible_gate_links = gate.predict_link(eligible_gate_matrix)
-                eligible_ranked = eligible_gate_rows.ranked_groups[0]
-                best_row = int(eligible_original_rows[int(eligible_gate_rows.best_rows[0])])
-                runner_up_score = (
-                    float(probabilities[int(eligible_original_rows[int(eligible_ranked[1])])])
-                    if len(eligible_ranked) > 1
-                    else float("nan")
-                )
-                margin = None if np.isnan(runner_up_score) else float(probabilities[best_row] - runner_up_score)
-                action = "link" if bool(eligible_gate_links[0]) else "abstain"
-        else:
-            runner_up_score = float(gate_query_rows.runner_up_scores[query_pos])
-            margin = None if np.isnan(runner_up_score) else float(gate_query_rows.score_margins[query_pos])
-            action = "link" if bool(gate_links[query_pos]) else "abstain"
-        component_key = None
-        if action == "link" and component_keys is not None:
-            component_key = str(component_keys[best_row])
+
+    statuses = ranking.statuses
+    gate_mask = (statuses == LinkerDecisionStatus.GATE) | (statuses == LinkerDecisionStatus.GATE_NAME_CONFLICT)
+    if ranking.eligible_rows is not all_rows:
+        if np.any(gate_mask & (ranking.eligible_rows.lengths != all_rows.lengths)):
+            for name, values in (row_signals or {}).items():
+                shape = np.asarray(values).shape
+                if shape != (candidate_batch.row_count,):
+                    raise ValueError(
+                        f"row signal {name!r} must be 1D with row_count={candidate_batch.row_count}, got {shape}"
+                    )
+            if feature_matrix.pairwise_stats is not None:
+                # The parent validated subsets without the aggregate stats object.
+                sources = set(feature_matrix.feature_columns)
+                sources.update(map(str, row_signals or ()))
+                if candidate_batch.retrieval_scores is not None:
+                    sources.add("retrieval_score")
+                if candidate_batch.retrieval_ranks is not None:
+                    sources.add("retrieval_rank")
+                _validate_selected_feature_sources(gate.feature_names, sources)
+    gate_matrix = _build_logistic_gate_matrix(
+        gate.feature_names, probabilities, feature_values, ranking.gate_rows(probabilities, gate_mask)
+    )
+    gate_links = np.zeros(len(query_ids), dtype=bool)
+    gate_links[gate_mask] = gate.predict_link(gate_matrix)
+    forced = (statuses == LinkerDecisionStatus.REQUIRED) | (statuses == LinkerDecisionStatus.ORCID)
+    name_abstain = gate_links & (statuses == LinkerDecisionStatus.GATE_NAME_CONFLICT)
+    links = forced | (gate_links & ~name_abstain)
+    decision_telemetry = {
+        "cluster_seed_disallow_excluded_row_count": int(ranking.excluded_counts.sum()),
+        "cluster_seed_disallow_excluded_query_count": int(np.count_nonzero(ranking.excluded_counts)),
+    }
+    if name_conflict_rows is not None:
+        decision_telemetry["name_check_abstain_count"] = int(name_abstain.sum())
+    if capture_choices is not None:
+        capture_choices(query_ids, probabilities, component_keys, ranking)
+
+    decisions: list[LinkOrAbstainDecision] = []
+    for index, best, runner, margin, link, is_forced, conflict in zip(
+        query_ids.tolist(),
+        ranking.best_rows.tolist(),
+        ranking.runner_up_rows.tolist(),
+        ranking.margins.tolist(),
+        links.tolist(),
+        forced.tolist(),
+        name_abstain.tolist(),
+        strict=True,
+    ):
+        runner_up_score = float(probabilities[runner]) if runner >= 0 else None
+        if runner_up_score is not None and np.isnan(runner_up_score):
+            runner_up_score = None
         decisions.append(
             LinkOrAbstainDecision(
-                query_signature_index=int(query_indices[best_row]),
-                action=action,
-                row_index=best_row if action == "link" else None,
-                component_key=component_key,
-                score=float(probabilities[best_row]),
-                runner_up_score=None if np.isnan(runner_up_score) else float(runner_up_score),
-                score_margin=margin,
+                query_signature_index=index,
+                action="link" if link else "abstain",
+                row_index=best if link else None,
+                component_key=str(component_keys[best]) if link and component_keys is not None else None,
+                score=float(probabilities[best]) if best >= 0 else None,
+                runner_up_score=runner_up_score,
+                score_margin=margin if runner_up_score is not None else None,
+                forced=is_forced,
+                name_conflict=conflict,
             )
         )
-    return LinkOrAbstainCompactResult(
-        probabilities=np.asarray(probabilities, dtype=np.float64),
-        decisions=tuple(decisions),
-    )
+    return LinkOrAbstainCompactResult(probabilities, tuple(decisions), decision_telemetry)
 
 
 def _pairwise_model_feature_indices(featurizer_info: FeaturizationInfo) -> tuple[int, ...]:
@@ -536,56 +459,56 @@ def _pairwise_model_feature_indices(featurizer_info: FeaturizationInfo) -> tuple
     return tuple(sorted(selected))
 
 
-def _matrix_positions(matrix_indices: Sequence[int], selected_indices: Sequence[int]) -> tuple[int, ...]:
-    position_by_index = {int(index): position for position, index in enumerate(matrix_indices)}
-    missing = [int(index) for index in selected_indices if int(index) not in position_by_index]
-    if missing:
-        raise ValueError(f"selected pairwise model feature indices are missing from matrix_indices: {missing[:5]}")
-    return tuple(position_by_index[int(index)] for index in selected_indices)
+def promoted_pairwise_memory_feature_counts(clusterer: Any) -> tuple[int, int]:
+    """Return exact pairwise matrix and aggregate widths for one clusterer."""
+
+    main_indices = _pairwise_model_feature_indices(clusterer.featurizer_info)
+    if not main_indices:
+        raise ValueError("clusterer.featurizer_info selects no pairwise model features")
+    nameless_info = getattr(clusterer, "nameless_featurizer_info", None)
+    nameless_indices = (
+        ()
+        if getattr(clusterer, "nameless_classifier", None) is None or nameless_info is None
+        else _pairwise_model_feature_indices(nameless_info)
+    )
+    aggregate_indices = tuple(int(index) for index in PROMOTED_PAIRWISE_AGG_FEATURE_INDICES)
+    matrix_indices = tuple(dict.fromkeys((*main_indices, *nameless_indices, *aggregate_indices)))
+    return len(matrix_indices), len(aggregate_indices)
 
 
-def _predict_pairwise_class0(classifier: Any, features: np.ndarray) -> np.ndarray:
-    # Estimator threading is configured through propagated n_jobs; predict_proba(num_threads=...)
-    # is LightGBM-specific and breaks sklearn-compatible wrappers.
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message="X does not have valid feature names", category=UserWarning)
-        probabilities = classifier.predict_proba(features)
-    return np.asarray(probabilities, dtype=np.float64)[:, 0]
+def _merge_top_distances(top_distances: np.ndarray, rows: np.ndarray, chunk_top_distances: np.ndarray) -> None:
+    """Keep each row's smallest distances from its current values and a chunk's finite ones.
+
+    Equals inserting the chunk's finite values one at a time into each sorted row
+    and keeping the smallest: both keep the smallest values of the union, sorted.
+    Per-row Python loops cost seconds on large attachment passes.
+    """
+
+    chunk_values = np.where(np.isfinite(chunk_top_distances), chunk_top_distances, np.inf)
+    union = np.concatenate((top_distances[rows], chunk_values), axis=1)
+    union.sort(axis=1)
+    top_distances[rows] = union[:, : top_distances.shape[1]]
 
 
-def _predict_pairwise_model_distances(
-    *,
-    classifier: Any,
-    features: np.ndarray,
-    labels: np.ndarray,
-    num_threads: int,
-    nameless_classifier: Any | None = None,
-    nameless_features: np.ndarray | None = None,
-) -> np.ndarray:
-    # Estimator threading is configured through propagated n_jobs; predict_proba(num_threads=...)
-    # is LightGBM-specific and breaks sklearn-compatible wrappers.
-    del num_threads
+def _leading_finite_means(top_distances: np.ndarray, rows: np.ndarray, limit: int) -> tuple[np.ndarray, np.ndarray]:
+    """Means of each row's first `limit` finite distances, summed left to right.
 
-    predictions = np.zeros(len(labels), dtype=np.float64)
-    predict = np.isnan(labels)
-    if np.any(predict):
-        predicted = _predict_pairwise_class0(classifier, features[predict])
-        if nameless_classifier is not None and nameless_features is not None:
-            nameless_predicted = _predict_pairwise_class0(
-                nameless_classifier,
-                nameless_features[predict],
-            )
-            predicted = (predicted + nameless_predicted) / 2.0
-        predictions[predict] = predicted
-    return predictions
+    Matches `np.mean` on each row's finite values, which sums short arrays in
+    order and divides by the count. Returns the rows with a finite value and
+    their means.
+    """
 
-
-def _update_top_distances(top_distances: np.ndarray, row_index: int, distance: float) -> None:
-    row = top_distances[row_index]
-    if distance >= row[-1]:
-        return
-    row[-1] = distance
-    row.sort()
+    finite = np.isfinite(top_distances[rows])
+    # A stable sort on "not finite" moves finite values first, in their order.
+    order = np.argsort(~finite, axis=1, kind="stable")
+    ordered = np.take_along_axis(top_distances[rows], order, axis=1)
+    prefix_sums = ordered.copy()
+    for column in range(1, ordered.shape[1]):
+        prefix_sums[:, column] = prefix_sums[:, column - 1] + ordered[:, column]
+    counts = np.minimum(finite.sum(axis=1), limit)
+    kept = counts > 0
+    means = prefix_sums[kept, counts[kept] - 1] / counts[kept]
+    return rows[kept], means
 
 
 def _distance_row_signals(
@@ -594,24 +517,22 @@ def _distance_row_signals(
     sums: np.ndarray,
     mins: np.ndarray,
     top_distances: np.ndarray,
-    empty_distance_value: float = 1.0,
 ) -> dict[str, np.ndarray]:
     row_count = len(counts)
     observed = counts > 0
-    min_distance = np.full(row_count, float(empty_distance_value), dtype=np.float32)
-    mean_distance = np.full(row_count, float(empty_distance_value), dtype=np.float32)
-    top3_mean_distance = np.full(row_count, float(empty_distance_value), dtype=np.float32)
-    top5_mean_distance = np.full(row_count, float(empty_distance_value), dtype=np.float32)
+    # A row without a scored pair has no distance evidence.
+    min_distance = np.full(row_count, _MISSING, dtype=np.float32)
+    mean_distance = np.full(row_count, _MISSING, dtype=np.float32)
+    top3_mean_distance = np.full(row_count, _MISSING, dtype=np.float32)
+    top5_mean_distance = np.full(row_count, _MISSING, dtype=np.float32)
     pair_count = counts.astype(np.float32, copy=False)
     if np.any(observed):
         min_distance[observed] = mins[observed].astype(np.float32, copy=False)
         mean_distance[observed] = (sums[observed] / counts[observed]).astype(np.float32, copy=False)
-        for row_index in np.flatnonzero(observed):
-            finite = top_distances[row_index][np.isfinite(top_distances[row_index])]
-            if len(finite) == 0:
-                continue
-            top3_mean_distance[row_index] = float(np.mean(finite[:3]))
-            top5_mean_distance[row_index] = float(np.mean(finite[:5]))
+        observed_rows = np.flatnonzero(observed)
+        for limit, output in ((3, top3_mean_distance), (5, top5_mean_distance)):
+            rows, means = _leading_finite_means(top_distances, observed_rows, limit)
+            output[rows] = means
     return {
         "min_distance": min_distance,
         "mean_distance": mean_distance,
@@ -623,29 +544,20 @@ def _distance_row_signals(
 
 def _accumulate_pairwise_distance_chunk(
     *,
-    dataset: ANDData | None,
     row_indices: np.ndarray,
     row_count: int,
     model_distances: np.ndarray,
     labels: np.ndarray,
     n_jobs: int,
-    runtime_context: Any | None,
-    featurizer: Any | None,
+    featurizer: Any,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
-    if featurizer is not None and not callable(getattr(featurizer, "linker_pair_distance_accumulators", None)):
-        raise RuntimeError(
-            "RustFeaturizer.linker_pair_distance_accumulators is required for promoted linker distance "
-            "aggregation; rebuild/install the current s2and-rust extension."
-        )
     return feature_port.build_linker_pair_distance_accumulators_rust(
-        dataset,
         row_indices,
         int(row_count),
         model_distances,
+        featurizer=featurizer,
         pair_labels=labels,
         num_threads=resolve_n_jobs(n_jobs),
-        runtime_context=runtime_context,
-        featurizer=featurizer,
     )
 
 
@@ -660,16 +572,15 @@ def compute_candidate_batch_pairwise_model_and_aggregate_stats(
     pair_labels: np.ndarray | None = None,
     n_jobs: int = 1,
     total_ram_bytes: int | None = None,
-    pairwise_model_nan_value: float = _PAIRWISE_MODEL_NAN_VALUE,
-    pairwise_aggregate_nan_value: float = _PAIRWISE_AGGREGATE_NAN_VALUE,
     runtime_context: Any | None = None,
     featurizer: Any | None = None,
 ) -> CandidateBatchPairwiseModelResult:
     """Score candidate pairs and compute promoted pairwise aggregates in one Rust feature pass.
 
-    Production defaults reproduce the dense production 1.2 matrix by preserving
-    NaNs for pairwise distance model inputs and zero-filling the exported
-    promoted pairwise aggregate values.
+    Missing pairwise feature values stay NaN for the pairwise model, and the
+    pw_* aggregates skip them, so a row with no observed value gets NaN. With
+    native boosters the pairs are scored inside the feature pass, and that time
+    counts as feature seconds.
     """
 
     start_seconds = time.perf_counter()
@@ -693,8 +604,6 @@ def compute_candidate_batch_pairwise_model_and_aggregate_stats(
     )
     aggregate_indices = tuple(int(index) for index in PROMOTED_PAIRWISE_AGG_FEATURE_INDICES)
     matrix_indices = tuple(dict.fromkeys((*main_indices, *nameless_indices, *aggregate_indices)))
-    main_positions = _matrix_positions(matrix_indices, main_indices)
-    nameless_positions = _matrix_positions(matrix_indices, nameless_indices) if nameless_indices else ()
     aggregate_feature_names = tuple(PROMOTED_PAIRWISE_AGG_BASE_FEATURE_NAMES)
     aggregate_columns = tuple(PROMOTED_PAIRWISE_AGG_FEATURE_COLUMNS)
     plan = compute_linker_pair_chunk_plan(
@@ -716,23 +625,25 @@ def compute_candidate_batch_pairwise_model_and_aggregate_stats(
     hard_disallow_distance_pair_count = 0
     featurizer = resolve_linker_pairwise_featurizer(dataset, featurizer, runtime_context=runtime_context)
 
-    chunk_count = 0
-    feature_seconds = 0.0
-    predict_seconds = 0.0
-    for chunk in iter_candidate_batch_pair_feature_chunks_rust(
-        dataset,
+    main_booster, nameless_booster = native_pairwise_scorers(
+        classifier, nameless_classifier if nameless_indices else None
+    )
+    chunks = iter_candidate_batch_scored_chunks_rust(
         candidate_batch,
-        matrix_indices=matrix_indices,
-        aggregate_indices=aggregate_indices,
-        n_jobs=n_jobs,
-        total_ram_bytes=total_ram_bytes,
-        nan_value=float(pairwise_model_nan_value),
-        aggregate_nan_value=float(pairwise_aggregate_nan_value),
-        runtime_context=runtime_context,
         featurizer=featurizer,
         chunk_plan=plan,
-    ):
-        pair_features = chunk.pair_features
+        main_indices=main_indices,
+        main_booster=main_booster,
+        nameless_indices=nameless_indices if nameless_booster is not None else None,
+        nameless_booster=nameless_booster,
+        aggregate_indices=aggregate_indices,
+        pair_labels=labels,
+        n_jobs=n_jobs,
+    )
+
+    chunk_count = 0
+    feature_seconds = 0.0
+    for chunk in chunks:
         feature_seconds += float(chunk.feature_seconds)
         chunk_count += 1
 
@@ -740,36 +651,18 @@ def compute_candidate_batch_pairwise_model_and_aggregate_stats(
         if np.any(observed):
             rows = chunk.global_row_indices[observed]
             aggregate_counts[rows] += chunk.counts[observed].astype(np.uint64, copy=False)
-            if chunk.valid_counts is None:
-                raise RuntimeError("nan-aware pairwise aggregate chunks must include valid_counts")
             aggregate_valid_counts[rows] += chunk.valid_counts[observed]
             aggregate_sums[rows] += chunk.sums[observed]
             aggregate_mins[rows] = np.minimum(aggregate_mins[rows], chunk.mins[observed])
             aggregate_maxs[rows] = np.maximum(aggregate_maxs[rows], chunk.maxs[observed])
 
-        predict_start = time.perf_counter()
         labels_chunk = labels[chunk.start : chunk.stop]
-        model_pair_features = pair_features
-        if not np.isnan(float(pairwise_model_nan_value)):
-            model_pair_features = pair_features.copy()
-            model_pair_features[np.isnan(model_pair_features)] = float(pairwise_model_nan_value)
-        model_distances = _predict_pairwise_model_distances(
-            classifier=classifier,
-            features=model_pair_features[:, main_positions],
-            labels=labels_chunk,
-            num_threads=resolve_n_jobs(n_jobs),
-            nameless_classifier=nameless_classifier,
-            nameless_features=model_pair_features[:, nameless_positions] if nameless_positions else None,
-        )
-        predict_seconds += time.perf_counter() - predict_start
         distance_accumulators = _accumulate_pairwise_distance_chunk(
-            dataset=dataset,
             row_indices=chunk.local_row_indices,
             row_count=len(chunk.global_row_indices),
-            model_distances=model_distances,
+            model_distances=chunk.model_distances,
             labels=labels_chunk,
             n_jobs=n_jobs,
-            runtime_context=runtime_context,
             featurizer=featurizer,
         )
         chunk_counts, chunk_sums, chunk_mins, chunk_top_distances, chunk_hard_disallow_count = distance_accumulators
@@ -779,15 +672,7 @@ def compute_candidate_batch_pairwise_model_and_aggregate_stats(
             distance_counts[rows] += chunk_counts[observed_distance_rows].astype(np.uint64, copy=False)
             distance_sums[rows] += chunk_sums[observed_distance_rows]
             distance_mins[rows] = np.minimum(distance_mins[rows], chunk_mins[observed_distance_rows])
-            for local_row_index, global_row_index in zip(
-                np.flatnonzero(observed_distance_rows),
-                rows,
-                strict=True,
-            ):
-                row_top_distances = chunk_top_distances[int(local_row_index)]
-                finite = row_top_distances[np.isfinite(row_top_distances)]
-                for value in finite:
-                    _update_top_distances(top_distances, int(global_row_index), float(value))
+            _merge_top_distances(top_distances, rows, chunk_top_distances[observed_distance_rows])
         hard_disallow_distance_pair_count += int(chunk_hard_disallow_count)
 
     pairwise_stats = PairwiseAggregateStats(
@@ -807,10 +692,13 @@ def compute_candidate_batch_pairwise_model_and_aggregate_stats(
         "candidate_row_count": row_count,
         "pair_count": pair_count,
         "chunk_count": int(chunk_count),
+        "index_remap_bytes_per_pair": int(plan.index_remap_bytes_per_pair),
+        "predicted_index_remap_bytes": int(plan.predicted_index_remap_bytes),
         "matrix_feature_count": int(len(matrix_indices)),
         "aggregate_feature_count": int(len(aggregate_indices)),
         "feature_seconds": float(feature_seconds),
-        "predict_seconds": float(predict_seconds),
+        # Scoring runs inside the feature pass, so it has no separate time.
+        "predict_seconds": 0.0,
         "total_seconds": float(time.perf_counter() - start_seconds),
         "hard_disallow_distance_pair_count": int(hard_disallow_distance_pair_count),
     }
@@ -847,14 +735,34 @@ def _merge_row_signal_sources(*sources: Mapping[str, Any] | None) -> dict[str, A
     return row_signals
 
 
-_query_author_for_gate = _query_author_for_retrieval_row_signal
+def _query_author_for_gate(query: Any) -> str:
+    """Resolve the display author string consumed by gate row features."""
+
+    value = getattr(query, "query_author", None)
+    if value is not None and str(value).strip():
+        return str(value)
+
+    def first_present(*names: str) -> Any:
+        for name in names:
+            attr_value = getattr(query, name, None)
+            if attr_value is not None and str(attr_value).strip():
+                return attr_value
+        return None
+
+    parts = [
+        first_present("first", "author_info_first"),
+        first_present("middle", "author_info_middle"),
+        first_present("last", "author_info_last"),
+        first_present("suffix", "author_info_suffix"),
+    ]
+    return " ".join(str(part).strip() for part in parts if part is not None and str(part).strip())
 
 
 def _production_query_author_row_signals(
     retrieval_batch: LinkerRetrievalBatch,
     *,
     query_signature_id_by_index: Mapping[int, str],
-    query_by_signature_id: Mapping[str, Any],
+    query_by_signature_id: Mapping[str, Any] | None,
 ) -> dict[str, np.ndarray]:
     candidate_batch = retrieval_batch.candidate_batch
     row_count = int(candidate_batch.row_count)
@@ -864,6 +772,8 @@ def _production_query_author_row_signals(
         if values.shape != (row_count,):
             raise ValueError(f"query_author row signal must have shape ({row_count},), got {values.shape}")
         return {}
+    if query_by_signature_id is None:
+        raise ValueError("query_author row signal is required when queries are not provided")
     row_query_indices = candidate_batch.row_query_signature_indices
     if row_query_indices is None:
         raise ValueError("candidate_batch.row_query_signature_indices is required for query_author row signals")
@@ -885,7 +795,6 @@ def _featureize_linker_candidates_with_telemetry(
     pairwise_stats: PairwiseAggregateStats | None = None,
     n_jobs: int = 1,
     total_ram_bytes: int | None = None,
-    nan_value: float = _PAIRWISE_AGGREGATE_NAN_VALUE,
     runtime_context: Any | None = None,
     featurizer: Any | None = None,
 ) -> tuple[LinkerFeatureMatrix, dict[str, int]]:
@@ -910,7 +819,6 @@ def _featureize_linker_candidates_with_telemetry(
             candidate_batch,
             n_jobs=n_jobs,
             total_ram_bytes=total_ram_bytes,
-            nan_value=nan_value,
             runtime_context=runtime_context,
             featurizer=featurizer,
         )
@@ -927,34 +835,6 @@ def _featureize_linker_candidates_with_telemetry(
         ),
         row_feature_telemetry,
     )
-
-
-def _featureize_linker_candidates(
-    *,
-    dataset: ANDData | None,
-    candidate_batch: LinkerCandidateBatch,
-    row_signals: Mapping[str, Any],
-    feature_columns: Sequence[str],
-    pairwise_stats: PairwiseAggregateStats | None = None,
-    n_jobs: int = 1,
-    total_ram_bytes: int | None = None,
-    nan_value: float = _PAIRWISE_AGGREGATE_NAN_VALUE,
-    runtime_context: Any | None = None,
-    featurizer: Any | None = None,
-) -> LinkerFeatureMatrix:
-    feature_matrix, _row_feature_telemetry = _featureize_linker_candidates_with_telemetry(
-        dataset=dataset,
-        candidate_batch=candidate_batch,
-        row_signals=row_signals,
-        feature_columns=feature_columns,
-        pairwise_stats=pairwise_stats,
-        n_jobs=n_jobs,
-        total_ram_bytes=total_ram_bytes,
-        nan_value=nan_value,
-        runtime_context=runtime_context,
-        featurizer=featurizer,
-    )
-    return feature_matrix
 
 
 def _no_candidate_abstain_decisions(
@@ -981,34 +861,71 @@ def _signature_id_to_index(signature_id_to_index: Mapping[str, int], signature_i
     return int(signature_id_to_index[key])
 
 
-def _build_component_member_indices_by_key(
-    cluster_seeds_require: Mapping[Any, Any],
+def _string_keyed_supervision(
+    partial_supervision: Mapping[tuple[Any, Any], int | float] | None,
+) -> Mapping[tuple[str, str], int | float]:
+    """Supervision keyed by string ids; an already string-keyed dict is used as is.
+
+    Callers only read the result. Subblocked attachment passes hand over large,
+    already normalized dicts, so copying them every pass costs more than scoring.
+    """
+    if not partial_supervision:
+        return {}
+    if isinstance(partial_supervision, dict) and all(
+        type(left) is str and type(right) is str for left, right in partial_supervision
+    ):
+        return partial_supervision
+    return {(str(left), str(right)): value for (left, right), value in partial_supervision.items()}
+
+
+def _string_keyed_seed_map(seed_signature_to_component: Mapping[Any, Any]) -> Mapping[str, Any]:
+    """Seed map keyed by string ids; an already string-keyed map is used as is."""
+    if set(map(type, seed_signature_to_component)) <= {str}:
+        return seed_signature_to_component
+    return {str(signature_id): component for signature_id, component in seed_signature_to_component.items()}
+
+
+def _supervised_candidate_pairs(
+    partial_supervision: Mapping[tuple[str, str], int | float],
     signature_id_to_index: Mapping[str, int],
-) -> dict[str, np.ndarray]:
-    component_member_indices: dict[str, list[int]] = {}
-    for signature_id, component_key in cluster_seeds_require.items():
-        component_member_indices.setdefault(str(component_key), []).append(
-            _signature_id_to_index(signature_id_to_index, signature_id)
+    candidate_batch: LinkerCandidateBatch,
+) -> tuple[np.ndarray, set[tuple[str, str]]]:
+    """Find supervised pairs among the batch pairs by signature index.
+
+    Requires one index per signature id. Returns the per-pair mask of pairs that
+    supervision names in either orientation, which is what
+    ``_partial_supervision_distance(...) is not None`` gives per pair, and both
+    orientations of each supervision pair that is a batch pair in either
+    orientation, which is what the validation membership test needs.
+    """
+    signature_count = len(signature_id_to_index)
+    left = np.asarray(candidate_batch.left_signature_indices, dtype=np.int64)
+    right = np.asarray(candidate_batch.right_signature_indices, dtype=np.int64)
+    out_of_range = np.flatnonzero((left >= signature_count) | (right >= signature_count))
+    if len(out_of_range):
+        first = int(out_of_range[0])
+        raise IndexError(
+            "candidate batch pair index out of range for linker runtime signature_ids: "
+            f"left={int(left[first])} right={int(right[first])} signature_count={signature_count}"
         )
-    return {
-        component_key: np.asarray(member_indices, dtype=np.uint32)
-        for component_key, member_indices in component_member_indices.items()
-        if member_indices
-    }
-
-
-def _empty_retrieval_batch() -> LinkerRetrievalBatch:
-    candidate_batch = LinkerCandidateBatch(
-        row_count=0,
-        left_signature_indices=np.zeros(0, dtype=np.uint32),
-        right_signature_indices=np.zeros(0, dtype=np.uint32),
-        pair_row_indices=np.zeros(0, dtype=np.uint32),
-        row_query_signature_indices=np.zeros(0, dtype=np.uint32),
-        row_component_keys=(),
-        retrieval_scores=np.zeros(0, dtype=np.float32),
-        retrieval_ranks=np.zeros(0, dtype=np.uint16),
-    )
-    return LinkerRetrievalBatch(candidate_batch=candidate_batch, row_signals={})
+    pair_keys = left * signature_count + right
+    supervised_keys: dict[int, tuple[str, str]] = {}
+    for left_id, right_id in partial_supervision:
+        left_index = signature_id_to_index.get(left_id)
+        right_index = signature_id_to_index.get(right_id)
+        if left_index is None or right_index is None:
+            continue
+        supervised_keys[left_index * signature_count + right_index] = (left_id, right_id)
+        supervised_keys[right_index * signature_count + left_index] = (right_id, left_id)
+    if not supervised_keys:
+        return np.zeros(len(pair_keys), dtype=bool), set()
+    mask = np.isin(pair_keys, np.fromiter(supervised_keys, dtype=np.int64, count=len(supervised_keys)))
+    inside_window_pairs: set[tuple[str, str]] = set()
+    for key in np.unique(pair_keys[mask]).tolist():
+        left_id, right_id = supervised_keys[int(key)]
+        inside_window_pairs.add((left_id, right_id))
+        inside_window_pairs.add((right_id, left_id))
+    return mask, inside_window_pairs
 
 
 def _candidate_pair_ids(
@@ -1033,43 +950,56 @@ def _candidate_pair_ids(
     return pair_ids
 
 
+def _partial_supervision_distance(
+    partial_supervision: Mapping[tuple[str, str], int | float], left: str, right: str
+) -> int | float | None:
+    """Resolve a scored pair's direct entry before its reverse supervision."""
+    direct = partial_supervision.get((left, right))
+    return partial_supervision.get((right, left)) if direct is None else direct
+
+
 def _resolve_candidate_batch_pair_labels_rust(
     *,
-    dataset: ANDData | None,
     candidate_batch: LinkerCandidateBatch,
     signature_ids_by_index: Sequence[Any],
     partial_supervision: Mapping[tuple[str, str], int | float],
     use_default_constraints_as_supervision: bool,
     dont_merge_cluster_seeds: bool,
-    suppress_orcid: bool,
     n_jobs: int,
-    runtime_context: Any | None,
     featurizer: Any | None,
+    supervised_pair_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, Any]:
+    """Constraint labels of the batch pairs, with supervision distances applied.
+
+    ``supervised_pair_mask``, when given, marks exactly the pairs supervision
+    names (see ``_supervised_candidate_pairs``); only those are looked up.
+    """
     pair_count = int(candidate_batch.pair_count)
     start_seconds = time.perf_counter()
     labels = np.full(pair_count, np.nan, dtype=np.float64)
     if use_default_constraints_as_supervision:
-        method = None if featurizer is None else getattr(featurizer, "linker_pair_index_arrays_constraint_labels", None)
-        if featurizer is not None and not callable(method):
-            raise RuntimeError(
-                "RustFeaturizer.linker_pair_index_arrays_constraint_labels is required for promoted linker "
-                "constraint resolution; rebuild/install the current s2and-rust extension."
-            )
         labels = feature_port.get_constraint_labels_index_arrays_rust(
-            dataset,
             candidate_batch.left_signature_indices,
             candidate_batch.right_signature_indices,
+            featurizer=featurizer,
             dont_merge_cluster_seeds=dont_merge_cluster_seeds,
             incremental_dont_use_cluster_seeds=False,
             num_threads=resolve_n_jobs(n_jobs),
-            runtime_context=runtime_context,
-            featurizer=featurizer,
-            suppress_orcid=suppress_orcid,
+            suppress_orcid=PROMOTED_LINKER_MODEL_SUPPRESS_ORCID,
         )
 
     partial_hits = 0
-    if partial_supervision:
+    if partial_supervision and supervised_pair_mask is not None:
+        left_indices = np.asarray(candidate_batch.left_signature_indices)
+        right_indices = np.asarray(candidate_batch.right_signature_indices)
+        for pair_offset in np.flatnonzero(supervised_pair_mask).tolist():
+            left_id = str(signature_ids_by_index[int(left_indices[pair_offset])])
+            right_id = str(signature_ids_by_index[int(right_indices[pair_offset])])
+            distance = _partial_supervision_distance(partial_supervision, left_id, right_id)
+            if distance is not None:
+                labels[pair_offset] = float(distance - LARGE_INTEGER)
+                partial_hits += 1
+    elif partial_supervision:
         signature_count = len(signature_ids_by_index)
         for pair_offset, (left_index, right_index) in enumerate(
             zip(candidate_batch.left_signature_indices, candidate_batch.right_signature_indices, strict=True)
@@ -1083,11 +1013,9 @@ def _resolve_candidate_batch_pair_labels_rust(
                 )
             left_id = str(signature_ids_by_index[left])
             right_id = str(signature_ids_by_index[right])
-            if (left_id, right_id) in partial_supervision:
-                labels[pair_offset] = float(partial_supervision[(left_id, right_id)] - LARGE_INTEGER)
-                partial_hits += 1
-            elif (right_id, left_id) in partial_supervision:
-                labels[pair_offset] = float(partial_supervision[(right_id, left_id)] - LARGE_INTEGER)
+            distance = _partial_supervision_distance(partial_supervision, left_id, right_id)
+            if distance is not None:
+                labels[pair_offset] = float(distance - LARGE_INTEGER)
                 partial_hits += 1
 
     api_mode = "rust_index_arrays" if use_default_constraints_as_supervision else "partial_only"
@@ -1117,7 +1045,14 @@ def _validate_partial_supervision_window(
     query_signature_ids: set[str],
     seed_signature_to_component: Mapping[str, Any],
     candidate_pair_ids: Sequence[tuple[str, str]],
+    inside_window_pairs: set[tuple[str, str]] | None = None,
+    partial_supervision_is_distance_override: bool = False,
 ) -> dict[str, int]:
+    """Validate and count supervision against one retrieval window.
+
+    ``inside_window_pairs``, when given, replaces the candidate pairs: it holds
+    both orientations of every supervision pair that is a candidate pair.
+    """
     telemetry = {
         "partial_supervision_pair_count": int(len(partial_supervision)),
         "partial_supervision_require_outside_retrieval_window": 0,
@@ -1125,16 +1060,19 @@ def _validate_partial_supervision_window(
         "partial_supervision_disallow_between_residual_queries": 0,
         "partial_supervision_ignored_outside_window": 0,
     }
-    inside_window_pairs: set[tuple[str, str]] = set()
     require_components_by_query: dict[str, set[str]] = {}
-    for left, right in candidate_pair_ids:
-        inside_window_pairs.add((left, right))
-        inside_window_pairs.add((right, left))
+    if inside_window_pairs is None:
+        inside_window_pairs = set()
+        for left, right in candidate_pair_ids:
+            inside_window_pairs.add((left, right))
+            inside_window_pairs.add((right, left))
 
     for (left_raw, right_raw), value in partial_supervision.items():
         left = str(left_raw)
         right = str(right_raw)
         kind = _partial_supervision_kind(value)
+        if partial_supervision_is_distance_override and kind == "require":
+            kind = "other"
         left_is_query = left in query_signature_ids
         right_is_query = right in query_signature_ids
         if left_is_query and right_is_query:
@@ -1219,42 +1157,50 @@ def _predict_incremental_link_or_abstain_retrieved_candidates(
     partial_supervision: Mapping[Any, Any] | None = None,
     n_jobs: int = 1,
     total_ram_bytes: int | None = None,
-    nan_value: float = _PAIRWISE_AGGREGATE_NAN_VALUE,
     runtime_context: Any | None = None,
     featurizer: Any | None = None,
+    hard_excluded_rows: np.ndarray | None = None,
+    orcid_force_link_enabled: bool = True,
 ) -> LinkOrAbstainRetrievedCandidatesResult:
-    """Private vertical slice over retrieved candidates.
-
-    This intentionally remains private while retrieval parity, partial
-    supervision, constraints, and telemetry are still under M2/M3 validation.
-    """
+    """Private vertical slice over retrieved candidates."""
 
     if partial_supervision:
         raise NotImplementedError("partial supervision is not yet wired into the compact linker runtime")
     candidate_batch = retrieval_batch.candidate_batch
     row_signals = _merge_extra_row_signals(retrieval_batch.row_signals, extra_row_signals)
+    if not orcid_force_link_enabled and "orcid_match" in row_signals:
+        row_signals = dict(row_signals)
+        row_signals.pop("orcid_match")
     feature_matrix, row_feature_telemetry = _featureize_linker_candidates_with_telemetry(
         dataset=dataset,
         candidate_batch=candidate_batch,
         row_signals=row_signals,
-        feature_columns=artifact.metadata.feature_columns,
+        feature_columns=artifact.feature_columns,
         pairwise_stats=pairwise_stats,
         n_jobs=n_jobs,
         total_ram_bytes=total_ram_bytes,
-        nan_value=nan_value,
         runtime_context=runtime_context,
         featurizer=featurizer,
+    )
+    scorer_plan = memory_budget.compute_native_scorer_chunk_plan(
+        row_count=candidate_batch.row_count,
+        feature_count=len(artifact.feature_columns),
+        total_ram_bytes=total_ram_bytes,
     )
     compact_result = _predict_incremental_link_or_abstain_compact(
         artifact,
         feature_matrix,
         row_signals=row_signals,
+        num_threads=n_jobs,
+        hard_excluded_rows=hard_excluded_rows,
+        scorer_max_rows_per_chunk=max(1, scorer_plan.chunk_rows),
     )
     no_candidate_decisions = _no_candidate_abstain_decisions(no_candidate_query_signature_indices)
     if no_candidate_decisions:
         compact_result = LinkOrAbstainCompactResult(
             probabilities=compact_result.probabilities,
             decisions=(*compact_result.decisions, *no_candidate_decisions),
+            decision_telemetry=compact_result.decision_telemetry,
         )
     link_count = sum(1 for decision in compact_result.decisions if decision.action == "link")
     abstain_count = sum(1 for decision in compact_result.decisions if decision.action == "abstain")
@@ -1268,172 +1214,103 @@ def _predict_incremental_link_or_abstain_retrieved_candidates(
             "decision_count": int(len(compact_result.decisions)),
             "link_count": int(link_count),
             "abstain_count": int(abstain_count),
+            "native_scorer_chunk_rows": int(scorer_plan.chunk_rows),
+            "native_scorer_chunk_count": int(scorer_plan.chunk_count),
+            "native_scorer_stage_budget_bytes": int(scorer_plan.stage_budget_bytes),
+            "native_scorer_predicted_peak_delta_bytes": int(scorer_plan.predicted_peak_delta_bytes),
+            "native_scorer_predicted_peak_rss_bytes": int(scorer_plan.predicted_peak_rss_bytes),
+            **{key: int(value) for key, value in compact_result.decision_telemetry.items()},
             **{f"row_feature_{key}": int(value) for key, value in row_feature_telemetry.items()},
         },
     )
 
 
-def _predict_incremental_link_or_abstain_production_private(
-    clusterer: Any,
-    artifact: IncrementalLinkingArtifact,
+def _cluster_seed_disallow_excluded_rows(
+    candidate_batch: LinkerCandidateBatch,
     *,
-    dataset: ANDData,
-    featurizer: Any,
-    retriever: Any,
-    queries: Sequence[Any],
-    query_signature_ids: Sequence[Any],
-    query_view: str | Sequence[str] = "initial_only",
-    top_k: int | None = None,
-    partial_supervision: Mapping[tuple[Any, Any], int | float] | None = None,
-    constraint_backend: Any | None = None,
-    extra_row_signals: Mapping[str, Any] | None = None,
-    extra_row_signal_builder: Callable[[LinkerRetrievalBatch, Mapping[int, str]], Mapping[str, Any]] | None = None,
-    seed_setup: SeedSetup | None = None,
-    runtime_context: Any | None = None,
-    n_jobs: int | None = None,
-    total_ram_bytes: int | None = None,
-    retrieval_top_k: int | None = None,
-) -> LinkOrAbstainProductionResult:
-    """Run the private M3a production-shaped link-or-abstain slice.
+    signature_id_to_index: Mapping[str, int],
+    excluded_components_by_query_id: Mapping[str, Collection[str]],
+) -> np.ndarray | None:
+    """Materialize per-(query, component) disallow exclusions to a row mask.
 
-    The caller still owns production summary/query construction and the
-    constraint backend so this runtime package stays free of `scripts.*` and
-    `s2and.model` imports. This helper wires the pieces that are already runtime
-    surfaces: seed setup, Rust retrieval into `LinkerCandidateBatch`, existing
-    constraint-label resolution, fused pairwise scoring/aggregation, gate
-    application, no-candidate abstains, and split-cluster link preservation
-    for the incremental finish step.
+    Semantics match plan-time seed exclusion: the rows are treated as never
+    retrieved for that query.
     """
 
-    if len(queries) != len(query_signature_ids):
-        raise ValueError(
-            "queries and query_signature_ids must have equal length: " f"{len(queries)} != {len(query_signature_ids)}"
+    if candidate_batch.row_query_signature_indices is None or int(candidate_batch.row_count) == 0:
+        return None
+    if candidate_batch.row_component_keys is None:
+        raise ValueError("cluster_seed_disallow exclusion requires candidate_batch.row_component_keys")
+    row_query_indices = np.asarray(candidate_batch.row_query_signature_indices, dtype=np.uint32)
+    row_components = np.asarray([str(key) for key in candidate_batch.row_component_keys], dtype=object)
+    excluded = np.zeros(int(candidate_batch.row_count), dtype=bool)
+    matched = False
+    for query_id, components in excluded_components_by_query_id.items():
+        query_key = str(query_id)
+        if query_key not in signature_id_to_index:
+            continue
+        component_set = [str(component) for component in components]
+        if not component_set:
+            continue
+        mask = (row_query_indices == np.uint32(signature_id_to_index[query_key])) & np.isin(
+            row_components, component_set
         )
-    resolved_runtime_context = runtime_context or build_runtime_context("incremental_link_or_abstain_private")
-    partial_supervision_dict = {
-        (str(left), str(right)): value for (left, right), value in (partial_supervision or {}).items()
-    }
-    n_jobs_resolved = resolve_n_jobs(getattr(clusterer, "n_jobs", 1) if n_jobs is None else n_jobs)
-    if retrieval_top_k is not None and top_k is not None and int(retrieval_top_k) != int(top_k):
-        raise ValueError("top_k and retrieval_top_k must match when both are provided")
-    retrieval_top_k = int(
-        retrieval_top_k
-        if retrieval_top_k is not None
-        else artifact.metadata.retrieval_top_k
-        if top_k is None
-        else top_k
-    )
-
-    if seed_setup is None:
-        build_seed_setup = getattr(clusterer, "_build_incremental_seed_setup", None)
-        if not callable(build_seed_setup):
-            raise TypeError("clusterer must expose _build_incremental_seed_setup for the private M3a slice")
-        resolved_seed_setup = build_seed_setup(
-            dataset,
-            partial_supervision_dict,
-            resolved_runtime_context,
-        )
-    else:
-        resolved_seed_setup = seed_setup
-    cluster_seeds_require, _recluster_map, _cluster_seeds_require_inverse, _split_cluster_seeds_require_inverse = (
-        _unpack_seed_setup(resolved_seed_setup)
-    )
-    cluster_seeds_require = dict(cluster_seeds_require)
-
-    signature_id_to_index = signature_id_to_index_map(featurizer)
-    query_signature_id_strings = tuple(str(signature_id) for signature_id in query_signature_ids)
-    query_signature_indices = np.asarray(
-        [_signature_id_to_index(signature_id_to_index, signature_id) for signature_id in query_signature_id_strings],
-        dtype=np.uint32,
-    )
-    component_member_indices_by_key = _build_component_member_indices_by_key(
-        cluster_seeds_require,
-        signature_id_to_index,
-    )
-    if len(queries) == 0 or len(component_member_indices_by_key) == 0:
-        retrieval_batch = _empty_retrieval_batch()
-    else:
-        retrieval_batch = build_linker_retrieval_batch_rust(
-            retriever=retriever,
-            queries=queries,
-            query_signature_indices=query_signature_indices,
-            component_member_indices_by_key=component_member_indices_by_key,
-            top_k=retrieval_top_k,
-            query_view=query_view,
-            n_jobs=n_jobs_resolved,
-        )
-    return _predict_incremental_link_or_abstain_production_from_retrieval_private(
-        clusterer,
-        artifact,
-        dataset=dataset,
-        featurizer=featurizer,
-        retrieval_batch=retrieval_batch,
-        queries=queries,
-        query_signature_ids=query_signature_ids,
-        partial_supervision=partial_supervision_dict,
-        constraint_backend=constraint_backend,
-        extra_row_signals=extra_row_signals,
-        extra_row_signal_builder=extra_row_signal_builder,
-        seed_setup=resolved_seed_setup,
-        runtime_context=resolved_runtime_context,
-        n_jobs=n_jobs_resolved,
-        total_ram_bytes=total_ram_bytes,
-        retrieval_top_k=retrieval_top_k,
-    )
+        if bool(np.any(mask)):
+            matched = True
+            excluded |= mask
+    return excluded if matched else None
 
 
 def _predict_incremental_link_or_abstain_production_from_retrieval_private(
     clusterer: Any,
     artifact: IncrementalLinkingArtifact,
     *,
-    dataset: ANDData | None,
     featurizer: Any,
     retrieval_batch: LinkerRetrievalBatch,
-    queries: Sequence[Any],
+    queries: Sequence[Any] | None = None,
     query_signature_ids: Sequence[Any],
+    cluster_seeds_require: Mapping[str, int | str],
     partial_supervision: Mapping[tuple[Any, Any], int | float] | None = None,
-    constraint_backend: Any | None = None,
     extra_row_signals: Mapping[str, Any] | None = None,
-    extra_row_signal_builder: Callable[[LinkerRetrievalBatch, Mapping[int, str]], Mapping[str, Any]] | None = None,
-    seed_setup: SeedSetup | None = None,
     partial_supervision_seed_signature_to_component: Mapping[str, Any] | None = None,
     runtime_context: Any | None = None,
     n_jobs: int | None = None,
     total_ram_bytes: int | None = None,
     retrieval_top_k: int | None = None,
+    cluster_seed_disallow_excluded_components: Mapping[str, Collection[str]] | None = None,
+    partial_supervision_is_distance_override: bool = False,
+    name_check_exempt_signature_ids: frozenset[str] | None = None,
+    signature_ids_by_index: tuple[str, ...] | None = None,
+    signature_id_to_index: Mapping[str, int] | None = None,
+    seed_counts: tuple[int, int] | None = None,
 ) -> LinkOrAbstainProductionResult:
-    """Run production scoring/gating from an already retrieved candidate batch."""
+    """Run production scoring/gating from an already retrieved candidate batch.
 
-    if len(queries) != len(query_signature_ids):
+    Omit ``queries`` when retrieval supplies the authoritative ``query_author``
+    row signal. Callers without that signal may still supply query objects.
+    A non-None ``name_check_exempt_signature_ids`` turns on the attach name
+    check: a link becomes an abstain when the query violates the hard name
+    constraint with a component member outside this set.
+    ``signature_ids_by_index`` and ``signature_id_to_index`` are the featurizer's
+    string ids and their index map; a caller that already built them passes them.
+    ``seed_counts`` are the plan's (seed signature, seed component) counts for
+    telemetry, when ``cluster_seeds_require`` is not the plan's own seed map.
+    """
+
+    if queries is not None and len(queries) != len(query_signature_ids):
         raise ValueError(
-            "queries and query_signature_ids must have equal length: " f"{len(queries)} != {len(query_signature_ids)}"
+            f"queries and query_signature_ids must have equal length: {len(queries)} != {len(query_signature_ids)}"
         )
     resolved_runtime_context = runtime_context or build_runtime_context(
-        "incremental_link_or_abstain_from_retrieval_private"
+        "incremental_link_or_abstain_from_retrieval_private",
     )
-    partial_supervision_dict = {
-        (str(left), str(right)): value for (left, right), value in (partial_supervision or {}).items()
-    }
+    partial_supervision_dict = _string_keyed_supervision(partial_supervision)
     n_jobs_resolved = resolve_n_jobs(getattr(clusterer, "n_jobs", 1) if n_jobs is None else n_jobs)
-    retrieval_top_k_resolved = int(artifact.metadata.retrieval_top_k if retrieval_top_k is None else retrieval_top_k)
-    if seed_setup is None:
-        build_seed_setup = getattr(clusterer, "_build_incremental_seed_setup", None)
-        if not callable(build_seed_setup):
-            raise TypeError("clusterer must expose _build_incremental_seed_setup for the private M3a slice")
-        resolved_seed_setup = build_seed_setup(
-            dataset,
-            partial_supervision_dict,
-            resolved_runtime_context,
-        )
-    else:
-        resolved_seed_setup = seed_setup
-    cluster_seeds_require, _recluster_map, _cluster_seeds_require_inverse, _split_cluster_seeds_require_inverse = (
-        _unpack_seed_setup(resolved_seed_setup)
-    )
-    cluster_seeds_require = dict(cluster_seeds_require)
-
-    signature_id_to_index = signature_id_to_index_map(featurizer)
-    signature_ids_by_index = tuple(str(signature_id) for signature_id in featurizer.signature_ids())
+    retrieval_top_k_resolved = int(artifact.retrieval_top_k if retrieval_top_k is None else retrieval_top_k)
+    if signature_id_to_index is None:
+        signature_id_to_index = signature_id_to_index_map(featurizer)
+    if signature_ids_by_index is None:
+        signature_ids_by_index = tuple(str(signature_id) for signature_id in featurizer.signature_ids())
     query_signature_id_strings = tuple(str(signature_id) for signature_id in query_signature_ids)
     query_signature_indices = np.asarray(
         [_signature_id_to_index(signature_id_to_index, signature_id) for signature_id in query_signature_id_strings],
@@ -1443,9 +1320,14 @@ def _predict_incremental_link_or_abstain_production_from_retrieval_private(
         int(query_index): query_signature_id
         for query_index, query_signature_id in zip(query_signature_indices, query_signature_id_strings, strict=True)
     }
-    query_by_signature_id = {
-        query_signature_id: query for query_signature_id, query in zip(query_signature_id_strings, queries, strict=True)
-    }
+    query_by_signature_id = (
+        None
+        if queries is None
+        else {
+            query_signature_id: query
+            for query_signature_id, query in zip(query_signature_id_strings, queries, strict=True)
+        }
+    )
 
     candidate_batch = retrieval_batch.candidate_batch
     retrieved_query_indices = (
@@ -1461,21 +1343,44 @@ def _predict_incremental_link_or_abstain_production_from_retrieval_private(
         ],
         dtype=np.uint32,
     )
+    distance_override_mask = None
+    supervised_pair_mask: np.ndarray | None = None
     if partial_supervision_dict:
-        pair_ids = _candidate_pair_ids(signature_ids_by_index, candidate_batch)
-        validation_seed_signature_to_component = (
-            {
-                str(signature_id): component
-                for signature_id, component in partial_supervision_seed_signature_to_component.items()
-            }
-            if partial_supervision_seed_signature_to_component is not None
-            else {str(signature_id): component for signature_id, component in cluster_seeds_require.items()}
+        if len(signature_id_to_index) == len(signature_ids_by_index):
+            # Supervision names a handful of pairs; locate them by index instead
+            # of materializing every candidate pair's ids.
+            supervised_pair_mask, inside_window_pairs = _supervised_candidate_pairs(
+                partial_supervision_dict,
+                signature_id_to_index,
+                candidate_batch,
+            )
+            pair_ids: Sequence[tuple[str, str]] = ()
+        else:
+            pair_ids = _candidate_pair_ids(signature_ids_by_index, candidate_batch)
+            supervised_pair_mask = np.asarray(
+                [
+                    _partial_supervision_distance(partial_supervision_dict, left, right) is not None
+                    for left, right in pair_ids
+                ],
+                dtype=bool,
+            )
+            inside_window_pairs = None
+        if partial_supervision_is_distance_override:
+            # Bulk caller distances still affect pairwise features, but a zero
+            # override does not become a mandatory incremental attachment.
+            distance_override_mask = supervised_pair_mask
+        validation_seed_signature_to_component = _string_keyed_seed_map(
+            cluster_seeds_require
+            if partial_supervision_seed_signature_to_component is None
+            else partial_supervision_seed_signature_to_component
         )
         partial_telemetry = _validate_partial_supervision_window(
             partial_supervision=partial_supervision_dict,
             query_signature_ids=set(query_signature_id_strings),
             seed_signature_to_component=validation_seed_signature_to_component,
             candidate_pair_ids=pair_ids,
+            inside_window_pairs=inside_window_pairs,
+            partial_supervision_is_distance_override=partial_supervision_is_distance_override,
         )
     else:
         partial_telemetry = {
@@ -1486,27 +1391,37 @@ def _predict_incremental_link_or_abstain_production_from_retrieval_private(
             "partial_supervision_ignored_outside_window": 0,
         }
 
-    constraint_featurizer = getattr(constraint_backend, "rust_featurizer", None) or featurizer
     pair_labels, constraint_telemetry = _resolve_candidate_batch_pair_labels_rust(
-        dataset=dataset,
         candidate_batch=candidate_batch,
         signature_ids_by_index=signature_ids_by_index,
         partial_supervision=partial_supervision_dict,
         use_default_constraints_as_supervision=bool(getattr(clusterer, "use_default_constraints_as_supervision", True)),
         dont_merge_cluster_seeds=bool(getattr(clusterer, "dont_merge_cluster_seeds", True)),
-        suppress_orcid=bool(getattr(clusterer, "suppress_orcid", False)),
         n_jobs=n_jobs_resolved,
-        runtime_context=resolved_runtime_context,
-        featurizer=constraint_featurizer,
+        featurizer=featurizer,
+        supervised_pair_mask=supervised_pair_mask if partial_supervision_dict else None,
     )
     if pair_labels.shape != (candidate_batch.pair_count,):
         raise ValueError(
-            "constraint label count must match pair_count: " f"{pair_labels.shape} != ({candidate_batch.pair_count},)"
+            f"constraint label count must match pair_count: {pair_labels.shape} != ({candidate_batch.pair_count},)"
         )
-    constraint_row_signals = _constraint_row_signals(candidate_batch, pair_labels)
+    name_check_pair_mask = None
+    if name_check_exempt_signature_ids is not None:
+        exempt_members = np.fromiter(
+            (signature_id in name_check_exempt_signature_ids for signature_id in signature_ids_by_index),
+            dtype=bool,
+            count=len(signature_ids_by_index),
+        )
+        name_check_pair_mask = ~exempt_members[np.asarray(candidate_batch.right_signature_indices, dtype=np.int64)]
+    constraint_row_signals = _constraint_row_signals(
+        candidate_batch,
+        pair_labels,
+        distance_override_mask=distance_override_mask,
+        name_check_pair_mask=name_check_pair_mask,
+    )
 
     pairwise_model_result = compute_candidate_batch_pairwise_model_and_aggregate_stats(
-        dataset,
+        None,
         candidate_batch,
         classifier=clusterer.classifier,
         featurizer_info=clusterer.featurizer_info,
@@ -1523,14 +1438,8 @@ def _predict_incremental_link_or_abstain_production_from_retrieval_private(
         query_signature_id_by_index=query_signature_id_by_index,
         query_by_signature_id=query_by_signature_id,
     )
-    built_extra_row_signals = (
-        {}
-        if extra_row_signal_builder is None
-        else dict(extra_row_signal_builder(retrieval_batch, query_signature_id_by_index))
-    )
     merged_extra_row_signals = _merge_row_signal_sources(
         built_runtime_row_signals,
-        built_extra_row_signals,
         extra_row_signals,
     )
     decision_row_signals = _merge_row_signal_sources(
@@ -1538,18 +1447,29 @@ def _predict_incremental_link_or_abstain_production_from_retrieval_private(
         constraint_row_signals,
         merged_extra_row_signals,
     )
+    hard_excluded_rows: np.ndarray | None = None
+    if cluster_seed_disallow_excluded_components:
+        hard_excluded_rows = _cluster_seed_disallow_excluded_rows(
+            candidate_batch,
+            signature_id_to_index=signature_id_to_index,
+            excluded_components_by_query_id=cluster_seed_disallow_excluded_components,
+        )
+    orcid_force_link_enabled = promoted_linker_orcid_force_link_enabled(
+        suppress_orcid=bool(getattr(clusterer, "suppress_orcid", False))
+    )
     private_result = _predict_incremental_link_or_abstain_retrieved_candidates(
         artifact,
         retrieval_batch,
-        dataset=dataset,
+        dataset=None,
         extra_row_signals=decision_row_signals,
         pairwise_stats=pairwise_model_result.pairwise_stats,
         no_candidate_query_signature_indices=no_candidate_query_signature_indices,
         n_jobs=n_jobs_resolved,
         total_ram_bytes=total_ram_bytes,
-        nan_value=_PAIRWISE_AGGREGATE_NAN_VALUE,
         runtime_context=resolved_runtime_context,
         featurizer=featurizer,
+        hard_excluded_rows=hard_excluded_rows,
+        orcid_force_link_enabled=orcid_force_link_enabled,
     )
 
     raw_linked_clusters = {
@@ -1567,10 +1487,13 @@ def _predict_incremental_link_or_abstain_production_from_retrieval_private(
         **_constraint_telemetry_dict(constraint_telemetry),
         **partial_telemetry,
         "query_count": int(len(query_signature_id_strings)),
-        "seed_signature_count": int(len(cluster_seeds_require)),
-        "seed_component_count": int(len({str(value) for value in cluster_seeds_require.values()})),
+        "seed_signature_count": int(len(cluster_seeds_require) if seed_counts is None else seed_counts[0]),
+        "seed_component_count": int(
+            len({str(value) for value in cluster_seeds_require.values()}) if seed_counts is None else seed_counts[1]
+        ),
         "retrieval_top_k": retrieval_top_k_resolved,
         "retrieved_component_count": int(len(retrieved_component_keys)),
+        "orcid_force_link_enabled": orcid_force_link_enabled,
     }
     return LinkOrAbstainProductionResult(
         feature_matrix=private_result.feature_matrix,
@@ -1579,22 +1502,15 @@ def _predict_incremental_link_or_abstain_production_from_retrieval_private(
         retrieval_batch=retrieval_batch,
         pairwise_model_result=pairwise_model_result,
         linked_signature_clusters=raw_linked_clusters,
+        decision_row_signals=decision_row_signals,
     )
 
 
-def _raw_plan_query_views(raw_candidate_plan: Mapping[str, Any], query_count: int) -> tuple[str, ...]:
-    raw_views = raw_candidate_plan["query_views"]
-    views = tuple(validate_query_view(value) for value in raw_views)
-    if len(views) != int(query_count):
-        raise ValueError(f"raw candidate plan query_views length must match query count: {len(views)} != {query_count}")
-    return views
-
-
 def _validate_raw_plan_query_signature_ids(
-    raw_candidate_plan: Mapping[str, Any],
+    raw_plan_bundle: RawArrowPlanBundle,
     expected_query_signature_ids: Sequence[str],
 ) -> None:
-    plan_query_ids = tuple(str(signature_id) for signature_id in raw_candidate_plan["query_signature_ids"])
+    plan_query_ids = raw_plan_bundle.query_signature_ids
     expected_query_ids = tuple(str(signature_id) for signature_id in expected_query_signature_ids)
     if plan_query_ids != expected_query_ids:
         raise ValueError(
@@ -1603,47 +1519,12 @@ def _validate_raw_plan_query_signature_ids(
         )
 
 
-def _strip_raw_query_signature_sidecar(arrow_paths: Mapping[str, Any]) -> dict[str, str]:
-    """Return scoring Arrow paths without request-local raw-planner inputs."""
-
-    scoring_paths = normalize_arrow_paths(arrow_paths)
-    scoring_paths.pop("query_signatures", None)
-    return scoring_paths
-
-
-def _require_raw_arrow_query_signature_planner_capability(rust_module: Any, *, context: str) -> None:
-    capabilities = detect_rust_runtime_capabilities(extension_module=rust_module)
-    if not capabilities.core_runtime_available:
-        return
-    if RUST_CAPABILITY_RAW_ARROW_QUERY_SIGNATURE_PLANNER_V1 not in capabilities.named_capabilities:
-        raise RuntimeError(
-            f"{context} requires Rust capability {RUST_CAPABILITY_RAW_ARROW_QUERY_SIGNATURE_PLANNER_V1}; "
-            "rebuild the Rust extension"
-        )
-
-
-def _identity_seed_setup(
-    cluster_seeds_require: Mapping[str, int | str],
-) -> tuple[dict[str, str], dict[str, str], dict[str, list[str]]]:
-    normalized = {str(signature_id): str(component_id) for signature_id, component_id in cluster_seeds_require.items()}
-    recluster_map: dict[str, str] = {component_id: component_id for component_id in normalized.values()}
-    inverse: dict[str, list[str]] = {}
-    for signature_id, component_id in normalized.items():
-        inverse.setdefault(component_id, []).append(signature_id)
-    return (normalized, recluster_map, inverse)
-
-
-def _raw_candidate_plan_telemetry_fields(raw_candidate_plan: Mapping[str, Any]) -> dict[str, int | float | str]:
-    telemetry = raw_candidate_plan.get("telemetry")
-    if not isinstance(telemetry, Mapping):
+def _raw_candidate_plan_telemetry_fields(telemetry: Mapping[str, Any] | None) -> dict[str, int | float | str]:
+    if telemetry is None:
         return {}
     fields: dict[str, int | float | str] = {}
-    window_plan_reused = bool(telemetry.get("window_plan_reused", 0))
     for key, value in telemetry.items():
         if key == "timings":
-            continue
-        if window_plan_reused and key in _RAW_CANDIDATE_PLAN_WINDOW_REUSE_ZERO_TELEMETRY_KEYS:
-            fields[f"raw_arrow_plan_{key}"] = 0
             continue
         if isinstance(value, bool):
             fields[f"raw_arrow_plan_{key}"] = int(value)
@@ -1657,482 +1538,93 @@ def _raw_candidate_plan_telemetry_fields(raw_candidate_plan: Mapping[str, Any]) 
     return fields
 
 
-_RAW_CANDIDATE_PLAN_WINDOW_REUSE_ZERO_TELEMETRY_KEYS: tuple[str, ...] = (
-    "signature_count",
-    "paper_count",
-    "paper_author_paper_count",
-    "specter_count",
-    "unidecode_char_count",
-    "excluded_query_seed_count",
-    "indexed_arrow_candidate_plan",
-    "signature_batches_read",
-    "signature_rows_scanned",
-    "paper_batches_read",
-    "paper_rows_scanned",
-    "paper_author_batches_read",
-    "paper_author_rows_scanned",
-    "specter_batches_read",
-    "specter_rows_scanned",
-)
-
-
-_RAW_ARROW_PLANNER_BUILD_COUNT_TELEMETRY_KEYS: tuple[str, ...] = (
-    "signature_batches_read",
-    "signature_rows_scanned",
-    "paper_batches_read",
-    "paper_rows_scanned",
-    "paper_author_batches_read",
-    "paper_author_rows_scanned",
-    "specter_batches_read",
-    "specter_rows_scanned",
-)
-_RAW_ARROW_PLANNER_BUILD_TIMING_TELEMETRY_KEYS: tuple[str, ...] = (
-    "read_cluster_seeds_secs",
-    "read_signatures_secs",
-    "read_papers_secs",
-    "read_paper_authors_secs",
-    "read_specter_secs",
-    "read_name_counts_secs",
-    "metadata_reads_parallel_secs",
-    "text_context_secs",
-    "feature_secs",
-    "summary_secs",
-    "component_members_secs",
-)
-
-
-def _merge_raw_arrow_planner_build_telemetry(
-    raw_candidate_plan: MutableMapping[str, Any],
-    build_telemetry: Mapping[str, Any],
-) -> None:
-    """Merge reusable-planner construction telemetry into a single-use plan."""
-
-    telemetry = raw_candidate_plan.get("telemetry")
-    if not isinstance(telemetry, MutableMapping):
-        raise KeyError("raw candidate plan is missing telemetry")
-    timings = telemetry.get("timings")
-    if not isinstance(timings, MutableMapping):
-        raise KeyError("raw candidate plan telemetry is missing timings")
-    build_timings = build_telemetry.get("timings")
-    if not isinstance(build_timings, Mapping):
-        raise KeyError("planner build telemetry is missing timings")
-    for key in _RAW_ARROW_PLANNER_BUILD_COUNT_TELEMETRY_KEYS:
-        telemetry[key] = int(telemetry.get(key, 0) or 0) + int(build_telemetry.get(key, 0) or 0)
-    for key in _RAW_ARROW_PLANNER_BUILD_TIMING_TELEMETRY_KEYS:
-        timings[key] = float(timings.get(key, 0.0) or 0.0) + float(build_timings.get(key, 0.0) or 0.0)
-    telemetry["planner_seed_state_reused"] = 0
-    telemetry["planner_seed_state_built"] = 1
-
-
-def _subset_sequence_or_array(values: Any, mask: np.ndarray) -> Any:
-    if isinstance(values, np.ndarray):
-        return values[mask]
-    return [value for value, keep in zip(values, mask, strict=True) if bool(keep)]
-
-
-def _slice_sequence_or_array(values: Any, start: int, stop: int) -> Any:
-    if isinstance(values, np.ndarray):
-        return values[start:stop]
-    return list(values[start:stop])
-
-
-def _zero_raw_plan_timings(telemetry: Mapping[str, Any]) -> dict[str, Any]:
-    out = dict(telemetry)
-    timings = out.get("timings")
-    if isinstance(timings, Mapping):
-        out["timings"] = {str(key): 0.0 for key in timings}
-    for key in _RAW_CANDIDATE_PLAN_WINDOW_REUSE_ZERO_TELEMETRY_KEYS:
-        value = out.get(key)
-        if isinstance(value, int | float) and not isinstance(value, bool):
-            out[key] = 0
-    return out
-
-
-def subset_raw_candidate_plan_for_query_ids(
-    raw_candidate_plan: Mapping[str, Any],
-    query_signature_ids: Sequence[Any],
-    *,
-    zero_plan_timings: bool = False,
-) -> dict[str, Any]:
-    """Return a raw candidate plan restricted to a query-id subset.
-
-    The raw Arrow planner is query-separable: candidate rows and pair rows for
-    each query depend on the shared seed table, not on other queries in the same
-    planner call. This helper preserves the exact per-query row payload while
-    remapping query offsets so downstream scoring sees the normal batch-local
-    raw-plan contract.
-    """
-
-    validate_raw_candidate_plan_schema(raw_candidate_plan)
-    requested_query_ids = tuple(str(signature_id) for signature_id in query_signature_ids)
-    plan_query_ids = tuple(str(signature_id) for signature_id in raw_candidate_plan["query_signature_ids"])
-
-    def duplicate_ids(values: Sequence[str]) -> list[str]:
-        seen: set[str] = set()
-        duplicates: set[str] = set()
-        for value in values:
-            if value in seen:
-                duplicates.add(value)
-            seen.add(value)
-        return sorted(duplicates)
-
-    duplicate_plan_query_ids = duplicate_ids(plan_query_ids)
-    if duplicate_plan_query_ids:
-        raise ValueError(f"raw candidate plan query_signature_ids must be unique: {duplicate_plan_query_ids[:10]}")
-    duplicate_requested_query_ids = duplicate_ids(requested_query_ids)
-    if duplicate_requested_query_ids:
-        raise ValueError(f"requested query_signature_ids must be unique: {duplicate_requested_query_ids[:10]}")
-    query_offset_by_id = {signature_id: offset for offset, signature_id in enumerate(plan_query_ids)}
-    missing = [signature_id for signature_id in requested_query_ids if signature_id not in query_offset_by_id]
-    if missing:
-        raise ValueError(f"raw candidate plan is missing requested query_signature_ids: {missing[:10]}")
-
-    old_query_offsets = np.asarray([query_offset_by_id[signature_id] for signature_id in requested_query_ids])
-    old_to_new_query_offset = {
-        int(old_query_offset): int(new_query_offset)
-        for new_query_offset, old_query_offset in enumerate(old_query_offsets)
-    }
-    row_query_offsets = as_uint32_1d(
-        "row_query_signature_indices",
-        raw_candidate_plan["row_query_signature_indices"],
-    )
-    pair_row_indices = as_uint32_1d("pair_row_indices", raw_candidate_plan["pair_row_indices"])
-    contiguous_query_offsets = len(old_query_offsets) > 0 and np.array_equal(
-        old_query_offsets,
-        np.arange(
-            int(old_query_offsets[0]),
-            int(old_query_offsets[0]) + len(old_query_offsets),
-            dtype=old_query_offsets.dtype,
-        ),
-    )
-    sorted_row_offsets = len(row_query_offsets) < 2 or bool(np.all(row_query_offsets[:-1] <= row_query_offsets[1:]))
-    sorted_pair_rows = len(pair_row_indices) < 2 or bool(np.all(pair_row_indices[:-1] <= pair_row_indices[1:]))
-    if contiguous_query_offsets and sorted_row_offsets and sorted_pair_rows:
-        old_query_start = int(old_query_offsets[0])
-        old_query_stop = old_query_start + len(old_query_offsets)
-        row_start = int(np.searchsorted(row_query_offsets, old_query_start, side="left"))
-        row_stop = int(np.searchsorted(row_query_offsets, old_query_stop, side="left"))
-        pair_start = int(np.searchsorted(pair_row_indices, row_start, side="left"))
-        pair_stop = int(np.searchsorted(pair_row_indices, row_stop, side="left"))
-
-        out = dict(raw_candidate_plan)
-        out["query_signature_ids"] = list(requested_query_ids)
-        out["query_views"] = [
-            raw_candidate_plan["query_views"][query_offset_by_id[signature_id]] for signature_id in requested_query_ids
-        ]
-        out["query_authors"] = [
-            raw_candidate_plan["query_authors"][query_offset_by_id[signature_id]]
-            for signature_id in requested_query_ids
-        ]
-        out["row_count"] = int(row_stop - row_start)
-        out["pair_count"] = int(pair_stop - pair_start)
-
-        for key in RAW_CANDIDATE_PLAN_ROW_KEYS:
-            if key == "row_query_signature_indices":
-                out[key] = (row_query_offsets[row_start:row_stop] - old_query_start).astype(np.uint32, copy=False)
-            else:
-                out[key] = _slice_sequence_or_array(raw_candidate_plan[key], row_start, row_stop)
-
-        out["pair_row_indices"] = (pair_row_indices[pair_start:pair_stop] - row_start).astype(np.uint32, copy=False)
-        for key in RAW_CANDIDATE_PLAN_PAIR_ID_KEYS:
-            out[key] = _slice_sequence_or_array(raw_candidate_plan[key], pair_start, pair_stop)
-
-        component_members = raw_candidate_plan.get("component_members")
-        if isinstance(component_members, Mapping):
-            out["component_members"] = {
-                str(component_key): list(members) for component_key, members in component_members.items()
-            }
-
-        telemetry = raw_candidate_plan.get("telemetry")
-        if isinstance(telemetry, Mapping):
-            out["telemetry"] = _zero_raw_plan_timings(telemetry) if zero_plan_timings else dict(telemetry)
-            out["telemetry"]["query_signature_count"] = int(len(requested_query_ids))
-            if len(plan_query_ids) != len(requested_query_ids):
-                out["telemetry"]["window_plan_reused"] = 1
-        return out
-
-    row_mask = np.isin(row_query_offsets, old_query_offsets)
-    old_row_indices = np.flatnonzero(row_mask)
-    old_row_to_new = np.full(int(raw_candidate_plan["row_count"]), -1, dtype=np.int64)
-    old_row_to_new[old_row_indices] = np.arange(len(old_row_indices), dtype=np.int64)
-
-    pair_mask = old_row_to_new[pair_row_indices] >= 0
-
-    out = dict(raw_candidate_plan)
-    out["query_signature_ids"] = list(requested_query_ids)
-    out["query_views"] = [
-        raw_candidate_plan["query_views"][query_offset_by_id[signature_id]] for signature_id in requested_query_ids
-    ]
-    out["query_authors"] = [
-        raw_candidate_plan["query_authors"][query_offset_by_id[signature_id]] for signature_id in requested_query_ids
-    ]
-    out["row_count"] = int(len(old_row_indices))
-    out["pair_count"] = int(np.count_nonzero(pair_mask))
-
-    for key in RAW_CANDIDATE_PLAN_ROW_KEYS:
-        if key == "row_query_signature_indices":
-            out[key] = np.asarray(
-                [old_to_new_query_offset[int(value)] for value in row_query_offsets[row_mask]],
-                dtype=np.uint32,
-            )
-        else:
-            out[key] = _subset_sequence_or_array(raw_candidate_plan[key], row_mask)
-
-    out["pair_row_indices"] = old_row_to_new[pair_row_indices[pair_mask]].astype(np.uint32, copy=False)
-    for key in RAW_CANDIDATE_PLAN_PAIR_ID_KEYS:
-        out[key] = _subset_sequence_or_array(raw_candidate_plan[key], pair_mask)
-
-    component_members = raw_candidate_plan.get("component_members")
-    if isinstance(component_members, Mapping):
-        out["component_members"] = {
-            str(component_key): list(members) for component_key, members in component_members.items()
-        }
-
-    telemetry = raw_candidate_plan.get("telemetry")
-    if isinstance(telemetry, Mapping):
-        out["telemetry"] = _zero_raw_plan_timings(telemetry) if zero_plan_timings else dict(telemetry)
-        out["telemetry"]["query_signature_count"] = int(len(requested_query_ids))
-        if len(plan_query_ids) != len(requested_query_ids):
-            out["telemetry"]["window_plan_reused"] = 1
-    return out
-
-
-def _raw_candidate_plan_seed_setup(
-    raw_candidate_plan: Mapping[str, Any],
-) -> tuple[dict[str, str], dict[str, str], dict[str, list[str]]]:
-    component_members = raw_candidate_plan.get("component_members")
-    if not isinstance(component_members, Mapping):
-        raise ValueError("raw candidate plan must include component_members")
-    cluster_seeds_require: dict[str, str] = {}
-    for component_key, members in component_members.items():
-        for signature_id in members:
-            normalized_signature_id = str(signature_id)
-            normalized_component_key = str(component_key)
-            existing_component_key = cluster_seeds_require.get(normalized_signature_id)
-            if existing_component_key is not None and existing_component_key != normalized_component_key:
-                raise ValueError(
-                    "raw candidate plan component_members assigns signature_id "
-                    f"{normalized_signature_id!r} to multiple components: "
-                    f"{existing_component_key!r} and {normalized_component_key!r}"
-                )
-            cluster_seeds_require[normalized_signature_id] = normalized_component_key
-    return _identity_seed_setup(cluster_seeds_require)
-
-
-def _raw_candidate_plan_query_placeholders(
-    raw_candidate_plan: Mapping[str, Any],
-    query_signature_ids: Sequence[str],
-) -> tuple[SimpleNamespace, ...]:
-    query_authors = raw_candidate_plan.get("query_authors")
-    if not isinstance(query_authors, Sequence) or isinstance(query_authors, str | bytes):
-        raise ValueError("raw Arrow candidate plan must include query_authors")
-    if len(query_authors) != len(query_signature_ids):
-        raise ValueError(
-            "raw Arrow candidate plan query_authors length must match query_signature_ids: "
-            f"{len(query_authors)} != {len(query_signature_ids)}"
-        )
-    return tuple(SimpleNamespace(query_author=str(value or "")) for value in query_authors)
-
-
-def predict_incremental_link_or_abstain_from_raw_arrow_paths(
-    clusterer: Any,
-    artifact: IncrementalLinkingArtifact,
-    *,
-    arrow_paths: Mapping[str, Any],
-    top_k: int | None = None,
-    partial_supervision: Mapping[tuple[Any, Any], int | float] | None = None,
-    runtime_context: Any | None = None,
-    n_jobs: int | None = None,
-    total_ram_bytes: int | None = None,
-    max_exemplars: int = 4,
-    load_name_counts: bool | None | dict[str, Any] = None,
-    name_tuples: set[tuple[str, str]] | str | None = "filtered",
-    orcid_enabled: bool | None = None,
-    partial_supervision_seed_signature_to_component: Mapping[str, Any] | None = None,
-) -> LinkOrAbstainProductionResult:
-    """Plan retrieval and score raw Arrow IPC inputs through Rust without `ANDData`."""
-
-    resolved_runtime_context = runtime_context or build_runtime_context("incremental_link_or_abstain_raw_arrow")
-    n_jobs_resolved = resolve_n_jobs(getattr(clusterer, "n_jobs", 1) if n_jobs is None else n_jobs)
-    top_k_resolved = int(artifact.metadata.retrieval_top_k if top_k is None else top_k)
-    arrow_path_payload = validate_arrow_prediction_artifacts(
-        arrow_paths,
-        require_specter=clusterer_uses_embedding_features(clusterer),
-        require_name_counts_index=clusterer_uses_name_count_features(clusterer),
-        require_cluster_seeds=True,
-        require_batch_indexes=True,
-        context="Raw Arrow scoring",
-        producer_hint=(
-            "include raw Arrow tables, raw-planner batch indexes, and cluster_seeds.arrow before raw Arrow scoring"
-        ),
-    )
-    require_arrow_name_counts_index_for_clusterer(clusterer, arrow_path_payload, context="Raw Arrow scoring")
-    require_arrow_artifacts(
-        arrow_path_payload,
-        required_keys=("query_signatures",),
-        context="Raw Arrow scoring",
-        producer_hint=(
-            "include query_signatures.arrow with raw Arrow tables, raw-planner batch indexes, "
-            "and cluster_seeds.arrow before raw Arrow scoring"
-        ),
-    )
-    query_request_rows = read_incremental_query_signatures_arrow(Path(arrow_path_payload["query_signatures"]))
-    query_signature_id_strings = tuple(row.signature_id for row in query_request_rows)
-    resolved_orcid_enabled = (
-        not bool(getattr(clusterer, "suppress_orcid", False)) if orcid_enabled is None else bool(orcid_enabled)
-    )
-    stage_start = time.perf_counter()
-    rust_module = feature_port._require_rust_runtime()  # noqa: SLF001
-    _require_raw_arrow_query_signature_planner_capability(rust_module, context="raw Arrow scoring")
-    raw_planner_cls = getattr(rust_module, "RawBlockQueryCandidatePlanner", None)
-    if raw_planner_cls is None:
-        raise RuntimeError(
-            "raw Arrow scoring requires s2and_rust.RawBlockQueryCandidatePlanner; rebuild the Rust extension"
-        )
-    from_query_signatures = getattr(raw_planner_cls, "from_query_signatures", None)
-    if not callable(from_query_signatures):
-        raise RuntimeError(
-            "raw Arrow scoring requires RawBlockQueryCandidatePlanner.from_query_signatures; rebuild the Rust extension"
-        )
-    raw_planner = from_query_signatures(
-        arrow_path_payload,
-        top_k=top_k_resolved,
-        orcid_enabled=resolved_orcid_enabled,
-        num_threads=n_jobs_resolved,
-        max_exemplars=int(max_exemplars),
-    )
-    plan_query_signatures = getattr(raw_planner, "plan_query_signatures", None)
-    if not callable(plan_query_signatures):
-        raise RuntimeError(
-            "raw Arrow scoring requires RawBlockQueryCandidatePlanner.plan_query_signatures; "
-            "rebuild the Rust extension"
-        )
-    raw_candidate_plan_mapping = plan_query_signatures()
-    if not isinstance(raw_candidate_plan_mapping, MutableMapping):
-        raise RuntimeError(
-            "RawBlockQueryCandidatePlanner.plan_query_signatures returned a non-mutable raw candidate plan; "
-            "rebuild the Rust extension"
-        )
-    build_telemetry = getattr(raw_planner, "build_telemetry", None)
-    if not callable(build_telemetry):
-        raise RuntimeError(
-            "raw Arrow scoring requires RawBlockQueryCandidatePlanner.build_telemetry; rebuild the Rust extension"
-        )
-    _merge_raw_arrow_planner_build_telemetry(raw_candidate_plan_mapping, build_telemetry())
-    raw_arrow_retrieval_seconds = time.perf_counter() - stage_start
-
-    return _predict_incremental_link_or_abstain_from_preplanned_raw_arrow(
-        clusterer,
-        artifact,
-        arrow_paths=_strip_raw_query_signature_sidecar(arrow_path_payload),
-        query_signature_ids=query_signature_id_strings,
-        raw_candidate_plan=raw_candidate_plan_mapping,
-        rust_featurizer=None,
-        allow_featurizer_build=True,
-        raw_arrow_retrieval_seconds=raw_arrow_retrieval_seconds,
-        partial_supervision=partial_supervision,
-        runtime_context=resolved_runtime_context,
-        n_jobs=n_jobs_resolved,
-        total_ram_bytes=total_ram_bytes,
-        top_k=top_k_resolved,
-        load_name_counts=load_name_counts,
-        name_tuples=name_tuples,
-        partial_supervision_seed_signature_to_component=partial_supervision_seed_signature_to_component,
-    )
-
-
 def _predict_incremental_link_or_abstain_from_preplanned_raw_arrow(
     clusterer: Any,
     artifact: IncrementalLinkingArtifact,
     *,
-    arrow_paths: Mapping[str, Any],
+    arrow_dataset: ArrowDataset,
     query_signature_ids: Sequence[Any],
-    raw_candidate_plan: Mapping[str, Any],
-    rust_featurizer: Any | None,
-    allow_featurizer_build: bool,
+    raw_plan_bundle: RawArrowPlanBundle,
+    rust_featurizer: Any,
+    partial_supervision_seed_signature_to_component: Mapping[str, Any],
+    raw_arrow_featurizer_seconds: float = 0.0,
     raw_arrow_retrieval_seconds: float = 0.0,
     partial_supervision: Mapping[tuple[Any, Any], int | float] | None = None,
     runtime_context: Any | None = None,
     n_jobs: int | None = None,
     total_ram_bytes: int | None = None,
     top_k: int | None = None,
-    load_name_counts: bool | None | dict[str, Any] = None,
-    name_tuples: set[tuple[str, str]] | str | None = "filtered",
-    partial_supervision_seed_signature_to_component: Mapping[str, Any] | None = None,
+    cluster_seed_disallow_excluded_components: Mapping[str, Collection[str]] | None = None,
+    partial_supervision_is_distance_override: bool = False,
+    name_check_exempt_signature_ids: frozenset[str] | None = None,
 ) -> LinkOrAbstainProductionResult:
-    """Shared raw Arrow scoring implementation."""
+    """Score a raw Arrow plan using the caller's seed map and the planner's counts."""
 
-    resolved_runtime_context = runtime_context or build_runtime_context("incremental_link_or_abstain_raw_arrow")
+    resolved_runtime_context = runtime_context or build_runtime_context(
+        "incremental_link_or_abstain_raw_arrow",
+    )
     n_jobs_resolved = resolve_n_jobs(getattr(clusterer, "n_jobs", 1) if n_jobs is None else n_jobs)
-    top_k_resolved = int(artifact.metadata.retrieval_top_k if top_k is None else top_k)
-    arrow_path_payload = _strip_raw_query_signature_sidecar(arrow_paths)
-    require_arrow_name_counts_index_for_clusterer(clusterer, arrow_path_payload, context="raw Arrow scoring")
+    top_k_resolved = int(artifact.retrieval_top_k if top_k is None else top_k)
+    require_arrow_name_counts_index_for_clusterer(clusterer, arrow_dataset, context="raw Arrow scoring")
     query_signature_id_strings = tuple(str(signature_id) for signature_id in query_signature_ids)
-    raw_plan_bundle = RawArrowPlanBundle.from_mapping(raw_candidate_plan)
-    _validate_raw_plan_query_signature_ids(raw_plan_bundle.plan, query_signature_id_strings)
-    _raw_plan_query_views(raw_plan_bundle.plan, len(query_signature_id_strings))
-    if rust_featurizer is None and not allow_featurizer_build:
-        raise ValueError("preplanned raw Arrow scoring requires rust_featurizer built for the same raw_candidate_plan")
-    stage_start = time.perf_counter()
-    signature_order = raw_plan_bundle.signature_order
+    _validate_raw_plan_query_signature_ids(raw_plan_bundle, query_signature_id_strings)
     if rust_featurizer is None:
-        resolved_load_name_counts = _resolve_load_name_counts_policy(
-            clusterer,
-            load_name_counts,
-            context="raw Arrow scoring",
-        )
-        featurizer = feature_port.build_rust_featurizer_from_arrow_paths(
-            arrow_path_payload,
-            signature_ids=signature_order.signature_ids,
-            name_tuples=name_tuples,
-            load_name_counts=resolved_load_name_counts,
-            preprocess=True,
-            num_threads=n_jobs_resolved,
-        )
-        raw_arrow_featurizer_reused = 0
-    else:
-        featurizer = rust_featurizer
-        raw_arrow_featurizer_reused = 1
-    raw_arrow_featurizer_seconds = time.perf_counter() - stage_start
-    featurizer_signature_id_to_index = signature_id_to_index_map(featurizer)
-    raw_arrow_signature_count = len(featurizer_signature_id_to_index)
-    raw_arrow_plan_signature_count = (
-        raw_arrow_signature_count if raw_arrow_featurizer_reused else len(signature_order.signature_ids)
+        raise ValueError("preplanned raw Arrow scoring requires rust_featurizer built for the same raw_candidate_plan")
+    signature_order = raw_plan_bundle.signature_order
+    featurizer = rust_featurizer
+    # A window holds most of the block's seeds; convert its ids and build the
+    # index map once for this function and the scoring it calls. A featurizer
+    # built over the plan's order reuses the plan's ids instead of copying its own.
+    order_ids = raw_plan_bundle.signature_order.signature_ids
+    has_signature_order = getattr(featurizer, "has_signature_order", None)
+    featurizer_signature_ids = (
+        order_ids
+        if has_signature_order is not None and has_signature_order(order_ids)
+        else tuple(map(str, featurizer.signature_ids()))
     )
+    featurizer_signature_id_to_index = dict(
+        zip(featurizer_signature_ids, range(len(featurizer_signature_ids)), strict=True)
+    )
+    raw_arrow_signature_count = len(featurizer_signature_id_to_index)
+    raw_arrow_plan_signature_count = len(signature_order.signature_ids)
 
-    retrieval_batch = build_linker_retrieval_batch_from_raw_candidate_plan(
-        raw_plan_bundle.plan,
+    retrieval_batch = build_linker_retrieval_batch_from_raw_plan_bundle(
+        raw_plan_bundle,
         signature_id_to_index=featurizer_signature_id_to_index,
+        signature_ids_by_index=featurizer_signature_ids,
     )
     stage_start = time.perf_counter()
-    query_placeholders = _raw_candidate_plan_query_placeholders(raw_plan_bundle.plan, query_signature_id_strings)
-    seed_setup = _raw_candidate_plan_seed_setup(raw_plan_bundle.plan)
-    seed_signature_count = sum(len(members) for members in seed_setup[2].values())
-    plan_telemetry = raw_plan_bundle.plan.get("telemetry")
-    if seed_signature_count == 0 and isinstance(plan_telemetry, Mapping):
-        seed_signature_count = int(plan_telemetry.get("seed_signature_count", 0) or 0)
-    seed_component_count = len(seed_setup[1])
+    if len(raw_plan_bundle.query_authors) != len(query_signature_id_strings):
+        raise ValueError(
+            "raw Arrow candidate plan query_authors length must match query_signature_ids: "
+            f"{len(raw_plan_bundle.query_authors)} != {len(query_signature_id_strings)}"
+        )
+    seed_signature_count, seed_component_count = raw_plan_bundle.component_member_counts
+    if seed_signature_count == 0 and raw_plan_bundle.telemetry is not None:
+        seed_signature_count = int(raw_plan_bundle.telemetry.get("seed_signature_count", 0) or 0)
     raw_arrow_signal_seconds = time.perf_counter() - stage_start
 
     result = _predict_incremental_link_or_abstain_production_from_retrieval_private(
         clusterer,
         artifact,
-        dataset=None,
         featurizer=featurizer,
         retrieval_batch=retrieval_batch,
-        queries=query_placeholders,
         query_signature_ids=query_signature_id_strings,
         partial_supervision=partial_supervision,
-        constraint_backend=None,
-        extra_row_signal_builder=None,
-        seed_setup=seed_setup,
+        cluster_seeds_require=partial_supervision_seed_signature_to_component,
         partial_supervision_seed_signature_to_component=partial_supervision_seed_signature_to_component,
         runtime_context=resolved_runtime_context,
         n_jobs=n_jobs_resolved,
         total_ram_bytes=total_ram_bytes,
         retrieval_top_k=top_k_resolved,
+        cluster_seed_disallow_excluded_components=cluster_seed_disallow_excluded_components,
+        partial_supervision_is_distance_override=partial_supervision_is_distance_override,
+        name_check_exempt_signature_ids=name_check_exempt_signature_ids,
+        signature_ids_by_index=featurizer_signature_ids,
+        signature_id_to_index=featurizer_signature_id_to_index,
+        seed_counts=raw_plan_bundle.component_member_counts,
     )
-    raw_plan_telemetry_fields = _raw_candidate_plan_telemetry_fields(raw_plan_bundle.plan)
+    raw_plan_telemetry_fields = _raw_candidate_plan_telemetry_fields(raw_plan_bundle.telemetry)
     telemetry = {
         **result.telemetry,
         **raw_plan_telemetry_fields,
@@ -2140,7 +1632,6 @@ def _predict_incremental_link_or_abstain_from_preplanned_raw_arrow(
         "seed_component_count": int(seed_component_count),
         "raw_arrow_retrieval_seconds": float(raw_arrow_retrieval_seconds),
         "raw_arrow_featurizer_seconds": float(raw_arrow_featurizer_seconds),
-        "raw_arrow_featurizer_reused": int(raw_arrow_featurizer_reused),
         "raw_arrow_signal_seconds": float(raw_arrow_signal_seconds),
         "raw_arrow_signature_count": int(raw_arrow_signature_count),
         "raw_arrow_plan_signature_count": int(raw_arrow_plan_signature_count),
@@ -2154,16 +1645,5 @@ def _predict_incremental_link_or_abstain_from_preplanned_raw_arrow(
         retrieval_batch=result.retrieval_batch,
         pairwise_model_result=result.pairwise_model_result,
         linked_signature_clusters=result.linked_signature_clusters,
+        decision_row_signals=result.decision_row_signals,
     )
-
-
-def naturalize_incremental_clusters(
-    predicted_clusters: Mapping[str, Any],
-    split_cluster_to_natural_cluster: Mapping[Any, Any],
-) -> dict[str, Any]:
-    """Naturalize split incremental cluster IDs back to caller-visible IDs."""
-
-    return {
-        str(signature_id): split_cluster_to_natural_cluster.get(cluster_id, cluster_id)
-        for signature_id, cluster_id in predicted_clusters.items()
-    }

@@ -1,0 +1,137 @@
+"""Text processing and compatibility imports."""
+
+import logging as logging
+import re as re
+import unicodedata as unicodedata
+from collections import Counter as Counter
+from collections.abc import Set as Set
+from functools import cache
+from functools import lru_cache as lru_cache
+from pathlib import Path as Path
+from typing import TYPE_CHECKING as TYPE_CHECKING
+from typing import Any as Any
+from typing import NamedTuple as NamedTuple
+
+import numpy as np
+
+from s2and.consts import NUMPY_NAN as NUMPY_NAN
+
+from .canonical_names import SURNAME_VARIANTS_FILENAME as SURNAME_VARIANTS_FILENAME
+from .canonical_names import CanonicalNameParts as CanonicalNameParts
+from .canonical_names import canonical_lasts_equivalent as canonical_lasts_equivalent
+from .canonical_names import canonical_name_count_keys as canonical_name_count_keys
+from .canonical_names import canonical_surname_family as canonical_surname_family
+from .canonical_names import canonicalize_name_parts as canonicalize_name_parts
+from .canonical_names import canonicalize_name_text as canonicalize_name_text
+from .canonical_names import cjk_given_name_for_constraint as cjk_given_name_for_constraint
+from .canonical_names import is_cjk_given_name as is_cjk_given_name
+from .canonical_names import last_name_allows_joined_initials as last_name_allows_joined_initials
+from .canonical_names import surname_variant_map as surname_variant_map
+from .name_rules import build_name_rules as build_name_rules
+from .name_rules import canonical_name_tuple_pair as canonical_name_tuple_pair
+from .name_rules import canonical_names_conflict as canonical_names_conflict
+from .name_rules import constraint_middle_tokens as constraint_middle_tokens
+from .name_rules import first_names_name_compatible as first_names_name_compatible
+from .name_rules import given_name_for_constraint as given_name_for_constraint
+from .name_rules import is_joined_reading as is_joined_reading
+from .name_rules import joined_initials_for_constraint as joined_initials_for_constraint
+from .name_rules import joined_initials_match as joined_initials_match
+from .name_rules import middle_names_conflict as middle_names_conflict
+from .name_rules import same_prefix_tokens as same_prefix_tokens
+from .name_rules import spell_middle_initials as spell_middle_initials
+from .name_rules import spelled_middle_initials_for_constraint as spelled_middle_initials_for_constraint
+from .name_rules import spelled_reading_forms as spelled_reading_forms
+from .normalize import AFFILIATIONS_STOP_WORDS as AFFILIATIONS_STOP_WORDS
+from .normalize import DASH_CHARS as DASH_CHARS
+from .normalize import NAME_DASH_CHARS as NAME_DASH_CHARS
+from .normalize import ORCID_DASH_CLASS as ORCID_DASH_CLASS
+from .normalize import ORCID_PATTERN as ORCID_PATTERN
+from .normalize import STOPWORDS as STOPWORDS
+from .normalize import VENUE_STOP_WORDS as VENUE_STOP_WORDS
+from .normalize import LanguageDetection as LanguageDetection
+from .normalize import _unknown_language_detection as _unknown_language_detection
+from .normalize import detect_language as detect_language
+from .normalize import email_prefix_suffix as email_prefix_suffix
+from .normalize import normalize_orcid as normalize_orcid
+from .normalize import normalize_orcid_compact as normalize_orcid_compact
+from .normalize import normalize_text as normalize_text
+from .normalize import normalize_title as normalize_title
+
+__all__ = [
+    "AFFILIATIONS_STOP_WORDS",
+    "Any",
+    "CanonicalNameParts",
+    "Counter",
+    "DASH_CHARS",
+    "DROPPED_AFFIXES",
+    "LanguageDetection",
+    "NAME_DASH_CHARS",
+    "NameRules",
+    "NAME_PREFIXES",
+    "NUMPY_NAN",
+    "NamedTuple",
+    "ORCID_DASH_CLASS",
+    "ORCID_PATTERN",
+    "Path",
+    "STOPWORDS",
+    "SURNAME_VARIANTS_FILENAME",
+    "Set",
+    "TYPE_CHECKING",
+    "VENUE_STOP_WORDS",
+    "build_name_rules",
+    "canonical_lasts_equivalent",
+    "canonical_name_count_keys",
+    "canonical_name_tuple_pair",
+    "canonical_names_conflict",
+    "canonical_surname_family",
+    "canonicalize_name_parts",
+    "canonicalize_name_text",
+    "cjk_given_name_for_constraint",
+    "constraint_middle_tokens",
+    "detect_language",
+    "email_prefix_suffix",
+    "first_names_name_compatible",
+    "given_name_for_constraint",
+    "is_cjk_given_name",
+    "is_joined_reading",
+    "joined_initials_for_constraint",
+    "joined_initials_match",
+    "last_name_allows_joined_initials",
+    "logging",
+    "lru_cache",
+    "middle_names_conflict",
+    "normalize_orcid",
+    "normalize_orcid_compact",
+    "normalize_text",
+    "normalize_title",
+    "np",
+    "re",
+    "same_prefix_tokens",
+    "spell_middle_initials",
+    "spelled_middle_initials_for_constraint",
+    "spelled_reading_forms",
+    "surname_variant_map",
+    "unicodedata",
+]
+
+
+_WORD_TABLES = ("DROPPED_AFFIXES", "NAME_PREFIXES")
+
+
+@cache
+def _word_table(name: str) -> frozenset[str]:
+    from .canonical_names import _native
+
+    return frozenset(getattr(_native(), name))
+
+
+def __getattr__(name: str) -> Any:
+    # `NameRules` and the name word tables live in the extension; reading one loads it, so
+    # `import s2and.text` alone does not.
+    if name == "NameRules":
+        from .canonical_names import _native
+
+        return _native().NameRules
+    if name in _WORD_TABLES:
+        return _word_table(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

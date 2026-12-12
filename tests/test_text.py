@@ -1,34 +1,17 @@
-import random
-import threading
-import time
 import unittest
-from collections import Counter
-from typing import Any, cast
 
-import numpy as np
 import pytest
-from sklearn.metrics.pairwise import cosine_similarity
 
-from s2and.consts import NUMPY_NAN
-from s2and.data import NameCounts
 from s2and.text import (
-    compute_block,
-    cosine_sim,
-    counter_jaccard,
+    canonicalize_name_parts,
     detect_language,
-    diff,
-    equal,
-    equal_initial,
-    equal_middle,
-    get_text_ngrams,
-    get_text_ngrams_words,
-    jaccard,
-    name_counts,
-    name_text_features,
+    email_prefix_suffix,
+    first_names_name_compatible,
     normalize_orcid,
     normalize_orcid_compact,
     normalize_text,
-    split_first_middle_hyphen_aware,
+    normalize_title,
+    same_prefix_tokens,
 )
 
 
@@ -38,8 +21,13 @@ class TestClusterer(unittest.TestCase):
         assert "" == normalize_text("")
         assert "text" == normalize_text("TeXt")
         assert "te han zi xt" == normalize_text("te'漢字xt")
-        assert "text" == normalize_text("te'xt", True)
+        assert "te xt" == normalize_text("te'xt")
         assert "a b" == normalize_text("A1 B-2")
+
+    def test_normalize_title_preserves_identifying_digits(self):
+        assert normalize_title("Part 1: Co3O4 in 2025") == "part 1 co3o4 in 2025"
+        assert normalize_title("PART-1 / Co3O4") == "part 1 co3o4"
+        assert normalize_title(None) == ""
 
     def test_normalize_orcid_canonicalizes_common_forms(self):
         assert normalize_orcid(" https://orcid.org/0000-0002-1825-0097 ") == "0000-0002-1825-0097"
@@ -50,335 +38,216 @@ class TestClusterer(unittest.TestCase):
         assert normalize_orcid("https://orcid.org/0000\u20100002\u20101825\u20100097") == "0000-0002-1825-0097"
         assert normalize_orcid("s000-0000-1879-1075X") is None
         assert normalize_orcid("0000-0002-1825") is None
+        # Non-ASCII (Unicode) digits are rejected, matching the Rust
+        # is_ascii_digit() behavior; only [0-9] count as ORCID digits.
+        assert normalize_orcid("٠٠٠٠-٠٠٠٢-1825-009X") is None
+        assert normalize_orcid("００００-0002-1825-0097") is None
+        assert normalize_orcid(1234567890123456) == "1234-5678-9012-3456"
+        assert normalize_orcid("\ud800" + "0000-0002-1825-0097") == "0000-0002-1825-0097"
+        assert normalize_orcid(None) is None and normalize_orcid_compact(None) is None
 
-    def test_split_first_middle_treats_unicode_dashes_as_hyphens(self):
-        assert split_first_middle_hyphen_aware("Amin-ul-Haq", None) == ("amin ul haq", "")
-        assert split_first_middle_hyphen_aware("Arif\u2010ullah", None) == ("arif ullah", "")
-        assert split_first_middle_hyphen_aware("Hua\uff0dli", None) == ("hua li", "")
+    def test_orcid_pattern_finds_what_normalize_orcid_reads(self):
+        # The regex is the span form of the native rule; its first match must normalize to the
+        # same ORCID, and text without a match must have none.
+        import random
 
-    def test_name_similarity_features(self):
-        assert [NUMPY_NAN] * 4 == name_text_features("", cast(Any, None))
-        assert [0.0, 0.0, 0.0, 1.0] == name_text_features("text", "text")
-        assert all([s >= 0.0 and s <= 1.0 for s in name_text_features("textual", "txt")])
-        assert all([s >= 0.0 and s <= 1.0 for s in name_text_features("a", "alice")])
+        from s2and.text import ORCID_PATTERN
 
-    def test_cosine_sim(self):
-        random_vec_1 = np.array([random.uniform(-1000, 1000) for i in range(1000)])
-        random_vec_2 = np.array([random.uniform(-1000, 1000) for i in range(1000)])
-        self.assertAlmostEqual(
-            cosine_sim(random_vec_1, random_vec_2),
-            cosine_similarity(random_vec_1.reshape(1, -1), random_vec_2.reshape(1, -1))[0][0],
+        rng = random.Random(7)
+        alphabet = "0123456789xX-‐−  /:.ab٠"
+        samples = ["".join(rng.choice(alphabet) for _ in range(rng.randint(12, 28))) for _ in range(20000)]
+
+        from s2and.text.normalize import DASH_CHARS
+
+        def orcid_like() -> str:
+            # Valid-shaped ids with mixed dashes or spaces, x/X check characters and junk around.
+            digits = "".join(rng.choice("0123456789") for _ in range(15)) + rng.choice("0123456789xX")
+            dashes = [rng.choice(DASH_CHARS + " ") for _ in range(3)]
+            return f"{digits[0:4]}{dashes[0]}{digits[4:8]}{dashes[1]}{digits[8:12]}{dashes[2]}{digits[12:16]}"
+
+        def junk() -> str:
+            return "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 4)))
+
+        for _ in range(20000):
+            second = orcid_like() if rng.random() < 0.3 else ""
+            samples.append(f"{junk()}{orcid_like()}{junk()} {second}")
+        matches = 0
+        for text in samples:
+            match = ORCID_PATTERN.search(text.strip())
+            expected = None
+            if match is not None:
+                matches += 1
+                compact = "".join(c for c in match.group(0) if c.isascii() and c.isalnum()).upper()
+                expected = f"{compact[0:4]}-{compact[4:8]}-{compact[8:12]}-{compact[12:16]}"
+            assert normalize_orcid(text) == expected, text
+        assert matches > 5000, "the fuzz must exercise real matches, not only misses"
+
+    def test_canonical_first_cleans_punctuation_and_preserves_dashes(self):
+        assert canonicalize_name_parts("!!!", None, None).first == ""
+        assert canonicalize_name_parts(" D’Ángelo ", None, None).first == "dangelo"
+        assert canonicalize_name_parts("Arif\u2010ullah", None, None)[:2] == ("arif ullah", "")
+        assert canonicalize_name_parts("Hua\uff0dli", None, None)[:2] == ("hua li", "")
+
+    def test_canonical_first_preserves_md_as_given_name(self):
+        assert canonicalize_name_parts("Md Karim", None, None)[:2] == ("md", "karim")
+        assert canonicalize_name_parts("Md", None, None)[:2] == ("md", "")
+        assert canonicalize_name_parts("Dr Md Karim", None, None)[:2] == ("md", "karim")
+
+    def test_canonical_first_uses_python_whitespace(self):
+        for separator in "\u001c\u001d\u001e\u001f":
+            assert canonicalize_name_parts(f"Anne-Marie{separator}Louise", None, None)[:2] == (
+                "anne marie",
+                "louise",
+            )
+        for raw in ("Anne-Marie\u001c\u001d\u001e\u001fLouise", "Anne-Marie\u00a0Louise"):
+            assert canonicalize_name_parts(raw, None, None)[:2] == ("anne marie", "louise")
+
+    def test_email_prefix_suffix(self):
+        assert email_prefix_suffix("jsmith@mit.edu") == ("jsmith", "mit.edu")
+        # Leading/trailing dots are stripped and case lowered; internal dots kept.
+        assert email_prefix_suffix("J.Smith@MIT.EDU.") == ("j.smith", "mit.edu")
+        for malformed in (
+            "jsmith",
+            "a@b@c",
+            "@",
+            "a@",
+            "@b",
+            "a b@c",
+            "a@b c",
+            " a@b",
+            "a@b ",
+            "a\u00a0@b",
+            ".@b",
+        ):
+            assert email_prefix_suffix(malformed) == (None, None)
+        for separator in "\u001c\u001d\u001e\u001f":
+            assert email_prefix_suffix(f"a{separator}@b") == (None, None)
+        assert email_prefix_suffix("a\u001c\u001d\u001e\u001f@b") == (None, None)
+
+    def test_same_prefix_tokens_empty_is_not_positive_evidence(self):
+        assert not same_prefix_tokens("", "alice")
+        assert not same_prefix_tokens("", "")
+        assert first_names_name_compatible("", "alice", set()) is True
+
+    def test_detect_language_maps_the_native_reliable_result(self):
+        import s2and.text.normalize as normalize_module
+
+        class _Native:
+            @staticmethod
+            def detect_language(_text: str | None) -> tuple[bool, str, float]:
+                return True, "en", 0.92
+
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(normalize_module, "_native", lambda: _Native())
+            detection = detect_language("<b>hello world</b>")
+
+        assert detection == (True, True, "en", pytest.approx(0.92))
+
+    def test_detect_language_keeps_unreliable_known_language_with_zero_reliability(self):
+        import s2and.text.normalize as normalize_module
+
+        class _Native:
+            @staticmethod
+            def detect_language(_text: str | None) -> tuple[bool, str, float]:
+                return False, "fr", 0.0
+
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(normalize_module, "_native", lambda: _Native())
+            detection = detect_language("bonjour monde")
+
+        assert detection.is_reliable is False
+        assert detection.is_english is False
+        assert detection.predicted_language == "fr"
+        assert detection.language_reliability == 0.0
+
+    def test_detect_language_with_the_vendored_detector(self):
+        detection = detect_language("A detailed study of neural networks and scientific discovery.")
+        assert detection.is_reliable is True
+        assert detection.is_english is True
+        assert detection.predicted_language == "en"
+        assert 0.0 < detection.language_reliability <= 1.0
+        assert tuple(detect_language("one")) == (False, False, "un", 0.0)
+        assert tuple(detect_language(None)) == (False, False, "un", 0.0)
+        assert tuple(detect_language("bad" + chr(0) + " control text")) == (False, False, "un", 0.0)
+
+    def test_detect_language_returns_unknown_for_combining_marks_only_text(self):
+        # str.isalpha counts general-category Letter (L*) characters only, so a
+        # text whose alphabetic-looking characters are all combining vowel signs
+        # (Mn, Other_Alphabetic) hits the zero-isalpha early exit. This is the
+        # Python reference behavior mirrored by the Rust tests in
+        # s2and_rust/src/language_detection.rs.
+        detection = detect_language("\u093f\u0941 \u093f")
+        assert detection.is_reliable is False
+        assert detection.is_english is False
+        assert detection.predicted_language == "un"
+        assert detection.language_reliability == 0.0
+
+    def test_detect_language_keeps_cld2_unreliable_known_result(self):
+        # Real CLD2 output (pycld2 at a11efe26 gave the same): known language, not reliable, so
+        # the percentage CLD2 reports must not leak into language_reliability.
+        assert tuple(detect_language("Biotechnology에서 배우는 교훈")) == (
+            False,
+            False,
+            "ko",
+            0.0,
         )
-        assert cosine_sim(np.zeros(1000), random_vec_2) == 0
 
-    def test_get_text_ngrams(self):
-        assert Counter() == get_text_ngrams(None)
-        assert Counter() == get_text_ngrams("the")
-        assert Counter(
-            [
-                "hell",
-                "ello",
-                "hel",
-                "ell",
-                "llo",
-                "he",
-                "el",
-                "ll",
-                "lo",
-                "wor",
-                "wo",
-                "or",
-            ]
-        ) == get_text_ngrams("hello wor")
-        assert Counter(
-            [
-                "hell",
-                "ello",
-                "hel",
-                "ell",
-                "llo",
-                "he",
-                "el",
-                "ll",
-                "lo",
-                "wor",
-                "wo",
-                "or",
-                "h",
-                "e",
-                "l",
-                "l",
-                "o",
-                "w",
-                "o",
-                "r",
-            ]
-        ) == get_text_ngrams("hello wor", use_unigrams=True)
+    def test_detect_language_reads_titles_as_plain_text(self):
+        # HTML mode would drop the bracketed words and read English, or decode the entities and
+        # read French; plain-text mode (pycld2 isPlainText=True at a11efe26) gives these.
+        assert tuple(detect_language("<la des les une pour avec dans> deep learning")) == (True, False, "fr", 0.97)
+        assert tuple(detect_language("&eacute;tude de la r&eacute;sistance des mat&eacute;riaux composites")) == (
+            False,
+            False,
+            "un",
+            0.0,
+        )
 
-    def test_get_text_ngrams_words(self):
-        assert Counter() == get_text_ngrams_words(None)
-        assert Counter() == get_text_ngrams_words("the")
-        assert Counter(
-            [
-                "quick green fox",
-                "green fox jumped",
-                "quick green",
-                "green fox",
-                "fox jumped",
-                "quick",
-                "green",
-                "fox",
-                "jumped",
-            ]
-        ) == get_text_ngrams_words("the quick green fox jumped")
-
-    def test_equal(self):
-        assert np.isnan(equal(None, None))
-        assert np.isnan(equal("", ""))
-        assert np.isnan(equal("-", "text"))
-        assert 1 == equal("text", "text")
-        assert 0 == equal("text", "hi")
-
-    def test_equal_middle(self):
-        assert np.isnan(equal_middle(None, None))
-        assert np.isnan(equal_middle("", ""))
-        assert np.isnan(equal_middle("a", ""))
-        assert 0 == equal_middle("a", "b")
-        assert 1 == equal_middle("a", "a")
-        assert 1 == equal_middle("a", "as")
-        assert 0 == equal_middle("as", "af")
-        assert 1 == equal_middle("as", "as")
-
-    def test_equal_initial(self):
-        assert np.isnan(equal_initial(None, None))
-        assert np.isnan(equal_initial("", ""))
-        assert np.isnan(equal_initial("a", ""))
-        assert 0 == equal_initial("a", "b")
-        assert 1 == equal_initial("a", "a")
-        assert 1 == equal_initial("a", "as")
-
-    def test_counter_jaccard(self):
-        assert np.isnan(counter_jaccard(Counter(), Counter()))
-        self.assertAlmostEqual(4 / 6, counter_jaccard(Counter([1, 2, 3, 4, 5]), Counter([1, 2, 3, 4, 6])))
-        self.assertAlmostEqual(4 / 7, counter_jaccard(Counter([1, 2, 3, 4, 5, 5]), Counter([1, 2, 3, 4, 6])))
-
-    def test_jaccard(self):
-        assert np.isnan(jaccard(set(), set()))
-        self.assertAlmostEqual(4 / 6, jaccard({1, 2, 3, 4, 5}, {1, 2, 3, 4, 6}))
-        self.assertAlmostEqual(4 / 6, jaccard({1, 2, 3, 4, 5}, {1, 2, 3, 4, 6}))
-
-    def test_compute_block(self):
-        assert "" == compute_block("")
-        assert "text" == compute_block("text")
-        assert "t text" == compute_block("tony text")
-
-    def test_diff(self):
-        assert np.isnan(diff(None, None))
-        assert 5 == diff(10, 5)
-        assert 5 == diff(5, 10)
-
-    def test_name_counts(self):
-        nc1 = NameCounts(first=5, first_last=100, last=10, last_first_initial=200)
-        nc2 = NameCounts(first=4, first_last=99, last=11, last_first_initial=201)
-        assert [4, 99, 10, 200, 5, 100] == name_counts(nc1, nc2)
-
-    def test_detect_language(self):
-        text = "Genetic behavior of resistance to the beet cyst as a way to enchant"
-        is_reliable, is_english, predicted_language = detect_language(text)
-        assert is_reliable is True
-        assert is_english is True
-        assert predicted_language == "en"
+    def test_detect_language_rejects_noncharacters_like_pycld2(self):
+        title = "Deep learning methods for medical image segmentation"
+        assert detect_language(title).predicted_language == "en"
+        for character in ("﷐", "﷯", "￾", "￿", "\U0001fffe", "\U0010ffff"):
+            assert tuple(detect_language(f"{title} {character}")) == (False, False, "un", 0.0)
+            assert tuple(detect_language(character)) == (False, False, "un", 0.0)
 
 
-def test_fasttext_model_lazy_load_is_thread_safe(monkeypatch):
-    import s2and.text as text_module
+def test_native_unexpected_error_propagates(monkeypatch):
+    import s2and.text.normalize as normalize_module
 
-    fake_model = object()
-    load_calls = {"count": 0}
-    load_calls_lock = threading.Lock()
-    start_event = threading.Event()
-    outputs: list[object | None] = []
+    class _Native:
+        @staticmethod
+        def detect_language(_text: str | None) -> tuple[bool, str, float]:
+            raise TypeError("bad detector state")
 
-    def _fake_load_model(_path: str):
-        with load_calls_lock:
-            load_calls["count"] += 1
-        time.sleep(0.05)
-        return fake_model
+    monkeypatch.setattr(normalize_module, "_native", lambda: _Native())
 
-    def _worker() -> None:
-        start_event.wait(timeout=2.0)
-        outputs.append(text_module._get_fasttext_model())
-
-    monkeypatch.setattr(text_module.fasttext, "load_model", _fake_load_model)
-    monkeypatch.setattr(text_module, "cached_path", lambda path: path)
-    monkeypatch.setattr(text_module, "FASTTEXT_PATH", "dummy_model_path.bin")
-    text_module.set_fasttext_loading_enabled(True)
-    text_module._FASTTEXT_MODEL = None
-    text_module._FASTTEXT_MODEL_INITIALIZED = False
-
-    threads = [threading.Thread(target=_worker) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    start_event.set()
-    for thread in threads:
-        thread.join(timeout=3.0)
-
-    assert load_calls["count"] == 1
-    assert len(outputs) == 8
-    assert all(model is fake_model for model in outputs)
-
-
-def test_fasttext_skip_overrides_cached_model():
-    import s2and.text as text_module
-
-    text_module_any = cast(Any, text_module)
-    text_module_any.set_fasttext_loading_enabled(True)
-    text_module_any._FASTTEXT_MODEL = object()
-    text_module_any._FASTTEXT_MODEL_INITIALIZED = True
-    text_module_any.set_fasttext_loading_enabled(False)
-
-    assert text_module_any._get_fasttext_model() is None
-    assert text_module_any._FASTTEXT_MODEL is None
-
-
-def test_fasttext_skip_env_prevents_loading(monkeypatch):
-    import s2and.text as text_module
-
-    text_module_any = cast(Any, text_module)
-    load_calls = {"count": 0}
-
-    def _fake_load_model(_path: str):
-        load_calls["count"] += 1
-        return object()
-
-    monkeypatch.setenv("S2AND_SKIP_FASTTEXT", "1")
-    monkeypatch.setattr(text_module.fasttext, "load_model", _fake_load_model)
-    monkeypatch.setattr(text_module, "cached_path", lambda path: path)
-    text_module_any.set_fasttext_loading_enabled(True)
-    text_module_any._FASTTEXT_MODEL = object()
-    text_module_any._FASTTEXT_MODEL_INITIALIZED = True
-
-    assert text_module_any._get_fasttext_model() is None
-    assert text_module_any._FASTTEXT_MODEL is None
-    assert load_calls["count"] == 0
-
-
-def test_fasttext_can_reenable_after_skip_env(monkeypatch):
-    import s2and.text as text_module
-
-    fake_model = object()
-    load_calls = {"count": 0}
-
-    def _fake_load_model(_path: str):
-        load_calls["count"] += 1
-        return fake_model
-
-    monkeypatch.setattr(text_module.fasttext, "load_model", _fake_load_model)
-    monkeypatch.setattr(text_module, "cached_path", lambda path: path)
-    monkeypatch.setattr(text_module, "FASTTEXT_PATH", "dummy_model_path.bin")
-    text_module.set_fasttext_loading_enabled(True)
-    text_module._FASTTEXT_MODEL = None
-    text_module._FASTTEXT_MODEL_INITIALIZED = False
-
-    monkeypatch.setenv("S2AND_SKIP_FASTTEXT", "1")
-    assert text_module._get_fasttext_model() is None
-
-    monkeypatch.setenv("S2AND_SKIP_FASTTEXT", "0")
-    text_module.set_fasttext_loading_enabled(True)
-
-    assert text_module._get_fasttext_model() is fake_model
-    assert load_calls["count"] == 1
-
-
-def test_fasttext_enable_preserves_loaded_model(monkeypatch):
-    import s2and.text as text_module
-
-    fake_model = object()
-    load_calls = {"count": 0}
-
-    def _fake_load_model(_path: str):
-        load_calls["count"] += 1
-        return fake_model
-
-    monkeypatch.setattr(text_module.fasttext, "load_model", _fake_load_model)
-    monkeypatch.setattr(text_module, "cached_path", lambda path: path)
-    monkeypatch.setattr(text_module, "FASTTEXT_PATH", "dummy_model_path.bin")
-    text_module.set_fasttext_loading_enabled(True)
-    text_module._FASTTEXT_MODEL = None
-    text_module._FASTTEXT_MODEL_INITIALIZED = False
-
-    assert text_module._get_fasttext_model() is fake_model
-    text_module.set_fasttext_loading_enabled(True)
-
-    assert text_module._get_fasttext_model() is fake_model
-    assert load_calls["count"] == 1
-
-
-def test_fasttext_failed_load_remains_negative_cached_after_reenable(monkeypatch):
-    import s2and.text as text_module
-
-    load_calls = {"count": 0}
-
-    def _raise_os_error(_path: str):
-        load_calls["count"] += 1
-        raise OSError("missing model")
-
-    monkeypatch.setattr(text_module.fasttext, "load_model", _raise_os_error)
-    monkeypatch.setattr(text_module, "cached_path", lambda path: path)
-    monkeypatch.delenv("S2AND_SKIP_FASTTEXT", raising=False)
-    text_module.set_fasttext_loading_enabled(True)
-    text_module._FASTTEXT_MODEL = None
-    text_module._FASTTEXT_MODEL_INITIALIZED = False
-    text_module._FASTTEXT_LOAD_FAILED = False
-
-    assert text_module._get_fasttext_model() is None
-    assert text_module._get_fasttext_model() is None
-    text_module.set_fasttext_loading_enabled(True)
-    assert text_module._get_fasttext_model() is None
-
-    assert load_calls["count"] == 1
-
-
-def test_fasttext_unexpected_load_error_propagates(monkeypatch):
-    import s2and.text as text_module
-
-    def _raise_type_error(_path: str):
-        raise TypeError("bad monkeypatch")
-
-    monkeypatch.setattr(text_module.fasttext, "load_model", _raise_type_error)
-    monkeypatch.setattr(text_module, "cached_path", lambda path: path)
-    monkeypatch.delenv("S2AND_SKIP_FASTTEXT", raising=False)
-    text_module.set_fasttext_loading_enabled(True)
-    text_module._FASTTEXT_MODEL = None
-    text_module._FASTTEXT_MODEL_INITIALIZED = False
-
-    with pytest.raises(TypeError, match="bad monkeypatch"):
-        text_module._get_fasttext_model()
-
-
-def test_cld2_unexpected_error_propagates(monkeypatch):
-    import s2and.text as text_module
-
-    monkeypatch.setenv("S2AND_SKIP_FASTTEXT", "1")
-
-    def _raise_type_error(_text: str):
-        raise TypeError("bad cld2 state")
-
-    monkeypatch.setattr(text_module.cld2, "detect", _raise_type_error)
-
-    with pytest.raises(TypeError, match="bad cld2 state"):
+    with pytest.raises(TypeError, match="bad detector state"):
         detect_language("hello world")
 
 
-@pytest.mark.parametrize("uppercase", [False, True])
-def test_detect_language_fasttext_with_numpy2(tmp_path, monkeypatch, uppercase):
-    import s2and.text as text_module
+def test_email_prefix_suffix_keeps_lone_surrogates_and_errors():
+    # Lone surrogates (from escaped JSON) cannot cross into Rust; the forward keeps them in the parts.
+    assert email_prefix_suffix("\ud800@X") == ("\ud800", "x")
+    assert email_prefix_suffix("Jo\ud800hn.\udfff@Ex.org") == ("jo\ud800hn.\udfff", "ex.org")
+    assert email_prefix_suffix("\ud800 @x.org") == (None, None)
+    # A stand-in already present in the email does not collide with the surrogate's stand-in.
+    assert email_prefix_suffix("\U000f0000\ud800@x.org") == ("\U000f0000\ud800", "x.org")
+    with pytest.raises(AttributeError):
+        email_prefix_suffix(None)  # type: ignore[arg-type]
 
-    training = tmp_path / "language.txt"
-    training.write_text("__label__en This is a paper about scientific research\n" * 5)
-    model = text_module.fasttext.train_supervised(input=str(training), minCount=1, epoch=1, thread=1, verbose=0)
-    monkeypatch.setattr(text_module, "_get_fasttext_model", lambda: model)
-    title = "This is a paper about scientific research and experimental methods"
-    if uppercase:
-        title = title.upper()
-    assert text_module.detect_language(title) == (True, True, "en")
+
+def test_email_parts_keep_string_like_inputs_and_surrogate_order() -> None:
+    from collections import UserString
+
+    import pytest
+
+    from s2and.text import email_prefix_suffix
+
+    assert email_prefix_suffix(UserString("Jo.Hn@Ex.ORG.")) == ("jo.hn", "ex.org")
+    with pytest.raises(AttributeError):
+        email_prefix_suffix(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        email_prefix_suffix(b"a@b")  # type: ignore[arg-type]
+    # Surrogates come back in order, even when the email already holds the first stand-in.
+    assert email_prefix_suffix("a\ud800b\udfff@x\ud801y") == ("a\ud800b\udfff", "x\ud801y")
+    assert email_prefix_suffix(chr(0xF0000) + "\ud800@X") == (chr(0xF0000) + "\ud800", "x")

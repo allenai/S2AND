@@ -10,8 +10,8 @@ after checking the validation blocks. The incremental linker has its own
 Follow the [reproduction guide](reproduce.md) for commands and published inputs
 and the [release process](release.md) for model acceptance and publication.
 To refit 1.5, use the [frozen inputs and commands](reproduce.md).
-Install the `train` extra for pairwise hyperparameter search and the `plots`
-extra for evaluation plots (`uv sync --extra train --extra plots`).
+Use `uv sync --extra train` for data splits, fitting, and pairwise evaluation.
+For SHAP and evaluation plots, `uv sync --extra plots` includes the training dependencies.
 
 ## Build a Rust-backed evaluation dataset
 

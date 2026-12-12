@@ -10,14 +10,6 @@ import os
 from os.path import join
 
 import numpy as np
-from sklearn.metrics import (
-    auc,
-    average_precision_score,
-    precision_recall_curve,
-    precision_recall_fscore_support,
-    roc_auc_score,
-    roc_curve,
-)
 
 from s2and.data import _resolve_signature_splits
 from s2and.metrics import (
@@ -306,6 +298,13 @@ def pairwise_eval(
 
     import matplotlib.pyplot as plt
     import seaborn as sns
+    from sklearn.metrics import (
+        auc,
+        average_precision_score,
+        precision_recall_curve,
+        precision_recall_fscore_support,
+        roc_curve,
+    )
 
     with sns.axes_style("darkgrid"), sns.plotting_context("talk"), sns.color_palette("deep"):
         # plot AUROC
@@ -404,6 +403,8 @@ def pairwise_probability_metrics(
             present.
         RuntimeError: If any computed metric is non-finite.
     """
+
+    from sklearn.metrics import average_precision_score, precision_recall_fscore_support, roc_auc_score
 
     y = np.asarray(labels).reshape(-1)
     main = np.asarray(main_positive, dtype=np.float64).reshape(-1)

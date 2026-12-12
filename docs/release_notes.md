@@ -2,6 +2,12 @@
 
 ## Unreleased (data release 1.5)
 
+- Native prediction now installs without scikit-learn, Python LightGBM, pandas, or setuptools.
+  Install the `train` extra for fitting, dataset splits, and pairwise metrics, or `plots` for
+  training and plotting. PyArrow 26.0.1 or newer in the 26.x series includes the bundled
+  Brotli fix for [CVE-2026-111497](https://github.com/apache/arrow/issues/55165).
+  Linux PyArrow wheels require glibc 2.28 or newer. See [installation](install.md).
+
 - Bundle packaging resolves request datasets from the frozen linker task manifest. Remove
   `--requests-root` from packaging commands. In `pairwise/model_plan.json`, the augmented
   `heldout_pairs.path` must resolve to `augmented/test_pairs.json` beside the plan.

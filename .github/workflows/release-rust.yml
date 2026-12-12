@@ -253,12 +253,15 @@ jobs:
         if: matrix.platform.name == 'manylinux2014-x86_64'
         shell: bash
         run: |
-          smoke_venv="$RUNNER_TEMP/s2and-wheel-smoke"
-          uv venv --python 3.11 "$smoke_venv"
-          uv pip install --python "$smoke_venv/bin/python" dist/*-cp311-*.whl
+          wheel="$(realpath dist/*-cp311-*.whl)"
+          smoke="$GITHUB_WORKSPACE/scripts/release/verification/smoke_installed_incremental_arrow.py"
+          fixture="$RUNNER_TEMP/s2and-fixture"
           cd "$RUNNER_TEMP"
-          "$smoke_venv/bin/python" -I \
-            "$GITHUB_WORKSPACE/scripts/release/verification/smoke_installed_incremental_arrow.py"
+          # Only the fixture builder needs the Python training stack.
+          uv run --isolated --no-project --python 3.11 --with "${wheel}[train]" \
+            python -I "$smoke" --work-dir "$fixture"
+          uv run --isolated --no-project --python 3.11 --with "$wheel" \
+            python -I "$smoke" predict-synthetic "$fixture"
 
       - uses: actions/upload-artifact@v6
         with:

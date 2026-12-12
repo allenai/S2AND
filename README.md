@@ -36,8 +36,9 @@ cd S2AND
 uv sync
 ```
 
-`uv sync` builds the native extension from `s2and_rust/`.
-`uv sync --extra train` adds the training dependencies.
+`uv sync` builds the native extension from `s2and_rust/` and installs the prediction runtime.
+On Linux, PyArrow wheels require glibc 2.28 or newer.
+`uv sync --extra train` adds the dependencies for training and pairwise evaluation.
 `uv sync --extra dev` also installs the training, plotting, test, and lint tools.
 See [installation prerequisites](docs/install.md) for operating-system dependencies and build recovery.
 

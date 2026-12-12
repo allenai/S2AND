@@ -13,7 +13,7 @@ def test_clean_interpreter_import_boundaries() -> None:
     Stages are ordered so earlier imports never mask later sys.modules checks:
     1. incremental_linking modules must not import scripts, s2and.model, or training packages;
     2. arrow_string_array must not import pandas;
-    3. s2and.eval must not eagerly load seaborn, matplotlib.pyplot, or hyperopt;
+    3. inference datasets and clustering metrics must work without the training or plotting extras;
     4. importing s2and.production_model and reloading s2and.eval must preserve caller matplotlib.rcParams;
     5. reproduction CLI scripts must import without optional extras (orjson, boto3, duckdb, ijson).
     """
@@ -49,10 +49,21 @@ def test_clean_interpreter_import_boundaries() -> None:
         empty = arrow_string_array([])
         assert "pandas" not in sys.modules, "arrow_string_array imported pandas"
 
-        # 3. Evaluation import skips plotting & hyperopt before matplotlib is loaded
+        # 3. Inference has no pair tables, and cluster metrics need no pairwise estimators.
         assert "matplotlib" not in sys.modules
+        from s2and.data import ANDData
+
+        ANDData(
+            signatures="tests/dummy/signatures.json",
+            papers="tests/dummy/papers.json",
+            name="inference",
+            mode="inference",
+            name_counts_index=None,
+            name_tuples=set(),
+            preprocess=False,
+        )
         eval_mod = importlib.import_module("s2and.eval")
-        forbidden_eval = ["seaborn", "matplotlib.pyplot", "hyperopt"]
+        forbidden_eval = ["seaborn", "matplotlib.pyplot", "hyperopt", "sklearn", "pandas", "lightgbm"]
         loaded = [name for name in forbidden_eval if name in sys.modules]
         assert not loaded, f"Unexpected import dependencies: {loaded}"
 

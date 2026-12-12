@@ -7,9 +7,8 @@ import json
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import lightgbm as lgb
 import numpy as np
 import pyarrow as pa
 
@@ -32,6 +31,9 @@ from s2and.production_bundle_contract import CALIBRATED_EPS_CALIBRATION
 from s2and.production_model import canonical_artifact_hashes, load_production_model, pairwise_bundle_binding
 from s2and.runtime import build_runtime_context
 
+if TYPE_CHECKING:
+    import lightgbm as lgb
+
 SMOKE_TOTAL_RAM_BYTES = 8 * 1024**3
 
 
@@ -46,6 +48,8 @@ def _release_dataset(data_root: Path, dataset: str) -> tuple[Path, str]:
 
 
 def _fit_binary_classifier(width: int, *, seed: int) -> lgb.LGBMClassifier:
+    import lightgbm as lgb
+
     rng = np.random.default_rng(seed)
     matrix = rng.normal(size=(32, width))
     labels = np.asarray([0, 1] * 16, dtype=np.int8)
@@ -172,12 +176,16 @@ def _write_synthetic_bundle(root: Path, *, release_version: str = "1.3") -> Path
 
 def run_smoke(root: Path) -> dict[str, Any]:
     root.mkdir(parents=True, exist_ok=True)
-    bundle_dir = _write_synthetic_bundle(root)
-    arrow_root = root / "arrow"
-    _write_arrow_request(arrow_root)
-    clusterer = load_production_model(bundle_dir)
+    _write_synthetic_bundle(root)
+    _write_arrow_request(root / "arrow")
+    return _predict_synthetic(root)
+
+
+def _predict_synthetic(root: Path) -> dict[str, Any]:
+    """Replay a training environment's fixture with only the installed runtime."""
+    clusterer = load_production_model(root / "production_model")
     clusterer.n_jobs = 1
-    with ArrowDataset.open(arrow_root) as arrow_dataset:
+    with ArrowDataset.open(root / "arrow") as arrow_dataset:
         bulk_summary = _bulk_smoke_summary(
             clusterer,
             arrow_dataset,
@@ -326,6 +334,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", dest="synthetic_work_dir", type=Path, default=None)
     commands = parser.add_subparsers(dest="command")
+    predict = commands.add_parser("predict-synthetic", help="Check a runtime-only install with the --work-dir fixture.")
+    predict.add_argument("root", type=Path)
     release = commands.add_parser(
         "release-candidate",
         help="Exercise an already-downloaded complete model and data root.",
@@ -346,6 +356,13 @@ def main(argv: Iterable[str] | None = None) -> None:
             dataset=args.dataset,
             signature_ids=args.signature_ids,
         )
+    elif args.command == "predict-synthetic":
+        from importlib.util import find_spec
+
+        installed = [name for name in ("lightgbm", "sklearn", "pandas", "hyperopt") if find_spec(name)]
+        if installed:
+            raise RuntimeError(f"Runtime-only smoke requires a clean environment without {installed}")
+        summary = _predict_synthetic(args.root)
     elif args.synthetic_work_dir is not None:
         summary = run_smoke(args.synthetic_work_dir)
     else:

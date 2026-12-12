@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 import json
 import pickle
 import re
@@ -193,13 +194,14 @@ def _convert(
     tmp_path: Path,
     sources: RuntimeDatasetSources,
     *,
+    redact_emails: bool = True,
     overwrite: bool = False,
     name_counts_index_root: Path | None = None,
     skip_name_counts_index: bool = True,
 ) -> dict[str, Any]:
     output_root = tmp_path / "out"
     return convert_to_arrow.convert_runtime_dataset_to_arrow(
-        redact_emails=True,
+        redact_emails=redact_emails,
         sources=sources,
         output_dir=output_root / sources.dataset,
         root_manifest_dir=output_root,
@@ -260,6 +262,24 @@ def signature_sources(tmp_path: Path, source_templates: Path) -> RuntimeDatasetS
     source_dir = tmp_path / "source" / "dummy"
     copy_template(source_templates / "dummy", source_dir)
     return convert_to_arrow.benchmark_dataset_sources(source_dir.parent, "dummy")
+
+
+def test_private_prediction_conversion_needs_no_training_or_publication_extras(
+    tmp_path: Path, signature_sources: RuntimeDatasetSources, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The JSON prediction tutorial supplies no pair labels and never publishes its temporary files.
+    original_import = builtins.__import__
+
+    def without_extras(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name in {"pandas", "scripts.common.email_redaction"}:
+            raise ModuleNotFoundError(name, name=name)
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_extras)
+    manifest = _convert(tmp_path, signature_sources, redact_emails=False)
+    path = tmp_path / "out" / "dummy" / manifest["paths"]["signatures"]
+    with pa.ipc.open_file(path) as reader:
+        assert reader.read_all()["signature_id"].to_pylist() == ["s1"]
 
 
 def test_generic_root_updates_reject_published_roots(tmp_path: Path) -> None:

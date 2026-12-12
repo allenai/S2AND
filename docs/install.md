@@ -5,6 +5,9 @@ This document covers the fuller install and setup options for S2AND.
 ## Requirements
 
 - Python `3.11`, `3.12`, or `3.13`
+- On Linux, glibc 2.28 or newer for the PyArrow wheels used by this checkout.
+  S2AND's native extension still targets glibc 2.17. Installing the complete
+  runtime on an older system or on musl requires a separate PyArrow build.
 - [`uv`](https://docs.astral.sh/uv/getting-started/installation/)
 - Rust, if you are working from a source checkout or building the native extension from source:
   [`rustup`](https://www.rust-lang.org/tools/install)
@@ -51,8 +54,9 @@ Install repo dependencies into the project environment (`.venv`), building
 the Rust extension:
 
 ```bash
-uv sync               # runtime
-uv sync --extra train # runtime plus training (hyperparameter search)
+uv sync               # prediction and clustering metrics
+uv sync --extra train # training, data splitting, and pairwise metrics
+uv sync --extra plots # training plus evaluation plots
 uv sync --extra dev   # runtime plus training, plots, and the test, lint, and build tools
 ```
 
@@ -76,8 +80,10 @@ uv sync --active --extra dev
 
 The `dev` extra includes everything the tests need. You can install each of the other extras on its own.
 
-- `train` installs `hyperopt` for [pairwise hyperparameter search](training.md).
-- `plots` installs `matplotlib`, `seaborn`, `shap`, and `pillow` for the plots of `s2and.eval.pairwise_eval` and the plotting scripts.
+- `train` installs LightGBM, pandas, scikit-learn, and Hyperopt for [training and evaluation](training.md).
+  Use it for fixed-parameter fits, data splits, pair tables, pairwise metrics, and access to the Python `booster_`.
+  The lockfile selects scikit-learn 1.9.1 on Python 3.11 and 1.10.0 on Python 3.12 and 3.13.
+- `plots` includes `train` and adds `matplotlib`, `seaborn`, `shap`, and `pillow` for `s2and.eval.pairwise_eval` and the plotting scripts.
 - `orcid-counts` installs `orjson` for [ORCID prefix counts](../scripts/intake/counts/generate_orcid_name_prefix_counts.py).
 - `author-counts` installs `boto3` and `duckdb` for [Athena author counts](../scripts/intake/counts/generate_author_counts_from_athena.py).
 

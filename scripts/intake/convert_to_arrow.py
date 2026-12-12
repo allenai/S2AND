@@ -469,10 +469,6 @@ def _validated_fixed_pair_labels(
             fixed-pair contract.
     """
 
-    import pandas as pd
-
-    from s2and.data import _map_fixed_pair_labels
-
     candidates = {
         "train_pairs": sources.train_pairs_path,
         "val_pairs": sources.val_pairs_path,
@@ -481,6 +477,11 @@ def _validated_fixed_pair_labels(
     present = {key: path for key, path in candidates.items() if path is not None}
     if not present:
         return {}
+
+    import pandas as pd
+
+    from s2and.data import _map_fixed_pair_labels
+
     augmented_test_json = sources.dataset == "augmented" and (sources.source_dir / "test_pairs.json").is_file()
     if "train_pairs" not in present or ("test_pairs" not in present and not augmented_test_json):
         raise ValueError(
@@ -845,10 +846,6 @@ def convert_runtime_dataset_to_arrow(
         write_raw_arrow_batch_lookup_indexes,
     )
     from scripts.common.arrow_conversion_helpers import write_raw_planner_arrow_from_anddata
-    from scripts.common.email_redaction import (
-        redact_source_tree,
-        scan_tree_for_plaintext_emails,
-    )
 
     dataset_name = sources.dataset
     if selected_embedding not in {"specter", "specter2"}:
@@ -967,6 +964,8 @@ def convert_runtime_dataset_to_arrow(
 
         email_counts: dict[str, int] = {}
         if redact_emails:
+            from scripts.common.email_redaction import redact_source_tree
+
             # The strict scan of the finished output, below, checks the redaction.
             email_counts = redact_source_tree(staging, scrub_free_text=True)
 
@@ -989,6 +988,8 @@ def convert_runtime_dataset_to_arrow(
         write_arrow_artifact_manifest(manifest, staging)
         write_conversion_provenance(staging, sources=provenance_sources, converter=converter)
         if redact_emails:
+            from scripts.common.email_redaction import scan_tree_for_plaintext_emails
+
             # Everything that will be published (tables, provenance with its source paths, retained
             # files) is scanned strictly as it will appear at the final path.
             findings = scan_tree_for_plaintext_emails(staging, max_findings=5, strict=True)

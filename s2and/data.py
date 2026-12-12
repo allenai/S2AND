@@ -1080,6 +1080,9 @@ class ANDData:
         -------
         either the loaded dataframe, or the passed in object
         """
+        if path_or_dataframe is None:
+            return None
+
         import pandas as pd
 
         if isinstance(path_or_dataframe, str):
@@ -1091,7 +1094,7 @@ class ANDData:
                 # Labels keep pandas' type inference, so a numeric 1.0 column still maps.
                 frame["label"] = read_csv(path_or_dataframe, sep=",", usecols=["label"])["label"]
             return frame
-        if path_or_dataframe is None or isinstance(path_or_dataframe, pd.DataFrame):
+        if isinstance(path_or_dataframe, pd.DataFrame):
             return path_or_dataframe
         raise TypeError(f"Expected dataframe path or DataFrame, got {type(path_or_dataframe)}")
 

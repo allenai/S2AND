@@ -154,8 +154,8 @@ Hyperopt modules. Pure clustering metrics live in `s2and.metrics` and are also
 importable from `s2and.eval`. Evaluation loads plotting libraries
 when rendering and scopes its plot styling to that operation.
 
-Pairwise hyperparameter search loads Hyperopt on demand. Genie loads only when
-its subblocking algorithm is used.
+Pairwise metrics load scikit-learn on demand. Pairwise hyperparameter search
+loads Hyperopt on demand. Both are part of the `train` extra.
 
 ### Prediction state ownership
 

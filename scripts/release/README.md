@@ -45,7 +45,8 @@ Regenerate it only when the source or canonical rules change.
 
 The release workflow builds the source distribution and wheels, checks their inventories and
 licenses, and exercises the native API on every wheel. Python 3.11 covers a source install and a
-full bulk and incremental prediction smoke on the Linux x86-64 wheel.
+full bulk and incremental prediction smoke on the Linux x86-64 wheel. The workflow builds a
+synthetic bundle with the `train` extra, then replays it in a clean runtime-only environment.
 For a local packaging rehearsal, build one source distribution and one wheel for the local platform.
 Set `$DistRoot` to a fresh external directory for an asset-only check.
 Run from the repository root so Maturin reads `[tool.maturin]` in `pyproject.toml`.

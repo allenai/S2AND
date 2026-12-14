@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import subprocess
+import sys
 from importlib import import_module
 from types import SimpleNamespace
 
@@ -78,3 +80,63 @@ def test_json_built_datasets_are_rejected_at_featurization_boundaries() -> None:
         runtime.require_arrow_backed_dataset(SimpleNamespace(arrow_dataset=None), "unit_test")
     with pytest.raises(ValueError, match="convert_to_arrow"):
         runtime.require_arrow_backed_dataset(SimpleNamespace(), "unit_test")
+
+
+def test_short_lived_threads_can_load_and_use_rust_extension() -> None:
+    """First-importing `_s2and_rust` on a thread that exits must not crash later threads.
+
+    mimalloc v3 tears down `theap_main` when the dlopen thread exits and segfaults in
+    `_mi_subproc` once a subsequent thread reuses that pthread id; pinning mimalloc v2
+    keeps `_mi_heap_main` intact.
+    """
+    script = "\n".join(
+        [
+            "from concurrent.futures import ThreadPoolExecutor",
+            "import numpy as np",
+            "from s2and.runtime import load_s2and_rust_extension",
+            "",
+            'MODEL = """tree',
+            "version=v3",
+            "num_class=1",
+            "num_tree_per_iteration=1",
+            "label_index=0",
+            "max_feature_idx=1",
+            "objective=binary sigmoid:1",
+            "feature_names=Column_0 Column_1",
+            "feature_infos=[0:1] [0:1]",
+            "tree_sizes=220",
+            "",
+            "Tree=0",
+            "num_leaves=2",
+            "num_cat=0",
+            "split_feature=0",
+            "split_gain=1",
+            "threshold=0.5",
+            "decision_type=2",
+            "left_child=-1",
+            "right_child=-2",
+            "leaf_value=-1 1",
+            "leaf_weight=1 1",
+            "leaf_count=1 1",
+            "internal_value=0",
+            "internal_weight=2",
+            "internal_count=2",
+            "is_linear=0",
+            "shrinkage=1",
+            "",
+            "end of trees",
+            '"""',
+            "",
+            "def run(n, num_threads):",
+            "    ext = load_s2and_rust_extension()",
+            "    booster = ext.RustLightGBMBooster.from_string(MODEL)",
+            "    probs = booster.predict_proba_positive(np.zeros((n, 2), dtype=np.float64), num_threads=num_threads)",
+            "    assert probs.shape == (n,)",
+            "",
+            "for n, threads in [(2, 1), (1000, 1), (1000, 2), (1000, 1), (512, 4)]:",
+            "    with ThreadPoolExecutor(1) as pool:",
+            "        pool.submit(run, n, threads).result()",
+        ]
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, f"returncode={result.returncode}\nstdout={result.stdout}\nstderr={result.stderr}"

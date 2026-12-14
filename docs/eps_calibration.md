@@ -1,88 +1,234 @@
-# Giant-block EPS review
+# EPS calibration and paired clustering evaluation
 
-For 1.5, a routine release pins EPS at 0.38. Run the standalone `sweep_eps_on_linking_gold.py` when
-an upgrade may move EPS, or to replay full-block assignments for the acceptance card. Then use
-`apply_reviewed_eps.py` to stamp the complete model.
-[Production EPS review](v15_training_design.md#review-production-eps) · [Release runbook](release.md#stage-2-train-review-and-stamp)
+For the earlier development screen, go to [Compare frozen fits](#compare-frozen-fits).
+Use the full sweep after [fitting the linker](release.md#fit-the-linker). The candidate starts with
+a training cut and provisional gates. Return to [the runbook](release.md#replay-both-arms)
+with a reviewed complete bundle. The 1.4 cut of 0.38 is historical.
 
 ## Freeze the inputs
 
-Use a complete calibrated candidate model, an Arrow collection that directly declares each
-calibration dataset, and the frozen block-role assignments. Pass the identity evidence manifest
-for ledger-backed assignments. `--role` names the frozen role every dataset must hold: `eps_cal`
-(the default) to choose a moved EPS, `dev_test` for upgrade experiments, or `final_test` for the one
-sealed look. A `final_test` run takes exactly one `--eps-values` value. The sweep never scores `fit_pool`.
-The identity ledger supplies eligible ORCID labels and excludes records assigned to other roles from scoring.
+Use the shell variables from [preparation](release.md#stage-1-prepare). Freeze `GRID`, a Bash
+array of at least two distinct cuts strictly above 0.32 and at most 1, and the rule for extending
+or refining it before drawing any cutoff judgments. Freeze `SNAPSHOT_YEAR` from the export date,
+`RECENT_YEARS` as a positive number of whole publication years and `CUTOFF_DESIGN` as the
+[cutoff design file](judged_bank.md#capture-production-decisions).
 
-The primary B3 curve uses repeated ORCID identities. The singleton-inclusive curve adds
-one-record identities and reveals additional merge errors. Unknown identities still participate
-in clustering. ORCIDs stay hidden from pairwise features, constraints, subblocking, and linker attachment.
+Check the year histogram of each `gate_thresh` block before registering the simulation.
+`--recent-years` selects the newest distinct years **within each block** through the required
+`--max-year`. Later and undated records enter neither seeds nor queries. Inspect `future_dated`,
+`undated`, `held_out_years` and counts per year. A sparse year within the window still counts
+as a whole year. Keep the ceiling and window fixed across checkpoints and any redraw. Rebuild
+old simulations lacking a ceiling before starting a new study.
+
+The sweep reads the full `eps_cal` role. It hides ORCIDs during pair scoring, subblocking,
+constraints and linker attachment. Keep every unknown signature in the request. The ledger
+determines which mentions can contribute to scores. The commands below never read `final_test`.
 
 ## Run the sweep
 
-Set `$Dataset` to a dataset key matching `--role` (`eps_cal`, `dev_test`, or `final_test`) from the Arrow root manifest and use fresh output directories. Set `$N` and `$RamBytes` to the approved allocations and `$BatchingThreshold` to the production limit.
+Inspect a plan first. For a bounded smoke, set `DATASET` to one calibration dataset and run the
+second command in its own directory. Smoke output cannot enter calibration.
 
-~~~powershell
-uv run --offline --no-sync python scripts/eps/sweep_eps_on_linking_gold.py `
-  --dataset $Dataset --arrow-root $ArrowRoot --model-path $Candidate `
-  --block-role-assignments $Roles --identity-evidence $Evidence `
-  --output-dir "$EpsRun/smoke/$Dataset" --route bulk `
-  --batching-threshold $BatchingThreshold --n-jobs $N --total-ram-bytes $RamBytes `
-  --max-subblocks 1 --subblock-selection smallest --compute-missing-dists --eps-values $Grid
+~~~bash
+INITIAL="$RUN/finalized/$BUNDLE"
+uv run --offline --no-sync python -m scripts.eps.evaluate_clustering sweep \
+  "${LEDGER[@]}" "${RESOURCES[@]}" --model-path "$INITIAL" --sweep-root "$RUN/plan" \
+  --eps-values "${GRID[@]}" --dry-run
+uv run --offline --no-sync python -m scripts.eps.sweep_eps_on_linking_gold \
+  "${LEDGER[@]}" "${RESOURCES[@]}" --dataset "$DATASET" --arrow-root "$LINKER/requests" \
+  --model-path "$INITIAL" --output-dir "$RUN/smoke" --route bulk \
+  --max-subblocks 1 --subblock-selection smallest --compute-missing-dists --eps-values "${GRID[@]}"
 ~~~
 
-Inspect the smoke log and plan. Use `--dry-run` with the production route to estimate subblock,
-signature, and pair counts. For the full sweep, use `--route production --compute-missing-dists
---allow-full-run`, remove the smoke limits, and set a fresh output directory. Use
-`--distance-cache-dir` to reuse compatible distances across grids. Plan and score hashes bind
-completed curves to their inputs. Keep the logs and process ID for a long run.
+After approval, perform the complete sweep and construct the two cutoff populations.
+The helper runs once with provisional gates and again after each reviewed change.
+Each invocation uses a fresh directory. Set the arrival window in UTC, inclusive start and
+exclusive end. Keep the same requests, quotas, seeds, batching threshold and grid throughout.
 
-The production route reuses native bulk linkage trees across EPS values before running block
-corrections and linker attachment. The candidate's close-pair bonus applies throughout the sweep.
-Use `plot_b3_eps_sweeps.py` to inspect `eps_b3.tsv` and `eps_b3_with_singletons.tsv`.
-`eps_b3_bulk_only.tsv` shows the production run before linker attachment.
-
-Both curves end with `total_clusters` and `total_signatures`, the predicted clusters and signatures of
-the full block at each EPS. Use them to match cluster counts between models. A bulk-route run without
-`--max-subblocks` clusters subblocks that hold no gold too, so the totals cover the full block. A
-`--max-subblocks` smoke run leaves both columns empty.
-
-## Compare two models
-
-Write full-block assignments with `--write-assignments` for both models on the same requests. Because
-per-dataset sweeps share the `assignments_eps_*.parquet` filename, build a `{"blocks": {block: file}}`
-manifest for each arm (or place `<block>.parquet` files in one directory) and score them with
-`compare_assignments.py`, which checks that both sides hold the exact frozen block set and signature IDs
-and reports the [acceptance card](release.md#acceptance-card) rows pooled and per freeze size band.
-
-~~~powershell
-uv run --offline --no-sync python -m scripts.eps.compare_assignments `
-  --candidate $CandidateManifest --incumbent $IncumbentManifest `
-  --identity-evidence $Evidence --block-role-assignments $Roles --role dev_test `
-  --arrow-root $ArrowRoot --output-json "$EpsRun/compare.json"
+~~~bash
+build_cutoff_frame() {
+  local model=$1 dir=$2
+  shift 2
+  local fit=("${LEDGER[@]}" --model-path "$model" --sweep-root "$dir/sweep")
+  local gate=("${LEDGER[@]}" "${RESOURCES[@]}" --model-path "$model"
+    --role gate_thresh --calibration "$dir/selection.json")
+  uv run --offline --no-sync python -m scripts.eps.evaluate_clustering sweep \
+    "${fit[@]}" "${RESOURCES[@]}" --eps-values "${GRID[@]}" --allow-full-run \
+    --distance-cache-dir "$RUN/calibration-distances"
+  uv run --offline --no-sync python -m scripts.eps.evaluate_clustering calibrate \
+    "${fit[@]}" --output-json "$dir/selection.json"
+  uv run --offline --no-sync python -m scripts.linker.replay "${gate[@]}" \
+    --incremental-requests "$INCREMENTAL_ROOT/gate_thresh" \
+    --arrivals "$ARRIVAL_ROOT/gate_thresh.parquet" --since "$SINCE" --until "$UNTIL" \
+    --requests-per-block "$REQUESTS_PER_BLOCK" --output-dir "$dir/natural"
+  uv run --offline --no-sync python -m scripts.linker.replay "${gate[@]}" \
+    --recent-years "$RECENT_YEARS" --max-year "$SNAPSHOT_YEAR" --output-dir "$dir/simulated"
+  uv run --offline --no-sync python -m scripts.judging.draw cutoff \
+    "${LEDGER[@]}" --model-path "$model" --calibration "$dir/selection.json" \
+    --natural "$dir/natural/replay.json" --simulated "$dir/simulated/replay.json" \
+    --design "$CUTOFF_DESIGN" --output-json "$dir/draw.json" "$@"
+}
+build_cutoff_frame "$INITIAL" "$RUN/preliminary"
 ~~~
 
-Pass `--external-labels` instead of the ledger to score a parquet of `signature_id` and `orcid`.
-Both [large-join checks](release.md#acceptance-card) require **more than** `--large-merge-pairs`
-(default 5,000) new pairs. `--min-fragment-size` (default 20) applies to the smaller piece for a
-fragment join and to all signatures outside the largest piece for a snowball. Only clusters without
-a flagged fragment join can be snowballs. Changing the floor changes both lists. Use a distinct
-`--output-json` path per comparison; the command overwrites an existing report.
+Resume incomplete stages with their exact arguments. Skip completed stages. Each block gets a
+`plan.json` before scoring. A completed block has a `summary.json` containing the plan and all
+scores. Reuse compatible native distances across cut and gate changes. Recompute linkage and all downstream
+corrections and attachments. The cached route preserves production component keys through
+attachment because those keys can break ties. Earlier sweep summaries cannot be mixed into this run.
+Start with a fresh cache for the new workflow. The key now uses the validated pairwise bundle
+binding and constraint settings. Use a separate cache when those, the requests or the distance policy change.
+
+Before dispatch, inspect the cutoff draw's eligibility warnings and the per-block `population`.
+One ineligible member of a proposed target removes **every** question aimed at that target,
+including questions where the member would never be displayed. Count lost ordinary links and
+abstentions separately. For substantial losses, break them down by block, score band and target
+size using the replay captures. Check the original export and rejected Gold joins. Do not drop
+individual members to recover questions. A supported crossing describes eligible choices only.
+Sampling weights cannot recover the accuracy of excluded links. Record any gap before applying
+the result and revisit coverage on the fresh snapshot.
+
+## Select one global EPS
+
+Within each block, an author's main profile has the most eligible mentions of that author.
+Break ties by purity. Let `mixed` be the share of labeled members of that profile belonging to
+others, and `split` the share of the author's labeled mentions outside it. For each author with
+`n` labels, including singletons, use `w = ln(1 + n)`. Pool contributions over all blocks.
+
+~~~text
+U_log1p = 100 × sum(w × (1.5 × mixed + split)) / sum(w)
+~~~
+
+Choose the lowest loss, breaking exact ties toward smaller EPS. The output `selection.json`
+records `selected_eps`, contributions from mixing and splitting, neighboring cuts, edge minima,
+each block's weight share and effective block count. It repeats selection on 10,000 whole-block
+bootstrap samples by default and omits each block in turn. These diagnose unstable choices.
+Neither historical cluster counts nor B³ enters selection.
+
+Inspect the preliminary result before spending any judgment budget. Apply a registered grid
+refinement here, with a fresh output directory. If the final grid remains unsuitable, hold.
+The same grid must be used after applying the new gates.
 
 ## Apply the reviewed settings
 
-~~~powershell
-uv run --offline --no-sync python scripts/eps/apply_reviewed_eps.py `
-  --source-model $Candidate --output-model $ReviewedModel --eps $ReviewedEps `
-  --gate-cutoffs $ReviewedFull $ReviewedInit
+[Package and score](judged_bank.md#build-a-package) the first draw with `D="$RUN/preliminary"`.
+Only a `ready` cutoff study may be applied. The input and the newly gated model remain private.
+
+~~~bash
+PREVIOUS="$RUN/preliminary/scored/result.json"
+GATED="$RUN/gated/$BUNDLE"
+uv run --offline --no-sync python -m scripts.eps.apply_reviewed_eps \
+  --source-model "$INITIAL" --output-model "$GATED" --cutoff-study "$PREVIOUS"
+CHECK="$RUN/recalibrated"
+build_cutoff_frame "$GATED" "$CHECK" --previous "$PREVIOUS"
 ~~~
 
-Use `--close-pair BONUS DISTANCE` to set reviewed close-pair settings, `--large-merge LOW_EPS MIN_SIZE` to set
-or `--no-large-merge` to remove Large-Merge Cut (`LMC_piece`) settings (inherited from the source model when omitted),
-`--gate-cutoffs T_FULL T_INIT` to set reviewed linker cutoffs, and `--release-version` to set the
-bundle version. The command reloads the staged complete model, verifies the original booster hashes,
-and prints a summary of the changed settings. Stamped cutoffs remove the provisional-cutoffs marker. Repeat the affected evaluations
-with the reviewed model before release.
+Read `$CHECK/draw.json`. A `stable` result needs no new questions. A `draw` result allows **one**
+[redraw](judged_bank.md#build-a-package) with `D="$CHECK"` and `--previous "$PREVIOUS"`.
+Only in that case, after scoring the redraw, run this block.
+
+~~~bash
+PREVIOUS="$CHECK/scored/result.json"
+SECOND="$RUN/gated-again/$BUNDLE"
+uv run --offline --no-sync python -m scripts.eps.apply_reviewed_eps \
+  --source-model "$GATED" --output-model "$SECOND" --cutoff-study "$PREVIOUS"
+GATED="$SECOND"
+CHECK="$RUN/rechecked"
+build_cutoff_frame "$GATED" "$CHECK" --previous "$PREVIOUS"
+~~~
+
+Hold on another change, inadequate support, failed controls or insufficient budget. Only a
+`stable` frame can stamp the deployment minimum and clear `PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json`.
+
+~~~bash
+REVIEWED="$RUN/reviewed/$BUNDLE"
+uv run --offline --no-sync python -m scripts.eps.apply_reviewed_eps \
+  --source-model "$GATED" --output-model "$REVIEWED" --stable-frame "$CHECK/draw.json"
+~~~
+
+The separate `--eps` mode changes only linkage and optionally release version on an already
+reviewed model. It cannot approve a provisional model or set gate cutoffs.
+
+## Compare frozen fits
+
+After the [fresh search](release.md#fresh-15-search), compare the AUC winners (`base`) with
+the large-block study's fixed recipe (`control`). Both use the new training population and
+the same two registered seeds. The control adds four head fits and two independent
+calibrations. Its seed-free parameters come from the shipped 1.4 configuration with the
+main head's advanced monotone method made explicit. The evaluator checks their digest.
+Neither old boosters nor an old EPS enters the screen.
+
+Search once. Reuse the retained base at its original seed and refit its parameters at the second seed.
+Use the same 50/50 average, average linkage, bonus 8 below 0.05 and large-merge cut 0.32 for
+pieces of size at least 20. Stamp the provisional training cut on every fit. Select a separate
+screen EPS for each fit on `eps_cal` and replay only that cut on `dev_test`. Both roles omit
+blocks above `LIMIT` because those require linker attachment.
+
+~~~bash
+FITS=()
+for ARM in base control; do
+  PARAMS="$RUN/search/$ARM.json"
+  if [[ "$ARM" == control ]]; then PARAMS="$RUN/control.json"; fi
+  for SEED in "$MODEL_SEED" "$SCREEN_SEED"; do
+    FIT="$RUN/screen/$ARM/$SEED"
+    PAIRWISE="$FIT/calibrated/$BUNDLE"
+    mkdir -p "$FIT"
+    if [[ "$ARM" == base && "$SEED" == "$MODEL_SEED" ]]; then
+      PENDING="$RUN/pending-pairwise"
+    else
+      mkdir "$FIT/matrix"
+      PENDING="$FIT/pending"
+      uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
+        --model-plan "$WORK/pairwise/model_plan.json" --name-counts-index-root "$WORK/name_counts_index" \
+        --matrix-work-dir "$FIT/matrix" --output-dir "$PENDING" \
+        --random-seed 1111 --train-pairs-size 100000 --validation-pairs-size 10000 \
+        --model-seed "$SEED" --fixed-parameters "$PARAMS" --n-jobs "$N" --run-full
+    fi
+    pin_pairwise "$PENDING" "$PAIRWISE" "$FIT/benchmark-eps.json"
+    PANEL=("${LEDGER[@]}" --model-path "$PAIRWISE")
+    uv run --offline --no-sync python -m scripts.eps.evaluate_clustering sweep \
+      "${PANEL[@]}" "${RESOURCES[@]}" --sweep-root "$FIT/cal" \
+      --screen --eps-values "${GRID[@]}" --allow-full-run
+    uv run --offline --no-sync python -m scripts.eps.evaluate_clustering calibrate \
+      "${PANEL[@]}" --sweep-root "$FIT/cal" --screen-limit "$LIMIT" --output-json "$FIT/selection.json"
+    uv run --offline --no-sync python -m scripts.eps.evaluate_clustering sweep \
+      "${PANEL[@]}" "${RESOURCES[@]}" --sweep-root "$FIT/dev" \
+      --screen --calibration "$FIT/selection.json" --allow-full-run
+    FITS+=(--fit "$ARM" "$FIT/selection.json" "$FIT/dev")
+  done
+done
+~~~
+
+After all fits, compare the matched seeds and block samples together.
+
+~~~bash
+uv run --offline --no-sync python -m scripts.eps.evaluate_clustering compare \
+  "${LEDGER[@]}" "${FITS[@]}" --output-json "$RUN/screen.json"
+CALIBRATED="$RUN/screen/base/$MODEL_SEED/calibrated/$BUNDLE"
+~~~
+
+`versus_control.base` reports the AUC winners' loss minus the historical refit's loss. Positive
+means worse. Inspect the pooled and 6,001–15,000 results, block influence, label coverage and
+sign reversals. A missing band or zero scored blocks leaves that comparison unmeasured.
+Investigate a loss against the control before fitting the linker. Record both seeds' changes in
+mixing and splitting cost, cluster count and false joins. Check the largest block contributions
+and how the paired estimate changes when each is omitted. For a spike in false joins, inspect
+the contributing profiles. Compare both recipes at the same cut on the affected development
+blocks to distinguish a change in the learned distances from a change in the selected cut.
+Keep these diagnostic runs separate from the original screen. Do not use them to pick a new
+seed, cut or recipe. Record any verified namesake collisions for the production comparison.
+The control is diagnostic. [Fit one linker](release.md#fit-the-linker) for the AUC winners
+at the release seed and repeat full calibration including giants.
+
+For an upgrade experiment with complete models, omit `--screen` and `--screen-limit`, and
+supply `--v14-assignments` to `compare` with the development reference. Preserve independent
+selections, the registered cohorts and the [additional gates](release.md#promotion-gates-for-recipe-upgrades).
+
+## Compare two models
+
+Use [paired production replays](release.md#replay-both-arms) and [the card](release.md#acceptance-card)
+for the actual release. The card reports paired block uncertainty and diagnostics at the stamped cuts.
+The separate full-fit experiment and single-dataset smoke cannot open the final role.
 
 ## Recorded release decisions
 

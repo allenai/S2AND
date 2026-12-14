@@ -3,7 +3,9 @@
 Use the source revision that accompanies the 1.5 release and install its development environment.
 Only the two published bundles are needed. In Bash, set `ROOT` to a new path and create a separate
 output directory `RUN` outside `ROOT`. Set `N` to the approved thread allocation.
-Use the [release runbook](release.md) for the private preparation and review stages.
+This reproduces the published fit and held-out metrics. The private search trials,
+calibration requests, judgments and release decisions stay with the release owner.
+See the [release runbook](release.md) for those stages.
 
 ## Download and verify
 
@@ -25,8 +27,8 @@ MODEL="$ROOT/production_model_v1.5"
 
 ## Refit the pairwise heads
 
-The commands show the [1.5 baseline](release.md#stage-2-train-review-and-stamp). **Use the published
-settings if they differ.** Review can change the linkage after the initial fit.
+Replay the [published 1.5 fit](release.md#stage-2-train-review-and-stamp) without repeating the private
+parameter search or EPS selection. **Use the published settings** if they differ from the example.
 
 1. From `$MODEL/reproducibility/pairwise_training_config.json` save `fixed_parameters` as
    `$RUN/fixed.json`. These are the effective parameters for both heads; omit `--model-seed`.
@@ -39,6 +41,7 @@ settings if they differ.** Review can change the linkage after the initial fit.
    the linkage or other clusterer settings. Set `--total-ram-bytes` on the fit if needed.
 
 ~~~bash
+MODEL_EPS=$(uv run --offline --no-sync python -c 'import json,sys; print(json.load(open(sys.argv[1]))["cluster_model"]["eps"])' "$MODEL/clusterer.json")
 mkdir -p "$RUN/matrix-work"
 uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --model-plan "$ROOT/pairwise/model_plan.json" --name-counts-index-root "$ROOT/name_counts_index" \
@@ -48,7 +51,7 @@ uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
 uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate-eps \
   --source-bundle "$RUN/pending-pairwise" --model-plan "$ROOT/pairwise/model_plan.json" \
   --output-bundle "$RUN/calibrated-pairwise" --output-report "$RUN/benchmark-eps.json" \
-  --name-counts-index-root "$ROOT/name_counts_index" --n-jobs "$N" --pin-eps 0.38 --pin-close-pair 8 0.05 \
+  --name-counts-index-root "$ROOT/name_counts_index" --n-jobs "$N" --pin-eps "$MODEL_EPS" --pin-close-pair 8 0.05 \
   --pin-large-merge 0.32 20
 ~~~
 
@@ -87,7 +90,10 @@ uv run --offline --no-sync python -m scripts.linker.train_linker_and_finalize \
 
 The task manifest binds the candidate windows and seed memberships to the published pairwise heads,
 feature contract, and shared index. The trainer recomputes features and writes a fresh complete model
-with the published EPS and supplied cutoffs. Rebuilding windows for changed heads requires the private
+with the published EPS and supplied cutoffs. The trainer recognizes a refit from the complete
+reviewed bundle when the target, gates and frozen fit-pool content digest all match.
+A changed table or seed membership requires a fresh cutoff study.
+Rebuilding windows for changed heads requires the private
 intake and freeze inputs. [Linker fit design](v15_training_design.md#freeze-linker-tasks)
 
 ## Evaluate held-out benchmarks

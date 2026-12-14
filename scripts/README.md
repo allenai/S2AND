@@ -9,19 +9,19 @@ Follow the [release process](../docs/release.md) for production runs.
 
 | Script | What it does |
 |---|---|
-| `pairwise/train_pairwise.py` | Release-only training of the pairwise half of a native `production_model_vX.Y/` bundle |
+| `pairwise/train_pairwise.py` | [Search each head by validation AUC](../docs/release.md#fresh-15-search) or refit fixed parameters and write the pairwise bundle |
 | `pairwise/prepare_pairwise_inputs.py` | Prepare corrected benchmark splits (`benchmarks`), generate omission variants (`augmentation`), attach vectors and verify populations (`finalize`), and bind gated Arrow inputs and splits (`plan`) |
-| `release/write_release_bundles.py` | Verify and publish `inference` and `dataset` from the work root, including the model-bound linker fit pool |
+| `release/write_release_bundles.py` | Verify the final decision for 1.5 and stage the public `inference` and `dataset` bundles |
 | `linker/train_linker_and_finalize.py` | Fit the ranker from frozen tasks, finalize a complete bundle, and record its provenance |
-| `pairwise/release_pairwise.py` | Validation-only EPS calibration (`calibrate-eps`) and outer-test evaluation (`evaluate-heldout`) |
+| `pairwise/release_pairwise.py` | Validate and stamp specified linkage settings (`calibrate-eps`) and run outer-test evaluation (`evaluate-heldout`) |
 | `release/rebind_name_counts_index.py` | Bind a copy of a complete model to a rebuilt `name_counts_index/` without refitting |
 | `intake/build_identity_evidence.py` | Join and audit Gold ORCID labels against a frozen Arrow snapshot |
 | `intake/assign_block_roles.py` | Deterministically partition production blocks into 1.5 training, tuning, and test pools, and count the identities that span roles (the ledger excludes them from fitting and scoring) |
 | `intake/gate_public_snapshot.py` | Filter one dataset by S2AG paper availability and abstract rights, and scrub emails |
 | `intake/gate_prepared_benchmarks.py` | Gate prepared benchmark splits and augmentation, and write `population_corrections.json` for changed development populations |
-| `judging/review_packets.py` | Blind packet sanitizer, validator, and Markdown renderer used by `judged_bank.py` |
-| `judging/decision_capture.py` | Record one final linker decision per signature during `sweep_eps_on_linking_gold --capture-dir` |
-| `judging/judged_bank.py` | [Assemble blind author-pair packages, merge frozen verdicts, and check planted controls](../docs/judged_bank.md) |
+| `judging/draw.py` | Draw cutoff questions or paired linker decisions from frozen replays |
+| `judging/study.py` | [Build blind packets, freeze votes, check controls and score each release study](../docs/judged_bank.md) |
+| `judging/archive.py` | After the development draw, check historical bank and Pilot-100 cases for recurring failures |
 | `intake/generate_canonical_name_tuples.py` | Deterministically generate the canonical tuple text file from the reviewed source artifact |
 | `intake/counts/generate_author_counts_from_athena.py` | Export author-table name counts from Athena and build an immutable native `name_counts_index/` (AI2 staff only); see [count producers](intake/counts/README.md) |
 | `intake/counts/generate_name_counts_from_parquet.py` | Build a canonical binary `name_counts_index/` from reviewed weighted raw-name Parquet files. Invoke with `python -m`. |
@@ -33,14 +33,15 @@ The [release runbook](../docs/release.md) gives the order and commands.
 
 | Script | What it does |
 |---|---|
+| `intake/refresh_data.py` | [Refresh or verify the private data home](intake/README.md#refresh-the-private-data-home) using one production export and one S2AG permission check |
+| `intake/prepare_release_export.py` | [Build the paper ID list and receipt](intake/README.md#prepare-a-private-export) for an owner-confirmed local export |
 | `intake/requests_to_datasets.py` | Convert production Arrow request bundles into a training snapshot |
 | `intake/build_freeze_input.py` | Build the role allocator input from exported signature evidence and source strata |
 | `intake/attach_manual_labels.py` | Re-attach corpus-keyed manual labels to a verified request snapshot |
 | `intake/build_v14_training_inventory.py` | Build the 1.4 training inventory from private, corpus-keyed ORCID labels |
 | `intake/check_v14_training_overlap.py` | Check the sealed test role against the 1.4 training signature inventory |
-| `linker/build_linker_inputs.py` | Build fitting query lists and seed memberships plus production seed assignments for gate requests |
-| `linker/build_linker_task_tables.py` | Freeze top-25 linker fitting windows and blind-review gate windows |
-| `eps/orcid_b3.py` | Keep giant-block ORCID references outside prediction and score known identities |
+| `linker/build_linker_inputs.py` | Build fitting queries and seed memberships for `fit_pool` |
+| `linker/build_linker_task_tables.py` | Freeze top-25 fitting windows and ordered seeds |
 
 Linker fitting can load the calibrated pairwise heads from either a pairwise-only
 or a complete model bundle. The linker task manifest records the pairwise binding
@@ -48,8 +49,8 @@ digest, feature contract and distance policy versions, and name-counts index
 digest. The seeding package version, EPS, close-pair settings when enabled,
 batching threshold, and supervision setting record how the seeds were produced.
 
-The local task directory keeps both role tables for gate review and audit. The linker
-input directory keeps each block's input receipt. A public `fit_pool` projection omits
+The task directory contains only fitting data. The private linker input directory
+keeps each block's input receipt. A public `fit_pool` projection omits
 the query lists. Keep each block's seed Parquet path and digest in the projected
 manifest, and preserve its row order when copying it.
 
@@ -73,13 +74,15 @@ Use [the data guide](../docs/data.md) to download them.
 
 | Script | What it does |
 |---|---|
-| `eps/sweep_eps_on_linking_gold.py` | Sweep EPS on frozen calibration blocks with hidden-ORCID B3 and reusable native distances |
-| `eps/plot_b3_eps_sweeps.py` | Plot completed giant-block B3 curves for manual EPS review |
-| `eps/apply_reviewed_eps.py` | Stamp reviewed EPS, close-pair settings, and linker cutoffs into a fresh complete model |
+| `eps/evaluate_clustering.py` | [Recover the control recipe and compare paired refits](../docs/eps_calibration.md#compare-frozen-fits). [Select EPS by pooled author unhappiness](../docs/eps_calibration.md#select-one-global-eps). |
+| `eps/sweep_eps_on_linking_gold.py` | Run a single calibration block or bounded smoke with hidden ORCIDs and reusable native distances |
+| `eps/apply_reviewed_eps.py` | Apply a cutoff study provisionally, then stamp the calibrated EPS after the frame stabilizes |
+| `linker/replay.py` | [Capture production decisions and assignments](../docs/release.md#replay-both-arms) for cutoff calibration or paired evaluation |
+| `eps/compare_assignments.py` | Compare partitions, flag joins and splits, draw the development sample and check [upgrade inference time](../docs/v15_training_design.md#measure-upgrade-inference-time) |
+| `release/decision.py` | Combine the [acceptance card](../docs/release.md#acceptance-card), studies, case reviews and any [owner decision](../docs/release.md#accept-a-tradeoff) into a private decision |
 | `release/verification/validate_local_arrow_release.py` | Verify a merged release locally, including dataset checksums, Arrow datasets, the shared index, and model and linker bindings |
 | `release/verification/verify_production_model_distributions.py` | Require the canonical tuple/ORCID assets and license notices in each wheel/sdist, and reject packaged default/model paths and undeclared `s2and/data` files |
-| `release/verification/smoke_installed_incremental_arrow.py` | Installed-wheel synthetic canonical Arrow/linker smoke; the release runbook additionally requires one smoke with the real v1.3 bundle |
-| `release/verification/evaluate_incremental_gold.py` | Freeze bounded gold identity cases before scores; test positive and author-absent profiles through the complete model's public Arrow API |
+| `release/verification/smoke_installed_incremental_arrow.py` | Run the installed-wheel synthetic smoke or check the accepted 1.5 bundle before upload |
 | `release/verification/profile_promoted_incremental_arrow.py` | Produce the release performance report from a bounded promoted incremental Arrow workload |
 | `release/verification/smoke_installed_rust_api.py` | Check that the installed `s2and._s2and_rust` extension exposes the expected API |
 
@@ -100,67 +103,16 @@ Code that several stages import. Put new shared helpers here rather than importi
 |---|---|
 | `common/arrow_conversion_helpers.py` | Convert `ANDData`-like inputs directly to Arrow |
 | `common/arrow_roots.py` | Read Arrow collection roots, resolve their manifest paths, and write root manifests |
-| `common/block_roles.py` | Read frozen block roles and apply their ORCID scoring policy |
+| `common/block_roles.py` | Read frozen block roles and their identity coverage |
+| `common/bundle_hashes.py` | Bind fitting inputs and identify the shipped 1.4 reference |
 | `common/distance_policy.py` | `DISTANCE_POLICY_VERSION`, which EPS curves and linker task tables record |
 | `common/email_redaction.py` | Hash and scrub emails, and scan trees for plaintext emails |
-| `common/identity_ledger.py` | Read the verified identity evidence for exported block signatures |
+| `common/identity_ledger.py` | Apply the eligibility and scoring rules to verified signature evidence |
+| `common/orcid_free_arrow.py` | Mask ORCIDs and preserve request order for production replays |
 | `common/linker_seeds.py` | Read frozen pre-attachment seed membership |
 | `common/stage0_invariants.py` | Check invariants shared by stage-0 producers and consumers |
-| `common/orcid_references.py` | `EXCLUDED_ORCID_GROUPS` and the external ORCID reference-label reader |
+| `common/orcid_references.py` | The reviewed ORCID exclusion list and its digest |
+| `common/release_evidence.py` | Check that replays share the frozen requests and prior decisions cover the same model and roles |
 | `common/release_root_checks.py` | `validate_release_root`, the local Arrow release-root check; `release/verification/validate_local_arrow_release.py` is its command line |
 | `common/plan_datasets.py` | Load model-plan datasets from the published Arrow data |
 | `common/unknown_signatures.py` | Read and validate unknown-signature lists beside source labels |
-
-## Moved files
-
-Look up a former path to find its current location.
-
-| Former path | Current location |
-| --- | --- |
-| `scripts/analyze_giant_block_subblocking.py` | [release/verification/analyze_giant_block_subblocking.py](release/verification/analyze_giant_block_subblocking.py) |
-| `scripts/arrow_conversion_helpers.py` | [common/arrow_conversion_helpers.py](common/arrow_conversion_helpers.py) |
-| `scripts/convert_to_arrow.py` | [intake/convert_to_arrow.py](intake/convert_to_arrow.py) |
-| `scripts/eps_sweep/__init__.py` | [eps/__init__.py](eps/__init__.py) |
-| `scripts/eps_sweep/apply_reviewed_eps.py` | [eps/apply_reviewed_eps.py](eps/apply_reviewed_eps.py) |
-| `scripts/eps_sweep/common.py` | [eps/sweep_curves.py](eps/sweep_curves.py) |
-| `scripts/eps_sweep/orcid_b3.py` | [eps/orcid_b3.py](eps/orcid_b3.py) |
-| `scripts/eps_sweep/plot_b3_eps_sweeps.py` | [eps/plot_b3_eps_sweeps.py](eps/plot_b3_eps_sweeps.py) |
-| `scripts/eps_sweep/sweep_eps_on_linking_gold.py` | [eps/sweep_eps_on_linking_gold.py](eps/sweep_eps_on_linking_gold.py) |
-| `scripts/production/README.md` | [release/README.md](release/README.md) |
-| `scripts/production/__init__.py` | [common/__init__.py](common/__init__.py) |
-| `scripts/production/counts/README.md` | [intake/counts/README.md](intake/counts/README.md) |
-| `scripts/production/counts/__init__.py` | [intake/counts/__init__.py](intake/counts/__init__.py) |
-| `scripts/production/counts/_run_support.py` | [intake/counts/_run_support.py](intake/counts/_run_support.py) |
-| `scripts/production/counts/generate_author_counts_from_athena.py` | [intake/counts/generate_author_counts_from_athena.py](intake/counts/generate_author_counts_from_athena.py) |
-| `scripts/production/counts/generate_name_counts_from_parquet.py` | [intake/counts/generate_name_counts_from_parquet.py](intake/counts/generate_name_counts_from_parquet.py) |
-| `scripts/production/counts/generate_orcid_name_prefix_counts.py` | [intake/counts/generate_orcid_name_prefix_counts.py](intake/counts/generate_orcid_name_prefix_counts.py) |
-| `scripts/production/data/README.md` | [intake/README.md](intake/README.md) |
-| `scripts/production/data/_pairwise_augmentation.py` | [pairwise/_pairwise_augmentation.py](pairwise/_pairwise_augmentation.py) |
-| `scripts/production/data/_pairwise_embeddings.py` | [pairwise/_pairwise_embeddings.py](pairwise/_pairwise_embeddings.py) |
-| `scripts/production/data/assign_block_roles.py` | [intake/assign_block_roles.py](intake/assign_block_roles.py) |
-| `scripts/production/data/block_roles.py` | [common/block_roles.py](common/block_roles.py) |
-| `scripts/production/data/build_linker_task_tables.py` | [linker/build_linker_task_tables.py](linker/build_linker_task_tables.py) |
-| `scripts/production/data/check_v14_training_overlap.py` | [intake/check_v14_training_overlap.py](intake/check_v14_training_overlap.py) |
-| `scripts/production/data/gate_public_snapshot.py` | [intake/gate_public_snapshot.py](intake/gate_public_snapshot.py) |
-| `scripts/production/data/prepare_pairwise_inputs.py` | [pairwise/prepare_pairwise_inputs.py](pairwise/prepare_pairwise_inputs.py) |
-| `scripts/production/data/review_packets.py` | [judging/review_packets.py](judging/review_packets.py) |
-| `scripts/production/data/write_release_bundles.py` | [release/write_release_bundles.py](release/write_release_bundles.py) |
-| `scripts/production/generate_canonical_name_tuples.py` | [intake/generate_canonical_name_tuples.py](intake/generate_canonical_name_tuples.py) |
-| `scripts/production/model/__init__.py` | [pairwise/__init__.py](pairwise/__init__.py) |
-| `scripts/production/model/augmented_leakage.py` | [pairwise/augmented_leakage.py](pairwise/augmented_leakage.py) |
-| `scripts/production/model/plan_datasets.py` | [common/plan_datasets.py](common/plan_datasets.py) |
-| `scripts/production/model/rebind_name_counts_index.py` | [release/rebind_name_counts_index.py](release/rebind_name_counts_index.py) |
-| `scripts/production/model/release_pairwise.py` | [pairwise/release_pairwise.py](pairwise/release_pairwise.py) |
-| `scripts/production/model/train_linker_and_finalize.py` | [linker/train_linker_and_finalize.py](linker/train_linker_and_finalize.py) |
-| `scripts/production/model/train_pairwise.py` | [pairwise/train_pairwise.py](pairwise/train_pairwise.py) |
-| `scripts/production/model/unknown_signatures.py` | [common/unknown_signatures.py](common/unknown_signatures.py) |
-| `scripts/run_bounded.py` | [dev/run_bounded.py](dev/run_bounded.py) |
-| `scripts/run_ci_locally.py` | [dev/run_ci_locally.py](dev/run_ci_locally.py) |
-| `scripts/sync_feature_schema.py` | [dev/sync_feature_schema.py](dev/sync_feature_schema.py) |
-| `scripts/sync_version.py` | [dev/sync_version.py](dev/sync_version.py) |
-| `scripts/verification/evaluate_incremental_gold.py` | [release/verification/evaluate_incremental_gold.py](release/verification/evaluate_incremental_gold.py) |
-| `scripts/verification/profile_promoted_incremental_arrow.py` | [release/verification/profile_promoted_incremental_arrow.py](release/verification/profile_promoted_incremental_arrow.py) |
-| `scripts/verification/smoke_installed_incremental_arrow.py` | [release/verification/smoke_installed_incremental_arrow.py](release/verification/smoke_installed_incremental_arrow.py) |
-| `scripts/verification/smoke_installed_rust_api.py` | [release/verification/smoke_installed_rust_api.py](release/verification/smoke_installed_rust_api.py) |
-| `scripts/verification/validate_local_arrow_release.py` | [release/verification/validate_local_arrow_release.py](release/verification/validate_local_arrow_release.py) |
-| `scripts/verification/verify_production_model_distributions.py` | [release/verification/verify_production_model_distributions.py](release/verification/verify_production_model_distributions.py) |

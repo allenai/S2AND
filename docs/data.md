@@ -92,7 +92,7 @@ release-root/
   checksums.json              # dataset: SHA-256 map for its payload
   benchmarks/<source>/        # dataset: Arrow tables, <source>_clusters.json, unknown-signature list
   pairwise/
-    model_plan.json           # dataset: training populations, held-out tests, EPS policy
+    model_plan.json           # dataset: training populations, held-out tests and compatible plan fields
     permissions.json          # dataset: paper and abstract permission digests
     population_corrections.json  # dataset: optional fingerprints when the gate changes development membership
     heldout/<source>/         # dataset: held-out benchmark pairs and random-block test IDs
@@ -115,7 +115,9 @@ The plan preserves the post-gate training, validation, and unused test folds.
 The trainer selects pairs and computes features from the same Arrow data.
 Permission gating may remove whole blocks or individual signatures. The optional
 `population_corrections.json` records the pre-gate and post-gate development fingerprints.
-The 1.5 fit uses the post-gate population directly.
+The 1.5 fit uses the post-gate population directly. The plan retains the earlier EPS policy
+fields for readers of the public format. The [private calibration grid](eps_calibration.md)
+and its results are separate. Read the selected production EPS from the model's `clusterer.json`.
 
 ## Incremental tasks
 
@@ -123,8 +125,8 @@ The public linker table contains ordered `fit_pool` candidate rows and their lab
 It records the original request view, retrieval order, and candidate component key. Seed Parquet
 files preserve each component's membership and row order. The projected role assignments retain
 only the fitting blocks and their pairwise validation membership. The full role assignments,
-identity evidence, private gate requests and tasks, mining artifacts, and training report stay
-in the private release work. The pairwise heads live inside the complete inference model.
+identity evidence, gate and evaluation requests, captured decisions, judgments,
+acceptance evidence and training report stay in the private release work. The pairwise heads live inside the complete inference model.
 
 The linker fits a safe attachment target. An abstention can reflect insufficient evidence.
 Use the [public linker refit](reproduce.md#refit-the-linker-against-the-published-model) to recompute

@@ -1,165 +1,240 @@
-# Judge author pairs with the bank
+# Blind judgments and historical evidence
 
-Run `python -m scripts.judging.judged_bank` from the repository root through the project environment.
+Use [the release runbook](release.md) to produce the draw. Each independent study starts empty.
+A historical answer never replaces a fresh question. No command below contacts a judge or fetches
+a person record. Arrange authorized judging separately and retain the exact input files.
+
+| Study | Population | Result |
+| --- | --- | --- |
+| Cutoff | `gate_thresh`, top choices from natural initial-only and simulated full-name requests | Two [supported correctness crossings](v15_training_design.md#judge-and-set-the-gate-cutoffs) |
+| Clustering | `dev_test`, ordinary missing-label changes on viable candidates or merge events after count drift | Diagnostic 2:1 cost or the [merge-event check](v15_training_design.md#review-production-eps) |
+| Upgrade | `dev_test`, missing-label changes including flagged profiles against each distinct full 1.5 reference | [Binding 2:1 cost](v15_training_design.md#blind-upgrade-comparisons) per comparison |
+| Linker | Changed natural full-name decisions and giant initial-only attachments on `final_test` against 1.4 or in a [separate upgrade study](v15_training_design.md#which-cards-to-run) on `dev_test` against full 1.5 | [Paired 4:1 cost](v15_training_design.md#validate-on-fresh-blocks) for each view |
 
 ## Capture production decisions
 
-Use an existing EPS replay with one explicit EPS. For example, reuse available distance caches:
+`scripts.linker.replay` records the last action after rejections. Each `replay.json` identifies
+requests, settings, query lists, seeds and per-block outputs. Cutoff replays also record the best
+eligible component and its probability, even on ordinary abstentions. Evaluation replays also
+write `assignments.parquet` and an `attachments/` capture per block. The reference uses the
+[isolated 1.4 wheel](release.md#replay-both-arms).
 
-```text
-uv run --offline --no-sync python -m scripts.eps.sweep_eps_on_linking_gold --dataset DATASET --arrow-root ARROW_ROOT --model-path MODEL --batching-threshold 15000 --distance-cache-dir DISTANCES --output-dir SWEEP_DIR --eps-values 0.38 --capture-dir CAPTURE_DIR --block-role-assignments freeze/assignments.json --identity-evidence evidence/manifest.json
-```
+Freeze priors, design files and spending limits before observing outcomes. These numbers illustrate
+the file shapes. Choose quotas and minimum support on development and get approval for the budget.
 
-The replay writes one Parquet file per block. Each row is the last linker decision for one
-`query_signature_id`. Bulk-only blocks have no linker decisions and get an empty table.
-Each row includes `query_view`, `eps`, `pass_index`, `final_action`, and `exclusion_reason`.
-`candidate_component`, `candidate_signature_ids`, and `chosen_probability` describe the scored
-choice, including ordinary gate abstentions. `runner_up_component` and `runner_up_score`
-describe the highest-scoring allowed row from another component. Forced links retain their
-scores and targets and are excluded from judging.
+~~~json
+{"seed":42,"score_edges":[0.4,0.6,0.7,0.8,0.9],"per_band":40,"max_shown":5,"min_labels":100,"min_blocks":5,"min_band":20}
+~~~
 
-`target_component` and `target_signature_ids` describe the accepted link, when present.
-`target_seed_signature_ids` omits members that attached in earlier passes. Residual clusters
-can supply new seeds. Compare linked targets across arms with `targets_match` in
-`scripts.judging.decision_capture`. The targets match when their seed lists intersect.
+Use this format for `CUTOFF_DESIGN`. Each view gets an independent stratum per band. An exact edge
+enters the higher band. Keep the same seed and design through any redraw. For `LINKER_DESIGN`
+specify a decision budget per view and a minimum per nonempty disagreement direction.
+
+~~~json
+{"seed":42,"per_view":200,"floor":20,"max_shown":5}
+~~~
+
+Run `draw linker` first with `--role dev_test` on the rehearsal replays to check overlap, coverage
+and attainable quotas. If eligibility excludes disagreements, compare the logged counts by
+direction with the eligible counts. Even an apparent tie on all eligible actions says nothing
+about omitted decisions. Inspect which target sizes and blocks lost coverage. Record separate
+losses from any additional sharing restrictions. Do not use rehearsal answers to confirm the linker.
+A switch consumes two items for one decision. The development clustering draw is already produced by
+`compare_assignments --draw`. On count drift, this contains only the required merge-event review.
+
+Read the private linker draw log before dispatch. The draw warns when a view is empty
+or would fall short of [decisive support](#decisive-support) even with every sampled change
+resolved. More judge calls on those changes cannot supply missing blocks. Check dated
+query coverage and concentration during rehearsal. Keep the registered seed and draw fixed.
+
+Linked targets agree if their complete member sets match or they share a decision-time seed.
+The recorder excludes earlier successful attachments throughout a bulk call, including the
+[reunite-only step](subblocking.md#reunite-only-step). Residual clusters can supply new seeds.
+Inspect the eligible counts for identical targets with disjoint seeds and for partial overlap
+among agreements and switches separately. Complete-target eligibility applies in every case.
+
+Distinct targets with disjoint seed histories remain a switch. If the two sampled displays
+match, the draw stops before sampling decisions. Find the query by its one-based position
+in the sorted union of query IDs for the block and view. Compare both captures and escalate
+the sampling ambiguity before judging. Never discard a switch or redraw just that question.
+
+## Draw an upgrade comparison
+
+On the registered blind fit seed, supply each arm's final `eps_cal` selection and its
+[development grid](v15_training_design.md#model-upgrade-experiment). The grid root contains
+one directory per dataset with a completed production summary and assignment files. Use
+full 1.5 as the incumbent. Freeze `UPGRADE_DESIGN` before fitting. For example
+
+~~~json
+{"model_seed":42,"seed":17,"per_cell":50}
+~~~
+
+~~~bash
+D="$RUN/upgrade-blind"
+mkdir -p "$D"
+uv run --offline --no-sync python -m scripts.judging.draw upgrade \
+  "${LEDGER[@]}" --design "$UPGRADE_DESIGN" \
+  --candidate "$CANDIDATE_SELECTION" "$CANDIDATE_GRID" \
+  --incumbent "$REFERENCE_SELECTION" "$REFERENCE_GRID" --output-json "$D/draw.json"
+~~~
+
+The draw binds both calibrations, all three assignment sets and the frozen ledger. It
+uses `dev_test` only. Sample uniformly without replacement within direction × card band
+up to `per_cell`, using `seed` for deployment and `seed + 1` for a distinct reverse match.
+Both endpoints must pass ledger eligibility. A missing Gold identity on at least one
+endpoint puts the pair in the blind population. Count fully labeled changes separately.
+The `flagged` volume overlaps these counts here. The ordinary draw excludes it.
+
+Package only a `draw` result. A missing size band or a comparison with no eligible
+missing-label changes holds. Identical candidate and reference memberships stop the
+attempt. The private key has one question per distinct unordered pair. Each comparison
+uses only the questions it sampled and their own inverse probabilities. For sensitivity
+divide these weights by the eligible missing-label pair count in the block or fragment
+pair to balance blocks or events. Drop the highest-volume block separately per comparison.
+Do not combine the audit with the ordinary draw, the linker study or archived labels.
 
 ## Build a package
 
-```sh
-uv run --offline --no-sync python -m scripts.judging.judged_bank build-package \
-  --bank BANK --captured decisions.parquet --strata strata.json --snapshot ARROW_ROOT \
-  --block-role-assignments freeze/assignments.json --identity-evidence evidence/manifest.json \
-  --orcid-cache PRIVATE/orcid-cache --output-dir BLIND_DIR --key PRIVATE/key.json
-```
+Set `D` to the directory containing this study's `draw.json`. Use separate directories and
+protocols for calibration, development and final. `PROTOCOL` is a private JSON file, for example
 
-Pass a replay capture file or its directory to `--captured` directly. Set quotas for the
-`full` or `initial_only` views you want judged. The bank samples scored choices for links
-and ordinary gate abstentions. It skips rows with an exclusion reason and views without a
-quota. Supply the identity ledger for frozen gate captures. The bank uses it to skip candidates
-with a vetoed member before sampling or reuse and to get scored labels for reuse checks.
+~~~json
+{"study_id":"cutoff-v15","families":["family-a","family-b"],"max_items":1200}
+~~~
 
-For experiment-defined comparisons and strata, provide one row per comparison with these
-Parquet columns:
+Replace the family names with two independent judge families. The item cap includes controls
+and both cutoff rounds combined. It counts questions, not judge calls. Budget separately for
+two initial votes per new item, one medium retry per judge abstention and any full-packet rejudging.
+Do not spend past the approved cap.
 
-| Column | Value |
-|---|---|
-| `block` | Name block in the frozen Arrow snapshot |
-| `query_signature_id` | Signature shown as Record A |
-| `target_signature_ids` | All candidate members at decision time |
-| `labeled_signature_ids` | Labeled members of that candidate, or an empty list |
-| `shown_group_signature_ids` | Optional Group B display. The tool samples this list when absent. |
-| `stratum` | A key in the quotas map |
-| `target_component`, `model`, `arm` | Optional private strings |
-| `score`, `cutoff` | Optional probabilities in [0, 1] |
+- `CONTROLS` is a pre-screened Parquet pool from this role. Include `block`, `query_signature_id`,
+  `target_signature_ids` (all members) and optionally `shown_group_signature_ids`. Use the same
+  difficulty and display rules as the natural items. Use fully verified shown members. Screen
+  namesakes for duplicate ORCIDs and misattributed papers. Leave control flags and gold answers
+  to the assembler. Never pass historical verdicts as controls. For a development drift review,
+  include both single-paper and multi-paper controls. When the displayed members are unspecified,
+  the assembler samples up to the largest group shown in the clustering draw.
+- `ORCID_CACHE` is a private frozen directory of `<orcid>.json` files containing `status` and
+  `person` from the ORCID person endpoint. Verify provenance before use. A missing record for
+  a checked identity stops assembly. Hard negatives require distinct identities and shared
+  normalized given name or initial. Ordinary negatives require nonempty different given names.
+- Use `CARRY=()`. Only on the single authorized cutoff redraw use
+  `CARRY=(--previous "$PREVIOUS")` with the first successful result and the original protocol.
 
-Keep one row per distinct query and shown Group B. Assign strata in the experiment's capture code.
-An example strata file is:
+~~~bash
+uv run --offline --no-sync python -m scripts.judging.study package \
+  "${LEDGER[@]}" --draw "$D/draw.json" --protocol "$PROTOCOL" \
+  --controls "$CONTROLS" --orcid-cache "$ORCID_CACHE" "${CARRY[@]}" \
+  --output-dir "$D/blind" --key "$D/key.json"
+~~~
 
-```json
-{
-  "package": "2026-11-26-example",
-  "seed": 42,
-  "max_shown": 8,
-  "quotas": {"lower": 30, "upper": 50},
-  "controls": {"same": 6, "different": 6}
-}
-```
-
-The tool reuses an earlier pair when its query and block match, every previously shown
-signature is in the candidate, and those signatures make up more than half of the union of
-the candidate's labeled members and its previously or currently shown members. The private
-key records every matching bank pair and the bank version. It also records the number drawn
-divided by the eligible unjudged count for each stratum.
-
-Pass `--sample-before-reuse` when the quota counts both new and reused judgments. Each
-stratum's eligible count then includes bank matches. The tool draws the quota from that
-full stratum before replacing matching draws with reused verdicts. Both kinds of draws
-carry the same inclusion probability. The private key reports fresh and reused counts.
-Pass `--max-authors N` to show the first N author-list entries per paper and an ellipsis
-for omitted entries. The focal author remains visible in its own field.
-
-Supply `--block-role-assignments` and `--identity-evidence` to plant controls. The ledger
-identifies pure pairs among the unjudged candidates left after sampling. Set aside a capture
-stratum with quota zero if the experiment supplies a distinct control pool. Use an empty `controls`
-map to build without controls. Set `--orcid-cache` outside the blind directory for public ORCID lookups.
-
-Set a positive `different_same_name` control quota to plant distinct ledger identities
-whose public ORCID person records show the same normalized given name or leading initial.
-The ordinary `different` control requires two nonempty, distinct normalized given names. The tool
-assigns each pair to one slot when a pair qualifies for both.
-Both control types have gold verdict `different` and contribute to the combined judge check.
-
-Give each judge `BLIND_DIR/package.md` in a separate folder. Keep the answer key and bank private. If the draw
-produced zero items, use the key's reuse records directly.
-
-## Freeze verdicts and check judges
-
-Freeze both verdict files before merging. Set the thresholds before building the package.
-
-```text
-uv run --offline --no-sync python -m scripts.judging.judged_bank merge-verdicts --bank BANK --key PRIVATE/key.json --judge fable judgments_fable.jsonl --judge neon judgments_neon.jsonl
-uv run --offline --no-sync python -m scripts.judging.judged_bank judge-check --bank BANK --package 2026-11-26-example --judge-different 0.8 --consensus-different 0.7 --consensus-same 0.85
-```
-
-Each judge file needs one JSON object per item with its integer `item`, a `verdict` of `same`,
-`different`, or `cannot_tell`, and a `confidence` of `low`, `medium`, or `high`.
-Reimporting the same bytes returns the existing version. Import later judges with the same key.
-Use `--judge` to choose judges for threshold checks and `--exclude-disputed` to exclude flagged controls.
-An unmet threshold exits with status 1. A consensus verdict requires both judges to agree on
-`same` or `different`.
-
-Read the highest numbered directory under `BANK/versions`. Its `judgments.parquet` contains one
-row per package item and judge. Its `pairs.parquet` indexes occurrences and per-item judge-pair
-consensus by a stable hash of the query and sorted shown signature IDs. Find the original
-JSONL by its SHA-256 file name under the version where it was first added.
-
-Use this command for package assembly, verdict storage, and judge checks in place of the
-per-package implementations. Keep population definitions, threshold fits, and paired costs in
-the experiment. `review_packets.py` supplies the blind validation and Markdown renderer. `gate_exemplars.py` supplies frozen paper metadata.
-
-## Large panels and metadata refreshes
-
-- **Shard packages above ~1,000 items.** `review_packets.py` compiles a single alternation regex over all `private_ids` in a package, so multi-thousand-item packages stall in Python `re`. Split large labeling panels into 500–1,000 item shards (each with its own `key.json`) and merge each completed shard incrementally with `merge-verdicts`.
-- **Reuse rules across metadata refreshes.** `judged_bank.py` builds `pair_id` by hashing `[query_signature_id, sorted(shown_group_signature_ids)]` (excluding `block`, metadata, and the full `target_signature_ids`). Reuse is direct for an embedding-only refresh after verifying that `corpus_paper_id-position` endpoints still refer to the same author slots. However, `cannot_tell` verdicts depend on the text originally shown, materially revised affiliations/author slots require checking what the original judgment covered, and linker component judgments remain bound to the bank's strict-majority shown-member coverage rule against the new component.
-- **Sampling and control hygiene.** For hard non-ORCID slices (initial-only, same-name topical collisions), top-K SPECTER2 cosine neighbors yield far more decisive positives than random in-block pairs (though `cannot_tell` still runs 50–67% on initial-only pairs). Always store stratum pool sizes for population reweighting, show the nearest/highest-evidence members rather than a different random subset than the one scored, and plant controls through the *same* confusability sampler using only fully verified shown members screened for duplicate and mis-assigned ORCIDs (random controls underestimate judge error on hard collisions, partially verified cluster controls confound impurity with judge error, and unscreened hard distinct-ORCID controls enrich heavily for duplicate ORCIDs and mis-assigned single signatures). Register planted controls through `judged_bank`'s own control mechanism—not only external metadata—so downstream consumers do not accidentally train or evaluate on them.
+Reconcile decisions, switched targets, controls, prior votes and new items with the key.
+If any new question shows three or more Group B papers, at least one planted control must
+also do so. If any query lacks an affiliation, at least one control query must lack one too.
+Assembly checks the controls drawn with the frozen seed. A rare control in the pool can
+miss the draw. On a gap, assembly stops before writing the key or packet. Improve coverage
+in the verified pool and keep the sample and seed fixed. Check the negative controls
+separately since the coverage check combines both classes. Finer gaps in exact display
+size and affiliation availability produce a private warning. Compare frequencies, initials
+and shared coauthors as well.
+Never replace controls in response to their verdicts.
+A cutoff redraw reuses only verified answers within that study with the same frozen metadata,
+block, query, view, complete target, display and protocol. A new score or stratum can change
+the weight. Sample first and use the new probability. Between 1 and 11 new items cannot fit
+both control classes at 10–15%. Hold and record the shortfall. With no new items skip sending
+the packet and score with no vote arguments.
 
 ## Web-assisted judging and packet hygiene
 
-Prefer web-assisted judging (low effort with web search, retrying `cannot_tell` items at medium effort)
-over paper-only judging when evaluating uncertain non-ORCID pairs.
-On the December 2026 stratified pilot (3,000 natural boundary pair packets and 300 planted controls), a
-combined cascade—two paper-only judges first (resolving 810 decisive natural pairs), followed by a single
-web-assisted judge at low effort with a medium-effort retry on `cannot_tell` (resolving 2,114 decisive
-natural pairs)—cut residual `cannot_tell` from 36.1% to 2.5%. That cascade scored 98.0% (294/300) on the
-planted controls, with 98/100 in each class (`same`, `different`, `different_same_name`), whereas paper-only
-judges alone abstained on 39–54% of the planted `different` and `different_same_name` controls and decided correctly on only 43–54% of them (and missed 20–23% of high-confidence giant `different`
-controls in the linker review; see [Retune the linker](v15_next_steps.md#2-retune-the-linker)). On the second
-stratified batch (3,000 natural pairs and 200 planted controls, web-first at low effort with medium-effort
-retry), residual `cannot_tell` was 1.8% (55/3,000; 131/6,000 = 2.18% combined across both batches) and planted
-controls scored 200/200. Note three caveats: planted controls carry ORCIDs on both sides (making 98–100% an
-optimistic upper bound for unlabeled pairs), web-first judging on cutoff packages needs its own judge-check
-rather than reusing pair-cascade rates, and because the web-assisted judge resolved 987 of 1,082 natural-pair
-offline abstentions to `different` versus 45 to `same` (50 unresolved), audit a random sample of web-resolved
-natural `different` calls with a judge from a different model family or source-backed human review—especially
-when training labels and blind audits come from the same judge family. Keep the pre-registered judge-check
-bars and report paper-only and web-assisted control scores separately.
+1. Gate papers before sampling. Mask restricted abstracts while keeping eligible papers.
+   Remove emails, ORCID URLs and bare ORCIDs from all text. Inspect a sample of the rendered
+   packet for identifiers and unintended model, score or role hints. Check the longest item
+   before dispatch. For bylines over 40 names, the packet shows the first and last eight
+   names and up to four neighbors on either side of the focal author when the position
+   matches. Gaps are marked. A name absent from an excerpt is not evidence of absence.
+   The same rule applies to controls and natural questions. Keep the rendering fixed
+   through any redraw, including for carried answers.
+2. Give each family only `blind/package.md` in isolation. Keep the private key, controls,
+   design, verdicts and input metadata outside its directory. Use low-effort web-assisted
+   review with one medium-effort retry of each judge's own `cannot_tell` items.
+3. Return one JSON object per original integer item ID on its own UTF-8 line. Allowed
+   verdicts are `same`, `different` and `cannot_tell`. Confidence is `low`, `medium` or `high`.
+   Preserve the ID even in a retry. Use `reason` for the query surname and a short public evidence reference.
+4. Read physical JSONL lines and normalize Unicode separators. Reject missing, repeated or
+   unexpected IDs. If a reason names a different batch surname while omitting its own after
+   URL removal, rejudge the whole flagged packet. This check cannot detect every same-name
+   swap or an empty reason. Retain failed files and use a new scoring destination.
 
-Apply these four hygiene checks across the packet lifecycle:
+The earlier 6,000-pair pilot left 131 items unresolved across its two batches. The first cascade
+got 294/300 controls correct and the second web-first batch got 200/200. Both controls and
+difficulty vary by study. Check the new judges on the actual study and inspect a random sample
+of web-resolved negatives independently.
 
-1. **Before sampling — filter by S2AG paper eligibility and redact restricted abstracts.** Keep only
-   papers on the release's Semantic Scholar Academic Graph (S2AG) allowlist before drawing strata, and
-   redact abstracts absent from the abstract-sharing allowlist rather than dropping those eligible papers,
-   so quotas and inclusion probabilities reflect the full shareable paper pool.
-2. **When rendering packets — scrub ORCID identifiers from all text.** Remove `orcid.org` URLs and bare
-   `0000-0000-0000-000X` IDs from `author_affiliations` and every free-text field. The pilot found 38
-   rendered items (28 natural, 10 controls) with leaked IDs even when built with `use_orcid_id=False`.
-3. **When reading/writing JSONL — read line by line and strip Unicode line separators.** Strip `U+2028`,
-   `U+2029`, `U+0085`, `U+000B` (`\x0b`), and `U+000C` (`\x0c`) from every field. Never split packet or
-   verdict files with `str.splitlines()`: in repo code (`judged_bank.py` `read_verdicts`) a split record
-   fails loudly on malformed or missing `item` keys, whereas scratch scripts relying on positional lines can
-   silently shift item numbers.
-4. **After verdicts arrive — audit packet rotation automatically on every batch.** Strip URLs from `reason`
-   text before matching (otherwise URL slugs like `hoc-phan` falsely trip surname regexes), flag any item
-   whose prose `reason` names a different batch surname and omits its own item's surname, and rejudge every
-   item of a flagged packet. (Because `reason` may be empty and same-surname swaps evade surname matching,
-   treat this as a necessary catch rather than a complete proof of alignment.)
+## Freeze verdicts and check judges
+
+Set `VOTES` using the exact declared family identifiers. Add `--medium FAMILY FILE` only for
+families that returned `cannot_tell`, covering exactly their abstentions. The example shows one
+such family. If there were no fresh items set `VOTES=()`.
+
+~~~bash
+VOTES=(--judge family-a "$D/a.jsonl" --judge family-b "$D/b.jsonl" --medium family-a "$D/a-retry.jsonl")
+uv run --offline --no-sync python -m scripts.judging.study score \
+  --draw "$D/draw.json" --packet "$D/blind/package.md" --key "$D/key.json" \
+  "${VOTES[@]}" --output-dir "$D/scored"
+~~~
+
+The scorer archives exact vote bytes and writes `frozen.json` before unblinding. Require
+≥80% correct different-person controls per judge, ≥70% consensus on those controls and ≥85%
+consensus on same-person controls. Retain every planted control in its check. Controls never
+enter estimates. Failed controls produce a hold without an estimate. Return to the relevant
+[calibration](eps_calibration.md#apply-the-reviewed-settings) or [decision](release.md#development-review)
+step with `scored/result.json`. Opposing decisive votes or unresolved retries are undecided.
+
+For each cutoff, also inspect the sampled choices at or above it. The design checks the
+number of labels in the **entire score band** and the number of blocks in the **entire view**.
+The scorer warns if the decisive answers at or above the cutoff fall short of those counts.
+A passing band can contain very few choices above its crossing. Check the target concentration
+and how many provisional links remain above that score. These diagnostics do not select a cutoff.
+
+### Decisive support
+
+For each changed linker view and each distinct upgrade comparison, require all three
+conditions before interpreting the paired intervals.
+
+- At least half the sampled disagreements are decisive, both by number and by inverse
+  probability weight. A target switch needs two decisive answers to count once.
+- At least two different blocks contain decisive disagreements.
+- At least 1,950 of the 2,000 paired whole-block resamples retain a decisive disagreement.
+
+Agreements stay in the linker cost denominator and contribute no support. A complete,
+nonempty paired view with zero disagreements establishes parity. An empty view holds.
+Report how many blocks contributed opportunities even on a tie. The draw and final
+decision warn about excluded disagreements and ties based on a single block.
+Such a tie describes that block alone. Quiet blocks add no evidence.
+Insufficient support holds even with passing controls. Record the decisive count, volume
+share, block count and usable draws. For upgrades also require a decisive answer in each
+nonempty direction. These floors leave the separate cutoff and marginal-merge rules intact.
+
+## Look up old failures
+
+Use `scripts.judging.archive` only after [freezing the development sample](release.md#development-review).
+Supply the original version directory, the parent of `panel*/private/item_meta.json` indexes,
+the combined Pilot-100 file and a JSON map from canonical block name to the original
+`signatures.arrow` file relative to that map. Keep both sources separate.
+
+- Version 483 has 328,401 votes on 251,196 distinct questions in 115 blocks. Reconcile
+  the original sampling indexes and retries to remove all 8,100 controls, including 7,794 without
+  the bank flag. Start from 16,009 unopposed direct evaluation pairs in 26 blocks, including
+  10,240 with agreement between the two original judge families. Exclude fitting, validation,
+  disputed and group evidence. Group answers describe the displayed group only.
+- Pilot-100 contains 6,000 natural pairs with at most one ORCID. Use up to 5,869 decisive
+  pairs, counting the original Pilot-50 once. Earlier training experiments saw these labels.
+
+Require a unique paper, author slot and compatible name in the same block. Check current
+permissions and eligibility at both endpoints, reject collapsed or conflicting matches and
+deduplicate unordered pairs. Read the retained and changed counts by source, size, Gold coverage
+and judgment method. Zero retained means unmeasured. Investigate introduced joins and splits
+alongside fixes. Selected historical cases cannot estimate a population rate or establish a gain.
+
+Keep the original versioned Parquet files read-only. Each new release study writes its own
+private evidence and leaves the archive unchanged.

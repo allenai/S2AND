@@ -1,57 +1,83 @@
 # S2AND 1.5 training design
 
-Follow the [release runbook](release.md) for the three stages and fit commands.
-Use the [public refit guide](reproduce.md) with the published bundles.
+See the [release runbook](release.md) for the execution order and [public refit](reproduce.md)
+for reproducing an already reviewed model.
 
 ## Default 1.5 baseline
 
-Use the full [Stage 2 baseline](release.md#stage-2-train-review-and-stamp) for both heads, blend,
-linkage and linker until a [model upgrade experiment](#model-upgrade-experiment) passes. Do not
-carry `c3` negatives into the fresh-data retrain. [Judge both cutoffs](#judge-and-set-the-gate-cutoffs)
-on the final 1.5 ranker; this is still outstanding.
-[Rejected ideas](negative_results.md) · [Open items](v15_next_steps.md)
+Search both pairwise heads from scratch on the new data. Compare the AUC winners with a
+[fresh refit of the historical large-block control](eps_calibration.md#compare-frozen-fits)
+on two paired seeds. Use the AUC winners at the preselected release seed. Average distances equally, use
+average linkage with the reviewed close-pair and large-merge rules, and fit one G0 linker without
+`c3` negatives. Select a global EPS for the complete model. Shipped 1.4 supplies the comparison
+on rebuilt requests. Neither its assignments nor the old pilot optimum supplies training truth.
+
+## Which labels count
+
+| Source | Use in the baseline release |
+| --- | --- |
+| Corrected S2AND labels and uncertainty masks | Fit on the pinned training folds of AMiner, ArnetMiner, INSPIRE, KISTI, PubMed, Qian and zbMATH. Average their seven validation AUCs equally. Report the classic outer test after freeze. |
+| Accepted augmentation, including MEDLINE fixed pairs | Training only. Check provenance and training membership, including MEDLINE labels and splits. The earlier augmented set had 131,258 distinct training pairs including 1,274 MEDLINE pairs. Recount after gating. |
+| Gold ORCID v2 | Use eligible scored identities in the role below. An absent label supplies no negative. Confirmed name, paper and slot corrections go into the frozen evidence first. |
+| Deposited ORCIDs, reviewed errors and identity audits | Screen conflicts, eligibility and control purity. A deposit alone cannot supply a positive label. The 485 previously reviewed ORCID pairs in Panel 12P implicated 3,700 apparent false joins. Reconcile each confirmed error to its current signature before excluding it. |
+| Historical bank and Pilot-100 | Check recurring failures on development after the fresh draw. [Archive rules and counts](judged_bank.md#look-up-old-failures) keep controls, training exposure and group questions out of the direct-pair panel. |
+| November manual records, earlier mining and disagreement studies | Use [re-attached manual labels](../scripts/intake/README.md#re-attach-corpus-manual-labels) and prior evidence for case review. The 556-pair comparison, 215-item marginal review, 177-item large-event audit and group judgments have different units and can overlap. |
+| Shipped 1.4 and its training inventory | Check overlap before fitting. Recover the historical control's parameters for a fresh development refit. Use the shipped model itself to compare assignments and linker actions on the same masked requests at each model's own settings. |
+
+**Fresh evidence** comes from unresolved eligibility corrections, the two cutoff curves, the
+ordinary development sample, drift-triggered merge review, unresolved large events and the final
+linker disagreements. A web-assisted model such as Sol can fill one of two independent judge slots.
+No new judgments enter the head searches or individual EPS trials.
 
 ## Freeze block roles
 
-Freeze one role per canonical block in `assignments.json` and pass it unchanged to every stage.
-Score or sample an identity only when all assigned blocks holding its evidence share a role.
-Keep ineligible mentions as clustering context. Only verified, score-eligible Gold ORCID labels supply truth.
+Freeze one role per canonical block in `assignments.json`. These are planning targets on the
+new snapshot. Verify actual block, label, giant and origin coverage before fitting.
 
-Three roles carry the process. `eps_cal` is added only when an upgrade may move EPS.
-
-| Role | Block targets | Use |
+| Role | Target | What Gold can decide |
 | --- | --- | --- |
-| `fit_pool` | About 110 | Fit the 53-feature linker ranker. The frozen validation fold is used by pairwise mining experiments. |
-| `dev_test` | About 40 fresh blocks plus pins, with at least 30 giants total | Iterate, check regressions, and run upgrade experiments. Pin the legacy 1.4 giants and the 27 Batch 1–6 blocks here as named sentinels. |
-| `gate_thresh` | 10–15 plus a non-ORCID blind sample | Review the gate operating point on natural incremental requests exported with production seeds, including retrieval misses. It is a separate frozen role key in code (`block_roles.py`, `assign_block_roles.py`, and the ledger's gate veto), outside `fit_pool` and `dev_test`. |
-| `final_test` | About 200 fresh blocks, including about 60 giants | Take one sealed look at the frozen candidate with verified holdout labels, the blind panel, and the classic outer-test regression report. |
-| `eps_cal` (when EPS may move) | About 40 | Choose a moved EPS on blocks disjoint from `fit_pool` and `dev_test`, so EPS is not fit jointly with the upgrade on `dev_test` (internal report `ROLE_SIZING.md`). Include it in the initial freeze if an upgrade may move EPS (appending later changes the master assignment digest). Require a repeated scored ORCID per block. |
+| `fit_pool` | About 110 | Linker training labels including constructed whole-author holdouts. Reserve the pairwise validation fold for separate mining experiments. |
+| `eps_cal` | About 40, aiming for 10–15 giants where available | EPS selection. Each block must have a repeated scored identity. Check concentration before fitting. |
+| `gate_thresh` | 10–15 | Eligibility and control verification for the cutoff study. Sample unlabeled queries too. |
+| `dev_test` | About 40 fresh plus pins, at least 30 giants total | Paired scorecard, diagnostics and historical refit comparison. Pin legacy 1.4 giants and all 27 Batch 1–6 blocks. |
+| `final_test` | About 200 fresh, including about 60 giants | One sealed scorecard and independent blind linker comparison. |
 
-Keep three guardrails that the November 24–26 sizing and cutoff studies showed are required:
+Use Gold development blocks for the first four roles and holdout blocks for the last. Stratify
+by size and surname origin. Use `<=1000`, `1001-15000` and `>15000` for the card. Exclude
+`f matsen`. Resolve pin and source-split conflicts before freezing. A cross-role identity cannot
+supply labels or judged endpoints. Ineligible mentions can remain full-request context.
 
-- **Giants:** Keep at least 30 giants in `dev_test` and about 60 in `final_test`.
-- **Strata:** `build_freeze_input.py` stratifies every size band (`<=1000`, `1001-15000`, `>15000`) by surname origin (most `<=1000` blocks map to `other`); always keep surname-origin stratification for `>1,000` blocks and cutoff diagnostics.
-- **Cutoffs:** Whenever the ranker or the cutoffs change, confirm `(t_full, t_init)` blind on `final_test`, judging only decisions where the candidate and 1.4 disagree. Never set release cutoffs by matching link rates.
+### Exclude historical exposures
 
-Draw development roles from Gold ORCID v2 development blocks across size and surname-origin strata.
-Draw `final_test` from the holdout split. Exclude `f matsen`. Pin leakage-test blocks with `--fit-pool-blocks`.
-Reserve fresh blocks for final validation. The 28 recreation blocks are spent for tuning.
-During the fresh corpus-database (RDS) export, also reserve a separate upgrade promotion holdout (outside
-`final_test` and the current `ALLOWED_ROLES` freeze roles) for future recipe upgrades. Stratify it across
-the upgrade size bands (`50–6k`, `6k–15k`, `15k+` signatures) and keep it fully disjoint from every
-training, tuning, and evaluation block. The 64 small sealed blocks of the December 2026 pilot informed
-model selection and are spent.
+Build a private `history.json` from the original inventories. Each named source lists normalized
+block names and any known ORCIDs. This is a structural example only.
 
-Export full Arrow requests for all candidate blocks and incremental requests with production `cluster_seeds`
-for `gate_thresh`, from one snapshot. Save model and name-counts index digests. Use its Semantic Scholar
-Academic Graph (S2AG) and abstract-sharing allowlists. For `gate_thresh`, export unique `cluster_block_key`, `corpus_paper_id`,
-`position` rows with `inserted`, `updated`, and `clusterer` from Athena's `content_ext.paper_authors`.
-Interpret timestamps in UTC and use the export window start as the inclusive cutoff.
+~~~json
+{
+  "sources": {
+    "previous_replay": {"blocks": ["a khan"], "orcids": []}
+  },
+  "promotion_blocks": []
+}
+~~~
 
-Set `WORK` to the gated work root and place the selected count index at `WORK/name_counts_index`.
-Keep permissions, source archives, Gold, and arrivals outside the linker input directories.
+Include 1.4 linker training, prior replays and gate studies, the 28 recreation blocks, both
+judgment archives, 287 small blocks, 64 spent pilot holdouts, 162 large-merge confirmation
+blocks, joint-search panels and any other examined cases. Deduplicate across sources. Inventory
+completeness requires owner review. The allocator also checks current deposited and rejected
+identities and excludes overlap with development or reserved promotion blocks. Reserve a separate
+promotion sample outside all five roles, stratified at 50–6,000, 6,001–15,000 and >15,000.
+Keep promotion and final identities separate. The final role requires the historical inventory digest.
 
-~~~sh
+### Intake and allocation
+
+From one snapshot export full Arrow requests for every candidate block and incremental requests
+with production `cluster_seeds` for gate, development and final. For natural arrivals export unique
+`cluster_block_key`, `corpus_paper_id`, `position` rows with `inserted`, `updated` and `clusterer`
+from `content_ext.paper_authors`. Keep the timestamped Parquet and request directories separate
+by role. Use the snapshot's paper and abstract allowlists throughout.
+
+~~~bash
 LINKER="$WORK/linker"
 uv run --offline --no-sync python -m scripts.intake.requests_to_datasets requests/full \
   --output-root "$LINKER/requests" --name-counts-index "$WORK/name_counts_index" \
@@ -63,170 +89,388 @@ uv run --offline --no-sync python -m scripts.intake.build_freeze_input \
   --surname-origin-csv surname_origin.csv --output blocks.parquet
 uv run --offline --no-sync python -m scripts.intake.assign_block_roles \
   --blocks blocks.parquet --identity-evidence "$LINKER/evidence/manifest.json" --targets-json targets.json \
-  --extra-pins-json reviewed-blocks.json --giant-caps-json giant-caps.json \
+  --extra-pins-json reviewed-blocks.json --giant-caps-json giant-caps.json --holdout-exclusions history.json \
   --pairwise-validation-fraction 0.15 --output-dir "$LINKER/freeze"
+uv run --offline --no-sync python -m scripts.intake.build_v14_training_inventory \
+  --gold-parquet "$V14_GOLD" --linker-source-root "$V14_LINKER_SOURCE" --output "$RUN/training14.parquet"
+uv run --offline --no-sync python -m scripts.intake.check_v14_training_overlap \
+  --identity-evidence "$LINKER/evidence/manifest.json" --block-role-assignments "$LINKER/freeze/assignments.json" \
+  --training-parquet "$RUN/training14.parquet" > "$RUN/overlap.json"
 ~~~
 
-Intake filters non-S2AG papers, preserves restricted abstracts as `Has Abstract`, hashes structured
-email, and scrubs plaintext before sampling. Check the seven JSON benchmarks against the same lists every
-release, even when source records are unchanged. Run the [prepared benchmark gate](../scripts/intake/README.md#prepare-the-next-data-update)
-before Arrow conversion to preserve the frozen splits.
-The release bundle writer always scans for plaintext.
-Supply reviewed signature vetoes with `--reviewed-errors-json`. Inspect per-block join and exclusion counts.
-Evidence excludes blocks above 2% join errors or 10% missing export rows by default.
-If any block is excluded, re-intake the accepted cohort in a clean fit root before freezing. Rejected joins veto affected
-mentions. Same-paper ambiguities also veto mentions and are counted separately.
-The surname CSV requires `surname` and `broad`. Set role targets in `targets.json` and role caps for blocks
-above 15,000 signatures in `giant-caps.json`. Check freeze shortfalls and cross-role counts.
+Repeat `--linker-source-root` and add `--private-labels` for additional 1.4 sources as needed.
+Check signature, paper-position and ORCID overlap. Benchmark IDs are dataset-local, so this check
+cannot establish benchmark independence.
 
-To append, reuse the index and allowlists, append evidence with `--append` and the same gold file, and rebuild
-the freeze input. Pass the prior assignment with `--pinned-roles-json` to preserve roles and validation folds.
-Rebuild hash-bound artifacts after a change to the master. Use `--fresh --pinned-roles-json` on the same
-evidence and blocks to reproduce the master.
-Rebuild evidence and freeze after an ORCID exclusion policy change.
+Supply confirmed block-specific `--reviewed-errors-json` to the evidence builder. Check join
+errors, vetoes, collisions and missing exports. Defaults exclude blocks above 2% join errors
+or 10% missing export rows. On exclusions, re-ingest the accepted cohort in a clean fit root.
+The allocator rejects a paper and author position appearing in two assigned blocks, even
+without an ORCID. Check the export dates and both author lists. Re-export inconsistent
+requests from one snapshot. For a confirmed source error, mark the affected signatures
+in the review file and rebuild the evidence before freezing. Reviewed mentions remain in
+full requests but cannot supply fitting labels, evaluation labels or blind questions.
+Use the surname file's `surname`, `broad` and `fine` columns. Explicit `fine=slavic` takes
+precedence. All other rows retain `broad`. Eastern European rows require a nonempty `fine`
+value. A fresh copy of a master must reproduce its strata. Check the actual 6,001–15,000
+slices after allocation since the allocator has one 1,001–15,000 band. Supply role-to-count
+maps for targets and giant caps.
+On the first freeze, include `a ferrari`, `a kruk` and `p wojciechowski` as explicit
+`dev_test` entries in `reviewed-blocks.json` so a missing sentinel fails allocation. The
+allocator reserves them whenever present. The role reader also rejects earlier assignments
+and fit-pool projections that place exposed names in training. Resolve conflicts with prior
+assignments or source splits before fitting. Pin leakage-test blocks with `--fit-pool-blocks`.
 
-Check sealed overlap with the deployed 1.4 linker using the archived training inventory and Gold
-ORCID training labels. The overlap audit requires comparable corpus positions and training ORCIDs.
-Benchmark IDs are dataset-local. See the [intake scripts](../scripts/README.md#15-training-data).
+For an append, reuse the snapshot policy, index and gold file. Append evidence with `--append`,
+rebuild the block input and pass `--pinned-roles-json` with the prior file and the same exposure
+inventory. Rebuild artifacts bound to changed assignments. To reproduce an existing master use
+`--fresh --pinned-roles-json` on the same evidence. Rebuild from intake for policy changes.
 
 ## Freeze linker tasks
 
-The release fit replays the accepted pairwise recipe with `--fixed-parameters` on benchmark and
-augmentation pairs. Mining is a separate experiment. Feature contract 4 treats 1601 and 1800 as missing publication years, keeps
-missing features as NaN, and computes the pairwise SPECTER feature for usable English or undetected
-titles.
+Cluster the eligible fitting seeds with hidden ORCIDs at the declared training cut. Keep at least
+half the scored mentions as seeds. Construct native top-25 windows, checking all target members
+for conflicting identities. For constructed abstentions, hold out whole authors before retrieval.
+G0 trains only on gold-scored candidates. Use the existing 53-feature target. Feature contract 4
+treats 1601 and 1800 as missing years, retains NaNs and uses SPECTER for usable English or
+undetected titles.
 
-Use the Stage 2 benchmark-calibrated pairwise model to cluster `fit_pool` seeds with ORCID hidden.
-Keep at least half the scored mentions as seeds. Cluster oversized blocks inside native subblocks.
-For `gate_thresh`, take the latest eligible arrivals and preserve the production seeds for remaining
-mentions. Freeze native top-25 candidate windows with real names and native first tokens. Hold out
-whole authors before retrieval for constructed fitting abstentions. Check purity across gold-labeled
-seed members.
-
-The fit reads private `RUN/linker-tasks/linker_tasks.json` and full assignments. The bundle writer
-projects only the ordered fit rows, seed membership, matching requests, and fit roles.
-Public refits use `linker/tasks/manifest.json` and the complete model. The model's
-`fit_pool_task_content_sha256` binds the projected tasks to the shipped ranker. Rebuild features or
-windows when their binding changes. A fit with `--max-query-groups-per-table` produces a diagnostic model.
-
-A new linker target changes the score scale, so its bundle stays provisional until judged cutoffs are
-stamped. See [Retune the linker](v15_next_steps.md#2-retune-the-linker).
+Only `fit_pool` enters task construction. The private task manifest binds pairwise scoring, the
+feature contract, index, seeds and windows. Public data projects the ordered fitting rows, seed
+memberships, requests and fit roles. `fit_pool_task_content_sha256` binds that projection to the
+ranker. A fit with `--max-query-groups-per-table` is diagnostic. All gate questions come from
+the separate runtime replay.
 
 ## Review production EPS
 
-For a routine refit keep the [Stage 2 pins](release.md#stage-2-train-review-and-stamp) if full-block
-counts on `dev_test` pass the [drift check](release.md#acceptance-card) against shipped 1.4 (`s2and`
-`1.0.0b14`) on the same blocks. Otherwise blind-judge marginal merges on `eps_cal` / `dev_test`,
-never `final_test`. Judge the merges added or removed relative to the baseline EPS. Require at most
-15% wrong merges and a 95% Wilson upper bound of at most 25%. Keep the full clustering population
-with ORCID hidden. Use gold EPS curves as diagnostics. Merge review and pass bar (internal report
-`gate_shape_blind/PASS_BAR.md`)
+[Calibrate](eps_calibration.md#select-one-global-eps) every complete fit on `eps_cal`.
+Check the [acceptance card](release.md#acceptance-card) on development data with the frozen cut.
+The ordinary sample draws 50 eligible pairs per direction and size band or all if fewer. Exclude
+flagged profiles, keep fully Gold-labeled changes in a separate census and use a blind sample for
+missing labels. For candidate-only joins charge +2 for different and −1 for same. Reverse signs
+for splits. Half credit for undecided gives +0.5 or −0.5. Expand by inverse inclusion probability
+and bootstrap paired blocks. A supported wholly positive interval requires a documented
+[case review](release.md#record-case-reviews). Inconclusive results give no assurance about rare harms.
+
+If counts drift below −2%, investigate candidate-only joins. Above +2%, inspect incumbent profiles
+that split. On either breach skip the ordinary study and draw only 60 candidate-only fragment
+joins on development, or a census if fewer. Each eligible event gets equal probability. Compare one
+random eligible record from the smaller piece to up to five records sampled from a fully eligible
+larger piece. The drift study alone cannot establish ordinary missing-label performance.
+Require consensus `different` at most 15% among decisive events and a 95% Wilson upper bound
+at most 25%. No decisive events means unmeasured. This rule concerns merges only.
+
+A development drift breach stays on hold. A sealed breach stops release. If the development
+review is still owed after a sealed failure, use `--review-drift` with `--draw` on archived
+development replays in a new private output directory. Retain the registered sample seed and
+complete the review before another attempt.
 
 ## Model upgrade experiment
 
-Use the [runbook's upgrade path](release.md) for recipe or assignment-rule changes, not record
-corrections. Compare with the full [Stage 2 baseline](release.md#stage-2-train-review-and-stamp),
-including the large-merge cut. Plain `C` is not the incumbent.
+Use this procedure for recipe or assignment-rule changes. Define `C` as the frozen reference
+recipe including the [baseline large-merge rule](release.md#fit-the-linker). Retain historical
+pilot definitions in earlier reports.
 
-1. Before fitting, pre-register the choices in the [promotion gates](release.md#promotion-gates-for-recipe-upgrades),
-   including the release and blind seeds. Pre-register extra seeds if a sentinel margin sits within
-   one grid step (three independent draws catch a 1-in-8-seed cliff merge only ~33% of the time).
+1. Before fitting, register the primary metric, cohorts, seeds, grid, averaging, tolerances and
+   failure actions with the owner. Preselect the blind and release seeds and freeze the separate
+   promotion holdout's comparator, seed scope and criteria. Specify extra seeds in advance if a
+   sentinel margin falls within one grid step. Three seeds catch a one-in-eight risk only 33% of
+   the time.
 2. Pair candidate and incumbent at each of three seeds. For new fits use
    `train_pairwise --fixed-parameters ... --model-seed`. Reuse unchanged heads only with verified
    model, task and seed bindings. If `fit_pool` or `cluster_seeds` changes, rebuild affected downstream inputs.
-3. Match all-signature counts both ways per seed on `dev_test` over an extended EPS grid (e.g. 0.20–0.58,
-   never clamped). Select by matching the candidate to the incumbent's deployed count per cohort.
-   Also report the pooled match and the reverse (incumbent at the candidate's count) as diagnostics.
-   If matched EPS moves beyond the registered tolerance, choose release EPS on `eps_cal`. Check for
-   distortion from the fixed close-pair distance at the shifted scale.
-4. Score every [acceptance card](release.md#acceptance-card) row for each seed and direction with
-   `compare_assignments.py`. Require every row and promotion gate to pass. All three seeds must agree
-   on the primary direction; a reverse-match gain cannot replace a forward win.
-5. On `dev_test` only, compare each recipe at its matched EPS + 0.02 with itself at that matched EPS.
-   Separate new large joins from existing flags for both recipes. Stop on unresolved flags.
-6. Complete both blind comparisons on the preselected seed, including small-block disagreements and
-   production-route `G0` giant replay. Only after all development gates pass, open the separate
-   promotion holdout once for the preselected finalist. Apply the registered criteria.
+3. Freeze each deployment cut on `eps_cal`. Compare them first on `dev_test`. For the forward
+   check, move only the candidate to match `C`'s deployed cluster count. Reverse by moving only
+   `C`. Count clusters over all signatures per seed in small (≤6,000), bulk (6,001–15,000)
+   and giant (>15,000) blocks, then separately pooled. Bracket the target on the registered grid and
+   minimize the absolute count gap. Break ties by proximity to the moving model's deployment
+   cut, then lower EPS. Check the fixed close-pair bonus at the shifted scale. Never select a
+   cut by development loss.
+4. Apply the [clustering rows](#which-cards-to-run) and [upgrade criteria](#upgrade-criteria)
+   on all three seeds. A reverse-match gain cannot replace a forward win.
+5. On `dev_test` only, compare each deployment and matched cut to itself plus 0.02.
+   [Account for every flagged event](#large-events-on-development) before blind judging.
+6. Complete the [blind comparisons](#blind-upgrade-comparisons) and any required
+   [linker study](#which-cards-to-run) on the preselected blind seed, including small blocks
+   and production-route giants. Only after all development gates pass,
+   open the separate promotion holdout once for the finalist. Apply the registered criteria.
 7. Advance only the passing recipe and preselected release seed to final acceptance against shipped
    1.4. Do not substitute a better-scoring seed.
 
-For a new post-link rule, agree on latency and peak memory limits with the owner before testing.
-Measure both recipes on the same workload. Match installed results to the reference by signature
-membership, not cluster ID, including routed giants, attachment and corrections. Check standalone
-incremental calls separately. Matching pins or passing a three-signature smoke is not enough.
+For a new post-link rule, also agree on peak memory and any stricter latency limits with the
+owner before testing. Match installed results to the reference by signature membership,
+including routed giants, attachment, corrections and standalone incremental calls.
 
-`sweep_eps_on_linking_gold.py --role dev_test` replays complete bundles on `dev_test` blocks for steps 3–5
-(and produces the `dev_test` assignments used by step 6's blind audit; never pass a sealed holdout through
-`dev_test`). Build the complete bundle for each seed first, or compare bulk assignments from a pairwise-only script.
-With `--route bulk` and no `--max-subblocks`, it clusters every subblock, so `total_clusters` and
-`total_signatures` cover the full block.
+Build the development grid with `scripts.eps.sweep_eps_on_linking_gold` using
+`--role dev_test --route production --write-assignments`, the same extended grid for each
+block and `--output-dir "$DEV_GRID/$DATASET"`. Use the complete gated model bound to the last
+stable calibration's `selection.json` for that arm. Verify that deployment memberships match
+the stamped replay, including giant attachment. Never relabel a sealed dataset.
+
+### Which cards to run
+
+For each fit seed, give `scripts.eps.compare_assignments` two full `dev_test` manifests
+with `--role dev_test`, the frozen ledger and the registered bootstrap seed. Each manifest's
+`blocks` maps every block key to its saved assignment file at the specified cut. Verify
+each digest against the grid summary. Keep the paired inputs and outputs with their seed.
+Omit `--draw` here. Use the [dedicated draw](#blind-upgrade-comparisons) for confirmation.
+
+| Comparison with full `C` | Required on each seed |
+| --- | --- |
+| Both arms at deployment | Record all counts and apply the calibrated +8% cap. Apply the [card](release.md#acceptance-card) limits for repeated-Gold B³ and singleton-inclusive unweighted unhappiness. Review every flagged join, split and snowball. |
+| Forward and reverse, using each block's cohort cut | Apply the card's ±2% pooled and band count limits, both numeric quality rows and the same event census. Apply the tighter forward cohort limit and matched slice checks below. |
+| Separate pooled forward and reverse matches | Record the same clustering rows and audit events at the single global matched cut. Keep these results separate from cohort matches. Use the pooled reverse partition in the blind study. |
+
+The assignment card reports the baseline bars automatically. Use the count rule for the
+comparison in the table. Missing bands, missing required labels or unresolved events hold
+promotion. Check [singletons](#singleton-review) and [namesakes](#namesake-checks) separately.
+
+**Linker evidence** comes from the deployed models on the blind seed. Compare paired natural
+`dev_test` replays against full `C` whenever the ranker, thresholds, inputs, targets or actions
+can change. Run `scripts.judging.draw linker --role dev_test` on those two replays, then
+[package and score](judged_bank.md#build-a-package) the separate study under the
+[4:1 rule](#validate-on-fresh-blocks), substituting `C` for 1.4. Verified unchanged inputs
+and actions need only a parity record. Never request fresh linker judgments at matched or
+stress cuts, or on each fit seed. The baseline `linker-check.json` tests coverage only.
+The [sealed study](release.md#sealed-comparison) still runs once against shipped 1.4 on the
+reviewed release model.
+
+### Upgrade criteria
+
+Use paired whole-block bootstraps. `evaluate_clustering.py` reports deployment-cut uncertainty,
+false joins and singleton swallowing. Record the matched counts, sentinel checks and blind
+results separately. Missing evidence holds promotion. Preserve the calibrated results and
+the [separate holdout manifest](#exclude-historical-exposures).
+
+| Check | Pass criterion |
+| --- | --- |
+| Counts | Cap the calibrated increase at 8% over `C`. For the forward comparison, match all-signature counts within ±1% per cohort at each seed. Report the reverse and pooled matches too. |
+| [Log-weighted unhappiness](eps_calibration.md#select-one-global-eps) | Require the same direction on all three seeds, mean change below zero, and a 95% upper bound below zero on at least two seeds in small or bulk. Require no significant regression in any cohort including giants and a mean gain over the [supported count range](#supported-count-range). |
+| Count drift by slice | Stay within ±3% of `C` at matched counts on every seed for East Asian bulk, Slavic bulk, small ≤1,000, small 1,001–6,000 and giants. |
+| False joins | At matched counts, limit increases in both distinct-ORCID pairs and the subset sharing an identical canonical non-initial first name to 10% pooled and per slice on every seed. |
+| Singletons | [No net increase across the three paired seeds](#singleton-review). A one-person rise on a seed requires review. A larger rise fails. |
+| Sentinel pairs | [Protect all three namesakes](#namesake-checks) at deployment, matched cuts and under stress. Verify any apparent margin loss from count matching by membership. |
+| [Inference time](#measure-upgrade-inference-time) | At most 10% extra end-to-end prediction time over the frozen upgrade reference on the registered workload. |
+
+Use mixed weight 1.5 for the primary metric. Report 1 and 2 as sensitivities alongside
+B³ F1, author F1 and unweighted unhappiness.
+
+Read `paired.scopes` on each card and `scopes.*.by_seed` on the multi-fit report. Cohorts
+are `<=6000`, `6001-15000` and `>15000`. The five slices are `<=1000`, `1001-6000`,
+`6001-15000/East Asian`, `6001-15000/Slavic` and `>15000`. Use the frozen surname origin.
+Hold on any `unmeasured_upgrade_scopes`. Check `over_3pct_drift` in each slice and
+`over_10pct_increase` there and pooled. A zero reference permits zero new false joins.
+These extra limits apply only to upgrades.
+
+### Supported count range
+
+Register the following rule before fitting. Determine the range from counts alone, before
+reading development losses. Use only physical production cuts **above 0.32** for matches
+and the sweep. At or below 0.32 the large-merge rule is inactive. Those cuts are diagnostic.
+
+1. In each seed and each of small, bulk, giant and pooled, divide both arms' all-signature
+   cluster counts by the count at `C`'s own calibrated cut for that seed and population.
+2. Intersect all observed min–max intervals with [0.970, 1.080]. Keep **every** multiple
+   of 0.005 in the intersection. Require a target on each side of 1.000 and at least
+   0.030 total width (seven targets). Otherwise hold. Only a preregistered count-based
+   grid extension may add support. Never extrapolate or trim based on loss.
+3. For each arm, seed and population, order cuts by count. At duplicate counts prefer
+   the cut nearest that arm's deployment, then lower EPS. Linearly interpolate pooled
+   author loss between adjacent observed counts for each target. Average candidate minus
+   `C` equally over targets, then seeds. Require a negative pooled mean and show each
+   cohort. Use actual cuts for every card, stress test and blind comparison.
+
+The sweep tests robustness. It cannot select EPS, replace the forward match or waive
+the +8% calibrated count cap.
+
+### Singleton review
+
+Use the same score-eligible identities across both arms and all seeds. A singleton has one
+eligible mention in its block and is swallowed when its profile contains at least two other
+eligible mentions. Hold if there are no eligible singletons. Record newly swallowed and
+recovered signatures by seed and slice. For deployment, forward and reverse separately, sum
+candidate minus reference swallowed counts across seeds. Stop if the sum is positive or any
+seed rises by more than one.
+
+A 0.001 EPS step around the historical 0.38 cut moved the net count by at most one of
+2,541 singletons on 313 development blocks. For a rise of one, review **every newly swallowed
+signature on that seed**, including changes hidden by recoveries. Require independent evidence
+for each assignment. Confirmed harm stops the upgrade and uncertainty holds it. Keep the
+original scores and label masks.
+
+### Namesake checks
+
+At [role allocation](#intake-and-allocation), pin `a ferrari`, `a kruk` and `p wojciechowski`
+to `dev_test`. Freeze two disjoint, nonempty sets of signature IDs per block before fitting.
+On each seed use the same extended grid for both recipes, including both deployment and
+matched cuts and their exact +0.02 points. Contact means a cluster contains a signature
+from each side. Record the first observed contact or report no contact through the highest
+tested cut. Missing anchors or incomplete coverage hold the check.
+
+Use **margin = first contact − that arm's operating cut**. Compare deployment with
+deployment, candidate forward with deployed `C`, and deployed candidate with reverse
+`C`. Register the same relative offsets for both arms, including zero and +0.02, and
+include the corresponding actual cuts on the grid. Compare every cluster touching either
+anchor set, including unlabeled signatures. Ignore cluster numbering.
+
+- Stop on any candidate `a kruk` contact, any new candidate contact while `C` stays
+  separate through the same relative horizon, or candidate contact at or below any
+  protected operating cut plus 0.02. A smaller deployment margin always fails.
+- When both make contact, a smaller matched margin fails unless the **only** loss comes
+  from moving the matching cut. Prove equal deployment margins and identical anchored
+  memberships at every aligned deployment offset through first contact. A different path
+  invalidates that exception. Keep the observed matched loss in the record.
+- An earlier absolute EPS alone triggers a membership check. For example, 0.380/0.430
+  becoming 0.360/0.410 preserves 0.050 of separation. With the same aligned path and no
+  other failure, record a scale shift. Review unexplained path changes independently.
+  Unresolved changes or insufficient relative coverage hold. Never assign a numerical
+  margin to a censored contact.
+
+### Large events on development
+
+Review all deployment flags under the [case rules](release.md#record-case-reviews).
+For a join flagged only by count matching, record a cutoff effect in place of a new incident
+only if both models deploy at the same EPS, `C` already joins every affected pair at the
+higher comparison cut and the candidate introduces none of those pairs at deployment.
+Check the whole profile, including unlabeled fragments. Keep these pairs in all scores
+and blind sampling frames. Any other matched flag needs the usual review.
+
+For stress flags, reuse a resolved review only when a single reviewed event covers every
+changed pair in the same direction. Audit new or enlarged events. Equal volumes alone
+cannot establish coverage. Unresolved flags block promotion. These attribution rules never
+waive a numeric limit or a release review against shipped 1.4.
+
+### Measure upgrade inference time
+
+Before running an upgrade, freeze a representative `dev_test` workload and repetition
+count (`TIMING_RUNS`). Include every size band, routable giants and natural arrivals.
+Verified quiet blocks contribute full clustering time and zero incremental time.
+If all giants are quiet, the timing covers giant clustering but says nothing about
+incremental requests on giants.
+An entirely quiet workload cannot establish the upgrade budget. Use the same machine,
+thread allocation, memory limit, batching threshold and arrival requests for both arms.
+Compare the complete candidate and the complete upgrade reference at their own deployment
+cuts on the preselected release seed. Use `UPGRADE` and `REFERENCE` for those model paths.
+The earlier pairwise control omits the linker and cannot supply this reference.
+
+~~~bash
+for arm in candidate reference; do
+  model="$UPGRADE"
+  if [[ "$arm" == reference ]]; then model="$REFERENCE"; fi
+  uv run --offline --no-sync python -m scripts.linker.replay \
+    "${LEDGER[@]}" "${RESOURCES[@]}" --role dev_test --model-path "$model" \
+    --incremental-requests "$INCREMENTAL_ROOT/dev_test" --arrivals "$ARRIVAL_ROOT/dev_test.parquet" \
+    --since "$SINCE" --until "$UNTIL" --requests-per-block "$REQUESTS_PER_BLOCK" \
+    --timing-runs "$TIMING_RUNS" --output-dir "$RUN/timing/$arm"
+done
+uv run --offline --no-sync python -m scripts.eps.compare_assignments \
+  "${LEDGER[@]}" --role dev_test --require-timing --seed "$DRAW_SEED" \
+  --candidate "$RUN/timing/candidate/replay.json" --incumbent "$RUN/timing/reference/replay.json" \
+  --output-json "$RUN/timing/card.json"
+~~~
+
+Each block's recorded replay warms the two public Arrow prediction calls. Each extra
+repetition times them without capture, including full clustering, corrections, attachment
+and standalone incremental linking. Model loading, masking and file writes are outside the
+timer. Sum both times across the workload by repetition, then compare the two median totals.
+Inspect the separate full and incremental timings too. The card flags a breach. Missing
+measurements or size bands cannot clear the check. Include the cost of all extra calls in
+the run budget. Never repeat sealed requests for timing.
+
+### Blind upgrade comparisons
+
+On the preselected blind seed keep the candidate at deployment EPS. Compare it with `C` at
+deployment and at its pooled reverse match. Freeze both comparisons before drawing pairs.
+Use [`draw upgrade`](judged_bank.md#draw-an-upgrade-comparison) with both complete grid
+roots. It chooses the pooled reverse cut by count and compares every signature, including
+unlabeled ones. Identical reference partitions share one fresh audit. Distinct partitions
+require two passing comparisons. Agreement with either reference everywhere stops the
+upgrade for lack of a win.
+
+Include eligible missing-label changes from **all profiles**, including flagged fragments,
+snowballs and production-route giants. Record empty directions as zero population. Judge
+overlaps once and expand each sample using its own probabilities. Require
+[decisive support](judged_bank.md#decisive-support) for each distinct comparison and at
+least one decisive judgment in each populated direction. Follow the
+[packet, retry and control requirements](judged_bank.md#web-assisted-judging-and-packet-hygiene).
+When judged labels entered training, recheck a subset with a person or a different judge family.
+Inspect the two largest disagreements by volume in each direction by hand.
+
+Apply the [2:1 pair cost](#review-production-eps), including half credit for undecided cases.
+For each distinct comparison require the pair-volume-weighted, paired block-bootstrap
+95% upper bound of candidate minus `C` below zero both with half credit and with undecided
+cases excluded. Report the sensitivity treating them as wrong merges, event- and
+block-balanced results, the result without the highest-volume block per comparator,
+4:1 and 3:1 costs and raw win rates by direction.
+If only the deployment comparison passes, investigate a tighter cut for `C` in a separate
+[development review](#review-production-eps), including blind checks of induced small-block
+splits, before adding training data.
 
 ## Judge and set the gate cutoffs
 
-Offline evaluation and judging use the production Rust ranking. The ranking uses descending
-probability, ascending retrieval rank, and ascending component key. Judging records a distinct
-alternative component when one is available. Fitted gate evaluation uses the same ordered `f64`
-arithmetic and expected-cost comparison as [production inference](production_inference.md).
+Use the [cutoff procedure](eps_calibration.md#run-the-sweep) and freeze the [sampling and
+judging rules](judged_bank.md) before labels arrive. Each view uses the last runtime decision
+after rejections. The production scorer ranks by descending probability, ascending retrieval
+rank and ascending component key.
 
-Set `t_full` for full-name queries and `t_init` for initial-only queries after training. Rejudge these
-probability cutoffs for each release ranker. With the 1.4 heads and the refit ranker, `t_init` is 0.792
-and judged cost is flat from 0.74 to 0.89 (fresh-block confirmation of `t_init` remains owed). `t_full` is
-0.868, the isotonic 0.80 crossing on held-out full-name requests. On 16 fresh blocks (offline two-judge
-confirmation with the 1.4 heads), it beat shipped 1.4 by 5.15 [2.26, 6.49] cost per 100 full-name decisions
-(`−5.15 [−6.49, −2.26]` candidate minus shipped; `t nguyen` supplied 41% of decisions, excluding it gave
-`−4.12`, and planted same-control consensus was 17/20 = 85%). Web-assisted judging of both cutoffs on the
-final 1.5 ranker remains owed. Refit probabilities are overconfident on fresh full names. Use probability alone.
-Full-name holdout (internal report `fullname_holdout/RESULT.md`) · Confirmation (internal report `fullname_confirm/RESULT.md`)
-A top-two score margin failed independent confirmation. Cutoff result (internal report `gate_cutoff_blind/RESULT.md`) · Margin result (internal report `margin_confirm/RESULT.md`)
+- For `initial_only`, take the latest eligible natural arrivals with `inserted` in the UTC
+  window `[since, until)`. Use production seed assignments after removing those queries.
+- For `full`, hold out the newest whole publication years through the frozen snapshot year in
+  each block. Omit undated and future-dated signatures from this simulation. Cluster older
+  papers at the current selected EPS to obtain simulated seeds.
+- Judge the top eligible choice, including ordinary gate abstentions. Keep retrieval misses,
+  forced links, vetoes and rejections in the coverage report. A missing identity remains eligible
+  unless its evidence is excluded, conflicted or crosses roles.
 
-Use the cutoff pass bar (internal report `gate_cutoff_blind/PASS_BAR.md`) as the method. Freeze the
-pass bar before building packages. Sample top candidates from final runtime decisions across probability
-bands, including ordinary gate abstentions. Record inclusion probabilities and exclusion counts. After
-the judge check passes, fit isotonic P(right) with inverse inclusion weights. Choose the lowest score
-where the curve reaches 0.80. Give undecided items half credit and report both sensitivities from the pass bar.
+Fit a separate isotonic correctness curve per view with inverse sampling weights. Give undecided
+half credit and report wrong and excluded sensitivities. Use the lowest observed, supported
+score reaching 80% correctness. Require the prespecified label, block and score-band support.
+Bootstrap whole blocks 2,000 times. An open endpoint records a missing crossing in the tail.
+Hold if the primary crossing is unavailable. Never select by matching link rates.
 
-1. Run `sweep_eps_on_linking_gold --capture-dir` with the production route and one explicit `--eps-values` value.
-   It records attachments initiated by bulk subblocking. With frozen block roles, the sweep accepts only
-   blocks in its `--role` (`eps_cal` by default, or `dev_test` or `final_test`), never `fit_pool`. Replay natural `gate_thresh` requests from the frozen query lists and seed partitions at the
-   reviewed EPS with the same [decision recorder](../scripts/judging/decision_capture.py).
-2. Run `judged_bank build-package --captured` with the four [packet hygiene checks](judged_bank.md#web-assisted-judging-and-packet-hygiene).
-   Reserve 10–15% for planted same-person and different-person controls, including same-name different-person pairs. The bank matches query and block, then requires
-   all previously shown signatures to remain and form a [strict majority of the evidence](judged_bank.md#build-a-package).
-3. Give two judges from different model families (not same-family judges) the blind package in separate
-   folders. Prefer [web-assisted judging](judged_bank.md#web-assisted-judging-and-packet-hygiene) with a
-   medium-effort retry on `cannot_tell` and a cutoff-package-specific judge check. Freeze both verdict files
-   before unblinding.
-4. Run `merge-verdicts` and then `judge-check`. Stop if a judge fails the fixed bar. Freeze the control
-   rules up front and keep every planted control in the check.
+Rebuild the entire grid, replay both request types and compare all eligible questions after
+applying cutoffs privately. A changed action alone does not invalidate a correctness judgment.
+Changes to the eligible population, targets, displays, scores or strata trigger a single redraw.
+Reapply the original random priorities and use the new probabilities. A changed second frame holds.
+This remains calibration throughout.
 
-The bank supports a first cutoff estimate. Its initial-only bias check crossed at 0.738 versus 0.792
-for the weighted cutoff sample. Bank bias check (internal report `judged_bank/README.md`) · [Bank commands](judged_bank.md)
-
-Judge `t_full` on simulated incremental requests. In blocks that neither ranker trained on, hold out
-each block's newest whole publication years as queries, and cluster the older signatures at the
-reviewed EPS as seeds. Include cases where both arms abstain. Then confirm the chosen cutoff against
-the incumbent on fresh blocks, judging only the decisions where they disagree. If the cutoff fails,
-test a two-parameter gate on `logit(p)` and target cluster size next, not a many-feature fitted gate.
-The ranker trains only on gold-scored candidates, so it is overconfident on small unlabeled clusters at runtime.
-
-Stamp reviewed EPS and cutoffs together on the complete model in [Stage 2](release.md#stage-2-train-review-and-stamp).
+Earlier studies with the 1.4 heads found an initial-only cutoff of 0.792, with flat cost
+from 0.74 to 0.89. The full-name 0.80 crossing was 0.868. In an offline two-judge check
+over 16 fresh blocks, full-name cost changed by −5.15 per 100, with a 95% interval of
+[−6.49, −2.26]. One block supplied 41% of decisions. The earlier bank crossed at 0.738
+for initial-only queries. A top-two margin failed confirmation. These are historical findings.
+Rejudge both cutoffs for the new ranker.
 
 ## Validate on fresh blocks
 
-Reload the reviewed bundle and verify its EPS and cutoffs. Freeze it before comparing it with shipped 1.4
-on `final_test` blocks disjoint from the cutoff review. Run the 1.4 side with `s2and` `1.0.0b14`. Score
-both full-block assignment sets with `compare_assignments.py` and apply the four-row
-[acceptance card](release.md#acceptance-card). Deltas are candidate minus shipped.
+Run the [sealed comparison](release.md#sealed-comparison) only on the reviewed seed and model.
+Compare natural full-name decisions on common production seeds and initial-only attachments on
+giant full requests. Both arms must cover the same inputs. Reconcile one-sided captures before
+scoring. Linked targets agree on identical complete membership or an intersection of
+decision-time seeds. Two abstentions also agree. Agreements cost zero and stay in the denominator.
 
-Move EPS only by the count-match rule above, the acceptance card, and the large-join census. There is no
-fixed EPS ceiling. History on recipe `C`: the 13-word affiliation stop list makes the refit trust small
-affiliation overlaps more, so same-name people at one institution merge sooner above 0.38. One of five
-refit seeds raised distinct-ORCID false joins on the `t takeuchi`, `j oliveira`, and `m rossi` new blocks
-by 1,935 pairs (about 80%) at EPS 0.38 against a legacy-list refit. Check those blocks in the census.
+Sample disagreements by view and direction, with a frozen minimum per nonempty cell and
+proportional allocation of remaining capacity. A switch needs two blind questions and **one**
+sampling weight. For each target let `p` be 1 for same, 0 for different or 0.5 for undecided.
 
-When the ranker or cutoffs change, apply the blind `4:1` paired-cost rule (internal report
-`step6_compare/PASS_BAR.md`) to final runtime disagreements in both views. Match linked targets
-by shared decision-time seed members. Weight cost by volume and report paired block-bootstrap intervals
-and the undecided sensitivities. The 28-block replay and the 20-block gold holdout used the 1.4 heads.
-Complete the fresh comparison with the release bundle.
-Recreation replay (internal report `step6_compare/RESULT.md`) · Gold holdout (internal report `untouched_holdout/RESULT.md`) · [Release acceptance](release.md#stage-3-publish-and-smoke)
+| Action | Candidate minus 1.4 cost |
+| --- | --- |
+| Candidate alone links | `1 − 1.25 p_candidate` |
+| 1.4 alone links | `1.25 p_incumbent − 1` |
+| Switch | `p_incumbent − p_candidate` |
+| Agreement | 0 |
+
+This prices a false link at 1 and a missed valid link at 0.25. Report cost per 100 decisions
+separately for each view. Expand sampled numerator and denominator together by inverse inclusion
+probability, add observed agreement counts and resample 2,000 paired whole blocks. Repeat with
+undecided counted wrong and excluded. Excluding either target excludes the whole switch.
+
+Require [decisive support](judged_bank.md#decisive-support) per changed view. On supported
+views a primary interval wholly above zero stops release. All three upper endpoints below zero
+establish a better view. Complete paired coverage with eligible opportunities and zero
+disagreements establishes parity. Hold unsupported, unmeasured or unresolved views.
+A previous cutoff, fallback or replacement seed cannot rescue a failed attempt.
+
+Check known concentration risks on development. For example, one of five historical refit seeds
+added 1,935 distinct-ORCID false joins across `t takeuchi`, `j oliveira` and `m rossi` after an
+affiliation stop-list change at EPS 0.38. Keep previously examined blocks out of the final draw.

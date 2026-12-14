@@ -9,6 +9,103 @@ Old review archives and pre-correction records are not required inputs.
 Keep full paper text, current labels, uncertainty masks, vectors, and exact identities in the master.
 Keep model outputs outside the immutable dataset root.
 
+## Refresh the private data home
+
+From the checkout, set `S2AND_DATA_HOME` to the private root or pass `--root`. The Windows
+default is `D:/local-unsynced/s2and-data`. Start at `current.json`. Its SHA-256 pins
+`snapshots/<generation>/catalog.json`, which lists the immutable files and label digests.
+Keep this whole tree private.
+
+```powershell
+uv run --no-sync python -m scripts.intake.refresh_data --data-only
+```
+
+That command finds the latest complete export at the configured S3 prefix, checks the
+production model, window and checksums, and applies **one** S2AG paper and abstract policy
+to both benchmarks and full requests. It checks the timestamp schema and prepares gated
+inputs without assigning roles, interpreting Gold outcomes or issuing a training plan.
+It updates the private case index even while development pins conflict with the source split.
+For local testing,
+`--source` takes the **parent** of the dated export directories.
+
+- `--status` reads the pinned catalog offline. `--verify` also hashes the snapshot and active
+  labels and checks permission bindings for gated inputs. `--inspect` lists the selected
+  receipt and pin conflicts without downloading the datasets.
+- After reconciling the pins, run the same command **without** `--data-only` to build
+  `gated_intake`. It applies reviewed exclusions, [freezes roles](../../docs/v15_training_design.md#freeze-block-roles),
+  checks production seeds and dated arrivals, and rebuilds the private development case index.
+  Before allocating independent tests, review the exposure inventory, reserve promotion blocks
+  and pin the reviewed history digest. Never move a holdout to development to satisfy a pin.
+- Both modes write `private/gathering/coverage.md`, `coverage.json` and `case-links.parquet`.
+  This view includes unassigned development blocks and previously examined names missing
+  from Gold. It excludes protected names, promotion blocks and source holdouts. It matches
+  the original paper, byline position and name, allowing only unambiguous shifts. Keys
+  combine source and reference so an old signature ID can mean different things in two studies.
+  The index carries no answers or eligibility grants. Size and surname-origin counts measure
+  coverage of the available requests. An old sampling probability applies to its original draw.
+- A frozen intake also writes `private/coverage.md`, `private/coverage.json` and
+  `private/case-links.parquet` for role-eligible development cases. For release decisions,
+  consult historical judgments only after the fresh development draw. Keep groups and
+  displayed subsets intact and replay links on current profiles.
+  Different ORCIDs are provisional evidence. Independently check consequential disagreements
+  and controls. An absent ORCID supplies no negative.
+- Keep `labels/` for corrected benchmark masters, fixed pairs, folds, training augmentation,
+  Gold and review cases with their original author anchors. Keep `policy/` for source settings,
+  exposure, review decisions and allocation rules. `audit/` is excluded from intake. Review any
+  changes to active labels before passing `--accept-label-update` to rebuild. A failed refresh
+  keeps the prior pointer and verified downloads for retry.
+- A new date starts a fresh snapshot. To add blocks for the same date, supply a complete
+  cumulative revision with unchanged prior requests, production settings, index and S2AG
+  decisions, including denials. Compatible extensions preserve assigned roles and the
+  pairwise validation reserve. Changes to the sources or eligibility policy require rebuilding.
+
+Only a verified `gated_intake` can supply the [release runbook](../../docs/release.md#stage-1-prepare).
+Copy its `work/` tree before fitting. Each replay role has `private/<role>/incr/` and
+`private/<role>/paper_authors.parquet`. The refresh never trains, publishes or grants release
+approval. Use the release writer to project approved, gated inputs. Raw Gold, historical
+judgments, evidence, non-fitting requests and exposure history stay private.
+
+## Prepare a private export
+
+The export owner supplies `export_YYYY-MM-DD/` or a positive revision such as
+`export_YYYY-MM-DD_2/` after confirming the deployed model and the arrival window.
+The helper works on local files. It runs no Athena queries and makes no cloud writes.
+
+1. Supply `blocks_requests_arrow/full/*.arrow.tar.gz` for all candidates, matching
+   `incr/` archives with `cluster_seeds` for every candidate that could be assigned to
+   a replay role (including unpinned candidates), and the production
+   `name_counts_index/` manifest and binaries. Supply `paper_authors.parquet` with
+   `cluster_block_key`, `corpus_paper_id`, `position`, timestamp columns `inserted` and
+   `updated`, and `clusterer`. Use the same snapshot and complete insertion dates.
+   Every cutoff block needs eligible arrivals. The data-only summary reports missing
+   pins and the count of missing incremental bundles. The full refresh checks actual
+   replay coverage and stops on rejected Gold joins or unresolved pins.
+2. Set `$export` to that directory and `$ids` to a new private file. Generate the distinct
+   IDs for all full requests, benchmark papers, augmentation origins and any previously
+   excluded papers in `policy/recheck-paper-ids.txt`.
+
+   ```powershell
+   uv run --no-sync python -m scripts.intake.prepare_release_export "$export" paper-ids --output "$ids"
+   ```
+
+3. Check those IDs against one current S2AG release in Athena. Use left joins so missing papers
+   have an explicit denial. Supply one row per ID in `permissions/paper_permissions.parquet`
+   with `corpus_id`, boolean `in_s2ag` and boolean `abstract_shareable`. The accompanying
+   `permissions/athena.json` records `scope` set to `release`, `export_snapshot`, `s2ag_snapshot`,
+   `papers_table` (`prod-<date>-papers`), `abstracts_table` (`prod-<date>-abstracts`),
+   `query_execution_id`, the Parquet `sha256` and the row count `checked`. Never combine historical
+   lists. Recheck matches require review of labels, vectors and folds before reinstatement.
+4. Set `$since` and `$until` to the inclusive start and exclusive end as ISO timestamps
+   with offsets. For confirmed production 1.4, write the completion receipt last.
+
+   ```powershell
+   uv run --no-sync python -m scripts.intake.prepare_release_export "$export" receipt --production-model 1.4 --since "$since" --until "$until"
+   ```
+
+   The resulting `release-inputs.json` binds the files, snapshot, production model and
+   window. Exports without a complete receipt are skipped. Check the recorded query and
+   production deployment with the owner before using this as release evidence.
+
 ## Prepare the next data update
 
 Start with the private corrected benchmark masters in a fresh source directory.
@@ -17,17 +114,24 @@ Preserve raw name parts; the runtime owns canonical normalization.
 A second normalization pass can change compound first names.
 Preserve record order and exact split identities unless the new release deliberately replaces them.
 
+For 1.5, use the merged masters with repaired labels and uncertainty lists. Resolve repeated author
+slots and separate unplaced records before intake. Preparation rejects a non-null `repeat_of` or
+`AUTHOR_NOT_ON_LIST` in the main signatures file. Keep placed records such as `AUTHOR_ON_LIST_NO_ROW`
+with their working name and position. Private JSON retains name provenance. A `name_disputed` flag
+alone does not mask a label. Resolve disputes or add the agreed exclusions to the uncertainty lists.
+
 Check every benchmark against this release's S2AG and abstract-sharing lists, even when its records did
 not change, because papers leave S2AG between releases. Use the lists that request intake uses.
-Prepare from the ungated corrected records. The split is a seeded draw over blocks, and filtering before the draw
-moves surviving blocks between splits. Withholding 2% of `qian` papers before preparation moved 253 of 600 blocks
-and kept 7 of 60 external test blocks.
+Prepare from ungated corrected records. For 1.5, pass the archived 1.4 `populations/identities` directory.
+It contains one JSON file per benchmark with the three development folds and external test membership.
+Compare the external test IDs and development membership digests against the shipped bundle before use.
 
 ```powershell
 $benchmarks = @('aminer', 'arnetminer', 'inspire', 'kisti', 'pubmed', 'qian', 'zbmath')
 uv run --no-sync --with ijson --with orjson python scripts/pairwise/prepare_pairwise_inputs.py benchmarks `
   --source-root <corrected-source-root> `
   --fixed-pair-root <current-fixed-pair-root> `
+  --pinned-identities <prepared-1.4-root>/populations/identities `
   --output <prepared-root> `
   --datasets $benchmarks `
   --seed 1111 --pair-seed 12455678 --n-jobs 1
@@ -39,8 +143,12 @@ It preserves that sidecar when supplied.
 Current cluster labels and uncertainty masks remain authoritative.
 Unknown signatures remain available for inference but do not supply supervised labels.
 
-Seed 1111 reserves the declared outer test blocks.
-Benchmark preparation also assigns the remaining development blocks to train, validation, and unused test folds.
+Pinned preparation keeps surviving blocks in their original folds. A renamed block inherits the fold of
+its surviving signatures. If a block combines different prior folds, stop and review the conflicting
+IDs with the master owner. Never drop the pins to work around a conflict. For entirely new blocks,
+hashing seed 1111, dataset and block gives expected shares of 72% train, 9% validation, 9% unused
+internal test and 10% external test. The preparation report records the prior file's SHA-256.
+Without pins, preparation draws both splits from scratch. Medline retains its fixed pairs.
 Seed 12455678 controls pair samples.
 Preserve exact populations and pair lists because source order also affects selection.
 A block split does not guarantee whole-paper independence.
@@ -78,15 +186,24 @@ if (Test-Path "$gated/augmented") {
     --datasets augmented --name-counts-index-root $index --n-jobs 1
 }
 uv run --no-sync python -m scripts.pairwise.prepare_pairwise_inputs plan `
-  --work-root $gated --release-version <release-version>
+  --work-root $gated --fixed-pair-root <current-fixed-pair-root> --release-version <release-version>
 ```
 
 The `plan` command writes `pairwise/model_plan.json` and copies permission and population metadata beside it.
-Augmentation conversion validates its source CSV pairs. The plan uses the gated `test_pairs.json` for its held-out pairs.
-By default the clustering threshold (`EPS`) grid spans `0.00` to `1.00` in steps of `0.01`.
-Both minimum F1 floors default to zero. The precision F1 tolerance defaults to `0.001`.
-Set `--eps-grid`, `--minimum-dataset-f1`, `--minimum-signature-weighted-f1`, or `--precision-f1-tolerance`
-to declare a different policy.
+The plan checks the converted augmentation against the gated originals, then checks each surviving
+pair against the current source labels, unknown-signature masks and folds. It uses the gated
+`test_pairs.json` for held-out pairs. Each split must be nonempty with distinct unordered pairs,
+and no signature may recur in another split. Each variant must reference its own paper and,
+for converted sources, retain the source paper ID and author position. These checks cannot
+verify a cached translation or vector. Review their source history before reuse.
+
+When MEDLINE contributes only augmentation, pass the same
+`--fixed-pair-root` as in preparation. The planner checks each MEDLINE pair and label in its
+declared split, using the preparation seed when the upstream training CSV needs splitting.
+On disagreement, review the corrected masters and regenerate the affected augmentation before fitting.
+The plan retains the historical benchmark policy fields for compatibility. The [production EPS
+grid](../../docs/eps_calibration.md#freeze-the-inputs) belongs to the private calibration run.
+Freeze it separately and choose the cut on `eps_cal` using log-weighted author unhappiness.
 
 ## Regenerate augmentation only when required
 
@@ -136,7 +253,10 @@ A new abstract-based encoding for those giants requires another source of full a
 
 ## Incremental data updates
 
-Create initial-only rows from query and paper copies. Keep full names in original master records and profiles.
+For fitting, create initial-only rows from query and paper copies. Keep full names in original masters and profiles.
+Preserve natural production seeds and arrival times for private evaluation. Reserve both full and incremental
+requests for the sealed role. [Freeze roles and historical exclusions](../../docs/v15_training_design.md#freeze-block-roles)
+before any replay.
 Follow the [incremental task guide](../../docs/data.md#incremental-tasks) for labels and the [data update rules](../../docs/data.md#update-rules) for rebuilds.
 Follow the [fitting and review stage](../../docs/release.md#stage-2-train-review-and-stamp) for linker splits and evaluation.
 
@@ -148,15 +268,15 @@ Build tables and batch indexes together.
 Carry current cluster labels and uncertainty masks into the prepared projections.
 `prepare_pairwise_inputs.py plan` binds the exact fit and evaluation populations to the converted benchmarks.
 Use `build_linker_inputs.py` and `build_linker_task_tables.py` to freeze seed memberships and
-candidate windows against the calibrated pairwise model and block-role assignments.
+candidate windows for `fit_pool` at the training cut. Use [production replay](../../docs/release.md#replay-both-arms)
+for the cutoff and evaluation roles. Keep their queries, captures and judgments private.
 
 The work root uses Arrow IPC, Parquet, JSON, and CSV according to the current contracts.
 Precomputed features are derived caches and do not replace the corrected master.
 
 Publish and verify the two bundles in [Stage 3](../../docs/release.md#stage-3-publish-and-smoke).
 
-See [the production commands](../release/README.md) for the model fit and EPS calibration.
-See [the release process](../../docs/release.md) for acceptance and publication.
+See [release tooling](../release/README.md) for the installed smoke and packaging checks.
 
 ## Re-attach corpus manual labels
 

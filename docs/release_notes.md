@@ -23,25 +23,33 @@
   affiliation with no other words, such as "Korea University", now has no affiliation
   overlap (NaN). On four Korean and Chinese giant blocks, ORCID false joins fell 10% and
   B-cubed F1 rose 0.33 points. Feature contract 4 now includes this list.
-- Release training refits a fixed recipe and stamps pinned linkage. `train_pairwise.py`
-  requires `--fixed-parameters` and removes `--incumbent-parameters` and `--n-iter`;
-  `pairwise_incumbent_h13.json` is removed. `release_pairwise.py calibrate-eps` requires
-  `--pin-eps` and `--pin-close-pair` and no longer searches an EPS grid. The experiment-only
-  `mine_pairwise_pairs.py`, the `review_packets.py` builder and scorer (use `judged_bank.py`),
-  and the `orcid_b3.py` command line are removed. `PairwiseModeler` keeps its `search_space`
-  and `n_iter` search. [Release runbook](release.md)
+- Fresh 1.5 [release training](release.md#fresh-15-search) searches the main and nameless
+  heads separately with `train_pairwise.py --search-dir`. A [two-seed development comparison](eps_calibration.md#compare-frozen-fits)
+  measures the result against a fresh refit of the historical recipe. The public refit uses `--fixed-parameters`.
+  The training cut is pinned separately. The [production sweep](eps_calibration.md) minimizes
+  log-weighted author unhappiness over the frozen grid. The old benchmark F1 and grid flags,
+  incumbent recipe file and giant-only B³ plotting and scoring tools have been removed.
+- Cached production sweeps now preserve component identifiers through initial-only attachment.
+  Start with a fresh cache and recompute old summaries. Distances are bound to both boosters,
+  the ordered feature contract and constraint settings. Reuse them across EPS and gate changes.
+- Request intake splits oversized service batches at the existing per-table Arrow limits
+  before building lookup indexes, including the 2,048-row limit for SPECTER embeddings.
 - Linker fits now pin LightGBM's `bagging_seed` to the fit seed, so the booster file differs
   from an earlier refit of the same recipe.
-- Every fresh linker fit is marked `PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json`, and release
-  packaging rejects it until `apply_reviewed_eps --gate-cutoffs` stamps judged cutoffs. A
-  refit of a published model with its own target and cutoffs needs no new review. The
-  public validator checks the published fit pool against the model's
-  `fit_pool_task_content_sha256`. Removed flags: `write_release_bundles.py
-  --linker-training-report`, `train_linker_and_finalize.py --cutoff-calibration-json` and
-  `--allow-provisional-cutoffs`, and `apply_reviewed_eps.py --review-note` and
-  `--output-report` (it now prints its summary). Frozen task manifests no longer carry
-  per-block input receipts or block bindings. `validate_release_root` checks only 1.5 and
-  later roots. [Release runbook](release.md)
+- Linker task tables contain fitting windows only. Private production replays capture cutoff
+  and evaluation questions. Fresh fits carry `PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json`.
+  `apply_reviewed_eps --cutoff-study` updates both gates provisionally. After recalibration,
+  `--stable-frame` stamps the selected EPS and clears the marker. A [published refit](reproduce.md)
+  with its own target and cutoffs needs no new review.
+- The standalone research bank writer and the 1.4 incremental Gold benchmark have been retired.
+  Use [blind studies and read-only historical evidence](judged_bank.md) for 1.5 and
+  [production replay](release.md#replay-both-arms) for incremental evaluation. Existing
+  judgment archives remain usable.
+- Complete 1.5 packaging requires `write_release_bundles.py --decision` with a clear final
+  [acceptance card](release.md#acceptance-card) for the supplied model and roles. Increased
+  weighted author unhappiness requires a separate [owner decision](release.md#accept-a-tradeoff).
+  The public validator checks the fitting data against `fit_pool_task_content_sha256`. Judgments,
+  evaluation replays and decisions stay private.
 - Release packaging drops checks that repeated another check or guarded a case the work root
   cannot produce. `write_release_bundles.py` no longer scans for machine-local paths, rejects
   symlinks, or reruns email redaction in check mode; the strict plaintext-email scan always
@@ -419,7 +427,7 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
 - Scripts moved into one folder per pipeline stage under `scripts/`: `intake`,
   `judging`, `pairwise`, `linker`, `eps`, `release` and `dev`, with shared
   modules in `common`. Commands from earlier releases need the new paths. See
-  [moved files](../scripts/README.md#moved-files).
+  [script catalog](../scripts/README.md).
 - Removed the Python subblocker from `s2and.subblocking`: `make_subblocks`,
   `make_subblocks_with_telemetry`, `cluster_with_specter`,
   `cluster_with_graph_fallback`, `subdivide_helper`,
@@ -582,9 +590,9 @@ Bulk prediction takes the same `cluster_seeds_require` and `cluster_seeds_disall
   operating characteristic curve (ROC AUC). The incumbent wins ties.
   `scripts/production/model/pairwise_incumbent_h13.json` holds the `1.3`
   configuration.
-- `evaluate_incremental_gold.py prepare` binds frozen cases to the benchmark
-  manifest, conversion provenance, cluster copy, and unknown-signature list.
-  Evaluation needs only the `dataset` bundle.
+- The 1.4 incremental Gold benchmark bound frozen cases to the benchmark manifest,
+  conversion provenance, cluster copy and unknown-signature list. Evaluation used
+  only the `dataset` bundle.
 
 ### Changed
 

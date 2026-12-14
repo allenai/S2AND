@@ -11,12 +11,24 @@ See the [1.5 release runbook](release.md) for commands, the [training design](v1
 
 ## 1. Validate the release on fresh exports
 
-- Refit the [Stage 2 baseline](release.md#stage-2-train-review-and-stamp) on fresh exports. Keep the incumbent linker without `c3` negatives. [Training design](v15_training_design.md#default-15-baseline)
-- Re-judge both gate cutoffs `(t_full, t_init)` on the final release ranker with the [cutoff method](v15_training_design.md#judge-and-set-the-gate-cutoffs) (fresh web-assisted judging of both cutoffs on the final 1.5 ranker remains owed). Use [web-assisted judging and the four packet hygiene checks](judged_bank.md#web-assisted-judging-and-packet-hygiene). Never reuse cutoffs from an earlier ranker.
-- Freeze the cutoffs, then compare against 1.4 on `final_test` in both query views with the [acceptance card](release.md#acceptance-card) (`scripts/eps/compare_assignments.py`). Pre-register the judge bars from [judged_bank](judged_bank.md#freeze-verdicts-and-check-judges): planted same-person control consensus ≥ 85%, planted different-person (including same-name) control accuracy ≥ 80% per judge / ≥ 70% consensus (with fully verified shown members screened for duplicate and mis-assigned ORCIDs, using the `judged_bank judge-check` scoring rule), and a rule for non-consensus items.
-- Watch small European, Japanese, and Korean blocks, which leaned slightly worse on 4–8 sampled decisions, and `t_full` on natural full-name incremental requests.
-- Keep the full Stage 2 linkage for a routine refit. The card's ±2% count drift trigger sends marginal merges to [blind review](v15_training_design.md#review-production-eps) on development data. Run the [model upgrade experiment](v15_training_design.md#model-upgrade-experiment) before changing the recipe or assignment rules.
-- Only if `t_full` fails on fresh data, test the pre-registered two-input gate (`logit(probability)` and `log1p(cluster_size)`). Do not restore the 120-feature gate.
+**December 13 rehearsal — keep 1.4.** On 223 reused development blocks the seed-42
+refit of the historical recipe, with its own G0 linker and provisional gates, cleared
+the numeric card at EPS 0.38. Weighted author unhappiness fell 0.804 points against 1.4,
+but two blocks accounted for 85% of that gain. At a shared EPS of 0.37 on the 29 giants,
+the refit lowered that loss by 0.304 points against search while producing five more
+profiles out of roughly 263,000. On the 113 smallest blocks it exceeded
+the pilot's 10% limit against search for both false joins (+32.5%) and same-name false
+joins (+35.5%). A single merge between groups of 199 and 3 labeled mentions added 597
+pairs. Removing the linkage bonus at fixed EPS, without recalibration, nearly tripled
+false splits across the small blocks.
+Keep the two-seed comparison while using Hyperopt. Neither recipe earned promotion.
+
+- Budget for [decisive support](judged_bank.md#decisive-support) in each changed linker view.
+- Freeze the [five roles and historical exclusions](v15_training_design.md#freeze-block-roles) on the fresh export. Reserve the sealed incremental requests and any separate upgrade holdout.
+- Register budgets and seeds. Run the [fresh pairwise search](release.md#fresh-15-search). Fit G0 without `c3` negatives.
+- [Calibrate both cutoffs](v15_training_design.md#judge-and-set-the-gate-cutoffs) with fresh web-assisted judgments. Re-select [global EPS](eps_calibration.md#select-one-global-eps) with the reviewed gates. Verify the cutoff sampling frames.
+- [Rehearse the card](release.md#development-review) against shipped 1.4 on the same rebuilt requests. Freeze the development draw before historical lookup. Check small European, Japanese and Korean blocks and natural full-name arrivals.
+- After clearance, run the [sealed comparison](release.md#sealed-comparison) once. A failed release keeps 1.4. A new recipe or assignment rule needs a separate [upgrade experiment](v15_training_design.md#model-upgrade-experiment).
 
 ## 2. Retune the linker
 
@@ -32,21 +44,38 @@ See the [1.5 release runbook](release.md) for commands, the [training design](v1
   - Adding Panel 11B (+2,830 decisive train `initial_only` rows, only 126 same) gave −0.33 pp giant ORCID Top-1 (ns); `MM_allneg` vs `MM_sol` confirmed all-negative labeling hurt calibration and added +7 decisive-wrong WAH links. Do not spend labeling quota adjudicating giant swap targets (~80% unjudged; scorable swap net failed to discriminate rejected arms).
 - **Next linker steps (when fresh data lands):**
   - **Keep incumbent `G0`** (with fresh web-judged two-judge cutoffs) as the 1.5 linker. Do not carry `c3` into the fresh-data retrain. If revisiting training weights on fresh exports, only `c2` (reweighting without `query_view`) remains untested in isolation.
-  - A new linker target needs new cutoffs. Fit it with provisional `--gate-cutoffs`, judge them on that bundle with two-judge consensus (and fully verified controls), then stamp them with `apply_reviewed_eps.py --gate-cutoffs`.
+  - A new target needs a [new cutoff study](eps_calibration.md#apply-the-reviewed-settings). If `t_full` fails on fresh data, a subsequent experiment can test the two-input gate with `logit(probability)` and `log1p(cluster_size)`.
 
 ## 3. Compare models beyond standard B3
 
-- `scripts/eps/compare_assignments.py` scores two full-block assignment sets on the four [acceptance card](release.md#acceptance-card) rows: cluster count, standard B3, author unhappiness (with `U_log1p` and author F1 alongside), and large new joins.
-- Gate recipe upgrades with the [promotion gates](release.md#promotion-gates-for-recipe-upgrades): **`U_log1p` (`log1p_author_unhappiness`, `λ = 1.5`, `~2:1` merge aversion)** as the central ORCID selection metric at forward-matched all-signature cluster count (`±1%`) over three paired seeds (plus `±3%` slice cluster drift, `≤ +10%` total and `same_name_false_joins`, non-increasing `singleton_swallowed_rate`, intact `a ferrari` / `a kruk` / `p wojciechowski` sentinels, and `+8%` cap for EPS nominations), with a **`2:1` asymmetric-cost blind cluster-disagreement audit** as the binding promotion gate.
-- Standard B3 weights authors by mention count; unweighted `author_unhappiness` gives every author (including 1-paper singletons) one equal vote. `U_log1p` (`s2and.metrics.author_b3_sums` / `author_b3_metrics`, `log1p_author_unhappiness`, default `log1p_mixed_weight = 1.5`) weights each author by `ln(1 + n)` so prolific authors matter more than singletons without $O(n^2)$ pair-cost blowup from a single giant collision.
-- `author_unhappiness` (`mixed_weight = 2.0`, `~4:1`) remains on the routine-refit acceptance card for 1.5; `log1p_author_unhappiness` (`λ = 1.5`, `~2:1`) is the primary ORCID metric for model selection and recipe upgrades.
-  - Because `U_log1p` rewards splitting at a fixed EPS (`0.05–0.10` pts per `1%` cluster growth) and partial ORCID coverage weakens realized merge aversion, never compare models at fixed EPS and never select EPS on `U_log1p` alone (nominate inside the `+8%` cap and settle with the `2:1` blind audit).
-- Compare two models at matched cluster count. On giants, 3.5% more clusters alone raised author F0.5 (precision-weighted F) by 0.20 points at a fixed cut, so splitting looks like a gain. The helper reports precision, recall, and F1; compute F0.5 from them if needed.
-- At matched cluster count, the 2026-12-03 hyperparameter-search pairwise challengers kept about 70% of their giant gain, but every interval crossed zero once model-seed variation was counted. None beat the 1.4 recipes reliably. (By contrast, changing the training data with `R05` did beat `C` on every seed on native-subblock giants; see Section 4.)
-- Use at least three paired model seeds (`train_pairwise --fixed-parameters ... --model-seed`). Seed variation dominated the intervals, so more seeds help more than more blocks.
-- The holdout and giant gold misses merges between homonyms without ORCIDs. Pair these metrics with cluster-count drift and blind judging.
+- The [acceptance card](release.md#acceptance-card) compares production replays at their deployed settings. It reports paired uncertainty in log-weighted unhappiness, checks cluster counts, B³ and unweighted unhappiness, and flags large joins and splits. Review the linker on changed decisions separately.
+- [Select EPS by log-weighted author unhappiness](eps_calibration.md#select-one-global-eps). A prolific author gets more weight than a singleton, with diminishing returns for each additional paper. Sparse labels can make splitting look good and hide homonym merges.
+- For [recipe upgrades](v15_training_design.md#upgrade-criteria), compare each fit at its own EPS and check matched counts separately. On giants, 3.5% more clusters alone raised author F0.5 by 0.20 points at a fixed cut.
+- Use the [paired evaluator](eps_calibration.md#compare-frozen-fits) to distinguish block variation from fit variation. At matched counts the December 3 challengers kept about 70% of their giant gain, but every interval crossed zero once model-seed variation was included.
 
 ## 4. Modeling findings and next experiments
+
+The studies below used earlier inputs. References to `C@0.38` describe the pilot baseline.
+The fresh 1.5 fits and their EPS remain to be selected.
+
+### First upgrade to retest
+
+Retest the **publication-team split** as a separate [upgrade](v15_training_design.md#model-upgrade-experiment).
+It separates recurring teams within finished profiles using publication years, workplaces,
+coauthors and paper similarity. Keep the 1.5 large-merge rule in both arms. Calibrate each fit
+independently and test the frozen rule on fresh rebuilt blocks.
+
+On 313 reused development blocks, the split lowered log-weighted unhappiness by 0.108 points
+on average across three seeds. The paired 95% interval was below zero on two seeds in small
+blocks and none in bulk or giants. Dropping one influential block lost that two-seed support.
+Review broken careers in bulk first. The rule still needs blind confirmation and an
+end-to-end timing check.
+
+Keep the [two-institution split](negative_results.md#name-rules-subblocking-and-attachment)
+in reserve. The large-merge rule already separates two of its most useful cases. The remaining
+historical splits on unchanged small profiles lacked support on all three seeds.
+
+### Earlier modeling studies
 
 Three-seed bulk-block experiments on 12 ORCID-hidden H blocks and 6 clean newblocks (`2026-12-05`; plus 8 native-subblock giants in Exp 1) ruled out log-odds blending at C's operating point, dropping the nameless head, larger main-head capacity (`500/32` and `250/56`), and classic anti-chaining guards on bulk blocks (see [negative results](negative_results.md)). Remaining live candidates:
 
@@ -64,7 +93,7 @@ Three-seed bulk-block experiments on 12 ORCID-hidden H blocks and 6 clean newblo
   - **Keep the `0.5/0.5` blend:** Dropping `nameless` (not monotone recalibration) drove the pair-AUC jump: over `[0, 1]`, raw `C_main` scored `0.931` (`0.928` calibrated) vs `0.722` raw blend; on boundary buckets B3–B6 (`0.25 < d_C <= 0.55`, where selecting on `d_blend` induces `corr = −0.755` and `nameless`-only AUC `0.247`), raw `C_main` scored `0.922` (`0.918` calibrated) vs `0.556` raw blend, while recalibrating `C_main` cut its B3–B6 log loss `1.031 → 0.374` (`0.743` raw blend; `C_w70` clustering-only). Yet in seed-42 clustering at `C@0.38`'s bulk cluster count, every calibrated/recombined arm (`C_main_cal`, `C_recomb`, `T1_newMain_cal`, `T1_bothNew_recomb`) exploded `same_name_false_joins` to `2.13×–4.16×` across bulk and small (with `a ferrari` margins `−0.27` to `−0.57`), and `C_w70` rose `1.79×` bulk / `1.30×` small (`−0.04` margin). (By comparison, the `0.5/0.5` `T1` arms also showed `1.42×–1.99×` `snFJ` and a `−0.06` Ferrari margin when loosened to `C@0.38`'s loose count, while performing strongly at EPS `0.38–0.42`.)
   - **Result:** At EPS `0.40`, `T1_bothNew` (both heads retrained) improved 3-seed F1 and author F1 vs `C` matched to its cluster count with 95% CIs above zero on all four suites—18 bulk, 287 small, 8 giants, and the fresh December 2026 small-block sealed set (`52/64` blocks scored; exact Gold v2 holdout numbers withheld from public docs pending notification).
   - **Why it was held:** At EPS `0.40` it made 10–17% more clusters than `C@0.38` and raised matched-count `same_name_false_joins` by 8.7%–16.4% on the three non-sealed suites. In the reverse direction (loosened to match `C@0.38`'s cluster count), it merged `a ferrari` (margin `−0.06`) and raised total false joins by ~55% on bulk and ~38% on small. Retraining `nameless` at 5% also merged `a kruk` at the grid floor 0.20 on all three seeds; `T1_newMain_C` (new `main`, `C`'s `nameless`) never merged it. The seed-42 bulk deployment-point (`0.40` vs `0.38`) blind cluster-disagreement audit tied: 53.5% [46.3%, 60.9%] direction-balanced and 49.1% [39.9%, 58.7%] per-block volume-weighted.
-  - **Pilot-50 follow-up and 100-block result (`2026-12-09`) — `C@0.38` stays:** The 10/25/50-block learning curve, the 3-seed `nameless`-mass sweep (`0% / 1% / 2.5% / 5%` with `main` at `5%`, where `a kruk` crossed on `0/3, 2/3, 3/3, 3/3` seeds at 50 blocks), 100-block labeling (`5,869` decisive of `6,000` natural pairs), 100-block dev clustering (`bulk18`, `small287`, `8` native-subblock giants), and the pre-registered seed-101 bulk blind audit (`556` natural pairs, `39/40` controls right, `57/57` medium-effort agreement, `4` `cannot_tell`) are complete. The pre-locked `0%`-`nameless` finalist (`P100_newMain_C@0.38`; diagnostic `1%` and `2.5%` `nameless` arms still crossed `a kruk` at `0.20` on `2/3` seeds even at 100 blocks) passed its round-specific sentinel screen (`a kruk = None`, `a ferrari = 0.46` on all three seeds; tightened comparator `C@0.28`, `26,052` vs `26,316` bulk clusters on seed 101), **but failed `release.md`'s reverse-matched sentinel/FJ gates (`+68.2%` bulk FJ / `+100.2%` `snFJ` at matched `0.48–0.50`, above `a ferrari`'s `0.46`) and failed both binding blind-audit comparators**: vs `C@0.38`, 4:1 volume-weighted cost `−423k [−1.55M, +521k]` (candidate-only merges `69.0%` right vs `C`-only `69.1%`); vs tightened `C@0.28`, `+200k [−681k, +1.25M]` (candidate-only `73.9%` right vs `C@0.28`-only `77.9%`; top `a ferrari` cluster `17/30` same vs `C@0.28` `29/30`; the single rotation flag was a verified URL regex false alarm from `hoc-phan` in a Vietnamese PDF URL on `l tran`, 5/5 packet items unchanged on 1-item medium retry). Outcome: **`C@0.38` stays** as the 1.5 pairwise baseline.
+  - **Pilot-50 follow-up and 100-block result (`2026-12-09`) — `C@0.38` stays:** The 10/25/50-block learning curve, the 3-seed `nameless`-mass sweep (`0% / 1% / 2.5% / 5%` with `main` at `5%`, where `a kruk` crossed on `0/3, 2/3, 3/3, 3/3` seeds at 50 blocks), 100-block labeling (`5,869` decisive of `6,000` natural pairs), 100-block dev clustering (`bulk18`, `small287`, `8` native-subblock giants), and the pre-registered seed-101 bulk blind audit (`556` natural pairs, `39/40` controls right, `57/57` medium-effort agreement, `4` `cannot_tell`) are complete. The pre-locked `0%`-`nameless` finalist (`P100_newMain_C@0.38`; diagnostic `1%` and `2.5%` `nameless` arms still crossed `a kruk` at `0.20` on `2/3` seeds even at 100 blocks) passed its round-specific sentinel screen (`a kruk = None`, `a ferrari = 0.46` on all three seeds; tightened comparator `C@0.28`, `26,052` vs `26,316` bulk clusters on seed 101), **but failed `release.md`'s reverse-matched sentinel/FJ gates (`+68.2%` bulk FJ / `+100.2%` `snFJ` at matched `0.48–0.50`, above `a ferrari`'s `0.46`) and failed both binding blind-audit comparators**: vs `C@0.38`, 4:1 volume-weighted cost `−423k [−1.55M, +521k]` (candidate-only merges `69.0%` right vs `C`-only `69.1%`); vs tightened `C@0.28`, `+200k [−681k, +1.25M]` (candidate-only `73.9%` right vs `C@0.28`-only `77.9%`; top `a ferrari` cluster `17/30` same vs `C@0.28` `29/30`; the single rotation flag was a verified URL regex false alarm from `hoc-phan` in a Vietnamese PDF URL on `l tran`, 5/5 packet items unchanged on 1-item medium retry). The pilot retained `C@0.38` as its comparator. The fresh 1.5 search selects new heads and EPS.
   - **Post-1.5 / v1.6 priorities:**
     1. **Upstream Arrow schema expansion (primary modeling lever):** A four-pool decision-time error audit (`2026-12-09`–`2026-12-10`) found that production Arrow requests carry `0%` real abstract text (`88%–97%` `"Has Abstract"` placeholder), `≥99.3%` missing email, and missing affiliations on `96.5%` of unlabeled Pilot-100 false merges. Seven subsequent zero-schema-change local experiments—asymmetric `d_main`/`d_nameless` head blends, `C_nameless` source-prior equalization (`PE_nl`, `PE_max`, `OS_nl`, `HF_nl`), random feature blanking, unconstrained `year_diff`, out-of-sample 453-word affiliation cleanup, co-temporal cluster splitting (`S_strict` / `S_v2_35`) and hub stray pruning, `1e12` veto quarantine and cross-fragment re-merging, and lowering giant `t_init`—were all rejected or shelved (`≤ +0.03` F1) under single-cut multi-cohort guardrails (see [negative results](negative_results.md)). `C@0.38` + `G0` is at a local optimum for the current Arrow contract and single global EPS; meaningful v1.6 gains require adding real upstream signal to Arrow (citation/reference edges, real abstract text or abstract-backed embeddings, and upstream normalized institution/ROR enrichment). (Fixing the joined-name constraint inconsistency in `s2and_rust/src/constraints.rs` is an optional zero-cost bug cleanup affecting `0.002%` of pairs, not a quality lever.)
     2. Reserve a disjoint size- and origin-stratified judged *evaluation* panel (rather than sending 100% of judged pairs to training), with independent different-family or human checks on non-ORCID calls.
@@ -84,8 +113,13 @@ Three-seed bulk-block experiments on 12 ORCID-hidden H blocks and 6 clean newblo
     - **1.6 profile-level set-feature probe & fresh-block check (`2026-12-11`) — closed/killed:** On Set A (`147` decided LMC events), cluster-set features reached `0.903 [0.829, 0.955]` CV AUC (`0.840` judge→ORCID), driven by temporal shape (`yr_hist_overlap` `0.85`; affiliation token overlap dropped to `0.509` on ORCID-only; coauthors/venues/SPECTER2/names were flat; Pilot-100 47-event residual merges were `NO-GO`). On pre-registered fresh confirmation across `162` disjoint non-sealed blocks (`60` fresh ORCID-labeled LMC events, `11` same / `49` diff), **`yr_hist_overlap` alone was killed** (`0.761 [0.556, 0.906]` vs `0.770` `close_share`; `2:1` rescue `0` / `−2`), and the frozen 6-feature temporal/affiliation + `C` + missingness LR (`0.839`, `+2` events `4/1`, `+6.6k` volume) lost its lift over `LR [C full + missingness]` (`0.813`, ΔAUC `+0.026 [−0.106, +0.142]`) and tried to rejoin a judged-different Pilot-100 event (`e mathias|0`, `P = 0.88`). See [negative results](negative_results.md).
 - **Latency option:** If request latency matters, try a tree-capped nameless recipe. A 92-tree nameless head cut nameless scoring 1.8–2.4× and request time 6–12% against the 254-tree incumbent. Select it on blend AUC or recalibrated log loss, not raw blend log loss.
 
-## 5. Clean up before merging PR #80
+## 5. Before a future recipe upgrade
 
-- Promote one clean copy of the Step 9 judging and replay scripts into `scripts/judging/` when Step 9 starts. Build the four [packet hygiene checks](judged_bank.md#web-assisted-judging-and-packet-hygiene) (including packet-level rotation auditing) into that copy and replace `splitlines()` in `scripts/judging/judged_bank.py` (`read_verdicts`) with line-by-line JSONL reading.
-- Port the upgrade-gate helpers (`same_name_false_joins`, sentinel merge heights, hygiene-gated paired-cost audit scoring with dominant-block sensitivity, and per-block sums for the block × seed bootstrap) into `scripts/eps/` before running v1.6 upgrade confirmation.
-- Replace judge model names and internal report references in the 1.5 docs. Resolve the "Update at v1.3 release" items in `release.md`.
+The [publication-team split](#first-upgrade-to-retest) is the first candidate to revisit
+after freezing the reference. Register the [supported count range](v15_training_design.md#supported-count-range),
+[namesake offsets](v15_training_design.md#namesake-checks) and [per-seed cards](v15_training_design.md#which-cards-to-run).
+Verify that every required bulk origin has eligible labels on the new export.
+
+Use the [upgrade draw](judged_bank.md#draw-an-upgrade-comparison). On the historical team
+experiment, excluding flagged profiles omitted 108,321 of 168,990 missing-label splits even
+with every signature eligible. Keep prior experiment decisions intact.

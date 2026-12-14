@@ -91,6 +91,13 @@ On 2026-12-10, re-measuring the post-bonus `C` (seed 42) dendrogram on productio
 | Joined-name constraint fix (`constraints.rs`), single-stranger `1e12` veto quarantine, and conservative cross-fragment re-merge (`inst_sup` / `either`) | 2026-12-09 | 3 seeds on 18 bulk + 287 small blocks (precision/FJ at equal recall vs raising `C_raw` EPS): joined-name fix affects only `0.002%` of scored pairs (`≤0.012` pp B3; optional zero-cost bug cleanup, not a lever). Veto quarantine lost `0.03–0.12` pp small precision (`+195` to `+720` FJ every seed), broke `a alqudah` (`36 → 216–228`), and triggered an ORCID-confirmed `268×1,580` `v popov` false merge. Cross-fragment re-merge merged `a ferrari` at `τ = 0.50` (`+13.7k–15.2k` FJ), merged namesakes via common coauthors, and at safest `inst_sup` `τ = 0.45` gained only `+0.001` to `+0.015` pp on seeds `101/202` at ~75% labeled precision (~break-even under 4:1 cost, requiring ~2× pairwise fill compute). | Hand-checked unlabeled veto blocks were mostly genuinely different people; no post-hoc merge rule beat simply raising EPS by more than seed noise. |
 | Lowering giant `t_init` below `0.7917` or changing `a ivanov` / `m hassan` subblocking | 2026-12-09 | Contract-4 candidate across 8 holdout giants (`50.6%` overall initial-only linked: `71.5%` labeled vs `48.7%` unlabeled): sweeping `t_init` to `0.70`/`0.60` looked positive on ORCID gold (`+0.19`/`+0.27` F1) only because gold scores 9% of added links, while blind-judged `P(right)` below `0.7917` is `0.56–0.79` (< `0.80` 4:1 break-even; `+0.19`/`+1.21` cost per 100). `a ivanov`'s 22-way middle-initial split still exposes every full-name target cluster (`bulk.py:796`), and `m hassan`'s cross-subblock fragmentation was mostly one ORCID (365/718 labeled queries). | The apparent `90.4%` linkable vs `48.2%` linked gap mixed labeled and unlabeled populations; lowering `t_init` fails the 4:1 cost bar, and `t_full = 0.868` was already confirmed (`−5.15 [−6.49, −2.26]` per 100 on 16 fresh blocks). |
 
+**2026-12-13 follow-up.** Under log-weighted author unhappiness, `S_v2_30` cleared the
+small-block confidence check on two of three seeds against the old baseline. The 1.5
+large-merge rule already handled two key cases. When we reapplied historical splits only to
+unchanged profiles, the 95% interval included zero on all three seeds. New proposals on
+changed profiles remain untested. See the [fresh-data retest plan](v15_next_steps.md#first-upgrade-to-retest)
+for the separate publication-team rule.
+
 The guarded cross-subblock join shipped in `1.0.0b14`. See [ORCID joins](production_inference.md#orcid-joins).
 
 ## Pairwise training recipe and linker gate

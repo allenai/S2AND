@@ -1,15 +1,11 @@
 # Training and Evaluation
 
-Use the release commands to train S2AND models. Run
-[`train_pairwise.py`](../scripts/pairwise/train_pairwise.py) to fit the main and
-nameless pairwise heads, then run
-[`release_pairwise.py calibrate-eps`](../scripts/pairwise/release_pairwise.py) to
-stamp the pinned clustering distance threshold (EPS) and close-pair setting
-after checking the validation blocks. The incremental linker has its own
-[training stage](release.md#stage-2-train-review-and-stamp).
-Follow the [reproduction guide](reproduce.md) for commands and published inputs
-and the [release process](release.md) for model acceptance and publication.
-To refit 1.5, use the [frozen inputs and commands](reproduce.md).
+For a [fresh 1.5 release](release.md#fresh-15-search), search the main and nameless
+heads independently by mean validation AUC. [Compare with a fresh historical refit](eps_calibration.md#compare-frozen-fits)
+on two seeds. Use the preselected release seed and pinned training threshold (EPS) to
+[fit the linker](release.md#fit-the-linker). Then [calibrate the complete model](eps_calibration.md)
+using fresh cutoff judgments and the EPS that minimizes log-weighted author unhappiness.
+For a [public refit](reproduce.md), replay the published parameters and thresholds.
 Use `uv sync --extra train` for data splits, fitting, and pairwise evaluation.
 For SHAP and evaluation plots, `uv sync --extra plots` includes the training dependencies.
 
@@ -166,8 +162,8 @@ The public loader requires a complete native bundle with the promoted linker
 and validated release artifacts. See the
 [bundle contract](production_inference.md#complete-model-bundles) for required
 files, feature provenance, checksums, and staged publication. Follow the
-[release process](release.md) for pairwise training, validation-only EPS
-selection, linker finalization, and evaluation through the reloaded bundle.
+[release process](release.md) for training, calibration, paired evaluation against
+the shipped model and acceptance before publication.
 
 See [the linker fit design](v15_training_design.md#freeze-linker-tasks) for the training splits and reports.
 After a complete bundle passes the acceptance checks, [load the model and run inference](production_inference.md#load-a-production-model).
@@ -175,8 +171,9 @@ After a complete bundle passes the acceptance checks, [load the model and run in
 ## Reference scripts
 
 - `scripts/pairwise/train_pairwise.py`: pairwise production-bundle stage
-- `scripts/pairwise/release_pairwise.py`: EPS calibration and outer-test
-  evaluation
+- `scripts/pairwise/release_pairwise.py` checks benchmark folds, stamps training
+  settings and runs the separate outer test.
+- `scripts/eps/evaluate_clustering.py` selects deployment EPS on the frozen calibration role.
 - `scripts/linker/train_linker_and_finalize.py`: fit from frozen tasks, finalize the
   complete bundle, and write the training report
 - `scripts/tutorial_for_predicting_with_the_prod_model.py`: complete-model

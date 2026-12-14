@@ -366,9 +366,9 @@ The merge height is the average model distance minus `close_pair_bonus` times
 the share of pairs below `close_pair_distance`, floored at zero. Impossible
 pairs still keep clusters apart.
 
-Calibration selects EPS together with the bonus. The bundle records both bonus
-settings under `cluster_model` in `clusterer.json`. Bundles without these fields
-use plain average linkage.
+The [1.5 baseline](release.md#fit-the-linker) fixes the bonus before EPS selection.
+The bundle records both bonus settings under `cluster_model` in `clusterer.json`.
+Bundles without these fields use plain average linkage.
 
 The bonus applies to clustering with the configured model, including full
 blocks, subblocks, and the clustering steps of incremental prediction.
@@ -561,28 +561,29 @@ The loader validates the complete bundle, loads the linker once, and retains
 that immutable native artifact on the clusterer. Deep copies share it; pickle
 round trips revalidate and reload it from the recorded bundle path.
 
-`clusterer.json` is inference-only. It contains the pairwise feature contracts,
-runtime controls, and only the clustering algorithm fields consumed by
-prediction (`eps` and `linkage`, plus `close_pair_bonus` and `close_pair_distance`
-when the bundle uses the [close-pair bonus](#close-pair-bonus)). Stage 3 records placeholder EPS `0.5`; the
-manifest marks that value as pending until validation-only calibration writes
-a calibrated sibling bundle.
+`clusterer.json` contains the pairwise feature contracts, runtime controls and
+clustering settings. Its `cluster_model` always includes `eps` and `linkage`.
+The [close-pair bonus](#close-pair-bonus) adds `close_pair_bonus` and
+`close_pair_distance`. The large-merge rule adds `large_merge_eps` and
+`large_merge_min_size`.
 
 ### Staged publication
 
 Pairwise training writes an immutable pairwise-only stage with EPS pending.
-Validation-only calibration writes a sibling stage, changing only
-`clusterer.json` and `manifest.json`. `train_linker_and_finalize.py` uses that
-calibrated stage to rematerialize pairwise-derived features and fit the linker
-once.
+`release_pairwise.py calibrate-eps` verifies the validation populations and stamps
+the pinned training settings in a sibling bundle. The manifest now says
+`calibrated`, which allows the linker to train on those seeds. A fresh 1.5
+candidate still needs [deployment calibration](eps_calibration.md).
 
 Finalization assembles and validates a complete sibling staging directory
 containing the verified pairwise files, the new linker, and
 `reproducibility/incremental_linker_training_target.json`. It publishes the
 directory with one rename to a new final path. A failed finalization leaves
 the pairwise source intact and keeps partial files out of the final path.
-The training command reloads the published bundle and evaluates the serialized
-artifact.
+Fresh fits carry `PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json` through cutoff review
+and the repeat EPS sweep. The marker clears only when the sampling frame
+stabilizes. Packaging then requires a clear [final decision](release.md#sealed-comparison)
+for the reviewed model and frozen roles.
 
 See the [production command reference](../scripts/release/README.md) for
 arguments and the [release process](release.md) for stage order and gates.

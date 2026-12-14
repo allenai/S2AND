@@ -7,7 +7,14 @@ For the examples below, set `$Root` to the merged root and `$RunRoot` to a separ
 ## Release bundles
 
 Run `write_release_bundles.py` once with the gated work root, reviewed complete model,
-private task manifest, and full role assignments.
+private fitting task manifest, full role assignments and `--decision` from the
+[sealed comparison](../../docs/release.md#sealed-comparison). For a complete 1.5 release,
+the writer requires `CLEAR` for `final_test` with the same model manifest and role file
+and a [supported linker comparison](../../docs/judged_bank.md#decisive-support).
+For a positive change in weighted author unhappiness, the decision must include explicit
+[release owner acceptance](../../docs/release.md#accept-a-tradeoff) of that card.
+Only `improvement_established` supports an improvement claim.
+Keep the private decision and its supporting evidence outside the bundles.
 Place `benchmarks/`, `pairwise/`, and the shared `name_counts_index/` under the work root.
 The writer finds each request dataset from the frozen task manifest and verifies its permission receipt.
 
@@ -92,7 +99,7 @@ Unknown signatures remain in prediction context and are excluded from supervised
 Run these checks on the final complete model before publication.
 Freeze their populations, thresholds, and workloads before you look at candidate scores.
 Compare old and new models only on the same population and workload.
-The release owner applies the thresholds to the reports and decides whether to publish.
+The owner reviews the [acceptance card](../../docs/release.md#acceptance-card) and any unresolved cases before publication.
 
 ### Subblocking quality
 

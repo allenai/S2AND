@@ -20,6 +20,7 @@ import pyarrow.compute as pc
 from s2and._atomic_io import exclusive_file_lock
 from s2and._sha256 import is_lowercase_sha256, sha256_file
 from s2and.arrow_inputs import (
+    RAW_PLANNER_ARROW_MAX_RECORD_BATCH_ROWS,
     ArrowDataset,
     build_arrow_artifact_manifest,
     require_name_counts_index_artifact,
@@ -114,11 +115,13 @@ def _validate_block(path: Path, name: str) -> None:
         raise ValueError(f"Bundle {name!r} does not match its author_block values: {sorted(keys)}")
 
 
-def _paper_allowed(batch: pa.RecordBatch, paper_ids: pa.Array) -> pa.Array:
-    return pc.is_in(batch.column("paper_id"), value_set=paper_ids)
+def _paper_allowed(batch: pa.RecordBatch, paper_ids: frozenset[str]) -> pa.Array:
+    # The release-wide allowlist can contain millions of IDs. Probe it directly
+    # instead of rebuilding an Arrow lookup table for every batch of every block.
+    return pa.array([pid in paper_ids for pid in batch.column("paper_id").to_pylist()], type=pa.bool_())
 
 
-def _abstract_restricted(batch: pa.RecordBatch, abstract_ids: pa.Array) -> pa.Array:
+def _abstract_restricted(batch: pa.RecordBatch, abstract_ids: frozenset[str]) -> pa.Array:
     return pc.and_kleene(
         pc.invert(_paper_allowed(batch, abstract_ids)),
         pc.not_equal(batch.column("abstract"), ""),
@@ -129,19 +132,17 @@ def require_request_permissions(
     paths: dict[str, Path], allowed: frozenset[str], abstract_allowed: frozenset[str]
 ) -> None:
     """Verify that published request tables pass the intake permission gate."""
-    paper_ids = pa.array(sorted(allowed), type=pa.string())
-    abstract_ids = pa.array(sorted(abstract_allowed), type=pa.string())
     for name, path in paths.items():
         with pa.memory_map(str(path), "r") as source:
             reader = pa.ipc.open_file(source)
             for index in range(reader.num_record_batches):
                 batch = reader.get_batch(index)
-                removed = batch.num_rows - pc.sum(_paper_allowed(batch, paper_ids)).as_py() if batch.num_rows else 0
+                removed = batch.num_rows - pc.sum(_paper_allowed(batch, allowed)).as_py() if batch.num_rows else 0
                 if removed:
                     raise ValueError(f"Request {path.parent.name}/{name} has {removed} rows outside paper permissions")
                 if name == "papers" and "abstract" in batch.schema.names:
                     unredacted = pc.and_kleene(
-                        _abstract_restricted(batch, abstract_ids),
+                        _abstract_restricted(batch, abstract_allowed),
                         pc.not_equal(batch.column("abstract"), REDACTED_ABSTRACT_MARKER),
                     )
                     if pc.any(unredacted).as_py():
@@ -151,8 +152,6 @@ def require_request_permissions(
 def _gate_tables(
     paths: dict[str, str], allowed: frozenset[str], abstract_allowed: frozenset[str]
 ) -> tuple[int, set[str]]:
-    paper_ids = pa.array(sorted(allowed), type=pa.string())
-    abstract_ids = pa.array(sorted(abstract_allowed), type=pa.string())
     signatures = 0
     filtered_papers: set[str] = set()
     for name, filename in paths.items():
@@ -167,7 +166,7 @@ def _gate_tables(
             with pa.OSFile(str(gated), "wb") as output, pa.ipc.new_file(output, schema) as writer:
                 for index in range(reader.num_record_batches):
                     batch = reader.get_batch(index)
-                    keep = _paper_allowed(batch, paper_ids)
+                    keep = _paper_allowed(batch, allowed)
                     if name == "papers":
                         removed = pc.unique(batch.column("paper_id").filter(pc.invert(keep))).to_pylist()
                         filtered_papers.update(paper.strip() for paper in removed if paper)
@@ -180,11 +179,14 @@ def _gate_tables(
                     if name == "papers" and "abstract" in batch.schema.names:
                         field = batch.schema.get_field_index("abstract")
                         values = batch.column(field)
-                        redact = _abstract_restricted(batch, abstract_ids)
+                        redact = _abstract_restricted(batch, abstract_allowed)
                         batch = batch.set_column(
                             field, "abstract", pc.if_else(redact, REDACTED_ABSTRACT_MARKER, values)
                         )
-                    writer.write_batch(batch)
+                    # Service exports can exceed the lookup index's per-table batch limit.
+                    writer.write_table(
+                        pa.Table.from_batches([batch]), max_chunksize=RAW_PLANNER_ARROW_MAX_RECORD_BATCH_ROWS[name]
+                    )
         gated.replace(path)
     return signatures, filtered_papers
 

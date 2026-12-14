@@ -387,6 +387,84 @@ def build_augmentation(
     return report
 
 
+def validate_augmented_sources(
+    pairs: dict[str, list[tuple[str, str, int]]],
+    prepared_root: Path,
+    datasets: tuple[str, ...],
+    *,
+    seed: int,
+    fixed_pair_root: Path | None = None,
+    unknown_filename: str | None = None,
+) -> dict[str, dict[str, int]]:
+    """Check new or reused pairs against current labels and the exact source folds."""
+    grouped: dict[str, list[tuple[str, str, str, int]]] = {name: [] for name in datasets}
+    previous_members: set[str] = set()
+    for split, rows in pairs.items():
+        identities = {(min(a, b), max(a, b)) for a, b, _ in rows}
+        if not rows or len(identities) != len(rows):
+            raise ValueError(f"Duplicate or empty {split} pairs")
+        current_members = {sid for pair in identities for sid in pair}
+        if not previous_members.isdisjoint(current_members):
+            raise ValueError(f"Signature leakage into augmentation split {split}")
+        previous_members.update(current_members)
+        for first, second, label in rows:
+            name, _, left = first.partition("___")
+            other, _, right = second.partition("___")
+            if name != other or not left or not right or left == right:
+                raise ValueError(f"Invalid augmentation pair: {first}, {second}")
+            if name == "medline" and name not in grouped:
+                if fixed_pair_root is None:
+                    raise ValueError("Augmentation-only MEDLINE requires --fixed-pair-root to verify labels and folds")
+                grouped[name] = []
+            if name not in grouped:
+                raise ValueError(f"Undeclared augmentation source: {name}")
+            grouped[name].append((split, left, right, label))
+
+    for name, rows in grouped.items():
+        if not rows:
+            continue
+        source = prepared_root / "benchmark_source" / name
+        if name == "medline":
+            if name not in datasets:
+                assert fixed_pair_root is not None
+                source = fixed_pair_root / name
+            fixed = {
+                split: {
+                    tuple(sorted((str(left), str(right)))): int(label)
+                    for left, right, label in frame.itertuples(index=False, name=None)
+                }
+                for split, frame in medline_pair_splits(source, seed).items()
+            }
+            for split, left, right, label in rows:
+                pair = tuple(sorted((left, right)))
+                if pair not in fixed[split]:
+                    raise ValueError(f"Fixed pair population leakage: {name} {split}")
+                if label != fixed[split][pair]:
+                    raise ValueError(f"Stale augmentation label: {name} {left}, {right}")
+            continue
+
+        clusters = source / f"{name}_clusters.json"
+        labels = members(read(clusters))
+        unknown = load_unknown_signatures({"clusters": clusters}, filename=unknown_filename).ids
+        populations = read(prepared_root / "populations/identities" / f"{name}.json")
+        populations["external_test"] = read(prepared_root / "heldout" / name / "test_blocks.json")
+        allowed = {
+            split: {sid for block in populations[key].values() for sid in block}
+            for split, key in (("train", "train"), ("val", "validation"), ("test", "external_test"))
+        }
+        for split, left, right, label in rows:
+            if left in unknown or right in unknown:
+                raise ValueError(f"Unknown augmentation member: {name}")
+            if left not in allowed[split] or right not in allowed[split]:
+                raise ValueError(f"Population leakage: {name} {split}")
+            if label != int(labels[left] == labels[right]):
+                raise ValueError(f"Stale augmentation label: {name} {left}, {right}")
+    return {
+        name: {"pairs": len(rows), "unknown_pair_members": 0, "label_disagreements": 0}
+        for name, rows in grouped.items()
+    }
+
+
 def finalize_augmentation(
     *,
     root: Path,
@@ -453,85 +531,29 @@ def finalize_augmentation(
         "datasets": {},
         "pair_splits": {},
     }
-    all_pairs: dict[str, set[tuple[str, ...]]] = {}
     frames = {}
     for split in ("train", "val", "test"):
         with (root / f"{split}_pairs.csv").open(encoding="utf-8", newline="") as stream:
             frames[split] = list(csv.DictReader(stream))
-        identities = {tuple(sorted((row["signature_id_1"], row["signature_id_2"]))) for row in frames[split]}
-        if len(identities) != len(frames[split]) or not identities:
-            raise ValueError(f"Duplicate or empty {split} pairs")
-        all_pairs[split] = identities
         for row in frames[split]:
             for field in ("signature_id_1", "signature_id_2"):
                 sid = row[field]
                 if sid not in signatures or sid.partition("___")[0] not in datasets:
                     raise ValueError(f"Unknown augmentation pair member: {sid}")
         validation["pair_splits"][split] = {
-            "pairs": len(identities),
+            "pairs": len(frames[split]),
             "positive": sum(int(row["label"]) for row in frames[split]),
         }
-    for left, right in (("train", "val"), ("train", "test"), ("val", "test")):
-        if all_pairs[left] & all_pairs[right]:
-            raise ValueError(f"Pair leakage: {left}, {right}")
-        left_members = {sid for pair in all_pairs[left] for sid in pair}
-        right_members = {sid for pair in all_pairs[right] for sid in pair}
-        if left_members & right_members:
-            raise ValueError(f"Signature leakage: {left}, {right}")
-    for name in datasets:
-        source = prepared_root / "benchmark_source" / name
-        if name == "medline":
-            accepted = {}
-            allowed_pairs = {}
-            splits = medline_pair_splits(source, read(root / "augmentation_report.json")["seed"])
-            for split, rows in splits.items():
-                allowed_pairs[split] = set()
-                for left, right, label in rows.itertuples(index=False, name=None):
-                    identity = tuple(sorted((str(left), str(right))))
-                    allowed_pairs[split].add(identity)
-                    accepted[identity] = int(label)
-            labels = None
-            unknown = set()
-            populations = None
-        else:
-            labels = members(read(source / f"{name}_clusters.json"))
-            unknown = load_unknown_signatures(
-                {"clusters": source / f"{name}_clusters.json"}, filename=unknown_filename
-            ).ids
-            populations = read(prepared_root / "populations/identities" / f"{name}.json")
-            populations["external_test"] = read(prepared_root / "heldout" / name / "test_blocks.json")
-        allowed_by_split = (
-            {
-                split: {sid for block in populations[key].values() for sid in block}
-                for split, key in (("train", "train"), ("val", "validation"), ("test", "external_test"))
-            }
-            if populations is not None
-            else {}
-        )
-        counts = {"pairs": 0, "unknown_pair_members": 0, "label_disagreements": 0}
-        for split, rows in frames.items():
-            for row in rows:
-                prefix, _, left = row["signature_id_1"].partition("___")
-                if prefix != name:
-                    continue
-                right_prefix, _, right = row["signature_id_2"].partition("___")
-                if right_prefix != name:
-                    raise ValueError("Cross-source augmentation pair")
-                counts["pairs"] += 1
-                if left in unknown or right in unknown:
-                    raise ValueError(f"Unknown augmentation member: {name}")
-                expected = (
-                    int(labels[left] == labels[right]) if labels is not None else accepted[tuple(sorted((left, right)))]
-                )
-                if int(row["label"]) != expected:
-                    raise ValueError(f"Stale augmentation label: {name} {left}, {right}")
-                if populations is None and tuple(sorted((left, right))) not in allowed_pairs[split]:
-                    raise ValueError(f"Fixed pair population leakage: {name} {split}")
-                if populations is not None:
-                    allowed = allowed_by_split[split]
-                    if left not in allowed or right not in allowed:
-                        raise ValueError(f"Population leakage: {name} {split}")
-        validation["datasets"][name] = counts
+    validation["datasets"] = validate_augmented_sources(
+        {
+            split: [(row["signature_id_1"], row["signature_id_2"], int(row["label"])) for row in rows]
+            for split, rows in frames.items()
+        },
+        prepared_root,
+        datasets,
+        seed=read(root / "augmentation_report.json")["seed"],
+        unknown_filename=unknown_filename,
+    )
     output_path = root / "augmented_specter2.pkl"
     if output_path.exists():
         raise FileExistsError(output_path)

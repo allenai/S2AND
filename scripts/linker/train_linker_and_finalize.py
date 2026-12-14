@@ -61,8 +61,9 @@ from scripts.common.linker_seeds import (  # noqa: E402
     read_frozen_seeds,
 )
 from scripts.common.stage0_invariants import (  # noqa: E402
+    PROVISIONAL_CUTOFFS_MARKER,
+    fit_pool_table,
     fit_pool_task_content_digest,
-    require_fit_pool_coverage,
     require_linker_task_binding,
 )
 
@@ -533,41 +534,6 @@ def _sample_query_groups_for_smoke(labels: pd.DataFrame, max_query_groups: int) 
     return labels.loc[query_ids.isin(selected_set)].reset_index(drop=True)
 
 
-def _validate_frozen_task_bindings(
-    manifest: Mapping[str, Any],
-    roles: BlockRoles,
-    *,
-    task_role: str | None = None,
-) -> None:
-    """Check that every frozen task table matches the role assignment it was built from.
-
-    The role digest pins the whole assignment, and the content digest pins the table and seeds,
-    so per-block bindings and input receipts would only repeat those checks.
-    """
-    tables = manifest["tables"]
-    if roles.projected:
-        if tables.keys() != {"fit_pool"} or task_role not in (None, "fit_pool"):
-            raise ValueError("Projected roles require a single fit_pool task table")
-        require_fit_pool_coverage(roles, tables["fit_pool"]["blocks"])
-        return
-    roles.require_current_exclusions()
-    roles.require_assignment(manifest, context="Frozen linker tasks")
-    if task_role is not None:
-        if task_role not in tables:
-            raise ValueError(f"Missing frozen linker table for {task_role!r}")
-        tables = {task_role: tables[task_role]}
-    for role, table in tables.items():
-        blocks = set(table["blocks"])
-        assigned = {block for block, assignment in roles.block_to_role.items() if assignment == role}
-        if not blocks or blocks != assigned:
-            raise ValueError(
-                f"Linker task {role!r} does not match the frozen block roles. "
-                f"Missing {sorted(assigned - blocks)}. Unexpected {sorted(blocks - assigned)}."
-            )
-    if roles.evidence_sha256 is None:
-        raise ValueError("Frozen linker tasks require ledger-backed roles")
-
-
 def _read_task_manifest(manifest_path: Path) -> tuple[dict[str, Any], str]:
     """Read the frozen task manifest and return it with its fit-pool content digest."""
     manifest = read_json_object(manifest_path)
@@ -597,9 +563,8 @@ def _materialize_frozen_linker_tasks(
         raise ValueError("Frozen linker tasks use different use_default_constraints_as_supervision")
     if manifest["retrieval_top_k"] != DEFAULT_RETRIEVAL_TOP_K:
         raise ValueError("Frozen linker tasks require top-25 windows")
-    _validate_frozen_task_bindings(manifest, roles, task_role=role)
+    table = fit_pool_table(manifest, roles)
     summaries = []
-    table = manifest["tables"][role]
     table_path = manifest_dir / table["path"]
     rows = pd.read_parquet(table_path)
     expected_counts = {
@@ -661,9 +626,6 @@ def _materialize_frozen_linker_tasks(
     return pd.concat(materialized, ignore_index=True), summaries
 
 
-PROVISIONAL_CUTOFFS_MARKER = "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json"
-
-
 def _tuning_metadata(target: Mapping[str, Any]) -> Mapping[str, Any]:
     metadata = target.get("tuning_metadata")
     return metadata if isinstance(metadata, Mapping) else {}
@@ -674,11 +636,9 @@ def _matches_published_bundle(
     *,
     target: Mapping[str, Any],
     gate_config: Mapping[str, Any],
+    fit_pool_digest: str,
 ) -> bool:
-    """Return whether ``source_bundle_dir`` is a reviewed complete bundle with this target and these cutoffs.
-
-    Only a refit from a published model reuses reviewed cutoffs; every other fit is provisional.
-    """
+    """Reuse a complete model's reviewed cutoffs only for the same target and frozen training data."""
     if (source_bundle_dir / PROVISIONAL_CUTOFFS_MARKER).exists() or (
         source_bundle_dir / "SMOKE_MODE_DO_NOT_SHIP.json"
     ).exists():
@@ -693,6 +653,7 @@ def _matches_published_bundle(
     return (
         metadata.get("target_spec_digest") == canonical_json_digest(dict(target))
         and metadata.get("gate_config") == gate_config
+        and metadata.get("fit_pool_task_content_sha256") == fit_pool_digest
     )
 
 
@@ -713,7 +674,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     pairwise_binding = pairwise_bundle_binding(pairwise_path, expected_artifact_hashes=authority.hashes)
     binding_digest = canonical_json_digest(pairwise_binding)
     manifest, content_digest = _read_task_manifest(args.linker_task_manifest)
-    provisional = not _matches_published_bundle(pairwise_path, target=target, gate_config=gate_config)
+    provisional = not _matches_published_bundle(
+        pairwise_path, target=target, gate_config=gate_config, fit_pool_digest=content_digest
+    )
     clusterer = load_clusterer(pairwise_path, n_jobs=args.n_jobs, expected_artifact_hashes=authority.hashes)
     started = time.perf_counter()
     rows, featureization_summaries = _materialize_frozen_linker_tasks(

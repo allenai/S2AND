@@ -1,5 +1,8 @@
 import json
+import os
 import tarfile
+import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pyarrow as pa
@@ -98,10 +101,8 @@ def test_evidence_keeps_all_verified_sources_and_flags(evidence_inputs: tuple[Pa
 
 @pytest.mark.parametrize("role", ["fit_pool", "gate_thresh"])
 def test_rejected_gold_vetoes_a_foreign_role(evidence_inputs: tuple[Path, Path], tmp_path: Path, role: str) -> None:
-    from dataclasses import replace
-
     from scripts.common.block_roles import load_block_roles
-    from scripts.common.identity_ledger import ledger_for_roles
+    from scripts.common.identity_ledger import load_identity_ledger
     from scripts.intake.assign_block_roles import freeze_identity_roles
     from scripts.intake.build_freeze_input import build_freeze_input
     from scripts.intake.build_identity_evidence import build_identity_evidence
@@ -124,7 +125,7 @@ def test_rejected_gold_vetoes_a_foreign_role(evidence_inputs: tuple[Path, Path],
     frozen = tmp_path / "roles.json"
     roles = freeze_identity_roles(blocks, evidence / "manifest.json", {role: 1, "final_test": 1})
     frozen.write_text(json.dumps(roles), encoding="utf-8")
-    ledger = ledger_for_roles(evidence / "manifest.json", load_block_roles(frozen))
+    ledger = load_identity_ledger(evidence / "manifest.json", load_block_roles(frozen))
     assert ledger is not None
     rejected = ledger.for_block("a lovelace").eligibility("4-0")
     assert not rejected.fit_ok
@@ -181,6 +182,28 @@ def test_ambiguous_gold_position_is_never_a_mining_endpoint() -> None:
     assert other.score_orcid is None
     assert not other.identities
     assert audit["dropped_ambiguous_paper_block"] == 1
+
+
+def test_freeze_distinguishes_slavic_from_other_eastern_european_surnames(tmp_path: Path) -> None:
+    from scripts.eps.clustering_metrics import scope_blocks
+    from scripts.intake.build_freeze_input import _read_origins
+
+    origins = tmp_path / "origins.csv"
+    origins.write_text(
+        "surname,broad,fine\nKruk,eastern_european,Slavic\nNagy,eastern_european,hungarian\nLee,east_asian,korean\n",
+        encoding="utf-8",
+    )
+    strata = {f"a {name}": f"1001-15000|{group}" for name, group in _read_origins(origins).items()}
+    scopes = scope_blocks({block: {"signatures": 7000} for block in strata}, strata)
+    assert scopes["6001-15000/Slavic"] == ["a kruk"]
+    assert scopes["6001-15000/East Asian"] == ["a lee"]
+    with origins.open("a", encoding="utf-8") as stream:
+        stream.write("Kruk,east_asian,Slavic\n")
+    with pytest.raises(ValueError):
+        _read_origins(origins)
+    origins.write_text("surname,broad\nKruk,eastern_european\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        _read_origins(origins)
 
 
 def test_freeze_input_counts_both_sources_once(
@@ -276,10 +299,77 @@ def test_rejected_gold_never_supplies_an_identity_or_label(gold_block: str, gold
     assert view.component_label(fitting_seeds) == GOLD
 
 
+def test_unknown_identity_cannot_supply_a_fitting_label() -> None:
+    from scripts.common.block_roles import BlockRoles
+    from scripts.common.identity_ledger import BlockEligibility, MentionEvidence
+
+    block, role = "a lovelace", "fit_pool"
+    row = MentionEvidence(
+        block_key=block,
+        signature_id="2-0",
+        corpus_paper_id="2",
+        position=0,
+        gold=[{"orcid": GOLD, "scored": True, "split": "development"}],
+        deposited_orcid=None,
+        excluded=False,
+        reviewed_error=False,
+        evidence_state="single",
+    )
+    roles = BlockRoles({block: role}, "", {block: frozenset()}, {GOLD: frozenset({role})})
+    view = BlockEligibility(block, role, "development", {"2-0": row}, roles)
+    with pytest.raises(ValueError):
+        view.scored()
+
+
+def test_freeze_checks_unlabeled_paper_positions_across_blocks(tmp_path: Path) -> None:
+    from scripts.intake.assign_block_roles import freeze_identity_roles
+    from scripts.intake.build_freeze_input import build_freeze_input
+    from scripts.intake.build_identity_evidence import build_identity_evidence
+    from scripts.intake.requests_to_datasets import convert_requests
+
+    first = request_bundle(tmp_path, "a lovelace", [("1", None), ("2", None)])
+    second = request_bundle(tmp_path, "g hopper", [("1", None), ("3", None)])
+    index, _ = write_name_counts_index(tmp_path, ({}, {}, {}, {}))
+    snapshot = tmp_path / "snapshot"
+    convert_requests(
+        [first, second], snapshot, Path(index), allowed_papers=frozenset("123"), abstract_allowed_papers=frozenset()
+    )
+    source = tmp_path / "blocks.parquet"
+    blocks = ["a lovelace", "g hopper"]
+    splits = ["development", "holdout"]
+    pq.write_table(pa.table({"cluster_block_key": blocks, "split": splits}), source)
+    gold = tmp_path / "gold.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "cluster_block_key": blocks,
+                "corpus_paper_id": [2, 3],
+                "position": [0, 0],
+                "orcid": [GOLD, HOLDOUT],
+                "split": splits,
+                "scored": [True, True],
+            }
+        ),
+        gold,
+    )
+
+    def freeze(root: Path, reviewed: dict[str, list[str]]) -> None:
+        build_identity_evidence(snapshot, gold, root, reviewed)
+        evidence = root / "manifest.json"
+        path = root / "freeze-input.parquet"
+        build_freeze_input(evidence, source, path)
+        freeze_identity_roles(path, evidence, {"fit_pool": 1, "final_test": 1})
+
+    with pytest.raises(ValueError, match="Paper position"):
+        freeze(tmp_path / "initial", {})
+    freeze(tmp_path / "reviewed", {block: ["1-0"] for block in blocks})
+
+
 def test_freeze_masks_shared_identities_and_reserves_sealed_strata(
-    evidence_inputs: tuple[Path, Path], tmp_path: Path
+    evidence_inputs: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from scripts.common.block_roles import load_block_roles
+    from scripts.common.identity_ledger import load_identity_ledger
     from scripts.intake.assign_block_roles import BlockSpec, assign_block_roles, freeze_identity_roles
     from scripts.intake.build_freeze_input import build_freeze_input
     from scripts.intake.build_identity_evidence import build_identity_evidence
@@ -298,11 +388,25 @@ def test_freeze_masks_shared_identities_and_reserves_sealed_strata(
     manifest = tmp_path / "assignments.json"
     manifest.write_text(json.dumps(frozen))
     roles = load_block_roles(manifest)
-    assert not roles.scores("a lovelace", GOLD)
-    assert not roles.scores("g hopper", GOLD)
-    assert roles.scores("a lovelace", DEPOSITED)
+    ledger = load_identity_ledger(evidence / "manifest.json", roles)
+    assert not ledger.for_block("a lovelace").scored()
+    assert not ledger.for_block("g hopper").scored()
+    # A private deposit can be eligible context without being a scored Gold label.
+    deposit = ledger.for_block("a lovelace").eligibility("2-0")
+    assert deposit.fit_ok and deposit.identities == {DEPOSITED} and deposit.score_orcid is None
     assert "orcid_home_role" not in frozen
     assert frozen["verification"]["cross_role_mentions_by_role"]["fit_pool"] == 2
+    # A master's fit block has since become a development sentinel.
+    with monkeypatch.context() as patch:
+        patch.setattr("scripts.common.block_roles.LEGACY_DEV_TEST_BLOCKS", frozenset({"a lovelace"}))
+        with pytest.raises(ValueError):
+            load_block_roles(manifest)
+    origins = tmp_path / "origins.csv"
+    origins.write_text("surname,broad,fine\nLovelace,eastern_european,slavic\n", encoding="utf-8")
+    updated = tmp_path / "updated-input.parquet"
+    build_freeze_input(evidence / "manifest.json", source, updated, surname_origin_csv=origins)
+    with pytest.raises(ValueError):
+        freeze_identity_roles(updated, evidence / "manifest.json", {}, prior_path=manifest, fresh=True)
     with pytest.raises(ValueError, match="new or previously unassigned exported blocks"):
         freeze_identity_roles(
             blocks,
@@ -352,7 +456,7 @@ def test_eligibility_blocks_conflicting_and_cross_role_mentions(
     evidence_inputs: tuple[Path, Path], tmp_path: Path
 ) -> None:
     from scripts.common.block_roles import load_block_roles
-    from scripts.common.identity_ledger import ledger_for_roles
+    from scripts.common.identity_ledger import load_identity_ledger
     from scripts.intake.assign_block_roles import freeze_identity_roles
     from scripts.intake.build_freeze_input import build_freeze_input
     from scripts.intake.build_identity_evidence import build_identity_evidence
@@ -369,7 +473,7 @@ def test_eligibility_blocks_conflicting_and_cross_role_mentions(
     build_freeze_input(evidence, source, blocks)
     frozen = tmp_path / "roles.json"
     frozen.write_text(json.dumps(freeze_identity_roles(blocks, evidence, {"fit_pool": 1, "final_test": 1})))
-    ledger = ledger_for_roles(evidence, load_block_roles(frozen))
+    ledger = load_identity_ledger(evidence, load_block_roles(frozen))
     assert ledger is not None
     block = ledger.for_block("a lovelace")
     assert not block.eligibility("1-0").fit_ok
@@ -381,6 +485,24 @@ def test_eligibility_blocks_conflicting_and_cross_role_mentions(
     assert not ledger.for_block("g hopper").scored()
     with pytest.raises(ValueError, match="No identity evidence"):
         block.eligibility("missing")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows denies a directory rename while a member is open")
+def test_evidence_publish_waits_for_a_brief_windows_reader(tmp_path: Path) -> None:
+    from scripts.intake.build_identity_evidence import _publish_evidence_directory
+
+    staging, output = tmp_path / "staged", tmp_path / "complete"
+    staging.mkdir()
+    member = staging / "block.parquet"
+    member.write_bytes(b"original")
+    with member.open("rb") as reader:
+        release = threading.Timer(0.1, reader.close)
+        release.start()
+        try:
+            _publish_evidence_directory(staging, output)
+        finally:
+            release.join()
+    assert (output / member.name).read_bytes() == b"original"
 
 
 def test_evidence_excludes_over_limit_blocks_and_rejects_stale_exclusions(
@@ -490,10 +612,10 @@ def test_frozen_trainer_requires_current_exclusions_and_complete_roles(
 ) -> None:
     from scripts.common import orcid_references
     from scripts.common.block_roles import load_block_roles
+    from scripts.common.stage0_invariants import fit_pool_table
     from scripts.intake.assign_block_roles import freeze_identity_roles
     from scripts.intake.build_freeze_input import build_freeze_input
     from scripts.intake.build_identity_evidence import build_identity_evidence
-    from scripts.linker.train_linker_and_finalize import _validate_frozen_task_bindings
 
     snapshot, gold = evidence_inputs
     evidence = tmp_path / "evidence" / "manifest.json"
@@ -509,7 +631,7 @@ def test_frozen_trainer_requires_current_exclusions_and_complete_roles(
         "tables": {"fit_pool": {"blocks": dict.fromkeys(roles.block_to_role, {})}},
         "block_role_assignments_sha256": roles.sha256,
     }
-    _validate_frozen_task_bindings(manifest, roles)
+    fit_pool_table(manifest, roles)
     if check in {"load", "train"}:
         exclusions = orcid_references.EXCLUDED_ORCID_GROUPS | {HOLDOUT}
         monkeypatch.setattr(orcid_references, "EXCLUDED_ORCID_GROUPS", exclusions)
@@ -517,11 +639,11 @@ def test_frozen_trainer_requires_current_exclusions_and_complete_roles(
             if check == "load":
                 load_block_roles(path)
             else:
-                _validate_frozen_task_bindings(manifest, roles)
+                fit_pool_table(manifest, roles)
     else:
         subset = {"a lovelace": {}}
-        with pytest.raises(ValueError, match="Missing.*g hopper"):
-            _validate_frozen_task_bindings(
+        with pytest.raises(ValueError, match="g hopper"):
+            fit_pool_table(
                 {**manifest, "tables": {"fit_pool": {"blocks": subset}}},
                 roles,
             )
@@ -534,7 +656,7 @@ def test_gate_arrival_order_uses_inserted_and_production_components(
 
     from scripts.common.identity_ledger import load_identity_evidence
     from scripts.intake.build_identity_evidence import build_identity_evidence
-    from scripts.linker.build_linker_inputs import _arrival_requests, _production_seeds
+    from scripts.linker.replay import _arrival_requests, _production_seeds
 
     snapshot, gold = evidence_inputs
     output = tmp_path / "identity"

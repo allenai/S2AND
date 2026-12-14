@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,18 +13,31 @@ from s2and.production_bundle_contract import PAIRWISE_FEATURE_CONTRACT_VERSION
 from scripts.common.block_roles import ROLE_SHA256_FIELD, BlockRoles
 from scripts.common.distance_policy import DISTANCE_POLICY_VERSION
 
+PROVISIONAL_CUTOFFS_MARKER = "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json"
 
-def require_fit_pool_coverage(roles: BlockRoles, blocks: Collection[str]) -> None:
-    """Require exactly the frozen fit pool, including blocks with no sampled pairs."""
+
+def fit_pool_table(manifest: Mapping[str, Any], roles: BlockRoles) -> dict[str, Any]:
+    """Resolve the sole training table against private roles or their public projection."""
+    tables = manifest["tables"]
+    if roles.projected:
+        if tables.keys() != {"fit_pool"}:
+            raise ValueError("Projected roles require a single fit_pool task table")
+    else:
+        roles.require_current_exclusions()
+        roles.require_assignment(manifest, context="Frozen linker tasks")
+        if roles.evidence_sha256 is None:
+            raise ValueError("Frozen linker tasks require ledger-backed roles")
+    table = tables["fit_pool"]
     required = {block for block, role in roles.block_to_role.items() if role == "fit_pool"}
     if not required:
         raise ValueError("Expected at least one frozen fit_pool block")
-    observed = set(blocks)
+    observed = set(table["blocks"])
     if observed != required:
         raise ValueError(
             f"Expected all fit_pool blocks: missing={sorted(required - observed)}, "
             f"outside fit_pool={sorted(observed - required)}"
         )
+    return table
 
 
 def read_fit_pool_queries(path: Path, block: str, receipt: Mapping[str, object]) -> set[str]:

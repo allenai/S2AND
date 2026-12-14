@@ -43,8 +43,6 @@ from s2and.arrow_tables import (
 from s2and.incremental_linking.feature_block_arrow import write_arrow_batch_lookup_index
 from s2and.text import email_prefix_suffix
 
-# Legacy 1.4 giant dataset names kept for backwards compatibility; release hashing
-# discovers datasets dynamically from replay_manifest.json and dataset directories.
 # No letters or digits: text normalization removes it, so it adds no shared tokens or n-grams.
 EMAIL_REDACTED_TOKEN = "[***]"
 _HASHED_EMAIL = re.compile(r"[0-9a-f]{64}@[0-9a-f]{64}|(?:hmac-sha256|sha256):[0-9a-f]{64}")

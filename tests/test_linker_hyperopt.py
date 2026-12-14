@@ -72,15 +72,24 @@ def test_only_a_reviewed_published_bundle_reuses_cutoffs(tmp_path: Path) -> None
     bundle = tmp_path / "published"
     (bundle / "incremental_linker").mkdir(parents=True)
     metadata_path = bundle / "incremental_linker/metadata.json"
-    metadata = {"target_spec_digest": canonical_json_digest(target), "gate_config": gate}
+    metadata = {
+        "target_spec_digest": canonical_json_digest(target),
+        "gate_config": gate,
+        "fit_pool_task_content_sha256": "1" * 64,
+    }
     metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
     manifest_path = bundle / "manifest.json"
     manifest_path.write_text(json.dumps({"sha256": {"incremental_linker/metadata.json": "0" * 64}}), encoding="utf-8")
 
-    def matches(gate_config: dict[str, Any] = gate, candidate: dict[str, Any] = target) -> bool:
-        return train_linker_and_finalize._matches_published_bundle(bundle, target=candidate, gate_config=gate_config)
+    def matches(
+        gate_config: dict[str, Any] = gate, candidate: dict[str, Any] = target, fit_digest: str = "1" * 64
+    ) -> bool:
+        return train_linker_and_finalize._matches_published_bundle(
+            bundle, target=candidate, gate_config=gate_config, fit_pool_digest=fit_digest
+        )
 
     assert matches()
+    assert not matches(fit_digest="2" * 64)
     assert not matches(cutoff_gate_config(0.90, 0.792))
     assert not matches(candidate=target | {"params": {"n_estimators": 81}})
     # Matching cutoff values with other weights is not the reviewed gate.

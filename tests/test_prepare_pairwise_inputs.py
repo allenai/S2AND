@@ -33,10 +33,12 @@ from scripts.pairwise._pairwise_augmentation import (
     build_augmentation,
     finalize_augmentation,
     make_variant,
+    validate_augmented_sources,
 )
 from scripts.pairwise._pairwise_plan import write_model_plan
 from scripts.pairwise.prepare_pairwise_inputs import (
     ModelExclusions,
+    _pinned_populations,
     dataset_for_split,
     load_model_exclusions,
     main,
@@ -217,6 +219,68 @@ def test_names_order_and_nested_real_split(inputs: tuple[Path, Path, Path]) -> N
     for actual, key in zip(inner, DEVELOPMENT_ROLES, strict=True):
         assert actual == populations[key]
     assert external | model.keys() == original.keys()
+
+
+def test_refresh_keeps_prior_folds_and_placed_names(inputs: Inputs, tmp_path: Path) -> None:
+    source, legacy, baseline = inputs
+    prepare(inputs)
+    prior = read(baseline / IDENTITIES)
+    signatures = read(source / "qian" / SIGNATURES)
+    heldout = next(iter(prior["external_test"]))
+    moved = prior["external_test"][heldout].pop()
+    signatures[moved]["author_info"]["block"] = "corrected"
+    signatures[moved].update(
+        author_provenance="AUTHOR_ON_LIST_NO_ROW", name_source="list", name_disputed=True, repeat_of=None
+    )
+    prior["external_test"]["corrected"] = [moved]
+    reserved = next(iter(prior["train"]))
+    prior["reserved_incremental"] = {reserved: prior["train"].pop(reserved)}
+    write(source / "qian" / SIGNATURES, signatures)
+    output = tmp_path / "refresh"
+    prepare(
+        (source, legacy, output),
+        seed=42,
+        pinned_identities=(baseline / IDENTITIES).parent,
+        model_exclusions=ModelExclusions(reserved_block_ids=(reserved,)),
+    )
+    assert read(output / IDENTITIES) == prior
+    record = read(output / BENCHMARK / SIGNATURES)[moved]
+    assert record["name_source"] == "list" and record["name_disputed"]
+    assert record["author_info"]["position"] == signatures[moved]["author_info"]["position"]
+
+
+def test_refresh_new_blocks_are_independent_of_other_additions(inputs: Inputs) -> None:
+    _, _, baseline = inputs
+    prepare(inputs)
+    path = baseline / IDENTITIES
+    blocks = {block: ids for fold in read(path).values() for block, ids in fold.items()}
+    blocks["new"] = ["a", "b"]
+    first = _pinned_populations(path, blocks, 1111)
+    second = _pinned_populations(path, {"another": ["c"], **blocks}, 1111)
+    fold = next(role for role, rows in first.items() if "new" in rows)
+    assert second[fold]["new"] == ["a", "b"]
+
+
+def test_refresh_rejects_heldout_signature_moving_into_train(inputs: Inputs, tmp_path: Path) -> None:
+    source, legacy, baseline = inputs
+    prepare(inputs)
+    prior = read(baseline / IDENTITIES)
+    sid = next(iter(prior["external_test"].values()))[0]
+    signatures = read(source / "qian" / SIGNATURES)
+    signatures[sid]["author_info"]["block"] = next(iter(prior["train"]))
+    write(source / "qian" / SIGNATURES, signatures)
+    with pytest.raises(ValueError, match="external_test"):
+        prepare((source, legacy, tmp_path / "refresh"), pinned_identities=(baseline / IDENTITIES).parent)
+
+
+@pytest.mark.parametrize("fields", [{"repeat_of": "0"}, {"author_provenance": "AUTHOR_NOT_ON_LIST"}])
+def test_refresh_requires_resolved_author_slots(inputs: Inputs, fields: dict[str, str]) -> None:
+    path = inputs[0] / "qian" / SIGNATURES
+    signatures = read(path)
+    signatures["1"].update(fields)
+    write(path, signatures)
+    with pytest.raises(ValueError, match="signature"):
+        prepare(inputs)
 
 
 @pytest.fixture(scope="module")
@@ -745,6 +809,27 @@ def test_finalizer_rejects_bad_training_pairs(
     _write_pairs(pair_path, first, *remaining)
     with pytest.raises(ValueError, match=message):
         _finalize(destination, prepared)
+
+
+def test_medline_augmentation_requires_the_correct_fixed_pair_split(tmp_path: Path) -> None:
+    source = tmp_path / "medline"
+    source.mkdir()
+    for split, right in (("train", "2"), ("val", "3"), ("test", "4")):
+        _write_pairs(source / f"{split}_pairs.csv", dict(zip(PAIR_FIELDS, ("1", right, 1), strict=True)))
+    pair = ("medline___4", "medline___1", 1)
+    with pytest.raises(ValueError, match="fixed-pair-root"):
+        validate_augmented_sources({"train": [pair]}, tmp_path, (), seed=1111)
+    with pytest.raises(ValueError, match="population leakage"):
+        validate_augmented_sources({"train": [pair]}, tmp_path, (), seed=1111, fixed_pair_root=tmp_path)
+    validate_augmented_sources({"test": [pair]}, tmp_path, (), seed=1111, fixed_pair_root=tmp_path)
+    with pytest.raises(ValueError, match="leakage"):
+        validate_augmented_sources(
+            {"train": [("medline___1", "medline___2", 1)], "test": [pair]},
+            tmp_path,
+            (),
+            seed=1111,
+            fixed_pair_root=tmp_path,
+        )
 
 
 def test_augmentation_leaves_blank_vectors_absent(inputs: Inputs, tmp_path: Path) -> None:

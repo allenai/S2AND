@@ -4,8 +4,10 @@ import json
 from pathlib import Path
 
 import pandas as pd
+import pyarrow as pa
 import pytest
 
+from s2and._sha256 import sha256_file
 from scripts.eps import compare_assignments as compare
 
 pytestmark = pytest.mark.tooling
@@ -18,6 +20,23 @@ def _block(prefix: str, sizes: list[int]) -> dict[str, str]:
         for index in range(size):
             assignments[f"{prefix}{cluster}_{index}"] = f"c{cluster}"
     return assignments
+
+
+def test_inference_budget_uses_the_whole_paired_workload() -> None:
+    def timed(incremental: int, threads: int = 1) -> dict:
+        return {
+            "timing": {"n_jobs": threads, "runs": 3, "total_ram_bytes": 1_000_000_000},
+            "blocks": {
+                "small": {"queries": ["s"], "timing": {"full_ns": [4, 4, 4], "incremental_ns": [6, 6, 6]}},
+                "giant": {"queries": ["g"], "timing": {"full_ns": [80, 800, 70], "incremental_ns": [incremental] * 3}},
+            },
+        }
+
+    reference = timed(10)
+    assert compare._inference_budget(timed(20), reference)["passed"]
+    assert not compare._inference_budget(timed(21), reference)["passed"]
+    with pytest.raises(ValueError):
+        compare._inference_budget(timed(10, threads=2), reference)
 
 
 @pytest.mark.parametrize("side", ["incumbent", "request"])
@@ -44,29 +63,16 @@ def test_author_unhappiness_charges_a_crossed_swap_150_points() -> None:
     assert any("author unhappiness rose" in flag for flag in report["flags"])
 
 
-def test_author_f1_distinguishes_unequal_authors_and_renders_legacy_json() -> None:
+def test_author_f1_distinguishes_unequal_authors_and_renders_both_author_metrics() -> None:
     gold = {"b": {"a1": "A", "a2": "A", "b1": "B"}}
     incumbent = {"b": {"a1": "x", "a2": "x", "b1": "y"}}
     candidate = {"b": {"a1": "x", "a2": "x", "b1": "x"}}
     report = compare.compare(candidate, incumbent, gold)
     assert report["pooled"]["author"]["delta_author_f1_pts"] == pytest.approx(-100.0 / 3.0)
     assert report["pooled"]["b3_with_singletons"]["delta_pts"]["b3_f1"] == pytest.approx(-200.0 / 7.0)
-    legacy = {
-        **report,
-        "pooled": {
-            **report["pooled"],
-            "author": {k: v for k, v in report["pooled"]["author"].items() if k != "delta_author_f1_pts"},
-        },
-        "bands": {
-            band: {
-                **sec,
-                "author": {k: v for k, v in sec["author"].items() if k != "delta_author_f1_pts"},
-            }
-            for band, sec in report["bands"].items()
-        },
-    }
-    rendered = compare.render_markdown(legacy)
-    assert "| n/a |" in rendered
+    rendered = compare.render_markdown(report)
+    assert "-33.33" in rendered
+    assert f"{report['pooled']['author']['delta_log1p_unhappiness_pts']:+.2f}" in rendered
 
 
 def test_bands_pool_every_block_and_census_finds_labeled_and_unlabeled_joins() -> None:
@@ -162,3 +168,105 @@ def test_read_assignments_accepts_directories_and_manifests(tmp_path: Path) -> N
         json.dumps({"blocks": {"a smith": "blocks/a smith.json", "b lee": "blocks/b lee.parquet"}}), encoding="utf-8"
     )
     assert compare.read_assignments(manifest) == expected
+
+
+def test_missing_cluster_ids_cannot_silently_form_a_single_cluster(tmp_path: Path) -> None:
+    pd.DataFrame({"signature_id": ["a", "b"], "cluster_id": [None, None]}).to_parquet(tmp_path / "a lee.parquet")
+    with pytest.raises(ValueError, match="cluster IDs"):
+        compare.read_assignments(tmp_path)
+
+
+def test_directional_audits_are_independent_of_top_and_cover_every_fragment() -> None:
+    prior = _block("a", [270, 22, 10, 10])
+    split = _block("b", [270, 10, 10])
+    c = {"a": dict.fromkeys(prior, "one"), "b": split}
+    i = {"a": prior, "b": dict.fromkeys(split, "one")}
+    labels = {"a": {"a0_0": "p", "a2_0": "q"}}
+    report = compare.compare(c, i, labels, top=1)
+    detailed = compare.compare(c, i, labels, top=50)
+    assert report["flags"] == detailed["flags"]
+    assert report["large_joins"][0]["fragments"] == ["c0", "c1"]
+    assert report["snowball_splits"][0]["fragments"] == ["c0", "c1", "c2"]
+    assert report["split_profiles"][0]["events"] == ["snowball_splits/0"]
+    assert report["join_profiles"][0]["gold_harm_pairs"] == 1  # The adverse pair is outside the listed event.
+    assert report["pooled"]["new_split_pairs"] == 5500
+    assert any("candidate-only merges" in flag for flag in report["card_failures"])
+    assert any("candidate splits" in flag for flag in compare.compare(i, c, labels)["card_failures"])
+
+
+def test_profile_reviews_group_events_without_losing_small_fragments_or_crossing_blocks() -> None:
+    parts = _block("s", [270, 25, 22, 10])
+    merged = dict.fromkeys(parts, "one")
+    report = compare.compare(
+        {"a": merged, "b": merged, "c": parts},
+        {"a": parts, "b": parts, "c": merged},
+        {"c": {"s0_0": "p", "s3_0": "p"}},
+        top=1,
+        shareable_titles={"a": {"s0_0", "s1_1"}, "b": set(), "c": set()},
+    )
+    assert len(report["large_joins"]) == 4
+    joins = report["join_profiles"]
+    assert [case["block"] for case in joins] == ["a", "b"]
+    assert joins[0]["events"] == ["large_joins/0", "large_joins/2"]
+    assert joins[0]["fragment_sizes"] == [270, 25, 22, 10]
+    assert joins[0]["unlisted_fragments"] == 1
+    assert joins[0]["unlisted_pairs"] == 25 * 22 + 10 * (270 + 25 + 22)
+    assert joins[0]["shareable_titles"] == [1, 1, 0, 0]
+    assert report["split_profiles"][0]["gold_harm_pairs"] == 1
+
+
+def test_title_coverage_requires_both_permission_and_a_nonempty_title(tmp_path: Path) -> None:
+    papers = pa.table({"paper_id": ["1", "2", "3", "4"], "title": ["Public", "Private", " ", None]})
+    path = tmp_path / "papers.arrow"
+    with pa.ipc.new_file(str(path), papers.schema) as writer:
+        writer.write_table(papers)
+    manifest = {"paths": {"papers": path.name}, "files": {"papers": {"sha256": sha256_file(path)}}}
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert compare._permitted_titles(tmp_path, frozenset({"1", "3", "4"})) == {"1"}
+
+
+def test_blind_changes_reconcile_against_all_unordered_pairs() -> None:
+    from itertools import combinations
+
+    from scripts.eps.changes import draw_changes
+
+    new = {str(i): str(i % 3) for i in range(15)}
+    old = {str(i): str(i // 4) for i in range(15)}
+    labels = {str(i): str(i % 2) for i in range(8)}
+    eligible = set(new) - {"11"}
+    draw = draw_changes({"b": new}, {"b": old}, {"b": labels}, {"b": eligible}, seed=53)
+    for direction, left, right in [("join", new, old), ("split", old, new)]:
+        expected = {frozenset((a, b)) for a, b in combinations(new, 2) if left[a] == left[b] and right[a] != right[b]}
+        known = {p for p in expected if p <= labels.keys()}
+        same = sum(labels[a] == labels[b] for a, b in known)
+        missing = {p for p in expected - known if p <= eligible}
+        cell = draw["cells"][direction + "/<=1000"]
+        assert (cell["same"], cell["different"], cell["missing"], cell["excluded"]) == (
+            same,
+            len(known) - same,
+            len(missing),
+            len(expected - known - missing),
+        )
+        actual = [
+            frozenset([r["query_signature_id"], *r["targets"]["pair"]])
+            for r in draw["decisions"]
+            if r["direction"] == direction
+        ]
+        assert len(actual) == len(missing)
+        assert set(actual) == missing
+
+
+def test_ordinary_draw_excludes_whole_flagged_profiles_and_weights_the_rest() -> None:
+    from scripts.eps.changes import draw_changes
+
+    old = _block("b", [260, 10, 10, 12, 8])
+    new = {s: ("flag" if c in {"c0", "c1", "c2"} else "ordinary") for s, c in old.items()}
+    draw = draw_changes({"b": new}, {"b": old}, {"b": {}}, {"b": set(new)}, seed=21)
+    cell = draw["cells"]["join/<=1000"]
+    assert cell["flagged"] == 5300 and cell["missing"] == 96
+    assert len(draw["decisions"]) == 50
+    assert all(
+        row["inclusion_probability"] == 50 / 96 and new[row["query_signature_id"]] == "ordinary"
+        for row in draw["decisions"]
+    )
+    assert len({(r["query_signature_id"], *r["targets"]["pair"]) for r in draw["decisions"]}) == 50

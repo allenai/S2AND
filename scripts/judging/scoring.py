@@ -1,0 +1,345 @@
+"""Score blinded, quality-checked decisions with their original sampling weights."""
+
+from __future__ import annotations
+
+import logging
+from collections import Counter
+from collections.abc import Mapping
+from math import fsum
+from typing import Any
+
+import numpy as np
+
+VIEWS = ("full", "initial_only")
+POLICIES = ("primary", "wrong", "excluded")
+DRAWS = 2000
+_MIN_USABLE = 0.975 * DRAWS
+Row = dict[str, Any]
+
+
+def _probability(verdict: str, policy: str) -> float:
+    return {"same": 1.0, "different": 0.0, "undecided": 0.5 if policy == "primary" else 0.0}[verdict]
+
+
+def paired_cost(votes: Mapping[str, str], direction: str, policy: str) -> float | None:
+    """Charge one cost per changed decision, including a switch with two targets."""
+    if policy == "excluded" and "undecided" in votes.values():
+        return None
+    p = {arm: _probability(v, policy) for arm, v in votes.items()}
+    if direction in {"join", "split"}:
+        return (1 if direction == "join" else -1) * (2 - 3 * p["pair"])
+    if direction == "candidate":
+        return 1 - 1.25 * p["candidate"]
+    if direction == "incumbent":
+        return 1.25 * p["incumbent"] - 1
+    if direction == "switch":
+        return p["incumbent"] - p["candidate"]
+    raise ValueError(f"Unknown disagreement {direction!r}")
+
+
+def _resample(n: int, seed: int) -> np.ndarray:
+    return np.random.default_rng(seed).multinomial(n, np.full(n, 1 / n), size=DRAWS)
+
+
+def _block_support(weights: np.ndarray, by_block: dict[str, int], rows: list[Row]) -> tuple[int, int]:
+    contributing = sorted({by_block[r["block"]] for r in rows})
+    return len(contributing), int(np.count_nonzero(weights[:, contributing].sum(axis=1)))
+
+
+def warn_linker_support(draw: Row) -> None:
+    """Check attainable support before dispatch, assuming every sampled change can be resolved."""
+    logger = logging.getLogger(__name__)
+    for view in VIEWS:
+        blocks = sorted(b for b, counts in draw["population"][view].items() if counts.get("decisions"))
+        if not blocks:
+            logger.warning("The %s linker view has no paired decisions. It cannot establish parity.", view)
+            continue
+        sample = [row for row in draw["decisions"] if row["view"] == view]
+        if not sample:
+            if len(blocks) == 1:
+                logger.warning("The %s linker view establishes parity on only one block. Check coverage.", view)
+            continue
+        contributing, usable = _block_support(
+            _resample(len(blocks), draw["seed"]), {b: i for i, b in enumerate(blocks)}, sample
+        )
+        if contributing < 2 or usable < _MIN_USABLE:
+            logger.warning(
+                "The %s linker sample cannot meet decisive support even if every change is resolved. "
+                "Changes occur in %d/%d blocks and %d/%d resamples. Require at least 2 blocks and %d resamples.",
+                view,
+                contributing,
+                len(blocks),
+                usable,
+                DRAWS,
+                _MIN_USABLE,
+            )
+
+
+def _paired(
+    counts: dict[str, int],
+    rows: list[Row],
+    seed: int,
+    *,
+    agreements: dict[str, int] | None = None,
+    binding: tuple[str, ...] = POLICIES,
+) -> Row:
+    """Estimate cost per 100 decisions. Agreements contribute to the denominator only."""
+    blocks = sorted(b for b, n in counts.items() if n)
+    by_block = {name: i for i, name in enumerate(blocks)}
+    report: Row = {
+        "blocks": len(blocks),
+        "population": sum(counts.values()),
+        "drawn": len(rows),
+        "undecided": sum("undecided" in r["votes"].values() for r in rows),
+    }
+    if not rows:
+        parity = agreements is not None and bool(blocks) and all(agreements[b] == counts[b] for b in blocks)
+        report.update(outcome="parity" if parity else "unmeasured", supported=parity)
+        return report
+    weights = _resample(len(blocks), seed)
+    # Agreements count toward cost per opportunity, never toward evidence about changes.
+    decisive = [r for r in rows if "undecided" not in r["votes"].values()]
+    contributing, usable = _block_support(weights, by_block, decisive)
+    share = fsum(1 / r["inclusion_probability"] for r in decisive) / fsum(1 / r["inclusion_probability"] for r in rows)
+    supported = len(decisive) >= 0.5 * len(rows) and share >= 0.5 and contributing >= 2 and usable >= _MIN_USABLE
+    report.update(
+        decisive=len(decisive),
+        decisive_weight_share=share,
+        decisive_blocks=contributing,
+        decisive_draws=usable,
+        supported=supported,
+    )
+    estimates: dict[str, Row] = {}
+    for policy in POLICIES:
+        # A stratum can span blocks. Expand sampled numerator and denominator together
+        # so a high-weight undecided decision cannot subtract more than its block contains.
+        totals = np.array([[0.0, (agreements or {}).get(b, 0)] for b in blocks])
+        excluded = 0
+        for row in rows:
+            delta = paired_cost(row["votes"], row["direction"], policy)
+            i = by_block[row["block"]]
+            weight = 1 / row["inclusion_probability"]
+            if delta is None:
+                excluded += 1
+            else:
+                totals[i, 0] += weight * delta
+                totals[i, 1] += weight
+        numerator, denominator = totals.sum(axis=0)
+        num, den = (weights @ totals).T
+        valid = den > 1e-8
+        interval = None
+        if supported:
+            interval = np.quantile(100 * num[valid] / den[valid], [0.025, 0.975]).tolist()
+        estimates[policy] = {
+            "delta_per_100": float(100 * numerator / denominator) if denominator > 1e-8 else None,
+            "interval95": interval,
+            "valid_draws": int(valid.sum()),
+            "excluded": excluded,
+        }
+    primary = estimates["primary"]["interval95"]
+    outcome = "unresolved"
+    if primary and primary[0] > 0:
+        outcome = "worse"
+    elif all((bounds := estimates[k]["interval95"]) and bounds[1] < 0 for k in binding):
+        outcome = "better"
+    return {**report, "outcome": outcome, "estimates": estimates}
+
+
+def _marginal_merges(design: Row, rows: list[Row]) -> Row:
+    """Use decisive two-judge consensus per event, never a pair-weighted merge rate."""
+    from scipy.stats import binomtest
+
+    verdicts = Counter(rows[i]["votes"]["pair"] for i in design["decision_indices"])
+    wrong = verdicts["different"]
+    decisive = wrong + verdicts["same"]
+    rate = wrong / decisive if decisive else None
+    interval = list(binomtest(wrong, decisive).proportion_ci(method="wilson")) if decisive else None
+    return {
+        "eligible": design["eligible"],
+        "drawn": sum(verdicts.values()),
+        "decisive": decisive,
+        "wrong": wrong,
+        "undecided": verdicts["undecided"],
+        "wrong_rate": rate,
+        "wilson95": interval,
+        "passed": rate is not None and rate <= 0.15 and interval is not None and interval[1] <= 0.25,
+    }
+
+
+def _upgrade_comparison(frame: Row, rows: list[Row]) -> Row:
+    """Score one independently sampled comparison. Only the two registered 2:1 bounds bind."""
+    sample = [{**rows[r["decision"]], **r} for r in frame["sample"]]
+    population = frame["population"]
+    counts = Counter(population["join"]) + Counter(population["split"])
+    result = _paired(dict(counts), sample, frame["seed"], binding=("primary", "excluded"))
+    directions = {}
+    for direction, win in (("join", "same"), ("split", "different")):
+        cases = [r for r in sample if r["direction"] == direction]
+        n = sum(population[direction].values())
+        if not np.isclose(fsum(1 / r["inclusion_probability"] for r in cases), n):
+            raise ValueError("Sample does not expand to the upgrade disagreement population")
+        votes = Counter(r["votes"]["pair"] for r in cases)
+        decisive = len(cases) - votes["undecided"]
+        directions[direction] = {
+            "population": n,
+            "votes": votes,
+            "raw_win_rate": votes[win] / len(cases) if cases else None,
+            "decisive_win_rate": votes[win] / decisive if decisive else None,
+        }
+        if n and not decisive:
+            result["outcome"] = "unresolved"
+            result["supported"] = False
+    largest = max(sorted(counts), key=counts.__getitem__)
+    p = np.array([_probability(r["votes"]["pair"], "primary") for r in sample])
+    sign = np.array([1 if r["direction"] == "join" else -1 for r in sample])
+    weights = np.array([1 / r["inclusion_probability"] for r in sample])
+
+    def mean(w: np.ndarray, cost: int = 2) -> float | None:
+        return float(100 * np.average(sign * (cost - (cost + 1) * p), weights=w)) if w.any() else None
+
+    return {
+        **result,
+        "directions": directions,
+        "largest_block": largest,
+        "sensitivity_per_100": {
+            "block_balanced": mean(weights / [counts[r["block"]] for r in sample]),
+            "event_balanced": mean(weights / [r["event_pairs"] for r in sample]),
+            "without_largest": mean(weights * [r["block"] != largest for r in sample]),
+            "3:1": mean(weights, 3),
+            "4:1": mean(weights, 4),
+        },
+    }
+
+
+def paired_report(draw: Row, rows: list[Row]) -> Row:
+    """Score ordinary diagnostics, upgrade confirmation or paired linker opportunities."""
+    if draw["study"] == "upgrade":
+        comparisons = {k: _upgrade_comparison(frame, rows) for k, frame in draw["comparisons"].items()}
+        outcomes = {r["outcome"] for r in comparisons.values()}
+        status = "stop" if "worse" in outcomes else "clear" if outcomes == {"better"} else "hold"
+        return {
+            "status": status,
+            "comparisons": comparisons,
+            "shared_reference": draw["shared_reference"],
+            "draws": DRAWS,
+        }
+    if draw["study"] == "clustering" and draw.get("marginal_only"):
+        return {"status": "diagnostic", "marginal_merges": _marginal_merges(draw["marginal_merges"], rows)}
+    population, seed = draw["population"], draw["seed"]
+    if draw["study"] == "linker":
+        if draw["unpaired"]:
+            raise ValueError("Reconcile one-sided captures before scoring")
+        output = {}
+        for view in VIEWS:
+            counts = {b: r["decisions"] for b, r in population[view].items() if r.get("decisions")}
+            sample = [r for r in rows if r["view"] == view]
+            changed = sum(r.get("decisions", 0) - r.get("agreement", 0) for r in population[view].values())
+            if not np.isclose(sum(1 / r["inclusion_probability"] for r in sample), changed):
+                raise ValueError("Sample does not expand to the paired disagreement population")
+            agreements = {b: r.get("agreement", 0) for b, r in population[view].items()}
+            output[view] = _paired(counts, sample, seed, agreements=agreements)
+        outcomes = {r["outcome"] for r in output.values()}
+        status = "stop" if "worse" in outcomes else "hold" if outcomes & {"unresolved", "unmeasured"} else "clear"
+        return {
+            "status": status,
+            "views": output,
+            "draws": DRAWS,
+            "linker_supported": all(r["supported"] for r in output.values()),
+        }
+    marginal = _marginal_merges(draw["marginal_merges"], rows) if "marginal_merges" in draw else None
+    rows = [r for r in rows if r["direction"] != "marginal"]
+    sections = {}
+    for direction in ("join", "split", "overall"):
+        sample = [r for r in rows if direction == "overall" or r["direction"] == direction]
+        counts = (
+            population[direction]
+            if direction != "overall"
+            else dict(Counter(population["join"]) + Counter(population["split"]))
+        )
+        if not np.isclose(sum(1 / r["inclusion_probability"] for r in sample), sum(counts.values())):
+            raise ValueError("Sample does not expand to the missing-label population")
+        sections[direction] = _paired(counts, sample, seed)
+    return {
+        "status": "investigate" if any(r["outcome"] == "worse" for r in sections.values()) else "diagnostic",
+        "missing_gold": sections,
+        "marginal_merges": marginal,
+        "cells": draw["cells"],
+        "draws": DRAWS,
+    }
+
+
+def _curve(rows: list[Row], design: Row, policy: str) -> Row:
+    """Fit weighted isotonic correctness on distinct observed scores without interpolating a threshold."""
+    from sklearn.isotonic import isotonic_regression
+
+    rows = [r for r in rows if policy != "excluded" or r["votes"]["choice"] != "undecided"]
+    blocks = sorted({r["block"] for r in rows})
+    result: Row = {"judged": len(rows), "blocks": len(blocks), "cutoff": None, "interval95": None}
+    if len(rows) < design["min_labels"] or len(blocks) < design["min_blocks"]:
+        return result
+    by_block = {b: i for i, b in enumerate(blocks)}
+    block_ids = np.array([by_block[r["block"]] for r in rows])
+    scores, ids = np.unique([r["score"] for r in rows], return_inverse=True)
+    bands = np.searchsorted(design["score_edges"], scores, side="right")
+    weights = np.array([1 / r["inclusion_probability"] for r in rows])
+    truth = np.array([_probability(r["votes"]["choice"], policy) for r in rows])
+
+    def fit(freq: np.ndarray, *, record: bool = False) -> float | None:
+        w = weights * freq
+        total = np.bincount(ids, weights=w)
+        credit = np.bincount(ids, weights=w * truth)
+        used = total > 0
+        rates = isotonic_regression(credit[used] / total[used], sample_weight=total[used])
+        support = np.bincount(bands[ids], weights=freq)[bands[used]]
+        crossing = (rates >= 0.80) & (support >= design["min_band"])
+        if record:
+            result["curve"] = [
+                {"score": float(x), "correctness": float(y), "band_labels": int(n)}
+                for x, y, n in zip(scores[used], rates, support, strict=True)
+            ]
+        return float(scores[used][crossing][0]) if crossing.any() else None
+
+    result["cutoff"] = fit(np.ones(len(rows)), record=True)
+    samples = [fit(freq[block_ids]) for freq in _resample(len(blocks), design["seed"])]
+    # A draw with no crossing is beyond the score range. Do not silently condition the interval on crossing.
+    ordered = sorted(x for x in samples if x is not None)
+    result["no_crossing_draws"] = len(samples) - len(ordered)
+    if result["cutoff"] is not None:
+        result["interval95"] = [
+            ordered[i] if i < len(ordered) else None for i in (int(0.025 * DRAWS), int(0.975 * DRAWS))
+        ]
+    return result
+
+
+def cutoff_report(draw: Row, rows: list[Row]) -> Row:
+    """Hold unsupported views. Only the primary correctness crossing selects each cutoff."""
+    design = draw["design"]
+    views = {}
+    for view in VIEWS:
+        sample = [r for r in rows if r["view"] == view]
+        views[view] = {policy: _curve(sample, design, policy) for policy in POLICIES}
+        # The registered floors apply to the whole score band and view. A crossing
+        # near the top of a well-populated band may have very little evidence above it.
+        for policy, fit in views[view].items():
+            if fit["cutoff"] is None:
+                continue
+            tail = [r for r in sample if r["score"] >= fit["cutoff"]]
+            decisive = [r for r in tail if r["votes"]["choice"] != "undecided"]
+            blocks = len({r["block"] for r in decisive})
+            if len(decisive) < design["min_band"] or blocks < design["min_blocks"]:
+                logging.getLogger(__name__).warning(
+                    "%s %s has %d decisive answers from %d blocks at or above the cutoff (%d sampled). "
+                    "Check this subset separately. The support floors apply to the whole band and view.",
+                    view,
+                    policy,
+                    len(decisive),
+                    blocks,
+                    len(tail),
+                )
+    cutoffs = {k: v["primary"]["cutoff"] for k, v in views.items()}
+    return {
+        "status": "ready" if all(v is not None for v in cutoffs.values()) else "hold",
+        "views": views,
+        "cutoffs": cutoffs,
+        "draws": DRAWS,
+    }

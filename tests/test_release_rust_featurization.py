@@ -188,8 +188,11 @@ def _canonical_partition(clusters: dict[str, list[str]]) -> list[list[str]]:
     return sorted(sorted(str(member) for member in members) for members in clusters.values())
 
 
-def test_fixed_pair_datasets_featurize_like_the_generic_route(release_inputs: dict[str, Any], tmp_path: Path) -> None:
-    """Fixed train/val pair files (as for augmented) resolve to numpy records, not tuples."""
+@pytest.mark.parametrize("include_validation", [True, False], ids=["benchmark", "training-only"])
+def test_fixed_pair_datasets_featurize_like_the_generic_route(
+    release_inputs: dict[str, Any], tmp_path: Path, include_validation: bool
+) -> None:
+    """Fixed pairs keep identical training features when augmentation skips validation."""
 
     signature_ids = sorted(json.loads(release_inputs["files"]["signatures"].read_text(encoding="utf-8")))
     split_files = {}
@@ -217,10 +220,15 @@ def test_fixed_pair_datasets_featurize_like_the_generic_route(release_inputs: di
             n_jobs=1,
             nameless_featurizer_info=NAMELESS_INFO,
             total_ram_bytes=None,
+            include_validation=include_validation,
         )
         arrow_reference = _arrow_reference(release_inputs, arrow_dataset)
         _assert_features_match(_reference_features(train_pairs, arrow_reference), train)
-        _assert_features_match(_reference_features(val_pairs, arrow_reference), val)
+        if include_validation:
+            assert val is not None
+            _assert_features_match(_reference_features(val_pairs, arrow_reference), val)
+        else:
+            assert val is None
 
 
 def test_unknowns_leave_supervised_pairs_but_retain_dataset_and_features(

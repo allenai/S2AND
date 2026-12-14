@@ -1,4 +1,4 @@
-"""Freeze native top-25 fitting and blind-review linker windows."""
+"""Freeze native top-25 linker training windows for fit_pool."""
 
 from __future__ import annotations
 
@@ -40,7 +40,6 @@ from scripts.common.stage0_invariants import (  # noqa: E402
     require_linker_task_binding,
 )
 
-TASK_ROLES = ("fit_pool", "gate_thresh")
 TASK_MANIFEST = "linker_tasks.json"
 _PLAN_BATCH_SIZE = 128
 TASK_COLUMNS = (
@@ -90,52 +89,46 @@ def _freeze_block_rows(
     seed: int,
     n_jobs: int,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    block, role = eligibility.block, eligibility.role
+    block = eligibility.block
+    if eligibility.role != "fit_pool":
+        raise ValueError("Only fit_pool can supply training windows")
     signatures = _read_signatures(arrow, block)
     if missing := (set(seeds) | set(query_ids)) - signatures.keys():
         raise ValueError(f"{block!r} inputs reference missing signatures: {sorted(missing)[:5]}")
     query_set = set(query_ids)
     if len(query_set) != len(query_ids) or query_set & seeds.keys():
         raise ValueError(f"Queries in {block!r} must be unique and absent from the pre-attachment seeds")
-    scored = {}
     eligibility.require_signatures(signatures.keys())
     decisions = {sid: eligibility.eligibility(sid) for sid in signatures}
     eligible = {sid for sid, decision in decisions.items() if decision.fit_ok}
     if query_set - eligible:
         raise ValueError(f"Ineligible query in {block!r}")
-    if role != "gate_thresh":
-        scored = {sid: decision.score_orcid for sid, decision in decisions.items() if decision.score_orcid is not None}
-        if unscored := query_set - scored.keys():
-            raise ValueError(f"Unscored fitting queries in {block!r}: {sorted(unscored)[:5]}")
-        if len(query_set) > len(scored) // 2:
-            raise ValueError(f"Fitting queries take more than half the scored signatures in {block!r}")
-        expected_seeds = eligible - query_set
-        if seeds.keys() != expected_seeds:
-            raise ValueError(
-                f"Fitting seed coverage differs in {block!r}: "
-                f"missing={sorted(expected_seeds - seeds.keys())[:5]}, "
-                f"ineligible={sorted(seeds.keys() - expected_seeds)[:5]}"
-            )
+    scored = {sid: decision.score_orcid for sid, decision in decisions.items() if decision.score_orcid is not None}
+    if unscored := query_set - scored.keys():
+        raise ValueError(f"Unscored fitting queries in {block!r}: {sorted(unscored)[:5]}")
+    if len(query_set) > len(scored) // 2:
+        raise ValueError(f"Fitting queries take more than half the scored signatures in {block!r}")
+    expected_seeds = eligible - query_set
+    if seeds.keys() != expected_seeds:
+        raise ValueError(
+            f"Fitting seed coverage differs in {block!r}: "
+            f"missing={sorted(expected_seeds - seeds.keys())[:5]}, "
+            f"ineligible={sorted(seeds.keys() - expected_seeds)[:5]}"
+        )
     queries = query_ids
     members = members_by_component(seeds)
     components_by_orcid: dict[str, set[str]] = defaultdict(set)
-    identities_by_component: dict[str, set[str]] = defaultdict(set)
-    vetoed_components: set[str] = set()
     for sid, component in seeds.items():
         decision = decisions[sid]
-        if decision.identity_veto:
-            vetoed_components.add(component)
         for orcid in decision.identities:
             components_by_orcid[orcid].add(component)
-            identities_by_component[component].add(orcid)
     representatives = {component: component_members[0] for component, component_members in members.items()}
     safe_components: dict[str, set[str]] = defaultdict(set)
     safe_targets: set[str] = set()
-    if role != "gate_thresh":
-        for component, component_members in members.items():
-            if (label := eligibility.component_label(component_members)) is not None:
-                safe_targets.add(component)
-                safe_components[label].add(component)
+    for component, component_members in members.items():
+        if (label := eligibility.component_label(component_members)) is not None:
+            safe_targets.add(component)
+            safe_components[label].add(component)
     eligible_authors = {scored[q] for q in queries if q in scored and scored[q] in safe_components}
     ordered_authors = sorted(
         eligible_authors, key=lambda orcid: hashlib.sha256(f"{seed}:{block}:{orcid}".encode()).hexdigest()
@@ -224,16 +217,6 @@ def _freeze_block_rows(
             finally:
                 planner.release()
     frame = pd.DataFrame(rows, columns=pd.Index(TASK_COLUMNS))
-    if role == "gate_thresh":
-        mixed_components = {component for component, ids in identities_by_component.items() if len(ids) > 1}
-        frame["label"] = pd.Series(pd.NA, index=frame.index, dtype="Int8")
-        frame["candidate_gold_mixed"] = frame["candidate_component_key"].isin(mixed_components)
-        frame["candidate_has_vetoed_identity"] = frame["candidate_component_key"].isin(vetoed_components)
-        counts["mixed_candidate_components"] = frame.loc[
-            frame["candidate_gold_mixed"], "candidate_component_key"
-        ].nunique()
-        counts["mixed_candidate_rows"] = int(frame["candidate_gold_mixed"].sum())
-        counts["vetoed_candidate_rows"] = int(frame["candidate_has_vetoed_identity"].sum())
     return frame, {"rows": len(frame), "requested_queries": len(query_ids), "planned_queries": len(queries), **counts}
 
 
@@ -248,7 +231,7 @@ def build_linker_task_tables(
     blocks: Sequence[str] | None = None,
     identity_evidence: Path,
 ) -> dict[str, Any]:
-    """Build and audit split candidate tables from frozen roles and request inputs."""
+    """Build and audit the candidate table from frozen fit_pool inputs."""
     if not math.isfinite(holdout_fraction) or not 0 <= holdout_fraction <= 1 or n_jobs < 1:
         raise ValueError("Expected a holdout fraction in [0, 1] and at least one planner thread")
     roles = load_block_roles(roles_path)
@@ -257,8 +240,7 @@ def build_linker_task_tables(
     by_block = {normalize_block_key(key): spec for key, spec in inputs.items()}
     if len(inputs) != len(by_block):
         raise ValueError("Duplicate normalized block keys in linker inputs")
-    task_blocks = {task: {block for block, role in roles.block_to_role.items() if role == task} for task in TASK_ROLES}
-    required = set().union(*task_blocks.values())
+    required = set(ledger.role_blocks("fit_pool"))
     if blocks is not None:
         requested = {normalize_block_key(block) for block in blocks}
         if not requested or len(requested) != len(blocks) or requested - required:
@@ -276,72 +258,65 @@ def build_linker_task_tables(
     common_binding = require_linker_input_binding(roles, input_binding, index_sha256=index_sha256)
     task_binding = require_linker_task_binding(input_binding, index_sha256=index_sha256)
     receipt_binding = {**common_binding, **task_binding}
-    tables: dict[str, Any] = {}
     output_dir.mkdir(parents=True, exist_ok=False)
-    for role in TASK_ROLES:
-        role_blocks = sorted(task_blocks[role] & by_block.keys())
-        if not role_blocks:
-            continue
-        block_records = {}
-        role_path = output_dir / f"{role}.parquet"
-        writer = None
-        try:
-            for block in role_blocks:
-                spec = by_block[block]
-                arrow_dir = directories[block]
-                seed_path, query_path = (
-                    (inputs_path.parent / str(spec[field])).resolve() for field in ("seeds", "queries")
+    block_records = {}
+    role_path = output_dir / "fit_pool.parquet"
+    writer = None
+    try:
+        for block in sorted(required):
+            spec = by_block[block]
+            arrow_dir = directories[block]
+            seed_path, query_path = (
+                (inputs_path.parent / str(spec[field])).resolve() for field in ("seeds", "queries")
+            )
+            query_ids = json.loads(query_path.read_text(encoding="utf-8"))
+            if not isinstance(query_ids, list) or any(not isinstance(query, str) or not query for query in query_ids):
+                raise ValueError(f"Expected real request signature IDs in {query_path}")
+            seed_digest = sha256_file(seed_path)
+            eligibility = ledger.for_block(block, dataset_dir=arrow_dir)
+            receipt_path = (inputs_path.parent / spec["input_manifest"]).resolve()
+            require_linker_input_receipt(
+                roles,
+                block,
+                read_json_object(receipt_path),
+                receipt_binding,
+                {seed_path: seed_digest, query_path: sha256_file(query_path)},
+            )
+            with ArrowDataset.open(arrow_dir, require_specter=True, require_name_counts_index=True) as arrow:
+                frame, counts = _freeze_block_rows(
+                    arrow,
+                    seeds=read_seed_components(seed_path),
+                    query_ids=query_ids,
+                    eligibility=eligibility,
+                    holdout_fraction=holdout_fraction,
+                    seed=seed,
+                    n_jobs=n_jobs,
                 )
-                query_ids = json.loads(query_path.read_text(encoding="utf-8"))
-                if not isinstance(query_ids, list) or any(
-                    not isinstance(query, str) or not query for query in query_ids
-                ):
-                    raise ValueError(f"Expected real request signature IDs in {query_path}")
-                seed_digest = sha256_file(seed_path)
-                eligibility = ledger.for_block(block, dataset_dir=arrow_dir)
-                receipt_path = (inputs_path.parent / spec["input_manifest"]).resolve()
-                require_linker_input_receipt(
-                    roles,
-                    block,
-                    read_json_object(receipt_path),
-                    receipt_binding,
-                    {seed_path: seed_digest, query_path: sha256_file(query_path)},
-                )
-                with ArrowDataset.open(arrow_dir, require_specter=True, require_name_counts_index=True) as arrow:
-                    frame, counts = _freeze_block_rows(
-                        arrow,
-                        seeds=read_seed_components(seed_path),
-                        query_ids=query_ids,
-                        eligibility=eligibility,
-                        holdout_fraction=0 if role == "gate_thresh" else holdout_fraction,
-                        seed=seed,
-                        n_jobs=n_jobs,
-                    )
-                    block_records[block] = {
-                        "arrow_dir": relative_artifact_path(arrow_dir, output_dir),
-                        "arrow_generation_id": arrow.generation_id,
-                        "seeds": relative_artifact_path(seed_path, output_dir),
-                        "seeds_sha256": seed_digest,
-                        "counts": counts,
-                    }
-                if not frame.empty:
-                    table = pa.Table.from_pandas(frame, preserve_index=False)
-                    if writer is None:
-                        writer = pq.ParquetWriter(role_path, table.schema)
-                    writer.write_table(table)
-        finally:
-            if writer is not None:
-                writer.close()
-        if not role_path.is_file():
-            raise ValueError(f"No candidate rows in frozen role {role!r}")
-        tables[role] = {"path": role_path.name, "sha256": sha256_file(role_path), "blocks": block_records}
+                block_records[block] = {
+                    "arrow_dir": relative_artifact_path(arrow_dir, output_dir),
+                    "arrow_generation_id": arrow.generation_id,
+                    "seeds": relative_artifact_path(seed_path, output_dir),
+                    "seeds_sha256": seed_digest,
+                    "counts": counts,
+                }
+            if not frame.empty:
+                table = pa.Table.from_pandas(frame, preserve_index=False)
+                if writer is None:
+                    writer = pq.ParquetWriter(role_path, table.schema)
+                writer.write_table(table)
+    finally:
+        if writer is not None:
+            writer.close()
+    if not role_path.is_file():
+        raise ValueError("No candidate rows in fit_pool")
+    table_record = {"path": role_path.name, "sha256": sha256_file(role_path), "blocks": block_records}
     manifest = {
         ROLE_SHA256_FIELD: roles.sha256,
         **task_binding,
         "retrieval_top_k": DEFAULT_RETRIEVAL_TOP_K,
         "seed": seed,
         "holdout_fraction": holdout_fraction,
-        "tables": tables,
+        "tables": {"fit_pool": table_record},
     }
     (output_dir / TASK_MANIFEST).write_text(
         json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8", newline="\n"

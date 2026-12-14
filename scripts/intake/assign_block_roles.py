@@ -34,12 +34,16 @@ from s2and.text import normalize_orcid  # noqa: E402
 from scripts.common.arrow_roots import _replace_json, fit_work_path, read_json_object  # noqa: E402
 from scripts.common.block_roles import (  # noqa: E402
     FINAL_TEST_ROLE,
+    GIANT_SIGNATURE_COUNT,
+    LEGACY_DEV_TEST_BLOCKS,
+    PERMANENT_EXCLUDED_BLOCKS,
     VALID_ROLES,
     BlockRoles,
     assigned_identity_roles,
     assignment_digest,
     load_block_roles,
     normalize_block_key,
+    size_band,
 )
 from scripts.common.identity_ledger import (  # noqa: E402
     EVIDENCE_SHA256_FIELD,
@@ -51,13 +55,9 @@ from scripts.common.identity_ledger import (  # noqa: E402
     load_identity_evidence,
 )
 from scripts.common.orcid_references import EXCLUDED_ORCID_GROUPS, excluded_orcid_groups_digest  # noqa: E402
-from scripts.intake.build_freeze_input import GIANT_SIGNATURE_COUNT, mention_counts, size_band  # noqa: E402
+from scripts.intake.build_freeze_input import mention_counts  # noqa: E402
 from scripts.intake.requests_to_datasets import INTAKE_LOCK  # noqa: E402
 
-PERMANENT_EXCLUDED_BLOCKS = frozenset({"f matsen"})
-LEGACY_DEV_TEST_BLOCKS = frozenset(
-    {"a khan", "a silva", "h wang", "j smith", "s feldman", "s gupta", "s lee", "s park"}
-)
 ASSIGNABLE_ROLES = (
     FINAL_TEST_ROLE,
     "eps_cal",
@@ -120,7 +120,7 @@ def verify_role_assignments(
             split = by_key[key].source_split
             if role == FINAL_TEST_ROLE and split != "holdout":
                 raise ValueError(f"Block {key!r} has source_split={split!r} and cannot enter {role!r}")
-            if role in TRAINING_AND_TUNING_ROLES and split != "development":
+            if role != FINAL_TEST_ROLE and split != "development":
                 raise ValueError(f"Block {key!r} has source_split={split!r} and cannot enter {role!r}")
 
     for key in dev_set:
@@ -404,7 +404,7 @@ def assign_block_roles(
         if missing_pins:
             raise ValueError(f"Pinned/excluded blocks missing from input: {missing_pins}")
 
-    if conflicting := excluded_set & ({normalize_block_key(key) for key in (pinned_roles or {})} | fit_pool_set):
+    if conflicting := excluded_set & pins.keys() & seen_keys:
         raise ValueError(f"Cannot exclude pinned blocks: {sorted(conflicting)}")
 
     active_blocks = [block for block in norm_blocks if block.block_key not in excluded_set]
@@ -611,12 +611,61 @@ def load_blocks(path: Path) -> list[BlockSpec]:
     return specs
 
 
+def _holdout_exclusions(path: Path, blocks: Sequence[BlockSpec], identities: Mapping[str, set[str]]) -> dict[str, str]:
+    """Reserve the separate promotion sample and remove exposed blocks and authors before allocation."""
+    data = read_json_object(path)
+    history = data["sources"]
+    if not isinstance(history, dict) or not history:
+        raise ValueError("Specify historical sources of block and identity exposure")
+    exposed = set(PERMANENT_EXCLUDED_BLOCKS | LEGACY_DEV_TEST_BLOCKS)
+    authors: set[str] = set()
+    for source, inventory in history.items():
+        if not source or not isinstance(inventory["blocks"], list) or not isinstance(inventory["orcids"], list):
+            raise ValueError(f"Invalid holdout exclusion source {source!r}")
+        keys = {normalize_block_key(key) for key in inventory["blocks"]}
+        if "" in keys or not (keys or inventory["orcids"]):
+            raise ValueError(f"Empty historical exposure inventory for {source!r}")
+        exposed.update(keys)
+        for raw in inventory["orcids"]:
+            identity = normalize_orcid(raw)
+            if not identity:
+                raise ValueError(f"Unresolved historical ORCID in {source!r}")
+            authors.add(identity)
+    holdout = {b.block_key for b in blocks if b.source_split == "holdout"}
+    # Include identities recovered from the rebuilt requests, including rejected and deposited evidence.
+    for key, names in identities.items():
+        if key not in holdout or key in exposed:
+            authors.update(names)
+    promotion = {normalize_block_key(key) for key in data["promotion_blocks"]}
+    if (
+        not isinstance(data["promotion_blocks"], list)
+        or len(promotion) != len(data["promotion_blocks"])
+        or not promotion <= holdout
+        or promotion & exposed
+        or any(authors & identities[key] for key in promotion)
+    ):
+        raise ValueError("Promotion blocks must be unique, unexposed holdout blocks with separate identities")
+    reserved = {identity for key in promotion for identity in identities[key]}
+    exclusions = {}
+    for key in sorted(holdout):
+        if key in promotion:
+            exclusions[key] = "reserved_promotion"
+        elif key in exposed:
+            exclusions[key] = "previously_examined"
+        elif authors & identities[key]:
+            exclusions[key] = "exposed_identity"
+        elif reserved & identities[key]:
+            exclusions[key] = "promotion_identity"
+    return exclusions
+
+
 def freeze_identity_roles(
     blocks_path: Path,
     evidence_path: Path,
     targets: Mapping[str, int],
     *,
     prior_path: Path | None = None,
+    holdout_exclusions: Path | None = None,
     fresh: bool = False,
     extra_pins: Mapping[str, str] | None = None,
     fit_pool_blocks: Collection[str] = (),
@@ -677,10 +726,11 @@ def freeze_identity_roles(
         if fresh and (
             prior_blocks != evidence_blocks.keys()
             or prior_roles.source_splits != {block.block_key: block.source_split for block in blocks}
+            or prior_roles.block_strata != {b.block_key: b.stratum for b in blocks if b.block_key in pins}
             or prior_roles.evidence_sha256 != evidence.sha256
             or prior_roles.snapshot_sha256 != evidence.snapshot_sha256
         ):
-            raise ValueError("--fresh must use the master assignment's evidence, blocks and source splits")
+            raise ValueError("--fresh must use the master assignment's evidence, blocks, strata and source splits")
         requested_changes = {normalize_block_key(block) for block in fit_pool_blocks} & (
             prior_blocks - prior_unassigned
         )
@@ -701,10 +751,21 @@ def freeze_identity_roles(
     )
     block_orcids = {block.block_key: sorted(block.orcids) for block in blocks}
     excluded_reasons: dict[str, str] = dict(prior.get("excluded_block_reasons", {})) if prior is not None else {}
+    exposure_hash = sha256_file(holdout_exclusions) if holdout_exclusions else None
+    if prior and not fresh and prior["verification"].get("holdout_exclusions_sha256") != exposure_hash:
+        raise ValueError("Re-freeze with the original holdout exposure inventory")
     if fresh:
         assert prior is not None
+        if exposure_hash and prior["verification"].get("holdout_exclusions_sha256") != exposure_hash:
+            raise ValueError("The exposure inventory differs from the master assignment")
         roles = prior
     else:
+        if holdout_exclusions:
+            identities = {
+                b.block_key: {o for r in evidence.read_block(b.block_key).values() for o in gate_veto_identities(r)}
+                for b in blocks
+            }
+            excluded_reasons.update(_holdout_exclusions(holdout_exclusions, blocks, identities))
         while True:
             roles = assign_block_roles(
                 blocks,
@@ -755,6 +816,7 @@ def freeze_identity_roles(
     identities_by_role: dict[str, set[str]] = defaultdict(set)
     mentions_by_role: Counter[str] = Counter()
     gate_block_orcids = {}
+    position_blocks: dict[tuple[str, int], str] = {}
     for block in blocks:
         key = block.block_key
         evidence_rows = evidence.read_block(key)
@@ -767,6 +829,18 @@ def freeze_identity_roles(
             raise ValueError(f"Freeze input differs from the exported identity evidence for {key!r}")
         if key not in mapping:
             continue
+        # A paper's author list can change between exports. An unlabeled slot
+        # can then occur in two blocks without triggering the identity veto.
+        for row in evidence_rows.values():
+            if row["reviewed_error"]:
+                continue
+            position = row["corpus_paper_id"], row["position"]
+            previous = position_blocks.setdefault(position, key)
+            if previous != key:
+                raise ValueError(
+                    f"Paper position {position!r} occurs in both {previous!r} and {key!r}. "
+                    "Check snapshot consistency and review both mentions before freezing roles."
+                )
         role = mapping[key]
         if role == "gate_thresh":
             gate_block_orcids[key] = sorted(
@@ -783,6 +857,9 @@ def freeze_identity_roles(
             )
     if fresh:
         return roles
+    if exposure_hash is not None:
+        roles["verification"]["holdout_exclusions_sha256"] = exposure_hash
+    roles["verification"]["block_strata"] = {b.block_key: b.stratum for b in blocks if b.block_key in mapping}
     roles["verification"]["raw_cross_role_orcid_overlap"] = len(cross_role)
     roles["verification"]["cross_role_identities_by_role"] = {
         role: len(identities_by_role[role]) for role in VALID_ROLES
@@ -816,6 +893,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Prior assignments.json to preserve on a re-freeze.",
     )
+    parser.add_argument("--holdout-exclusions", type=Path, help="Historical exposures and reserved promotion blocks.")
     parser.add_argument("--extra-pins-json", type=Path, help="Pin new or previously unassigned blocks to roles.")
     parser.add_argument("--fit-pool-blocks", nargs="*", default=(), help="Pin leakage-test blocks to fit_pool.")
     parser.add_argument("--giant-caps-json", type=Path, help="JSON dict of {role: maximum_giant_block_count}.")
@@ -830,6 +908,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.targets_json is None and not args.fresh:
         parser.error("--targets-json is required unless --fresh reuses the master assignment")
 
+    targets = read_json_object(args.targets_json) if args.targets_json else {}
+    extra_pins = read_json_object(args.extra_pins_json) if args.extra_pins_json else {}
+    if (
+        not args.fresh
+        and not args.holdout_exclusions
+        and (targets.get(FINAL_TEST_ROLE, 0) or FINAL_TEST_ROLE in extra_pins.values())
+    ):
+        parser.error("Supply --holdout-exclusions before allocating final_test blocks")
     evidence = load_identity_evidence(args.identity_evidence)
     with exclusive_file_lock(fit_work_path(evidence.snapshot_root) / INTAKE_LOCK):
         out_json = args.output_dir / "assignments.json"
@@ -845,10 +931,11 @@ def main(argv: list[str] | None = None) -> int:
         result = freeze_identity_roles(
             args.blocks,
             args.identity_evidence,
-            read_json_object(args.targets_json) if args.targets_json else {},
+            targets,
             prior_path=args.pinned_roles_json,
+            holdout_exclusions=args.holdout_exclusions,
             fresh=args.fresh,
-            extra_pins=read_json_object(args.extra_pins_json) if args.extra_pins_json else None,
+            extra_pins=extra_pins,
             fit_pool_blocks=args.fit_pool_blocks,
             giant_caps=read_json_object(args.giant_caps_json) if args.giant_caps_json else None,
             pairwise_validation_fraction=args.pairwise_validation_fraction,

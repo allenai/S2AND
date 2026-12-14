@@ -95,7 +95,6 @@ def test_clean_interpreter_import_boundaries() -> None:
             "scripts.pairwise.train_pairwise",
             "scripts.pairwise.release_pairwise",
             "scripts.linker.train_linker_and_finalize",
-            "scripts.release.verification.evaluate_incremental_gold",
             "scripts.eps.apply_reviewed_eps",
         ):
             importlib.import_module(module_name)

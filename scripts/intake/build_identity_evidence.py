@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import tempfile
+import time
 from collections import Counter, defaultdict
 from collections.abc import Collection, Mapping
 from pathlib import Path
@@ -246,6 +248,20 @@ def _retained_papers(manifest_path: Path, manifest: dict[str, Any]) -> set[str]:
         }
 
 
+def _publish_evidence_directory(staging: Path, output: Path) -> None:
+    """Allow a brief Windows read handle on a staged file to close before the atomic rename."""
+    for delay in (0.05, 0.1, 0.2, 0.4):
+        try:
+            staging.rename(output)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or output.exists():
+                raise
+            logging.getLogger(__name__).warning("Retrying evidence rename in %.2fs after %s", delay, exc)
+            time.sleep(delay)
+    staging.rename(output)
+
+
 def build_identity_evidence(
     snapshot: Path,
     gold: Path,
@@ -406,7 +422,7 @@ def _write_evidence(
             _replace_json(manifest_path, result)
         else:
             _replace_json(staging / "manifest.json", result)
-            staging.rename(output)
+            _publish_evidence_directory(staging, output)
     return result
 
 

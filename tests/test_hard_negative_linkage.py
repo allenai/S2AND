@@ -167,12 +167,12 @@ def test_eps_sweep_clusters_cached_distances_as_fastcluster_does(monkeypatch: py
     )
     monkeypatch.setattr(sweep_eps_on_linking_gold, "_build_arrow_featurizer", lambda *_args: featurizer)
     monkeypatch.setattr(sweep_eps_on_linking_gold, "_cache_metadata", lambda *_args: {})
-    monkeypatch.setattr(sweep_eps_on_linking_gold, "_load_cached_distance", lambda *_args: condensed)
+    monkeypatch.setattr(sweep_eps_on_linking_gold, "_block_distances", lambda *_args: condensed)
 
-    blocks, rows = sweep_eps_on_linking_gold._cluster_cached_blocks(  # noqa: SLF001
+    blocks = sweep_eps_on_linking_gold._cluster_cached_blocks(  # noqa: SLF001
         args=cast(Any, SimpleNamespace(dataset="d")),
         clusterer=clusterer,
-        selected_subblocks={"block": signature_ids, "solo": ["x"]},
+        selected_subblocks={"block": signature_ids, "second": ["s" + s for s in signature_ids], "solo": ["x"]},
         cache_dir=cast(Any, Path("unused")),
         arrow_dataset=cast(Any, SimpleNamespace(generation_id="g")),
         eps_values=[EPS],
@@ -182,4 +182,12 @@ def test_eps_sweep_clusters_cached_distances_as_fastcluster_does(monkeypatch: py
     assert _partition(np.asarray(sweep_labels)) == _partition(clusterer.cluster_model.fit_transform(condensed))
     assert sweep_labels[0] != sweep_labels[SIZE]
     assert blocks["solo"].labels_by_eps[EPS] == [0]
-    assert [(row["block_key"], row["clustered"]) for row in rows] == [("block", True), ("solo", False)]
+    # Tied linker candidates depend on the raw production keys, including in later subblocks.
+    request = {key: blocks[key].signature_ids for key in ("block", "second")}
+    direct, _ = clusterer.predict_from_rust_featurizer(
+        request, featurizer, dists={key: condensed.copy() for key in request}
+    )
+    cached = sweep_eps_on_linking_gold._cluster_assignments_for_eps(eps=EPS, cluster_blocks=blocks)
+    assert {s: cached[s] for members in request.values() for s in members} == {
+        s: key for key, members in direct.items() for s in members
+    }

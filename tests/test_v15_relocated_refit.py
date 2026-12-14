@@ -6,8 +6,6 @@ import csv
 import json
 import pickle
 import shutil
-import tarfile
-from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -19,13 +17,12 @@ import pyarrow.parquet as pq
 import pytest
 from threadpoolctl import threadpool_limits
 
-from s2and.arrow_tables import write_cluster_seeds_arrow, write_name_counts_index
+from s2and.arrow_tables import write_name_counts_index
 from s2and.incremental_linking.features import promoted_linker_feature_columns
 from s2and.production_model import load_production_model
 from s2and.production_training_contract import load_model_plan
 from scripts.common.plan_datasets import development_split_members, load_development_dataset, open_plan_arrow
 from scripts.common.release_root_checks import validate_release_root
-from scripts.eps import apply_reviewed_eps
 from scripts.intake import assign_block_roles, build_freeze_input, build_identity_evidence, requests_to_datasets
 from scripts.intake import gate_prepared_benchmarks as benchmark_gate
 from scripts.linker import build_linker_inputs, build_linker_task_tables, train_linker_and_finalize
@@ -33,6 +30,7 @@ from scripts.pairwise import prepare_pairwise_inputs, release_pairwise, train_pa
 from scripts.release import write_release_bundles
 from tests.helpers import request_bundle, tiny_name_counts_tuple
 from tests.pairwise_release_helpers import convert_release_arrow, write_pairwise_dataset
+from tests.test_giant_eps_release import stamp_test_model, synthetic_final_decision
 
 PROVISIONAL_MARKER = "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json"
 pytestmark = pytest.mark.tooling
@@ -101,7 +99,9 @@ def _augmentation(prepared: Path, populations: dict, source: dict[str, Path]) ->
         pickle.dump(derived_vectors, stream, protocol=4)
 
 
-def _prepare_benchmarks(work: Path, inputs: Path, request_papers: list[str]) -> tuple[tuple[dict, ...], str]:
+def _prepare_benchmarks(
+    work: Path, inputs: Path, request_papers: list[str], *, augmentation_fault: str | None = None
+) -> tuple[tuple[dict, ...], str]:
     source = write_pairwise_dataset(inputs / "source")
     signatures, clusters = _read(source["signatures"]), _read(source["clusters"])
     _write(source["clusters"].with_name("restored_unknown_signature_ids_20261009.json"), [])
@@ -138,6 +138,28 @@ def _prepare_benchmarks(work: Path, inputs: Path, request_papers: list[str]) -> 
         {block: ids for block, ids in populations[role].items() if block != dropped} for role in FOLD_ROLES
     )
     _augmentation(prepared, {**populations, "train": expected[0]}, source)
+    if augmentation_fault:
+        # An accepted source may predate corrections even when gating and
+        # conversion preserve the supplied variant and all its sidecars.
+        path = prepared / "augmented/train_pairs.csv"
+        with path.open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.reader(stream))
+        left, right, label = rows[1]
+        if augmentation_fault == "label":
+            rows[1][2] = "0"
+        elif augmentation_fault == "duplicate":
+            rows.append([right, left, label])
+        else:
+            variants = prepared / "augmented/augmented_signatures.json"
+            data = _read(variants)
+            if augmentation_fault == "position":
+                data[left]["author_info"]["position"] += 1
+            elif augmentation_fault == "paper":
+                a, b = data[left], data[right]
+                a["paper_id"], b["paper_id"] = b["paper_id"], a["paper_id"]
+            _write(variants, data)
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            csv.writer(stream).writerows(rows)
     allowed = _write(inputs / "allowed.json", sorted(remaining | set(request_papers)))
     abstracts = _write(inputs / "abstracts.json", [])
     _run(
@@ -155,11 +177,17 @@ def _prepare_benchmarks(work: Path, inputs: Path, request_papers: list[str]) -> 
     index, _ = write_name_counts_index(work, tiny_name_counts_tuple())
     convert_release_arrow(work / "benchmark_source", "qian", work / "benchmarks", Path(index), redact_emails=True)
     convert_release_arrow(work, "augmented", work / "pairwise", Path(index), redact_emails=True)
-    _run(prepare_pairwise_inputs, "plan", "--work-root", work, "--release-version", "1.5", "--eps-grid", "0.2", "0.4")
+    _run(prepare_pairwise_inputs, "plan", "--work-root", work, "--release-version", "1.5")
     return expected, reserved
 
 
-def _prepare_requests(work: Path, source: Path, papers: dict[str, list[int]]) -> tuple[Path, Path]:
+@pytest.mark.parametrize("fault", ["label", "duplicate", "position", "paper"])
+def test_plan_rejects_invalid_accepted_augmentation(tmp_path: Path, fault: str) -> None:
+    with pytest.raises(ValueError, match="augmentation|Duplicate"):
+        _prepare_benchmarks(tmp_path / "work", tmp_path / "inputs", [], augmentation_fault=fault)
+
+
+def _prepare_requests(work: Path, source: Path, papers: dict[str, list[int]]) -> None:
     linker = work / "linker"
     archives = []
     labels = []
@@ -235,32 +263,6 @@ def _prepare_requests(work: Path, source: Path, papers: dict[str, list[int]]) ->
     assert roles["block_to_role"] == pins
     assert roles["block_orcids"] and roles["gate_block_orcids"]
 
-    seed_path = source / "cluster_seeds.arrow"
-    seed_papers = papers[GATE_BLOCK][:-1]
-    write_cluster_seeds_arrow(
-        seed_path, {f"{paper}-0": f"seed-{offset // 4}" for offset, paper in enumerate(seed_papers)}
-    )
-    incremental = source / "incremental" / f"{GATE_DATASET}.arrow.tar.gz"
-    incremental.parent.mkdir()
-    with tarfile.open(incremental, "w:gz") as archive:
-        archive.add(source / "full" / GATE_DATASET / "signatures.arrow", arcname="signatures.arrow")
-        archive.add(seed_path, arcname=seed_path.name)
-    arrivals = source / "arrivals.parquet"
-    pq.write_table(
-        pa.table(
-            {
-                "cluster_block_key": [GATE_BLOCK],
-                "corpus_paper_id": [papers[GATE_BLOCK][-1]],
-                "position": [0],
-                "inserted": [datetime(2026, 11, 20)],
-                "updated": [datetime(2026, 11, 20)],
-                "clusterer": ["AltAdIncremental"],
-            }
-        ),
-        arrivals,
-    )
-    return incremental, arrivals
-
 
 def _fit_linker(
     root: Path, manifest: Path, roles: Path, target: Path, model: Path, output: Path, cutoffs: tuple[str, str]
@@ -310,7 +312,7 @@ def test_refit_from_relocated_release(tmp_path: Path, monkeypatch: pytest.Monkey
     papers = {"a ross": list(range(100, 108)), "b crane": list(range(200, 208)), GATE_BLOCK: list(range(300, 308))}
     with threadpool_limits(limits=1):
         expected_folds, reserved = _prepare_benchmarks(work, inputs, [str(p) for ids in papers.values() for p in ids])
-    incremental, arrivals = _prepare_requests(work, inputs, papers)
+    _prepare_requests(work, inputs, papers)
     plan = work / "pairwise/model_plan.json"
     counts = work / "name_counts_index"
     matrix = stage2 / "matrix"
@@ -371,14 +373,6 @@ def test_refit_from_relocated_release(tmp_path: Path, monkeypatch: pytest.Monkey
         pairwise,
         "--output-dir",
         linker_inputs,
-        "--incremental-requests",
-        incremental,
-        "--arrivals",
-        arrivals,
-        "--since",
-        "2026-11-19",
-        "--requests-per-block",
-        "1",
         "--queries-per-block",
         "2",
     )
@@ -394,10 +388,7 @@ def test_refit_from_relocated_release(tmp_path: Path, monkeypatch: pytest.Monkey
         linker_tasks,
     )
     private_manifest = linker_tasks / "linker_tasks.json"
-    private_gate = _read(private_manifest)["tables"]["gate_thresh"]
-    assert set(private_gate["blocks"]) == {GATE_BLOCK}
-    assert pq.read_table(linker_tasks / private_gate["path"]).num_rows > 0
-    assert pq.read_table(linker_tasks / private_gate["blocks"][GATE_BLOCK]["seeds"]).num_rows == 7
+    assert set(_read(private_manifest)["tables"]) == {"fit_pool"}
     original_rows, original_seeds = _fit_pool(private_manifest)
     assert set(original_seeds) == FIT_BLOCKS
 
@@ -424,17 +415,7 @@ def test_refit_from_relocated_release(tmp_path: Path, monkeypatch: pytest.Monkey
     assert (Path(original["complete_model_path"]) / PROVISIONAL_MARKER).exists()
     reviewed = stage2 / "reviewed" / MODEL_NAME
     cutoffs = ("0.15", "0.85")
-    _run(
-        apply_reviewed_eps,
-        "--source-model",
-        Path(original["complete_model_path"]),
-        "--output-model",
-        reviewed,
-        "--eps",
-        "0.33",
-        "--gate-cutoffs",
-        *cutoffs,
-    )
+    stamp_test_model(Path(original["complete_model_path"]), reviewed, 0.33, (0.15, 0.85))
     values = np.ascontiguousarray(materialized[0][list(features)], dtype=np.float32)
     # Exercise both cutoff modes on every frozen row, including any mode absent from the tiny sample.
     initial = np.repeat([False, True], len(values))
@@ -449,6 +430,8 @@ def test_refit_from_relocated_release(tmp_path: Path, monkeypatch: pytest.Monkey
         bundles,
         "--model",
         reviewed,
+        "--decision",
+        synthetic_final_decision(reviewed, roles),
         "--linker-tasks",
         private_manifest,
         "--block-role-assignments",

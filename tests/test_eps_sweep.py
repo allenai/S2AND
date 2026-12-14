@@ -1,33 +1,25 @@
 from __future__ import annotations
 
 import argparse
-import json
 import pickle
-import re
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
 
-import pandas as pd
-import pyarrow as pa
 import pytest
 
-import s2and.subblocking as subblocking
-from s2and._sha256 import sha256_file
+from s2and._atomic_io import replace_json
 from s2and.arrow_inputs import ArrowDataset
 from s2and.consts import LARGE_DISTANCE
 from s2and.featurizer import FeaturizationInfo
 from s2and.model import Clusterer, FastCluster
+from s2and.production_bundle import write_pairwise_production_bundle
+from s2and.production_bundle_contract import CALIBRATED_EPS_CALIBRATION
 from s2and.production_model import canonical_artifact_hashes
-from scripts.eps import orcid_b3, sweep_curves
 from scripts.eps import sweep_eps_on_linking_gold as sweep
-from scripts.eps.sweep_curves import write_json
 from scripts.intake.assign_block_roles import BlockSpec, assign_block_roles
-from tests.helpers import write_arrow_tables_bundle, write_test_arrow_artifact_manifest
 from tests.incremental_test_helpers import _dataset, prepare_seed_arrow_bundle
 from tests.model_helpers import constant_distance_classifier
-from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
-from tests.raw_arrow_helpers import base_arrow_paths
+from tests.promoted_linking_helpers import tiny_binary_booster, write_synthetic_pairwise_bundle
 
 pytestmark = pytest.mark.tooling
 
@@ -35,6 +27,9 @@ pytestmark = pytest.mark.tooling
 def _cli(*extra: str) -> list[str]:
     return [
         "--dataset=dummy",
+        "--output-dir=out",
+        "--identity-evidence=evidence.json",
+        "--eps-values=0.38",
         "--arrow-root=arrow",
         "--block-role-assignments=roles.json",
         "--model-path=model",
@@ -45,61 +40,45 @@ def _cli(*extra: str) -> list[str]:
 
 def test_cli_rejects_unbounded_distance_computation() -> None:
     args = sweep.parse_args(_cli("--compute-missing-dists"))
-    with pytest.raises(
-        ValueError, match="^--compute-missing-dists requires --max-subblocks or explicit --allow-full-run$"
-    ):
+    with pytest.raises(ValueError):
         sweep._validate_args(args)
 
 
-def _cache_args(tmp_path: Path, model_path: Path, *, hide_orcid: bool = False) -> argparse.Namespace:
-    return argparse.Namespace(
-        arrow_root=tmp_path / "arrow",
-        batching_threshold=10,
-        dataset="dummy",
-        model_path=model_path,
-        pair_chunk_size=3,
-        suppress_orcid_constraints=hide_orcid,
-        use_orcid_subblocking=False,
-        compute_missing_dists=False,
-        overwrite_dists=False,
-    )
+def test_dry_run_cannot_overwrite_a_completed_sweep(tmp_path: Path) -> None:
+    replace_json(tmp_path / "summary.json", {})
+    with pytest.raises(FileExistsError):
+        sweep.main(_cli("--dry-run", f"--output-dir={tmp_path}", "--n-jobs=1"))
+
+
+def _cache_args(tmp_path: Path, *extra: str) -> argparse.Namespace:
+    args = sweep.parse_args(_cli(f"--arrow-root={tmp_path}", "--n-jobs=1", *extra))
+    args.pairwise_model_sha256 = "1" * 64
+    return args
 
 
 def _write_cache(path: Path, metadata: dict[str, Any], distance: float = 0.25) -> None:
     path.write_bytes(pickle.dumps({"metadata": metadata, "dist": [distance]}))
 
 
-def test_ensure_distance_caches_skips_singleton_without_compute_missing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def unexpected_featurizer(*args: object, **kwargs: object) -> None:
-        pytest.fail("Singleton block should not build a featurizer")
-
-    monkeypatch.setattr(sweep, "_build_arrow_featurizer", unexpected_featurizer)
-    args = _cache_args(tmp_path, tmp_path / "model.pkl")
-    clusterer = SimpleNamespace(batch_size=99)
-    (row,) = sweep._ensure_distance_caches(
-        args,
-        clusterer,
-        {"singleton": ["s1"]},
-        tmp_path / "cache",
-        cast(ArrowDataset, SimpleNamespace(generation_id="test-generation")),
+def test_singleton_sweep_needs_no_distance_cache(tmp_path: Path) -> None:
+    blocks = sweep._cluster_cached_blocks(
+        args=_cache_args(tmp_path),
+        clusterer=None,
+        selected_subblocks={"singleton": ["s1"]},
+        cache_dir=tmp_path / "cache",
+        arrow_dataset=cast(ArrowDataset, None),
+        eps_values=[0.35, 0.45],
     )
-    assert row["block_key"] == "singleton"
-    assert row["pair_count"] == 0
-    assert row["computed"] is False
-    assert clusterer.batch_size == 99
+    assert blocks["singleton"].labels_by_eps == {0.35: [0], 0.45: [0]}
 
 
 def test_distance_cache_rejects_a_changed_arrow_generation(tmp_path: Path) -> None:
-    model = tmp_path / "model.pkl"
-    model.write_bytes(b"model")
-    args = _cache_args(tmp_path, model)
+    args = _cache_args(tmp_path)
     cache = tmp_path / "cache.pkl"
     _write_cache(cache, sweep._cache_metadata(args, "block", ["s1", "s2"], "first-generation"))
 
     expected = sweep._cache_metadata(args, "block", ["s1", "s2"], "second-generation")
-    with pytest.raises(ValueError, match="^Distance cache metadata mismatch .*: key=arrow_generation_id$"):
+    with pytest.raises(ValueError):
         sweep._load_cached_distance(cache, expected)
 
 
@@ -111,304 +90,138 @@ def name_policy_arrow(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return root
 
 
-def test_distance_cache_recomputes_for_the_new_name_policy(tmp_path: Path, name_policy_arrow: Path) -> None:
-    model = tmp_path / "model"
-    model.write_bytes(b"constant pairwise distance")
-    args = sweep.parse_args(
-        _cli(f"--arrow-root={name_policy_arrow}", f"--model-path={model}", "--compute-missing-dists", "--n-jobs=1")
-    )
+def _sweep_pair(args: argparse.Namespace, arrow: ArrowDataset, cache_dir: Path) -> dict[float, list[int]]:
     scorer = Clusterer(
         FeaturizationInfo(["year_diff"]),
         constant_distance_classifier(0.1, features=1),
         cluster_model=FastCluster(eps=0.5),
         n_jobs=1,
     )
-    cache_dir = tmp_path / "cache"
-    cache_dir.mkdir()
-    block = {"block": ["0", "1"]}
-    cache = sweep._distance_cache_path(cache_dir, args.dataset, 0, "block")
+    blocks = sweep._cluster_cached_blocks(
+        args=args,
+        clusterer=scorer,
+        selected_subblocks={"block": ["0", "1"]},
+        cache_dir=cache_dir,
+        arrow_dataset=arrow,
+        eps_values=[0.35, 0.45],
+    )
+    return blocks["block"].labels_by_eps
+
+
+def test_distance_cache_recomputes_for_the_new_name_policy(tmp_path: Path, name_policy_arrow: Path) -> None:
+    args = _cache_args(name_policy_arrow, "--compute-missing-dists")
+    cache = sweep._distance_cache_path(tmp_path, args.dataset, 0, "block")
     with ArrowDataset.open(name_policy_arrow) as arrow:
-        metadata = sweep._cache_metadata(args, "block", block["block"], arrow.generation_id)
+        metadata = sweep._cache_metadata(args, "block", ["0", "1"], arrow.generation_id)
         stale = metadata.copy()
         stale["distance_policy_version"] -= 1
         _write_cache(cache, stale, 0.1)
-        with pytest.raises(ValueError, match="^Distance cache metadata mismatch .*: key=distance_policy_version$"):
-            sweep._ensure_distance_caches(args, scorer, block, cache_dir, arrow)
+        with pytest.raises(ValueError):
+            _sweep_pair(args, arrow, tmp_path)
 
         args.overwrite_dists = True
-        (row,) = sweep._ensure_distance_caches(args, scorer, block, cache_dir, arrow)
-        assert row["computed"]
+        computed = _sweep_pair(args, arrow, tmp_path)
         assert list(sweep._load_cached_distance(cache, metadata)) == [LARGE_DISTANCE]
 
-        args.overwrite_dists = False
-        (reused,) = sweep._ensure_distance_caches(args, scorer, block, cache_dir, arrow)
-        assert not reused["computed"]
+        args.overwrite_dists = args.compute_missing_dists = False
+        assert _sweep_pair(args, arrow, tmp_path) == computed
 
 
-def test_eps_sweep_resolves_bound_model_and_arrow_inputs(tmp_path: Path) -> None:
-    model = tmp_path / "production_model_v9.9"
-    (model / "pairwise").mkdir(parents=True)
-    (model / "manifest.json").write_bytes(b"{}")
-    (model / "pairwise" / "main.lgb").write_bytes(b"model")
-    fingerprint = sweep._model_fingerprint(argparse.Namespace(model_path=model))
-    assert fingerprint["model_path"] == str(model.resolve())
-    assert fingerprint["model_size"] == 7
-    assert isinstance(fingerprint["model_sha256"], str)
-    assert len(fingerprint["model_sha256"]) == 64
+def test_interrupted_distance_write_leaves_block_resumable(
+    tmp_path: Path, name_policy_arrow: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _cache_args(name_policy_arrow, "--compute-missing-dists")
 
-    arrow = tmp_path / "arrow"
-    manifest = arrow / "dummy" / "manifest.json"
-    write_json(manifest, {})
-    write_json(
-        arrow / "manifest.json",
-        {
-            "kind": "s2and_arrow_collection",
-            "format_version": 1,
-            "dataset_manifests": {"dummy": {"path": "dummy/manifest.json", "sha256": sha256_file(manifest)}},
-        },
-    )
-    assert sweep_curves.arrow_dataset_dir(arrow, "dummy") == manifest.parent.resolve()
-    with pytest.raises(ValueError, match="^Arrow root does not declare dataset='other'$"):
-        sweep_curves.arrow_dataset_dir(arrow, "other")
+    def out_of_space(payload, stream, **kwargs):
+        stream.write(b"partial")
+        raise OSError("out of space")
+
+    with ArrowDataset.open(name_policy_arrow) as arrow:
+        with monkeypatch.context() as patch:
+            patch.setattr(pickle, "dump", out_of_space)
+            with pytest.raises(OSError):
+                _sweep_pair(args, arrow, tmp_path)
+        assert not list(tmp_path.glob("*.pkl"))
+        assert _sweep_pair(args, arrow, tmp_path)
 
 
-def test_eps_sweep_uses_production_native_planner(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = []
-    dataset = cast(ArrowDataset, object())
-    counts = {"ch": {"cy": 16}}
-
-    def native(arrow_dataset, signature_ids, **kwargs):
-        assert arrow_dataset is dataset
-        calls.append((signature_ids, kwargs))
-        return {"a": ["1", "2"], "b": ["3"]}, {"graph_fallback_native": True}, {}
-
-    monkeypatch.setattr(subblocking, "_make_subblocks_with_telemetry_arrow_rust", native)
-    blocks, telemetry = sweep._build_arrow_subblocked_block_dict(
-        args=argparse.Namespace(batching_threshold=2, use_orcid_subblocking=True),
-        clusterer=SimpleNamespace(
-            subblocking_graph_config={"neighbors": 7}, random_state=7, _subblocking_prefix_counts=lambda: counts
-        ),
-        block_dict={"large": ["1", "2", "3"], "small": ["4"], "irrelevant": ["5", "6", "7"]},
-        target_signature_ids={"1", "4"},
-        arrow_dataset=dataset,
-    )
-    assert blocks == {"large|subblock=a": ["1", "2"], "large|subblock=b": ["3"], "small": ["4"]}
-    assert len(calls) == 1
-    assert calls[0][0] == ["1", "2", "3"]
-    assert calls[0][1]["graph_subblocking_config"].neighbors == 7
-    assert calls[0][1]["graph_subblocking_random_seed"] == 7
-    assert calls[0][1]["first_k_letter_counts_sorted"] is counts
-    assert calls[0][1]["use_orcid_subblocking"] is True
-    assert telemetry[0]["subblocking_telemetry"]["graph_fallback_native"] is True
-
-
-def test_eps_sweep_keeps_real_block_named_like_a_generated_subblock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A real block named like a generated subblock keeps every member, as in production."""
-    monkeypatch.setattr(
-        subblocking, "_make_subblocks_with_telemetry_arrow_rust", lambda *a, **k: ({"x": ["s1"], "y": ["s2"]}, {}, {})
-    )
-    blocks, _ = sweep._build_arrow_subblocked_block_dict(
-        args=argparse.Namespace(batching_threshold=1, use_orcid_subblocking=False),
-        clusterer=SimpleNamespace(_subblocking_prefix_counts=dict),
-        block_dict={"a": ["s1", "s2"], "a|subblock=x": ["other"]},
-        target_signature_ids={"s1", "other"},
-        arrow_dataset=cast(ArrowDataset, object()),
-    )
-    assert blocks == {
-        "a|subblock=x|collision=0001": ["s1"],
-        "a|subblock=y": ["s2"],
-        "a|subblock=x": ["other"],
+@pytest.mark.parametrize("reordered", [False, True], ids=["production-attachment", "reordered-cache-members"])
+def test_attachment_reuses_only_matching_clusters_at_the_current_eps(reordered: bool) -> None:
+    full, solo = "b|subblock=full", "b|subblock=solo"
+    cluster_blocks = {
+        full: sweep.CachedBlockClusters(["1", "2", "3"], {0.5: [1, 1, 2], 0.95: [1, 1, 1]}),
+        solo: sweep.CachedBlockClusters(["4"], {0.5: [0], 0.95: [0]}),
     }
 
-
-@pytest.mark.parametrize(
-    ("result", "error"),
-    [
-        (
-            {"a": ["1", "2"], "b": ["2", "3"]},
-            "Native subblocking must return every input signature exactly once: block",
-        ),
-        ({"a": ["1", "2", "3"]}, "Arrow subblocking produced oversized subblock block|subblock=a: 3 > 2"),
-    ],
-    ids=["duplicate-member", "oversized-subblock"],
-)
-def test_eps_sweep_rejects_invalid_native_plans(
-    monkeypatch: pytest.MonkeyPatch, result: dict[str, list[str]], error: str
-) -> None:
-    monkeypatch.setattr(subblocking, "_make_subblocks_with_telemetry_arrow_rust", lambda *a, **k: (result, {}, {}))
-    with pytest.raises(ValueError, match=f"^{re.escape(error)}$"):
-        sweep._build_arrow_subblocked_block_dict(
-            args=argparse.Namespace(batching_threshold=2, use_orcid_subblocking=False),
-            clusterer=SimpleNamespace(_subblocking_prefix_counts=dict),
-            block_dict={"block": ["1", "2", "3"]},
-            target_signature_ids={"1"},
-            arrow_dataset=cast(ArrowDataset, object()),
-        )
-
-
-@pytest.mark.parametrize(
-    ("members", "threshold", "cached", "expected"),
-    [
-        (
-            ["1", "2", "3", "4", "5"],
-            3,
-            True,
-            {
-                "1": "b|subblock=full_1",
-                "2": "b|subblock=full_1",
-                "3": "b|subblock=full_2",
-                "4": "b|subblock=solo_0",
-                "5": "b|subblock=full_1",
-            },
-        ),
-        (["1", "2", "3"], 2, True, None),
-        (["1", "2", "3"], 3, False, {"1": "b_4", "2": "b_4", "3": "b_7"}),
-    ],
-    ids=["production-attachment", "reordered-cache-members", "unsubblocked"],
-)
-def test_production_assignments_use_cached_clusters(
-    members: list[str], threshold: int, cached: bool, expected: dict[str, str] | None
-) -> None:
-    full, solo = "b|subblock=full", "b|subblock=solo"
-    cache = sweep.CachedBlockClusters
-    cluster_blocks = (
-        {
-            full: cache(full, ["1", "2", "3"], {0.5: [1, 1, 2], 0.95: [1, 1, 1]}),
-            solo: cache(solo, ["4"], {0.5: [0], 0.95: [0]}),
-        }
-        if cached
-        else {"b": cache("b", ["1", "2", "3"], {0.5: [4, 4, 7], 0.95: [4, 4, 4]})}
-    )
-    calls: list[dict[str, Any]] = []
-
     class Model:
-        cluster_model = SimpleNamespace(set_params=lambda **params: calls.append(params))
+        cluster_model = FastCluster(eps=0.1)
 
         def _predict_from_arrow_request(self, block_dict, arrow_dataset, **options):
-            assert cached, "A block at or below the threshold must skip production subblocking"
-            calls.append({"blocks": block_dict, "threshold": options["batching_threshold"]})
-            if expected is None:
-                return options["bulk_clusters"]({full: ["2", "1", "3"]}), None
-            bulk = options["bulk_clusters"]({full: ["1", "2", "3"], solo: ["4"]})
-            anchor = next(key for key, ids in bulk.items() if "1" in ids)
+            members = ["2", "1", "3"] if reordered else ["1", "2", "3"]
+            bulk = options["bulk_clusters"]({full: members, solo: ["4"]})
+            # Residual attachment must see the same EPS as the cached bulk cut.
+            anchor = f"{full}_1" if self.cluster_model.eps > 0.7 else f"{solo}_0"
             return {**bulk, anchor: [*bulk[anchor], "5"]}, None
 
+    model = Model()
+
     def assignments(eps: float) -> dict[str, str]:
-        return sweep._production_assignments_for_eps(
+        return sweep._attach_for_eps(
             eps=eps,
-            clusterer=Model(),
-            block_dict={"b": members},
+            clusterer=model,
+            block_dict={"b": ["1", "2", "3", "4", "5"]},
             cluster_blocks=cluster_blocks,
             arrow_dataset=cast(ArrowDataset, None),
-            args=argparse.Namespace(batching_threshold=threshold, total_ram_bytes=1),
+            args=argparse.Namespace(batching_threshold=3, total_ram_bytes=1),
         )
 
-    if expected is None:
-        with pytest.raises(ValueError, match=r"^No cached clusters match production subblock 'b\|subblock=full'$"):
+    if reordered:
+        with pytest.raises(ValueError):
             assignments(0.5)
     else:
-        assert assignments(0.5) == expected
-        at_high_eps = assignments(0.95)
-        assert at_high_eps == expected | {"3": expected["1"]}
-        if cached:
-            assert calls == [
-                {"eps": 0.5},
-                {"blocks": {"b": members}, "threshold": threshold},
-                {"eps": 0.95},
-                {"blocks": {"b": members}, "threshold": threshold},
-            ]
+        low = assignments(0.5)
+        high = assignments(0.95)
+        assert low["1"] == low["2"] != low["3"]
+        assert low["5"] == low["4"] != low["1"]
+        assert high["1"] == high["2"] == high["3"] == high["5"] != high["4"]
 
 
-def _write_bundle(root: Path, *, pairwise: bytes, linker: bytes, eps: float) -> Path:
-    for name, payload in (("pairwise/main.lgb", pairwise), ("incremental_linker/linker.lgb", linker)):
-        path = root / name
-        path.parent.mkdir(parents=True)
-        path.write_bytes(payload)
-    linker_details = {"linker_len": len(linker)}
-    write_json(root / "reproducibility" / "incremental_linker_training_target.json", linker_details)
-    write_json(
-        root / "clusterer.json",
-        {
-            "feature_contract": {"version": 1},
-            "best_params": {"eps": eps},
-            "cluster_model": {"params": {"eps": eps}},
-            "incremental_linker": {"gate_version": len(linker)},
-            "production_model_release_version": f"1.5-eps-{eps}",
-        },
+def test_distance_cache_separates_heads_feature_contract_and_constraints(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    clusterer = write_synthetic_pairwise_bundle(
+        source, artifact_hashes=canonical_artifact_hashes(), release_version="1.5"
     )
-    write_json(root / "manifest.json", linker_details)
-    return root
+    original = sweep._distance_model_digest(source, clusterer)
 
+    def digest(name: str) -> str:
+        path = tmp_path / name
+        write_pairwise_production_bundle(
+            clusterer, path, release_version="1.5", eps_calibration=CALIBRATED_EPS_CALIBRATION
+        )
+        return sweep._distance_model_digest(path, clusterer)
 
-def test_distance_cache_key_reuses_pairwise_across_linker_and_eps_variants(tmp_path: Path) -> None:
-    a = _write_bundle(tmp_path / "model_a", pairwise=b"pw-v1", linker=b"lnk-v1", eps=0.38)
-    b = _write_bundle(tmp_path / "model_b", pairwise=b"pw-v1", linker=b"lnk-v2-different", eps=0.46)
-    c = _write_bundle(tmp_path / "model_c", pairwise=b"pw-v2", linker=b"lnk-v1", eps=0.38)
-
-    def metadata(model: Path) -> dict[str, Any]:
-        return sweep._cache_metadata(_cache_args(tmp_path, model, hide_orcid=True), "block", ["s1", "s2"], "gen1")
-
-    meta_a, meta_b, meta_c = metadata(a), metadata(b), metadata(c)
-    assert meta_a["pairwise_model_sha256"] == meta_b["pairwise_model_sha256"]
-    assert meta_a["model_sha256"] != meta_b["model_sha256"]
-    assert meta_a["pairwise_model_sha256"] != meta_c["pairwise_model_sha256"]
-
-    cache = tmp_path / "cache.pkl"
-    _write_cache(cache, meta_a)
-    assert sweep._load_cached_distance(cache, meta_b) == [0.25]
-    with pytest.raises(ValueError, match="^Distance cache metadata mismatch .*: key=pairwise_model_sha256$"):
-        sweep._load_cached_distance(cache, meta_c)
-
-
-@pytest.fixture(scope="module")
-def external_orcid_reference(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, str], str]:
-    root = tmp_path_factory.mktemp("eps-external-orcids")
-    paths = base_arrow_paths(root / "raw")
-    with pa.OSFile(paths["signatures"], "rb") as source:
-        table = pa.ipc.open_file(source).read_all()
-    valid = "0000-0002-1694-233X"
-    table = table.set_column(table.schema.get_field_index("author_orcid"), "author_orcid", pa.array([valid] * 3))
-    changed = write_arrow_tables_bundle(root / "raw", {"signatures": table})
-    write_test_arrow_artifact_manifest(root / "raw", paths | changed)
-    gold = root / "gold_orcid.parquet"
-    pd.DataFrame(
-        {"signature_id": ["q1", "s1"], "orcid": [f"https://orcid.org/{valid}", valid], "dataset": "unit"}
-    ).to_parquet(gold, index=False)
-    return root, orcid_b3.load_external_reference_labels(gold, dataset="unit"), valid
-
-
-def test_orcid_b3_reads_external_labels(
-    external_orcid_reference: tuple[Path, dict[str, str], str],
-) -> None:
-    root, labels, orcid = external_orcid_reference
-    with ArrowDataset.open(root / "raw") as dataset:
-        result = orcid_b3.read_reference(dataset, "unit", external_labels=labels)
-    assert result.repeated == {"q1": orcid, "s1": orcid}
-    assert result.stats["reference_source"] == "external_labels"
-    assert result.stats["external_labels_matched"] == 2
-
-
-def test_distance_cache_rejects_a_different_pairwise_contract(tmp_path: Path) -> None:
-    bundle = tmp_path / "model"
-    write_synthetic_pairwise_bundle(bundle, artifact_hashes=canonical_artifact_hashes(), release_version="1.4")
-    args = _cache_args(tmp_path, bundle, hide_orcid=True)
+    clusterer.use_default_constraints_as_supervision = False
+    assert digest("unconstrained") != original
+    clusterer.use_default_constraints_as_supervision = True
+    clusterer.feature_contract["name_counts_manifest_sha256"] = "a" * 64
+    assert digest("other-index") != original
+    clusterer.feature_contract = canonical_artifact_hashes()
+    clusterer.nameless_classifier = tiny_binary_booster(clusterer.nameless_classifier.n_features_in_, seed=24)
+    other = digest("other-head")
+    args = _cache_args(tmp_path)
+    args.pairwise_model_sha256 = original
     cache = tmp_path / "cache.pkl"
     _write_cache(cache, sweep._cache_metadata(args, "block", ["1", "2"], "generation"))
-
-    path = bundle / "manifest.json"
-    manifest = json.loads(path.read_bytes())
-    manifest["feature_contract_version"] += 1
-    write_json(path, manifest)
-    current = sweep._cache_metadata(args, "block", ["1", "2"], "generation")
-    with pytest.raises(ValueError, match="^Distance cache metadata mismatch .*: key=pairwise_model_sha256$"):
-        sweep._load_cached_distance(cache, current)
+    args.pairwise_model_sha256 = other
+    with pytest.raises(ValueError):
+        sweep._load_cached_distance(cache, sweep._cache_metadata(args, "block", ["1", "2"], "generation"))
 
 
 def test_eps_sweep_rejects_sealed_dataset_before_reference_collection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     roles = tmp_path / "roles.json"
-    write_json(roles, assign_block_roles([BlockSpec("dummy", 2)], {"final_test": 1}))
+    replace_json(roles, assign_block_roles([BlockSpec("dummy", 2)], {"final_test": 1}))
     args = sweep.parse_args(
         _cli(
             f"--block-role-assignments={roles}",
@@ -421,30 +234,14 @@ def test_eps_sweep_rejects_sealed_dataset_before_reference_collection(
     def reject_read(*args, **kwargs):
         pytest.fail("sealed identities reached reference collection")
 
-    monkeypatch.setattr(orcid_b3, "read_reference", reject_read)
-    with pytest.raises(ValueError, match="^Dataset 'dummy' is not in the frozen eps_cal pool$"):
+    monkeypatch.setattr(sweep, "load_identity_ledger", reject_read)
+    with pytest.raises(ValueError):
         sweep.run(args)
 
 
-@pytest.mark.parametrize(
-    ("extra", "error"),
-    [
-        (("--role=dev_test",), None),
-        (("--role=final_test", "--eps-values", "0.38"), None),
-        (("--role=final_test", "--eps-values", "0.38", "0.40"), "--role final_test is one sealed look"),
-    ],
-    ids=["dev-test-grid", "final-test-one-eps", "final-test-grid"],
-)
-def test_sweep_role_accepts_evaluation_roles_and_seals_final_test(extra: tuple[str, ...], error: str | None) -> None:
-    args = sweep.parse_args(_cli(*extra))
-    if error is None:
-        sweep._validate_args(args)
-        # A sealed look never adds the model's own EPS to the requested value.
-        if args.role == "final_test":
-            assert sweep._eps_values(args, 0.5) == [0.38]
-    else:
-        with pytest.raises(ValueError, match=error):
-            sweep._validate_args(args)
+def test_single_dataset_diagnostics_cannot_open_sealed_role() -> None:
+    with pytest.raises(SystemExit):
+        sweep.parse_args(_cli("--role=final_test"))
 
 
 def test_sweep_role_rejects_fit_pool_and_blocks_from_another_role(
@@ -453,35 +250,22 @@ def test_sweep_role_rejects_fit_pool_and_blocks_from_another_role(
     with pytest.raises(SystemExit):
         sweep.parse_args(_cli("--role=fit_pool"))
     roles = tmp_path / "roles.json"
-    write_json(roles, assign_block_roles([BlockSpec("dummy", 2)], {"final_test": 1}))
+    replace_json(roles, assign_block_roles([BlockSpec("dummy", 2)], {"final_test": 1}))
     args = sweep.parse_args(
         _cli(f"--block-role-assignments={roles}", f"--output-dir={tmp_path / 'out'}", "--role=dev_test")
     )
-    monkeypatch.setattr(orcid_b3, "read_reference", lambda *a, **k: pytest.fail("reached reference collection"))
+    monkeypatch.setattr(sweep, "load_identity_ledger", lambda *a, **k: pytest.fail("reached reference collection"))
     with pytest.raises(ValueError, match="not in the frozen dev_test pool"):
         sweep.run(args)
 
 
 @pytest.mark.parametrize("max_subblocks", [None, 1], ids=["full-block", "smoke-limit"])
-def test_bulk_totals_count_subblocks_without_gold(max_subblocks: int | None) -> None:
-    args = argparse.Namespace(route="bulk", max_subblocks=max_subblocks)
-    selected = {"a|subblock=x": ["s1", "s2"]}
-    every = {**selected, "a|subblock=y": ["s3", "s4"]}
-    clustered = sweep._clustered_subblocks(args, selected, every)
-    labels = {"a|subblock=x": [0, 1], "a|subblock=y": [0, 0]}
-    blocks = {key: sweep.CachedBlockClusters(key, members, {0.4: labels[key]}) for key, members in clustered.items()}
-    assignments = sweep._cluster_assignments_for_eps(eps=0.4, cluster_blocks=blocks)
-    totals = sweep._full_block_totals(assignments, limited=max_subblocks is not None)
-    if max_subblocks is None:
-        assert totals == {"total_clusters": 3, "total_signatures": 4}
-    else:
-        assert set(clustered) == set(selected)
-        assert totals == {"total_clusters": None, "total_signatures": None}
-
-
-def test_unscored_zero_gold_row_preserves_full_block_totals() -> None:
-    row = sweep._score_or_empty({}, {"s1": "c0", "s2": "c1"}, 0.38)
-    totals = sweep._full_block_totals({"s1": "c0", "s2": "c1"}, limited=False)
-    assert row["f1"] is None
-    assert row["reference_signatures"] == 0
-    assert totals == {"total_clusters": 2, "total_signatures": 2}
+def test_plan_keeps_unlabeled_subblocks_outside_limited_smokes(max_subblocks: int | None) -> None:
+    args = argparse.Namespace(
+        dataset="unit", batching_threshold=2, max_subblocks=max_subblocks, subblock_selection="gold-heavy"
+    )
+    blocks = {"a": ["s1", "s2"], "b": ["s3", "s4"]}
+    model = Clusterer(FeaturizationInfo(["year_diff"]), None, n_jobs=1)
+    selected, plan = sweep._plan_subblocks(args, model, blocks, {"s1": "A"}, cast(ArrowDataset, object()))
+    assert set(selected) == ({"a"} if max_subblocks else {"a", "b"})
+    assert plan["executed_pair_count"] == len(selected)

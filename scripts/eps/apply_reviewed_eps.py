@@ -21,22 +21,55 @@ from s2and.production_bundle import _staged_production_bundle, _write_json  # no
 from s2and.production_bundle_contract import COMPLETE_MANIFEST_FILES, LARGE_MERGE_FIELDS  # noqa: E402
 from s2and.production_model import load_production_model  # noqa: E402
 from scripts.common.arrow_roots import read_json_object  # noqa: E402
+from scripts.common.stage0_invariants import PROVISIONAL_CUTOFFS_MARKER  # noqa: E402
 
 
 def apply_reviewed_eps(
     source: Path,
     output: Path,
-    eps: float,
+    eps: float | None = None,
     *,
     close_pair: tuple[float, float] | None = None,
     large_merge: tuple[float, int] | None = None,
     clear_large_merge: bool = False,
     release_version: str | None = None,
-    gate_cutoffs: tuple[float, float] | None = None,
+    cutoff_study: Path | None = None,
+    stable_frame: Path | None = None,
 ) -> dict[str, Any]:
     """Write a reviewed model and return a summary of what changed."""
     source, output = source.resolve(), output.resolve()
-    if not math.isfinite(eps) or not 0 <= eps <= 1:
+    if sum(value is not None for value in (eps, cutoff_study, stable_frame)) != 1:
+        raise ValueError("Choose exactly one of linkage review, applied cutoff study, or stable frame")
+    gate_cutoffs = None
+    marker_path = source / PROVISIONAL_CUTOFFS_MARKER
+    if (review := cutoff_study or stable_frame) is not None:
+        if any((close_pair, large_merge, clear_large_merge, release_version)) or not marker_path.exists():
+            raise ValueError("Cutoff calibration requires a private provisional model with unchanged linkage")
+        record = read_json_object(review)
+        marker = read_json_object(marker_path)
+        if (
+            record["study"] != "cutoff"
+            or record["role"] != "gate_thresh"
+            or record["model_manifest_sha256"] != sha256_file(source / "manifest.json")
+            or record["round"] not in (1, 2)
+            or record.get("previous_sha256") != marker.get("cutoff_study_sha256")
+        ):
+            raise ValueError("The study does not match the provisional model or its review history")
+        eps = float(record["eps"])
+        if cutoff_study:
+            if record["status"] != "ready" or record["round"] != marker.get("round", 0) + 1:
+                raise ValueError("Require supported cutoffs from the first study or its single redraw")
+            gate_cutoffs = (float(record["cutoffs"]["full"]), float(record["cutoffs"]["initial_only"]))
+        elif (
+            record["status"] != "stable"
+            or record["changed_views"]
+            or record["round"] != marker.get("round")
+            or record["frame_sha256"] != marker["frame_sha256"]
+        ):
+            raise ValueError("A complete re-sweep with stable sampling frames is required before release")
+    elif marker_path.exists():
+        raise ValueError("A provisional model needs a cutoff study and a stable frame before stamping")
+    if eps is None or not math.isfinite(eps) or not 0 <= eps <= 1:
         raise ValueError("EPS must be finite and within [0, 1]")
     if close_pair is not None:
         bonus, close = close_pair
@@ -86,11 +119,19 @@ def apply_reviewed_eps(
             metadata["gate_config"] = gate_config
             _write_json(staging / gate_path, metadata)
             manifest["sha256"][gate_path] = sha256_file(staging / gate_path)
-            # Reviewed cutoffs replace provisional ones, so the bundle becomes publishable.
-            provisional_marker = staging / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json"
-            if provisional_marker.exists():
-                provisional_marker.unlink()
-                cleared_provisional_cutoffs = True
+            assert cutoff_study is not None
+            _write_json(
+                staging / PROVISIONAL_CUTOFFS_MARKER,
+                {
+                    "provisional_cutoffs": True,
+                    "cutoff_study_sha256": sha256_file(cutoff_study),
+                    "round": record["round"],
+                    "frame_sha256": record["frame_sha256"],
+                },
+            )
+        elif stable_frame:
+            (staging / PROVISIONAL_CUTOFFS_MARKER).unlink()
+            cleared_provisional_cutoffs = True
         _write_json(staging / "manifest.json", manifest)
         # Loading verifies every manifest hash, so a bad copy fails here.
         load_production_model(staging)
@@ -110,7 +151,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-model", type=Path, required=True)
     parser.add_argument("--output-model", type=Path, required=True)
-    parser.add_argument("--eps", type=float, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--eps", type=float, help="Linkage-only review of a previously approved complete bundle.")
+    mode.add_argument("--cutoff-study", type=Path, help="Apply a judged cutoff result provisionally.")
+    mode.add_argument("--stable-frame", type=Path, help="Stamp the re-swept optimum after frame stability.")
     parser.add_argument(
         "--close-pair",
         type=float,
@@ -131,13 +175,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Remove any Large-Merge Cut settings inherited from the source model",
     )
     parser.add_argument("--release-version", help="Version of a model that differs from its source only in linkage")
-    parser.add_argument(
-        "--gate-cutoffs",
-        type=float,
-        nargs=2,
-        metavar=("T_FULL", "T_INIT"),
-        help="Reviewed ranker-probability gate cutoffs for full-name and initial-only queries.",
-    )
     args = parser.parse_args(argv)
     large_merge: tuple[float, int] | None = None
     if args.large_merge:
@@ -153,7 +190,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         large_merge=large_merge,
         clear_large_merge=bool(args.no_large_merge),
         release_version=args.release_version,
-        gate_cutoffs=(args.gate_cutoffs[0], args.gate_cutoffs[1]) if args.gate_cutoffs else None,
+        cutoff_study=args.cutoff_study,
+        stable_frame=args.stable_frame,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
 

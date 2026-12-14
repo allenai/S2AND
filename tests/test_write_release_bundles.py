@@ -23,7 +23,6 @@ from scripts.common.block_roles import load_block_roles
 from scripts.common.plan_datasets import benchmark_source_digests
 from scripts.common.release_root_checks import TRAINING_CONFIG, pairwise_release_files, validate_release_root
 from scripts.common.stage0_invariants import fit_pool_task_content_digest
-from scripts.eps.apply_reviewed_eps import apply_reviewed_eps
 from scripts.linker import build_linker_inputs, train_linker_and_finalize
 from scripts.linker.build_linker_task_tables import build_linker_task_tables
 from scripts.release.write_release_bundles import main, write_release_bundles
@@ -32,6 +31,7 @@ from tests.helpers import tiny_name_counts_tuple
 from tests.pairwise_release_helpers import convert_release_arrow, write_pairwise_dataset
 from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
 from tests.stage0_world import build_stage0_world
+from tests.test_giant_eps_release import stamp_test_model, synthetic_final_decision
 
 pytestmark = pytest.mark.tooling
 
@@ -193,7 +193,7 @@ def _work_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     trained = work / "trained/pairwise-model"
     assert (trained / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").exists()
     eps = _read(trained / "clusterer.json")["cluster_model"]["eps"]
-    apply_reviewed_eps(trained, work / "stamped-model", eps, gate_cutoffs=(0.63, 0.81))
+    stamp_test_model(trained, work / "stamped-model", eps, (0.63, 0.81))
     task_path = tasks / "linker_tasks.json"
     task_manifest = _read(task_path)
     # The fixture has a private gate block. A gate table and its receipt never reach the public fit pool.
@@ -225,6 +225,7 @@ def work(_work_template: Path, tmp_path: Path) -> Path:
 def _options(work: Path) -> dict[str, Any]:
     return {
         "model": work / "stamped-model",
+        "decision": synthetic_final_decision(work / "stamped-model", work / "linker/roles.json"),
         "linker_tasks": work / "linker/linker-tasks/linker_tasks.json",
         "block_role_assignments": work / "linker/roles.json",
     }
@@ -408,6 +409,7 @@ def test_publish_rejects_private_or_inconsistent_artifacts(
         manifest = _read(model / "manifest.json")
         manifest["sha256"][TRAINING_CONFIG] = sha256_file(config)
         _write(model / "manifest.json", manifest)
+        options["decision"] = synthetic_final_decision(model, options["block_role_assignments"])
     elif change == "smoke":
         _write(model / "SMOKE_MODE_DO_NOT_SHIP.json", {})
     else:  # wrong_index_path
@@ -468,6 +470,19 @@ def test_publish_rejects_a_plan_without_the_permission_binding(work: Path, tmp_p
     bundles = tmp_path / "release"
     with pytest.raises(ValueError, match="binds pairwise/permissions.json"):
         write_release_bundles(work, bundles, **_options(work))
+    _nothing_published(bundles)
+
+
+def test_publish_requires_final_approval_for_the_same_candidate(work: Path, tmp_path: Path) -> None:
+    options = _options(work)
+    bundles = tmp_path / "release"
+    with pytest.raises(ValueError):
+        write_release_bundles(work, bundles, **(options | {"decision": None}))
+    _nothing_published(bundles)
+    record = _read(options["decision"])
+    _write(options["decision"], {**record, "model_manifest_sha256": "b" * 64})
+    with pytest.raises(ValueError):
+        write_release_bundles(work, bundles, **options)
     _nothing_published(bundles)
 
 

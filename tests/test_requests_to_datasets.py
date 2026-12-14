@@ -5,7 +5,7 @@ import pyarrow as pa
 import pytest
 
 from s2and._sha256 import sha256_file
-from s2and.arrow_inputs import ArrowDataset, read_arrow_collection_root
+from s2and.arrow_inputs import RAW_PLANNER_ARROW_MAX_RECORD_BATCH_ROWS, ArrowDataset, read_arrow_collection_root
 from s2and.arrow_tables import write_name_counts_index
 from s2and.incremental_linking.feature_block import write_arrow_ipc_table
 from scripts.common.email_redaction import hash_feature_email
@@ -79,6 +79,21 @@ def test_intake_publishes_and_resumes_snapshot(tmp_path: Path) -> None:
     (dataset / "papers.arrow").write_bytes(b"damaged")
     with pytest.raises(ValueError, match="papers"):
         convert_requests([bundle], root, Path(index), **permissions)
+
+
+def test_intake_rebatches_large_request_before_building_lookup_indexes(tmp_path: Path) -> None:
+    from scripts.intake.requests_to_datasets import convert_requests
+    from tests.helpers import request_bundle
+
+    limit = RAW_PLANNER_ARROW_MAX_RECORD_BATCH_ROWS["specter"]
+    papers = [str(i) for i in range(limit + 1)]
+    bundle = request_bundle(tmp_path / "exports", "a ross", [(p, None) for p in papers])
+    index, _ = write_name_counts_index(tmp_path, ({}, {}, {}, {}))
+    root = tmp_path / "snapshot"
+    convert_requests([bundle], root, Path(index), allowed_papers=frozenset(papers), abstract_allowed_papers=frozenset())
+    with pa.ipc.open_file(root / "datasets" / "a_ross" / "specter.arrow") as reader:
+        assert reader.read_all()["paper_id"].to_pylist() == papers
+        assert all(reader.get_batch(i).num_rows <= limit for i in range(reader.num_record_batches))
 
 
 def test_failed_intake_append_preserves_prior_permissions(tmp_path: Path) -> None:

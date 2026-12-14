@@ -96,6 +96,13 @@ def test_assign_block_roles_balances_strata_without_aliasing() -> None:
         assert sum(k.startswith("b ") for k in assigned) == 2
 
 
+def test_namesake_sentinels_stay_in_development_even_when_fit_pool_has_room() -> None:
+    names = {"a ferrari", "a kruk", "p wojciechowski"}
+    blocks = [BlockSpec(name, 7000, frozenset(), "bulk", "development") for name in names]
+    allocation = assign_block_roles(blocks, {"fit_pool": 3}, seed=42, enforce_source_splits=True)
+    assert allocation["block_to_role"] == dict.fromkeys(names, "dev_test")
+
+
 def test_assignment_rejects_removed_roles() -> None:
     old_role = "pairwise_train"
     blocks = [BlockSpec("a ross", 32)]
@@ -222,21 +229,6 @@ def test_free_development_role_cannot_consume_holdout() -> None:
     )
     assert result["roles"]["dev_test"] == []
     assert result["shortfalls"] == {"dev_test": 1}
-
-
-def test_frozen_block_roles_reject_unlisted_orcid(tmp_path: Path) -> None:
-    orcid = "0000-0002-1694-233X"
-    path = tmp_path / "roles.json"
-    result = assign_block_roles(
-        [BlockSpec("one", 20, frozenset({orcid})), BlockSpec("two", 20)],
-        {"final_test": 1, "fit_pool": 1},
-        pinned_roles={"one": "final_test", "two": "fit_pool"},
-    )
-    path.write_text(json.dumps(result), encoding="utf-8")
-    roles = load_block_roles(path)
-    assert roles.scores("one", orcid)
-    with pytest.raises(ValueError, match="ORCID .* absent .* block"):
-        roles.scores("two", orcid)
 
 
 @pytest.mark.parametrize("giants", [9, 1])

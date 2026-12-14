@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tarfile
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
 
@@ -14,22 +14,20 @@ import pyarrow.parquet as pq
 import pytest
 
 from s2and._sha256 import sha256_file
-from s2and.arrow_inputs import ArrowDataset
 from s2and.arrow_tables import write_cluster_seeds_arrow, write_name_counts_index
 from s2and.incremental_linking.feature_block import write_arrow_ipc_table
 from s2and.production_model import load_production_model
-from scripts.common.block_roles import ROLE_SHA256_FIELD, load_block_roles
-from scripts.common.identity_ledger import IdentityLedger, ledger_for_roles, load_identity_evidence
-from scripts.common.linker_seeds import members_by_component
-from scripts.eps import apply_reviewed_eps, sweep_eps_on_linking_gold
+from scripts.common.block_roles import load_block_roles
+from scripts.common.identity_ledger import IdentityLedger, load_identity_evidence, load_identity_ledger
+from scripts.common.stage0_invariants import fit_pool_table
+from scripts.eps import apply_reviewed_eps, compare_assignments, sweep_eps_on_linking_gold
 from scripts.intake import (
     assign_block_roles,
     build_freeze_input,
     build_identity_evidence,
     requests_to_datasets,
 )
-from scripts.linker import build_linker_inputs, build_linker_task_tables
-from scripts.linker.train_linker_and_finalize import _validate_frozen_task_bindings
+from scripts.linker import build_linker_inputs, build_linker_task_tables, replay
 from tests.helpers import request_bundle
 from tests.test_giant_eps_release import _complete_model
 from tests.test_identity_ledger import DEPOSITED, GOLD, HOLDOUT
@@ -69,7 +67,8 @@ def _parquet(path: Path, **columns: list) -> Path:
 
 
 @pytest.fixture
-def gate_packet_inputs(tmp_path: Path) -> tuple[str, IdentityLedger, Path]:
+def packet_inputs(tmp_path: Path, request: pytest.FixtureRequest) -> tuple[str, IdentityLedger]:
+    role = getattr(request, "param", "gate_thresh")
     block = "g schneider"
     papers = [(str(i), {25: HOLDOUT, 32: GOLD}.get(i)) for i in (11, 13, 14, 21, 22, 23, 24, 25, 31, 32)]
     bundle = request_bundle(tmp_path / "raw", block, papers)
@@ -136,34 +135,95 @@ def gate_packet_inputs(tmp_path: Path) -> tuple[str, IdentityLedger, Path]:
         "--output-dir",
         freeze,
         "--targets-json",
-        _json(tmp_path / "targets.json", {"gate_thresh": 1, "fit_pool": 1}),
+        _json(tmp_path / "targets.json", {role: 1, "fit_pool": 1}),
         "--extra-pins-json",
-        _json(tmp_path / "pins.json", {block: "gate_thresh", fit: "fit_pool"}),
+        _json(tmp_path / "pins.json", {block: role, fit: "fit_pool"}),
     )
     roles = load_block_roles(freeze / "assignments.json")
-    ledger = ledger_for_roles(evidence, roles)
+    ledger = load_identity_ledger(evidence, roles)
     assert ledger is not None
-    seeds = _parquet(
-        tmp_path / "seeds.parquet",
-        signature_id=["21-0", "22-0", "23-0", "24-0", "25-0", "11-0", "31-0", "32-0"],
-        component_key=["other"] * 6 + ["mixed"] * 2,
+    return block, ledger
+
+
+def test_simulated_years_exclude_future_publications(packet_inputs: tuple[str, IdentityLedger]) -> None:
+    from s2and.arrow_inputs import ArrowDataset
+
+    block, ledger = packet_inputs
+    with ArrowDataset.open(ledger.evidence.dataset_dirs([block])[block]) as arrow:
+        seeds, queries, stats = replay._publication_split(arrow, ledger.for_block(block).rows, 2, max_year=2024)
+    assert set(queries) == {"23-0", "24-0"}
+    assert set(seeds) == {"11-0", "13-0", "14-0", "21-0", "22-0"}
+    assert stats["future_dated"] == 3 and stats["undated"] == 0
+
+
+@pytest.mark.parametrize("packet_inputs", ["dev_test"], indirect=True)
+def test_quiet_block_keeps_full_predictions_only_with_complete_arrivals(
+    packet_inputs: tuple[str, IdentityLedger], tmp_path: Path
+) -> None:
+    block, ledger = packet_inputs
+    ids = list(ledger.for_block(block).rows)
+    raw = tmp_path / "raw/g_schneider"
+    inc = tmp_path / "incremental"
+    inc.mkdir()
+    seeds = inc / "cluster_seeds.arrow"
+    write_cluster_seeds_arrow(seeds, dict.fromkeys(ids, "seed"))
+    with tarfile.open(inc / "g_schneider.arrow.tar.gz", "w:gz") as archive:
+        for part in (raw / "signatures.arrow", seeds):
+            archive.add(part, arcname=part.name)
+    n = len(ids)
+    dates = _parquet(
+        tmp_path / "arrivals.parquet",
+        cluster_block_key=[block] * n,
+        corpus_paper_id=[sid.split("-")[0] for sid in ids],
+        position=[0] * n,
+        inserted=[datetime(2025, 1, 1)] * n,
+        updated=[datetime(2026, 10, 22)] * n,
+        clusterer=["Full"] * n,
     )
-    arrow_dir = snapshot / "datasets" / "g_schneider"
-    with ArrowDataset.open(arrow_dir) as arrow:
-        spec = {
-            "arrow_dir": str(arrow_dir),
-            "arrow_generation_id": arrow.generation_id,
-            "seeds": str(seeds),
-            "seeds_sha256": sha256_file(seeds),
-        }
-    task = _json(
-        tmp_path / "tasks.json",
-        {
-            "tables": {"gate_thresh": {"blocks": {block: spec}}},
-            ROLE_SHA256_FIELD: roles.sha256,
-        },
-    )
-    return block, ledger, task
+    args = [
+        "--model-path",
+        _complete_model(tmp_path, name_counts_index_root=tmp_path / "name_counts_index"),
+        "--identity-evidence",
+        ledger.evidence.path,
+        "--block-role-assignments",
+        tmp_path / "freeze/assignments.json",
+        "--role",
+        "dev_test",
+        "--incremental-requests",
+        inc,
+        "--arrivals",
+        dates,
+        "--since",
+        "2026-10-20",
+        "--until",
+        "2026-11-23",
+        "--requests-per-block",
+        "2",
+        "--timing-runs",
+        "1",
+        "--n-jobs",
+        "1",
+        "--output-dir",
+    ]
+    output = tmp_path / "quiet"
+    _run(replay, *args, output)
+    quiet = json.loads((output / "replay.json").read_bytes())
+    record = quiet["blocks"][block]
+    path = output / record["path"]
+    assert record["queries"] == [] and pq.read_table(path).num_rows == 0
+    assert record["timing"]["incremental_ns"] == [0]
+    budget = compare_assignments._inference_budget(quiet, quiet)
+    assert budget["candidate"]["median_total_ns"] == record["timing"]["full_ns"][0]
+    assert set(pq.read_table(path.parent / "assignments.parquet")["signature_id"].to_pylist()) == set(ids)
+    # Cutoff studies still need arrivals. Identity exclusions alone cannot prove a quiet window.
+    rows = ledger.for_block(block).rows
+    with pytest.raises(ValueError):
+        replay._arrival_requests(dates, block, rows, ids, datetime(2026, 1, 1, tzinfo=UTC), 1)
+    with pytest.raises(ValueError):
+        replay._arrival_requests(dates, block, rows, [], datetime(2024, 1, 1, tzinfo=UTC), 1, allow_quiet=True)
+    pq.write_table(pq.read_table(dates).slice(1), dates)
+    with pytest.raises(ValueError):
+        _run(replay, *args, tmp_path / "incomplete")
 
 
 def test_stage_zero_commands_use_one_ledger_and_production_requests(
@@ -191,7 +251,7 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         ("b ross", 201, eps_orcid, "development", True),
         ("b ross", 202, eps_orcid, "development", True),
         ("b ross", 203, eps_orcid, "development", False),
-        ("d hopper", 301, GOLD, "holdout", True),
+        ("d hopper", 301, HOLDOUT, "holdout", True),
         ("e turing", 401, other_orcid, "holdout", True),
         ("g schneider", 500, gate_a, "development", True),
         ("g schneider", 501, gate_b, "development", True),
@@ -230,6 +290,9 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     reviewed = _json(tmp_path / "errors.json", {"a lovelace": ["105-0"]})
     snapshot = tmp_path / "snapshot"
     targets = _json(tmp_path / "targets.json", {"fit_pool": 1, "eps_cal": 1, "final_test": 2})
+    history = _json(
+        tmp_path / "history.json", {"sources": {"old": {"blocks": ["a used"], "orcids": []}}, "promotion_blocks": []}
+    )
     pins = _json(
         tmp_path / "pins.json",
         {"a lovelace": "fit_pool", "b ross": "eps_cal", "d hopper": "final_test", "e turing": "final_test"},
@@ -301,6 +364,8 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
             output,
             "--extra-pins-json",
             role_pins,
+            "--holdout-exclusions",
+            history,
             *prior_args,
         )
         return evidence, output / "assignments.json"
@@ -340,36 +405,30 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     # Owner decision 2026-11-25: a formatting-only rewrite keeps the assignment's identity.
     reformatted = tmp_path / "reformatted.json"
     reformatted.write_text(json.dumps(json.loads(role_path.read_text("utf-8")), indent=4) + "\n\n", encoding="utf-8")
-    assert ledger_for_roles(evidence, load_block_roles(reformatted)) is not None
+    assert load_identity_ledger(evidence, load_block_roles(reformatted)) is not None
     altered = tmp_path / "altered.json"
     payload = json.loads(role_path.read_text("utf-8"))
     payload["seed"] = payload.get("seed", 0) + 1
     altered.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ValueError, match="recorded master block role assignment"):
-        ledger_for_roles(evidence, load_block_roles(altered))
+        load_identity_ledger(evidence, load_block_roles(altered))
     binding = ["--identity-evidence", evidence, "--block-role-assignments", role_path]
-    ledger = ledger_for_roles(evidence, roles)
+    ledger = load_identity_ledger(evidence, roles)
     assert ledger is not None
     assert ledger.for_block(gate).component_label(["500-0", "501-0"]) is None
-    assert not ledger.for_block("d hopper").scored()
+    assert ledger.role_blocks("final_test") == ["d hopper", "e turing"]
+    assert ledger.for_block("d hopper").scored() == {"301-0": HOLDOUT}
+    assert not ledger.for_block(gate).eligibility("502-0").fit_ok  # GOLD is shared with the fitting pool.
 
     inputs = tmp_path / "linker-inputs"
     _run(
         build_linker_inputs,
         *binding,
-        "--incremental-requests",
-        inc_export,
         "--output-dir",
         inputs,
         "--model-path",
         model.parent / "pairwise",
         "--batching-threshold",
-        "2",
-        "--arrivals",
-        arrivals,
-        "--since",
-        "2026-10-20",
-        "--requests-per-block",
         "2",
         "--queries-per-block",
         "300",
@@ -382,10 +441,47 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     fit_queries = set(json.loads((inputs / fit_inputs["queries"]).read_text(encoding="utf-8")))
     assert fit_queries == {"106-0"}
     assert fit_assignments.keys() == {"102-0", "104-0", "107-0"}
-    assert json.loads((inputs / built[gate]["queries"]).read_text()) == ["532-0", "531-0"]
-    seed_map = build_linker_task_tables.read_seed_components(inputs / built[gate]["seeds"])
-    assert members_by_component(seed_map)["mixed"] == ("501-0", "500-0")
-    assert seed_map.keys().isdisjoint({"531-0", "532-0"})
+    assert set(built) == {"a lovelace"}
+    calibration = _json(
+        tmp_path / "calibration.json",
+        {
+            **ledger.bindings,
+            "role": "eps_cal",
+            "model_manifest_sha256": sha256_file(model / "manifest.json"),
+            "selected_eps": 0.41,
+            "screen": False,
+            "batching_threshold": 15_000,
+        },
+    )
+    gate_out = tmp_path / "gate-replay"
+    _run(
+        replay,
+        *binding,
+        "--role",
+        "gate_thresh",
+        "--calibration",
+        calibration,
+        "--model-path",
+        model,
+        "--incremental-requests",
+        inc,
+        "--arrivals",
+        arrivals,
+        "--since",
+        "2026-10-20",
+        "--until",
+        "2026-11-23",
+        "--requests-per-block",
+        "2",
+        "--output-dir",
+        gate_out,
+    )
+    captured = json.loads((gate_out / "replay.json").read_text())["blocks"][gate]
+    assert captured["queries"] == ["532-0", "531-0"]
+    assert captured["seed_count"] == 31
+    rows = pq.read_table(gate_out / captured["path"]).to_pylist()
+    assert {r["query_signature_id"] for r in rows} == {"532-0", "531-0"}
+    assert all(r["eps"] == 0.41 and not set(r["candidate_signature_ids"] or []) & {"531-0", "532-0"} for r in rows)
     tasks = tmp_path / "tasks"
     _run(
         build_linker_task_tables,
@@ -395,28 +491,11 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         "--output-dir",
         tasks,
     )
-    rows = pq.read_table(tasks / "gate_thresh.parquet").to_pylist()
-    assert len(rows) == 50
-    assert {row["query_signature_id"] for row in rows} == {"531-0", "532-0"}
-    assert all(
-        row["label"] is None and not row["candidate_gold_scored"] and not row["query_gold_scored"] for row in rows
-    )
-    assert any(row["candidate_component_key"] == "mixed" for row in rows)
-    assert not ledger.for_block(gate).eligibility("501-0").fit_ok
-    vetoed_components = {"seed-502", "seed-503"}
-    gate_table = pq.read_table(tasks / "gate_thresh.parquet").to_pandas()
     task_manifest = json.loads((tasks / build_linker_task_tables.TASK_MANIFEST).read_text())
-    assert set(task_manifest["tables"]) == {"fit_pool", "gate_thresh"}
-    _validate_frozen_task_bindings(task_manifest, roles)
-    vetoed = gate_table.loc[gate_table["candidate_component_key"].isin(vetoed_components)]
-    assert set(vetoed["candidate_component_key"]) == vetoed_components
-    assert gate_table["candidate_has_vetoed_identity"].equals(
-        gate_table["candidate_component_key"].isin(vetoed_components)
-    )
-    # Both requested queries reach the frozen table, and both candidates that mix gold identities stay marked.
-    gate_counts = task_manifest["tables"]["gate_thresh"]["blocks"][gate]["counts"]
-    assert gate_counts["requested_queries"] == 2
-    assert int(gate_table["candidate_gold_mixed"].sum()) == gate_counts["mixed_candidate_rows"] == 2
+    assert set(task_manifest["tables"]) == {"fit_pool"}
+    fit_pool_table(task_manifest, roles)
+    assert not ledger.for_block(gate).eligibility("501-0").fit_ok
+    assert all(ledger.for_block(gate).eligibility(sid).identity_veto for sid in ("502-0", "503-0"))
 
     eps_root = tmp_path / "eps"
     eps_output = eps_root / "b_ross"
@@ -442,7 +521,8 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         "--eps-values",
         "0.38",
     )
-    assert set(pq.read_table(eps_output / "orcid_reference.parquet")["signature_id"].to_pylist()) == {"201-0", "202-0"}
+    assert set(ledger.for_block("b ross").scored()) == {"201-0", "202-0"}
+    assert json.loads((eps_output / "summary.json").read_bytes())["rows"][0]["mentions"] == 2
     reviewed_model = tmp_path / "reviewed-model"
     _run(apply_reviewed_eps, "--source-model", model, "--output-model", reviewed_model, "--eps", "0.38")
     assert load_production_model(reviewed_model).cluster_model.eps == 0.38
@@ -450,7 +530,7 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     old_evidence = load_identity_evidence(evidence)
     filenames = [
         *(evidence.parent / entry["path"] for entry in old_evidence.blocks.values()),
-        tasks / "gate_thresh.parquet",
+        gate_out / captured["path"],
     ]
     old_files = {path: sha256_file(path) for path in filenames}
     added = [
@@ -485,7 +565,16 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     assert all(appended.blocks[block] == entry for block, entry in old_evidence.blocks.items())
     readded_blocks = tmp_path / "appended-blocks.parquet"
     _build_freeze_input(evidence, source_blocks, readded_blocks)
-    common = ["--blocks", readded_blocks, "--identity-evidence", evidence, "--targets-json", targets]
+    common = [
+        "--blocks",
+        readded_blocks,
+        "--identity-evidence",
+        evidence,
+        "--targets-json",
+        targets,
+        "--holdout-exclusions",
+        history,
+    ]
     with pytest.raises(ValueError, match="prior.*--fresh"):
         _run(assign_block_roles, *common, "--output-dir", tmp_path / "unbound-freeze")
     _run(assign_block_roles, *common, "--pinned-roles-json", role_path, "--output-dir", tmp_path / "appended-freeze")
@@ -494,7 +583,7 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
     assert newer_roles.block_to_role == roles.block_to_role
     assert {path: sha256_file(path) for path in filenames} == old_files
     with pytest.raises(ValueError, match="master block role assignment"):
-        _validate_frozen_task_bindings(task_manifest, newer_roles)
+        fit_pool_table(task_manifest, newer_roles)
     raised_targets = _json(
         tmp_path / "raised-targets.json",
         {"fit_pool": 2, "eps_cal": 1, "final_test": 3},
@@ -512,6 +601,8 @@ def test_stage_zero_commands_use_one_ledger_and_production_requests(
         evidence,
         "--targets-json",
         raised_targets,
+        "--holdout-exclusions",
+        history,
         "--pinned-roles-json",
         appended_path,
         "--extra-pins-json",

@@ -12,7 +12,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from scripts.common.block_roles import normalize_block_key
+from scripts.common.block_roles import normalize_block_key, size_band
 from scripts.common.identity_ledger import (
     EVIDENCE_SHA256_FIELD,
     MentionEvidence,
@@ -31,12 +31,6 @@ SCHEMA = pa.schema(
         ("stratum", pa.string()),
     ]
 )
-GIANT_SIGNATURE_COUNT = 15_000
-
-
-def size_band(count: int) -> str:
-    """Return the intake size band for an exported signature count."""
-    return "<=1000" if count <= 1000 else "1001-15000" if count <= GIANT_SIGNATURE_COUNT else ">15000"
 
 
 def mention_counts(rows: dict[str, MentionEvidence]) -> Counter[str]:
@@ -50,10 +44,11 @@ def mention_counts(rows: dict[str, MentionEvidence]) -> Counter[str]:
     return Counter(orcid for _, _, orcid in mentions)
 
 
-def _source_splits(path: Path, blocks: set[str]) -> dict[str, str]:
+def _source_splits(path: Path, blocks: set[str], *, require_all: bool = True) -> dict[str, str]:
+    """Use normalized metadata only. Role assignment requires a split for every block."""
     parquet = pq.ParquetFile(path)
     result = {}
-    for batch in parquet.iter_batches(columns=["cluster_block_key", "split"]):
+    for batch in parquet.iter_batches(columns=["cluster_block_key", "split"], use_threads=False):
         for item in batch.to_pylist():
             block = normalize_block_key(item["cluster_block_key"])
             if block not in blocks:
@@ -61,23 +56,28 @@ def _source_splits(path: Path, blocks: set[str]) -> dict[str, str]:
             if block in result or item["split"] not in {"development", "holdout"}:
                 raise ValueError(f"Duplicate or invalid source split for {block!r}")
             result[block] = item["split"]
-    if missing := blocks - result.keys():
+    if require_all and (missing := blocks - result.keys()):
         raise ValueError(f"Source split missing for exported blocks: {sorted(missing)}")
     return result
 
 
 def _read_origins(path: Path) -> dict[str, str]:
+    """Use the explicit Slavic subcategory for the upgrade slice and broad origins elsewhere."""
     with path.open(encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         if not {"surname", "broad"}.issubset(reader.fieldnames or ()):
             raise ValueError(f"Expected surname and broad columns in {path}")
-        origins = {}
+        origins: dict[str, tuple[str, str]] = {}
         for row in reader:
             surname, broad = normalize_block_key(row["surname"]), (row["broad"] or "").strip()
-            if not surname or not broad or "|" in broad or (surname in origins and origins[surname] != broad):
+            fine = (row.get("fine") or "").strip().casefold()
+            if broad.casefold() == "eastern_european" and not fine:
+                raise ValueError(f"Missing fine origin for Eastern European surname {surname!r} in {path}")
+            origin = "slavic" if fine == "slavic" else broad
+            if not surname or not broad or "|" in broad or (surname in origins and origins[surname] != (broad, origin)):
                 raise ValueError(f"Invalid or conflicting origin for surname {surname!r} in {path}")
-            origins[surname] = broad
-        return origins
+            origins[surname] = broad, origin
+        return {surname: origin for surname, (_, origin) in origins.items()}
 
 
 def build_freeze_input(

@@ -1,3 +1,4 @@
+from argparse import Namespace
 from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -477,11 +478,11 @@ def _hui_wang_graph_arrow_dataset(
 
 def _eps_sweep_and_production_subblocks(
     arrow_dataset: ArrowDataset, monkeypatch, *, batching_threshold: int = 2
-) -> tuple[dict[str, list[str]], dict[bool, dict[str, list[str]]], dict[bool, list[dict[str, Any]]]]:
-    """Subblock one block through production and through the sweep with ORCID subblocking off and on."""
+) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, Any]]:
+    """Compare production on the supplied data with the ORCID-blind release sweep."""
     from s2and.featurizer import FeaturizationInfo
     from s2and.model import Clusterer
-    from scripts.eps.sweep_eps_on_linking_gold import _build_arrow_subblocked_block_dict
+    from scripts.eps.sweep_eps_on_linking_gold import _plan_subblocks
 
     monkeypatch.setattr(Clusterer, "_subblocking_prefix_counts", lambda self: {})
     clusterer = Clusterer(FeaturizationInfo(["year_diff"]), None, n_jobs=1, random_state=7)
@@ -497,17 +498,9 @@ def _eps_sweep_and_production_subblocks(
         batching_threshold=batching_threshold,
         cluster_seeds_require={},
     )
-    swept: dict[bool, dict[str, list[str]]] = {}
-    telemetry: dict[bool, list[dict[str, Any]]] = {}
-    for orcid in (False, True):
-        swept[orcid], telemetry[orcid] = _build_arrow_subblocked_block_dict(
-            args=SimpleNamespace(batching_threshold=batching_threshold, use_orcid_subblocking=orcid),
-            clusterer=clusterer,
-            block_dict=blocks,
-            target_signature_ids={"s1"},
-            arrow_dataset=arrow_dataset,
-        )
-    return production, swept, telemetry
+    args = Namespace(dataset="unit", batching_threshold=batching_threshold, max_subblocks=None)
+    swept, plan = _plan_subblocks(args, clusterer, blocks, {}, arrow_dataset)
+    return production, swept, plan["subblocking_telemetry"]["blocks"]["hui wang"]
 
 
 def test_rust_arrow_native_graph_subblocking_uses_arrow_evidence_and_records_telemetry(tmp_path, monkeypatch):
@@ -535,11 +528,9 @@ def test_rust_arrow_native_graph_subblocking_uses_arrow_evidence_and_records_tel
     assert telemetry["graph_fallback_stats"][0]["packed_component_count"] == 2
     production, swept, sweep_telemetry = _eps_sweep_and_production_subblocks(arrow_dataset, monkeypatch)
     arrow_dataset.close()
-    # Without ORCIDs the flag cannot matter, so both sweep settings match production.
-    for orcid in (False, True):
-        assert swept[orcid] == production
-        assert sweep_telemetry[orcid][0]["subblocking_telemetry"]["graph_fallback_native"] is True
-        assert sweep_telemetry[orcid][0]["subblocking_telemetry"]["graph_fallback_invocation_count"] == 1
+    assert swept == production
+    assert sweep_telemetry["graph_fallback_native"] is True
+    assert sweep_telemetry["graph_fallback_invocation_count"] == 1
 
 
 def test_parallel_projection_keeps_subblock_order_and_member_firsts(tmp_path: Path) -> None:
@@ -559,30 +550,8 @@ def test_parallel_projection_keeps_subblock_order_and_member_firsts(tmp_path: Pa
     assert parallel[1]["graph_fallback_invocation_count"] == 1
 
 
-def test_eps_sweep_orcid_subblocking_flag_matches_production_only_when_enabled(tmp_path, monkeypatch):
-    """A shared ORCID changes the partition, so the sweep's ORCID flag must reach the native planner."""
-    load_s2and_rust_extension()
-    shared_orcid = "0000-0002-1825-0097"
-    # Name splitting leaves s1 apart from s3 and s4. The ORCID repair merges whole subblocks only within the cap.
-    arrow_dataset = _hui_wang_graph_arrow_dataset(
-        tmp_path,
-        first_names=("hui", "hao", "hong", "hong"),
-        orcids=(shared_orcid, None, shared_orcid, None),
-    )
-    production, swept, _telemetry = _eps_sweep_and_production_subblocks(
-        arrow_dataset, monkeypatch, batching_threshold=3
-    )
-    arrow_dataset.close()
-
-    partitions = {orcid: {frozenset(members) for members in subblocks.values()} for orcid, subblocks in swept.items()}
-    assert not any({"s1", "s3"} <= members for members in partitions[False]), partitions
-    assert frozenset({"s1", "s3", "s4"}) in partitions[True], partitions
-    assert swept[True] == production
-    assert swept[False] != production
-
-
-def test_eps_sweep_orcid_free_copy_plans_like_hidden_orcid_sweep(tmp_path, monkeypatch):
-    """Production always repairs by ORCID; on the ORCID-free copy that equals the sweep's hidden-ORCID plan."""
+def test_eps_sweep_plans_like_production_on_orcid_free_copy(tmp_path, monkeypatch):
+    """Use an identifier that would otherwise repair the partition across name groups."""
     from scripts.common.orcid_free_arrow import write_orcid_free_dataset
 
     load_s2and_rust_extension()
@@ -594,8 +563,10 @@ def test_eps_sweep_orcid_free_copy_plans_like_hidden_orcid_sweep(tmp_path, monke
         first_names=("hui", "hao", "hong", "hong"),
         orcids=(shared_orcid, None, shared_orcid, None),
     )
-    _production, swept, _telemetry = _eps_sweep_and_production_subblocks(source, monkeypatch, batching_threshold=3)
+    production, swept, _ = _eps_sweep_and_production_subblocks(source, monkeypatch, batching_threshold=3)
     source.close()
+    assert {"s1", "s3", "s4"} in [set(members) for members in production.values()]
+    assert not any({"s1", "s3"} <= set(members) for members in swept.values())
 
     copy_root = write_orcid_free_dataset(source_root, tmp_path / "copy")
     with (
@@ -610,7 +581,7 @@ def test_eps_sweep_orcid_free_copy_plans_like_hidden_orcid_sweep(tmp_path, monke
     copy = ArrowDataset.open(copy_root, require_specter=True)
     production_on_copy, _, _ = _eps_sweep_and_production_subblocks(copy, monkeypatch, batching_threshold=3)
     copy.close()
-    assert production_on_copy == swept[False]
+    assert production_on_copy == swept
     # A retry reuses the copy of the same source and refuses a copy of another source.
     assert write_orcid_free_dataset(source_root, tmp_path / "copy") == copy_root
     other_root = tmp_path / "other"

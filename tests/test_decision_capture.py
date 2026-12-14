@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +11,6 @@ import pytest
 from s2and.incremental_linking import production, runtime
 from s2and.incremental_linking.gate_buckets import QueryView
 from s2and.incremental_linking.seed_assignment import LinkPriority
-from scripts.judging import judged_bank
 from scripts.judging.decision_capture import DecisionCapture, targets_match
 from tests.test_incremental_linking_runtime import (
     StaticArtifact,
@@ -20,7 +18,6 @@ from tests.test_incremental_linking_runtime import (
     _promoted_gate_config,
     _row_only_candidate_batch,
 )
-from tests.test_review_packets import frozen_snapshot as frozen_snapshot
 
 pytestmark = pytest.mark.tooling
 
@@ -29,9 +26,7 @@ def _sid(number: int) -> str:
     return f"visibleq:s{number}"
 
 
-def test_capture_final_decisions_and_build_package(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frozen_snapshot: Path
-) -> None:
+def test_capture_final_decisions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Replay two attachment passes with window-local indices and fixed scores."""
     initial_seeds = {_sid(2): "a", _sid(3): "b", _sid(4): "c"}
     windows = {
@@ -167,27 +162,8 @@ def test_capture_final_decisions_and_build_package(
     assert by_id[_sid(12)]["target_seed_signature_ids"] == [_sid(6)]
     assert targets_match(first_link["target_seed_signature_ids"], later_link["target_seed_signature_ids"])
 
-    strata = tmp_path / "strata.json"
-    strata.write_text(
-        json.dumps(
-            {"package": "capture-fixture", "seed": 42, "quotas": {"full": 1, "initial_only": 3}, "controls": {}}
-        ),
-        encoding="utf-8",
-    )
-    key = tmp_path / "private/key.json"
-    judged_bank.build_package(
-        captured=capture_dir,
-        strata=strata,
-        bank=tmp_path / "bank",
-        output_dir=tmp_path / "blind",
-        key_path=key,
-        snapshot=frozen_snapshot,
-    )
-    items = json.loads(key.read_text(encoding="utf-8"))["items"].values()
-    assert {item["query_signature_id"] for item in items} == {_sid(n) for n in (1, 10, 11, 12)}
-    abstention = next(item for item in items if item["query_signature_id"] == _sid(10))
-    assert abstention["target_signature_ids"] == [_sid(3)]
-    assert abstention["score"] == 0.30
+    assert by_id[_sid(10)]["candidate_signature_ids"] == [_sid(3)]
+    assert by_id[_sid(10)]["chosen_probability"] == 0.30
 
 
 def test_targets_match_on_seed_members() -> None:
@@ -195,24 +171,3 @@ def test_targets_match_on_seed_members() -> None:
     assert not targets_match(("seed-a",), ("seed-b",))
     assert not targets_match(("seed-a",), None)
     assert not targets_match((), ())
-
-
-def test_capture_replays_only_the_explicit_eps(tmp_path: Path) -> None:
-    # A model EPS inside the default grid range used to add a second replay into the same capture files.
-    from scripts.eps import sweep_eps_on_linking_gold as sweep
-
-    base = [
-        "--dataset",
-        "d",
-        "--arrow-root",
-        str(tmp_path),
-        "--model-path",
-        str(tmp_path),
-        "--block-role-assignments",
-        str(tmp_path / "roles.json"),
-    ]
-    base += ["--batching-threshold", "15000", "--eps-values", "0.38"]
-    capture = sweep.parse_args([*base, "--route", "production", "--capture-dir", str(tmp_path / "capture")])
-    sweep._validate_args(capture)
-    assert sweep._eps_values(capture, 0.45) == [0.38]
-    assert sweep._eps_values(sweep.parse_args(base), 0.45) == [0.38, 0.45]

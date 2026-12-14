@@ -20,11 +20,11 @@ from s2and.production_model import load_production_model, pairwise_bundle_bindin
 from s2and.production_training_contract import load_packaged_artifact_authority
 from scripts.common.arrow_roots import relative_artifact_path
 from scripts.common.stage0_invariants import fit_pool_task_content_digest
-from scripts.eps.apply_reviewed_eps import apply_reviewed_eps
 from scripts.linker import build_linker_inputs, train_linker_and_finalize
 from scripts.linker.build_linker_task_tables import build_linker_task_tables
 from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
 from tests.stage0_world import build_stage0_world
+from tests.test_giant_eps_release import stamp_test_model
 from tests.test_production_model import _write_synthetic_linker
 
 pytestmark = pytest.mark.tooling
@@ -165,7 +165,7 @@ def test_complete_bundle_refit_binds_minimal_tasks(tmp_path: Path, monkeypatch: 
     assert json.loads((model / marker).read_bytes()) == {"provisional_cutoffs": True}
     stamped = tmp_path / "stamped" / source.name
     eps = json.loads((model / "clusterer.json").read_bytes())["cluster_model"]["eps"]
-    apply_reviewed_eps(model, stamped, eps, gate_cutoffs=(0.63, 0.81))
+    stamp_test_model(model, stamped, eps, (0.63, 0.81))
     assert not (stamped / marker).exists()
     # A public refit of the reviewed bundle with its own target and cutoffs needs no new review.
     public_args = Namespace(**(vars(args) | {"pairwise_model_path": stamped, "output_dir": tmp_path / "public"}))

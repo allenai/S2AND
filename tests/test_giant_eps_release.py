@@ -7,33 +7,27 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
-import pandas as pd
 import pyarrow as pa
 import pytest
 
+from s2and._atomic_io import replace_json
 from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
-from s2and.metrics import b3_precision_recall_fscore
+from s2and.metrics import author_b3_metrics, b3_precision_recall_fscore
 from s2and.production_bundle import finalize_production_bundle
 from s2and.production_model import canonical_artifact_hashes, load_production_model
 from s2and.rust_calls import get_constraint_labels_index_arrays_rust
+from scripts.common.block_roles import ROLE_SHA256_FIELD, assignment_digest
 from scripts.eps import apply_reviewed_eps as apply_reviewed_eps_module
-from scripts.eps import orcid_b3, plot_b3_eps_sweeps, sweep_eps_on_linking_gold
+from scripts.eps import sweep_eps_on_linking_gold
 from scripts.eps.apply_reviewed_eps import apply_reviewed_eps
-from scripts.eps.sweep_curves import (
-    DISTANCE_POLICY_VERSION,
-    SINGLETON_INCLUSIVE_CURVE,
-    read_sweep_curve,
-    write_json,
-)
+from scripts.eps.clustering_metrics import block_score
 from tests.helpers import write_arrow_tables_bundle, write_test_arrow_artifact_manifest
 from tests.promoted_linking_helpers import write_synthetic_pairwise_bundle
 from tests.raw_arrow_helpers import base_arrow_paths
 from tests.test_production_model import _write_synthetic_linker
 
 pytestmark = pytest.mark.tooling
-
-_SCORES = "eps_b3.tsv"
 
 
 def _complete_model(tmp_path: Path, *, name_counts_index_root: Path | None = None) -> Path:
@@ -65,65 +59,77 @@ def _read_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_bytes())
 
 
-def _review_args(tmp_path: Path, source: Path, *extra: str, eps: str = "0.65") -> list[str]:
-    return [
-        f"--source-model={source}",
-        f"--output-model={tmp_path / 'output'}",
-        f"--eps={eps}",
-        *extra,
-    ]
-
-
-def _sweep_args(root: Path, output: Path, *extra: str, model: str = "model") -> list[str]:
-    return [
-        "--dataset=unit",
-        "--block-role-assignments=roles.json",
-        f"--arrow-root={root}",
-        f"--model-path={model}",
-        "--batching-threshold=15000",
-        f"--output-dir={output}",
-        *extra,
-    ]
-
-
-def _write_scores(path: Path, *, precision: list[float], recall: list[float], f1: list[float]) -> None:
-    pd.DataFrame(
+def synthetic_final_decision(model: Path, roles: Path) -> Path:
+    """Provide a private approval fixture for testing bundle projection in isolation."""
+    path = model.parent / "synthetic-final-decision.json"
+    replace_json(
+        path,
         {
-            "eps": [0.55, 0.65],
-            "precision": precision,
-            "recall": recall,
-            "f1": f1,
-            "reference_coverage": 1,
-            "reference_signatures": 2,
-            "scored_signatures": 2,
-        }
-    ).to_csv(path, sep="\t", index=False)
+            "status": "CLEAR",
+            "role": "final_test",
+            "linker_supported": True,
+            "reviewed_profiles": 0,
+            "delta_u_pts": 0.0,
+            "model_manifest_sha256": sha256_file(model / "manifest.json"),
+            ROLE_SHA256_FIELD: assignment_digest(roles),
+        },
+    )
+    return path
 
 
-def _update_summary(dataset: Path, field: str, filename: str) -> None:
-    path = dataset / "summary.json"
-    summary = _read_json(path) if path.exists() else {}
-    write_json(path, summary | {field: sha256_file(dataset / filename)})
-
-
-def _update_curve_plan(dataset: Path, plan: dict[str, Any]) -> None:
-    write_json(dataset / "plan.json", plan)
-    _update_summary(dataset, "plan_sha256", "plan.json")
+def stamp_test_model(source: Path, output: Path, eps: float, cutoffs: tuple[float, float]) -> None:
+    """Simulate two independent review receipts for the downstream packaging fixtures."""
+    directory = output.with_name(output.name + "-review")
+    directory.mkdir(parents=True)
+    gated = directory / source.name
+    result = directory / "cutoffs.json"
+    shared = {
+        "study": "cutoff",
+        "role": "gate_thresh",
+        "eps": eps,
+        "round": 1,
+        "frame_sha256": {"full": "f" * 64, "initial_only": "a" * 64},
+    }
+    replace_json(
+        result,
+        {
+            **shared,
+            "status": "ready",
+            "model_manifest_sha256": sha256_file(source / "manifest.json"),
+            "cutoffs": {"full": cutoffs[0], "initial_only": cutoffs[1]},
+        },
+    )
+    apply_reviewed_eps(source, gated, cutoff_study=result)
+    assert (gated / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").exists()
+    stable = directory / "stable.json"
+    replace_json(
+        stable,
+        {
+            **shared,
+            "status": "stable",
+            "model_manifest_sha256": sha256_file(gated / "manifest.json"),
+            "changed_views": [],
+            "previous_sha256": sha256_file(result),
+        },
+    )
+    apply_reviewed_eps_module.main(
+        ["--source-model", str(gated), "--output-model", str(output), "--stable-frame", str(stable)]
+    )
 
 
 def test_orcid_b3_matches_standard_metric_and_retains_boundary_splits() -> None:
     reference = {"a": "one", "b": "one", "c": "two", "d": "two"}
     assignments = {"a": "left", "b": "right", "c": "left", "d": "left", "unknown": "left"}
-    result = orcid_b3.score_assignments(reference, assignments, 0.65)
+    result = author_b3_metrics(block_score(reference, assignments, {}))
     expected = b3_precision_recall_fscore(
         {"one": ["a", "b"], "two": ["c", "d"]}, {"left": ["a", "c", "d"], "right": ["b"]}
     )[3]
     precision = np.mean([row[0] for row in expected.values()])
     recall = np.mean([row[1] for row in expected.values()])
-    assert result["precision"] == pytest.approx(precision)
-    assert result["recall"] == pytest.approx(recall)
-    assert result["f1"] == pytest.approx(2 * precision * recall / (precision + recall))
-    assert result["reference_coverage"] == 1
+    assert result["b3_precision"] == pytest.approx(precision)
+    assert result["b3_recall"] == pytest.approx(recall)
+    assert result["b3_f1"] == pytest.approx(2 * precision * recall / (precision + recall))
+    assert result["mentions"] == len(reference)
 
 
 def _raw_signatures(root: Path) -> tuple[dict[str, str], pa.Table]:
@@ -145,52 +151,15 @@ def test_native_eps_featurizer_hides_orcid_ids(tmp_path: Path) -> None:
         row["author_orcid"] = "0000-0002-1694-233X"
     _write_raw_signatures(root, raw, pa.Table.from_pylist(rows, schema=table.schema))
     with ArrowDataset.open(root) as dataset:
-        labels = []
-        for suppress in (False, True):
-            featurizer = sweep_eps_on_linking_gold._build_arrow_featurizer(
-                SimpleNamespace(n_jobs=1, suppress_orcid=suppress), dataset, ["q1", "s1"]
-            )
-            labels.append(
-                get_constraint_labels_index_arrays_rust(
-                    np.array([0], dtype=np.uint32),
-                    np.array([1], dtype=np.uint32),
-                    featurizer=featurizer,
-                    suppress_orcid=False,
-                )[0]
-            )
-    assert np.isfinite(labels[0])
-    assert np.isnan(labels[1])
-
-
-@pytest.fixture
-def curve(tmp_path: Path) -> Path:
-    dataset = tmp_path / "curves" / "unit"
-    dataset.mkdir(parents=True)
-    _update_curve_plan(
-        dataset,
-        {
-            "dataset": "unit",
-            "score_mode": "orcid-b3",
-            "distance_policy_version": DISTANCE_POLICY_VERSION,
-            "eps_values": [0.55, 0.65],
-        },
-    )
-    _write_scores(dataset / _SCORES, precision=[1, 0.8], recall=[0.8, 1], f1=[8 / 9, 8 / 9])
-    _write_scores(dataset / SINGLETON_INCLUSIVE_CURVE, precision=[0.9, 0.7], recall=[0.8, 1], f1=[0.85, 0.82])
-    _update_summary(dataset, "score_sha256", _SCORES)
-    _update_summary(dataset, "singleton_inclusive_score_sha256", SINGLETON_INCLUSIVE_CURVE)
-    return dataset
-
-
-def test_completed_curve_rejects_stale_scores(curve: Path) -> None:
-    path = curve / _SCORES
-    pd.read_csv(path, sep="\t").iloc[:1].to_csv(path, sep="\t", index=False)
-
-    with pytest.raises(ValueError, match="^The EPS scores change after completion: unit$"):
-        read_sweep_curve(curve.parent, "unit")
-    _update_summary(curve, "score_sha256", _SCORES)
-    with pytest.raises(ValueError, match="^Incomplete EPS curve: unit$"):
-        plot_b3_eps_sweeps.plot(curve.parent, ["unit"], curve.parent / "plot.png")
+        featurizer = sweep_eps_on_linking_gold._build_arrow_featurizer(SimpleNamespace(n_jobs=1), dataset, ["q1", "s1"])
+        # Even a consumer requesting ORCID constraints cannot recover the deposited identity.
+        label = get_constraint_labels_index_arrays_rust(
+            np.array([0], dtype=np.uint32),
+            np.array([1], dtype=np.uint32),
+            featurizer=featurizer,
+            suppress_orcid=False,
+        )[0]
+    assert np.isnan(label)
 
 
 def _changed_files(source: Path, output: Path) -> set[str]:
@@ -220,33 +189,14 @@ def test_owner_review_can_set_the_close_pair_bonus_and_release_version(tmp_path:
     assert load_production_model(complete_model).cluster_model.close_pair_bonus == 0.0
 
 
-def test_completed_output_cannot_be_rebound_by_dry_run(curve: Path) -> None:
-    plan = curve / "plan.json"
-    before = plan.read_bytes()
-    args = sweep_eps_on_linking_gold.parse_args(_sweep_args(Path("absent"), curve, "--dry-run", model="absent"))
-    with pytest.raises(
-        FileExistsError, match="^Use a fresh sweep output; reuse --distance-cache-dir for unchanged distances$"
-    ):
-        sweep_eps_on_linking_gold.run(args)
-    assert plan.read_bytes() == before
-
-
-def test_manual_curve_reader_rejects_hash_valid_old_distance_policy(curve: Path) -> None:
-    plan = _read_json(curve / "plan.json")
-    _update_curve_plan(curve, plan | {"distance_policy_version": DISTANCE_POLICY_VERSION - 1})
-    with pytest.raises(ValueError, match="^The EPS sweep for 'unit' uses another distance policy$"):
-        read_sweep_curve(curve.parent, "unit")
-
-
 def test_internal_review_stamps_gate_cutoffs_and_keeps_the_ranker(
     tmp_path: Path, complete_model: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     output = tmp_path / "output"
-    # Reviewed cutoffs replace provisional ones, so the stamped bundle must drop the do-not-ship marker.
     (complete_model / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").write_text("{}", encoding="utf-8")
-    apply_reviewed_eps_module.main(
-        _review_args(tmp_path, complete_model, "--gate-cutoffs", "0.702", "0.792", eps="0.38")
-    )
+    with pytest.raises(ValueError):
+        apply_reviewed_eps(complete_model, output, 0.38)
+    stamp_test_model(complete_model, output, 0.38, (0.702, 0.792))
     assert not (output / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").exists()
     (complete_model / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").unlink()
     assert _changed_files(complete_model, output) == {
@@ -256,9 +206,12 @@ def test_internal_review_stamps_gate_cutoffs_and_keeps_the_ranker(
     }
     gate = _read_json(output / "incremental_linker/metadata.json")["gate_config"]
     assert gate["training_summary"] == {"t_full": 0.702, "t_init": 0.792}
-    assert load_production_model(output).cluster_model.eps == 0.38
+    reviewed = load_production_model(output)
+    assert reviewed.cluster_model.eps == 0.38
+    assert sweep_eps_on_linking_gold._distance_model_digest(
+        complete_model, load_production_model(complete_model)
+    ) == sweep_eps_on_linking_gold._distance_model_digest(output, reviewed)
     summary = json.loads(capsys.readouterr().out)
-    assert summary["gate_cutoffs"] == [0.702, 0.792]
     assert summary["cleared_provisional_cutoffs_marker"] is True
 
 

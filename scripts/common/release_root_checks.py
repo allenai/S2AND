@@ -16,8 +16,8 @@ from s2and.production_training_contract import ModelPlan, load_model_plan, load_
 from scripts.common.arrow_roots import read_json_object, resolved_manifest_artifact_path
 from scripts.common.block_roles import load_block_roles
 from scripts.common.stage0_invariants import (
+    fit_pool_table,
     fit_pool_task_content_digest,
-    require_fit_pool_coverage,
     require_linker_task_binding,
 )
 from scripts.common.unknown_signatures import resolve_unknown_signature_sidecar
@@ -150,11 +150,10 @@ def _validate_linker(root: Path, index_digest: str) -> tuple[dict[str, Any], str
     tasks = linker / "tasks"
     manifest = read_json_object(tasks / "manifest.json")
     binding = require_linker_task_binding(manifest, index_sha256=index_digest)
-    table = manifest["tables"]["fit_pool"]
     roles = load_block_roles(linker / "freeze/assignments.json", allow_fit_pool_projection=True)
     if not roles.projected:
         raise ValueError("Published linker tasks require a fit_pool role projection")
-    require_fit_pool_coverage(roles, table["blocks"])
+    table = fit_pool_table(manifest, roles)
     for block, spec in table["blocks"].items():
         if _open_arrow(tasks / spec["arrow_dir"]) != spec["arrow_generation_id"]:
             raise ValueError(f"Frozen linker Arrow generation changed for {block!r}")

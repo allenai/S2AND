@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -284,6 +284,13 @@ def predict_eps_grid_from_rust_featurizer(
         ValueError: If the featurizer carries required cluster seeds. Precomputed
             distances do not hold them, as in ``predict_from_rust_featurizer``.
     """
+    return self.predict_eps_grid(
+        block_dict, _eps_grid_dataset(rust_featurizer), dists, eps_grid, small_block_signatures=small_block_signatures
+    )
+
+
+def _eps_grid_dataset(rust_featurizer: object) -> ANDData:
+    """Build the seed-free proxy shared by public and release grid prediction."""
     if _cluster_seeds_require_from_rust_featurizer(rust_featurizer):
         raise ValueError(
             "cluster_seeds_require cannot be used with precomputed dists because require pairs "
@@ -295,9 +302,7 @@ def predict_eps_grid_from_rust_featurizer(
         signatures={},
         rust_featurizer=rust_featurizer,
     )
-    return self.predict_eps_grid(
-        block_dict, cast(ANDData, proxy_dataset), dists, eps_grid, small_block_signatures=small_block_signatures
-    )
+    return cast(ANDData, proxy_dataset)
 
 
 def predict_eps_grid(
@@ -333,6 +338,38 @@ def predict_eps_grid(
         The signatures in block order, and per EPS one cluster id per
         signature. Ids are unique across blocks.
     """
+    signatures: list[str] = []
+    ids_by_eps: dict[float, list[np.ndarray]] = {float(eps): [] for eps in eps_grid}
+    for key in block_dict:
+        if key not in dists:
+            raise KeyError(f"Missing precomputed distance matrix for block '{key}'")
+    for key, cuts in _block_labels_for_eps_grid(
+        self, block_dict, dataset, dists.__getitem__, eps_grid, small_block_signatures=small_block_signatures
+    ):
+        offset = len(signatures)
+        signatures.extend(block_dict[key])
+        for eps, labels in cuts.items():
+            _, block_ids = np.unique(labels, return_inverse=True)
+            ids_by_eps[eps].append(offset + block_ids.astype(np.int64))
+    return signatures, {
+        eps: np.concatenate(ids) if ids else np.zeros(0, dtype=np.int64) for eps, ids in ids_by_eps.items()
+    }
+
+
+def _block_labels_for_eps_grid(
+    self: Clusterer,
+    block_dict: dict[str, list[str]],
+    dataset: ANDData,
+    load_distances: Callable[[str], np.ndarray],
+    eps_grid: Sequence[float],
+    *,
+    small_block_signatures: frozenset[str] | None,
+) -> Iterator[tuple[str, dict[float, np.ndarray]]]:
+    """Yield original production labels before the public grid makes IDs unique across blocks.
+
+    Attachment ranks candidates by component key on ties. Renumbering even an
+    identical bulk partition can therefore change the final assignment.
+    """
     if self.cluster_model.input_as_observation_matrix or _prediction_cluster_model_params(self, None) is not None:
         raise ValueError("predict_eps_grid needs a FastCluster over condensed distances and no prediction params")
     prediction_state = _prediction_state_from_dataset(dataset)
@@ -346,25 +383,16 @@ def predict_eps_grid(
         getattr(self.cluster_model, "large_merge_eps", None),
         getattr(self.cluster_model, "large_merge_min_size", None),
     )
-    signatures: list[str] = []
-    ids_by_eps: dict[float, list[np.ndarray]] = {float(eps): [] for eps in eps_grid}
-    next_id = 0
+    cuts = list(dict.fromkeys(map(float, eps_grid)))
     for block_key, block_signatures in block_dict.items():
-        # predict requires a matrix for every block, even a single signature's.
-        if block_key not in dists:
-            raise KeyError(f"Missing precomputed distance matrix for block '{block_key}'")
-        signatures.extend(block_signatures)
         if len(block_signatures) < 2:
-            for ids in ids_by_eps.values():
-                ids.append(np.arange(next_id, next_id + len(block_signatures), dtype=np.int64))
-            next_id += len(block_signatures)
+            yield block_key, {eps: np.zeros(len(block_signatures), dtype=np.int64) for eps in cuts}
             continue
         cluster_model = clone_cluster_model(self.cluster_model)
         # predict clusters reused matrices with preserve_input=True; so does this.
         cluster_model.set_params(preserve_input=True)
-        block_distances = dists[block_key]
+        block_distances = load_distances(block_key)
         linkage_matrix = np.ascontiguousarray(cluster_model.linkage_matrix(block_distances), dtype=np.float64)
-        block_width = len(block_signatures)
         # The matrix is preserved, so one copy of its codes serves the corrections at every EPS.
         block_codes = (
             None
@@ -372,7 +400,8 @@ def predict_eps_grid(
             else corrections.codes_for(block_signatures, np.asarray(block_distances), resolve_n_jobs(self.n_jobs))
         )
         del block_distances
-        for eps, ids in ids_by_eps.items():
+        by_eps = {}
+        for eps in cuts:
             cut = cut_linkage(
                 linkage_matrix,
                 eps,
@@ -397,12 +426,8 @@ def predict_eps_grid(
                     split_seed_groups=split_seed_groups,
                     block_key=block_key,
                 )
-            _, block_ids = np.unique(np.asarray(labels), return_inverse=True)
-            ids.append(next_id + block_ids.astype(np.int64))
-        next_id += block_width
-    return signatures, {
-        eps: np.concatenate(ids) if ids else np.zeros(0, dtype=np.int64) for eps, ids in ids_by_eps.items()
-    }
+            by_eps[eps] = np.asarray(labels)
+        yield block_key, by_eps
 
 
 def predict_helper(

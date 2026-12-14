@@ -25,8 +25,31 @@ def assignment_digest(path: Path) -> str:
 
 FINAL_TEST_ROLE = "final_test"
 VALID_ROLES = ("fit_pool", "eps_cal", "gate_thresh", "dev_test", FINAL_TEST_ROLE)
+GIANT_SIGNATURE_COUNT = 15_000
+BANDS = ("<=1000", "1001-15000", ">15000")
 FIT_POOL_PROJECTION_VERSION = 3
+PERMANENT_EXCLUDED_BLOCKS = frozenset({"f matsen"})
+LEGACY_DEV_TEST_BLOCKS = frozenset(
+    {
+        "a ferrari",
+        "a khan",
+        "a kruk",
+        "a silva",
+        "h wang",
+        "j smith",
+        "p wojciechowski",
+        "s feldman",
+        "s gupta",
+        "s lee",
+        "s park",
+    }
+)
 _WHITESPACE_OR_UNDERSCORE = re.compile(r"[\s_]+")
+
+
+def size_band(count: int) -> str:
+    """Classify the full request consistently from allocation through final scoring."""
+    return BANDS[0] if count <= 1000 else BANDS[1] if count <= GIANT_SIGNATURE_COUNT else BANDS[2]
 
 
 def normalize_block_key(value: str | None) -> str:
@@ -61,6 +84,8 @@ class BlockRoles:
     gate_block_orcids: dict[str, frozenset[str]] = field(default_factory=dict)
     pairwise_validation_blocks: frozenset[str] = frozenset()
     projected: bool = False
+    holdout_exclusions_sha256: str | None = None
+    block_strata: dict[str, str] = field(default_factory=dict)
 
     def _require_full_roles(self) -> None:
         if self.projected:
@@ -118,14 +143,6 @@ class BlockRoles:
             raise ValueError(f"Block {block_key!r} is absent from the frozen role assignments")
         return self.block_to_role[key]
 
-    def scores(self, block_key: str, orcid: str) -> bool:
-        """Return whether a normalized ORCID can score in the assigned block."""
-        self._require_full_roles()
-        role = self.role_for(block_key)
-        if orcid not in self.block_orcids[normalize_block_key(block_key)]:
-            raise ValueError(f"ORCID {orcid!r} is absent from frozen block {block_key!r}")
-        return self.identity_roles[orcid] == {role}
-
 
 def load_block_roles(path: Path, *, allow_fit_pool_projection: bool = False) -> BlockRoles:
     """Load frozen assignments, with explicit opt-in for public fit-pool projections."""
@@ -146,6 +163,9 @@ def load_block_roles(path: Path, *, allow_fit_pool_projection: bool = False) -> 
             key = normalize_block_key(block) if isinstance(block, str) else ""
             if not key or key in by_block:
                 raise ValueError(f"Empty or duplicate block {block!r} in role manifest {path}")
+            # Apply current exposure rules even to earlier masters and fit-pool projections.
+            if key in PERMANENT_EXCLUDED_BLOCKS or (key in LEGACY_DEV_TEST_BLOCKS and role != "dev_test"):
+                raise ValueError(f"Exposed block {key!r} cannot be assigned to {role!r} in {path}")
             by_block[key] = role
     if "block_to_role" in payload and payload["block_to_role"] != by_block:
         raise ValueError(f"Inconsistent block_to_role and roles in {path}")
@@ -230,6 +250,8 @@ def load_block_roles(path: Path, *, allow_fit_pool_projection: bool = False) -> 
         payload.get("excluded_orcid_groups_sha256") if bound else None,
         gate_block_orcids,
         frozenset(cast(list[str], validation)),
+        holdout_exclusions_sha256=payload.get("verification", {}).get("holdout_exclusions_sha256"),
+        block_strata=payload.get("verification", {}).get("block_strata", {}),
     )
     result.require_current_exclusions()
     return result

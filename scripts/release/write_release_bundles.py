@@ -26,10 +26,16 @@ from s2and.arrow_schema import _contract_tables  # noqa: E402
 from s2and.production_bundle_contract import COMPLETE_BUNDLE_KIND, infer_bundle_kind  # noqa: E402
 from s2and.production_training_contract import ModelPlan, load_model_plan  # noqa: E402
 from scripts.common.arrow_roots import read_json_object, write_root_manifest  # noqa: E402
-from scripts.common.block_roles import FIT_POOL_PROJECTION_VERSION, load_block_roles  # noqa: E402
+from scripts.common.block_roles import (  # noqa: E402
+    FIT_POOL_PROJECTION_VERSION,
+    ROLE_SHA256_FIELD,
+    assignment_digest,
+    load_block_roles,
+)
 from scripts.common.email_redaction import scan_tree_for_plaintext_emails  # noqa: E402
 from scripts.common.identity_ledger import INTAKE_SOURCE_RECORD  # noqa: E402
 from scripts.common.plan_datasets import permission_digests  # noqa: E402
+from scripts.common.release_evidence import require_clear  # noqa: E402
 from scripts.common.release_root_checks import (  # noqa: E402
     INDEX_FILES,
     arrow_release_files,
@@ -38,7 +44,11 @@ from scripts.common.release_root_checks import (  # noqa: E402
     release_name,
     validate_release_root,
 )
-from scripts.common.stage0_invariants import require_fit_pool_coverage, require_linker_task_binding  # noqa: E402
+from scripts.common.stage0_invariants import (  # noqa: E402
+    PROVISIONAL_CUTOFFS_MARKER,
+    fit_pool_table,
+    require_linker_task_binding,
+)
 
 _WINDOWS_NOT_SAME_DEVICE = 17
 
@@ -67,10 +77,6 @@ def _place_pairwise(data: Path, dataset: Path, plan: ModelPlan) -> None:
 
 
 def _place_model(source: Path, target: Path) -> None:
-    if (source / "SMOKE_MODE_DO_NOT_SHIP.json").exists():
-        raise ValueError("Cannot publish a model marked SMOKE_MODE_DO_NOT_SHIP")
-    if (source / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").exists():
-        raise ValueError("Cannot publish a model marked PROVISIONAL_CUTOFFS_DO_NOT_SHIP")
     manifest = source / "manifest.json"
     hashes = read_json_object(manifest)["sha256"]
     if infer_bundle_kind(hashes) != COMPLETE_BUNDLE_KIND:
@@ -100,12 +106,8 @@ def _place_linker(
 ) -> None:
     manifest = read_json_object(tasks_path)
     roles = load_block_roles(assignments)
-    table = manifest["tables"]["fit_pool"]
+    table = fit_pool_table(manifest, roles)
     blocks = table["blocks"]
-    require_fit_pool_coverage(roles, blocks)
-    if roles.evidence_sha256 is None:
-        raise ValueError("Publishing linker tasks requires ledger-backed block roles")
-    roles.require_assignment(manifest, context="Frozen linker tasks")
     index = data / "name_counts_index"
     index_digest = sha256_file(index / "manifest.json")
     binding = require_linker_task_binding(manifest, index_sha256=index_digest)
@@ -181,6 +183,7 @@ def write_release_bundles(
     model: Path | None = None,
     linker_tasks: Path | None = None,
     block_role_assignments: Path | None = None,
+    decision: Path | None = None,
 ) -> dict[str, Any]:
     """Stage immutable release inputs, verify the merged view, and publish atomically.
 
@@ -190,6 +193,7 @@ def write_release_bundles(
         model: Complete production model directory.
         linker_tasks: Private manifest whose fit pool is projected into the release.
         block_role_assignments: Full frozen assignments used to build the tasks.
+        decision: Private final approval for a complete 1.5 model, never included in either bundle.
     """
     if linker_tasks is not None and (model is None or block_role_assignments is None):
         raise ValueError("--linker-tasks requires --model and --block-role-assignments")
@@ -197,6 +201,8 @@ def write_release_bundles(
         raise ValueError("--block-role-assignments requires --linker-tasks")
     if model is not None and linker_tasks is None:
         raise ValueError("Publishing a complete model requires --linker-tasks and --block-role-assignments")
+    if decision is not None and model is None:
+        raise ValueError("--decision requires --model")
     data = data_root.resolve()
     if output_root.exists() or output_root.is_symlink():
         raise FileExistsError(output_root)
@@ -204,6 +210,19 @@ def write_release_bundles(
     final.parent.mkdir(parents=True, exist_ok=True)
     plan = load_model_plan(data / "pairwise/model_plan.json")
     version = plan.release_version
+    if model is not None:
+        if (model / "SMOKE_MODE_DO_NOT_SHIP.json").exists():
+            raise ValueError("Cannot publish a model marked SMOKE_MODE_DO_NOT_SHIP")
+        if (model / PROVISIONAL_CUTOFFS_MARKER).exists():
+            raise ValueError("Cannot publish a model marked PROVISIONAL_CUTOFFS_DO_NOT_SHIP")
+        if version == "1.5" or decision is not None:
+            assert block_role_assignments is not None
+            require_clear(
+                decision,
+                "final_test",
+                sha256_file(model / "manifest.json"),
+                {ROLE_SHA256_FIELD: assignment_digest(block_role_assignments)},
+            )
     with tempfile.TemporaryDirectory(dir=final.parent, prefix=f".{final.name}.staging-") as temporary:
         staging = Path(temporary) / "release"
         dataset, inference = staging / "dataset", staging / "inference"
@@ -257,6 +276,7 @@ def main(argv: list[str] | None = None) -> None:
         "--data-root", type=Path, required=True, help="Work root with benchmarks, pairwise, and name_counts_index."
     )
     parser.add_argument("--output-root", type=Path, required=True, help="New directory for the two release bundles.")
+    parser.add_argument("--decision", type=Path, help="Private final decision for the 1.5 candidate.")
     parser.add_argument("--model", type=Path, help="Complete production model directory.")
     parser.add_argument("--linker-tasks", type=Path, help="Private linker_tasks.json to project to its fit pool.")
     parser.add_argument("--block-role-assignments", type=Path, help="Full frozen assignments used to build the tasks.")

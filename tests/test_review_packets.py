@@ -1,85 +1,55 @@
+"""The judge sees sanitized paper fields only."""
+
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
-
-import pyarrow as pa
 import pytest
 
-from scripts.common.arrow_roots import write_root_manifest
-from scripts.judging.review_packets import sanitize_paper_item, validate_blind_packet_records
-from tests.helpers import write_arrow_tables_bundle
+from scripts.judging.review_packets import _display_byline, render_author_pair_package, sanitize_paper_item
 
 pytestmark = pytest.mark.tooling
-_ORCID_FINDING = "ORCID pattern found in blind packet text"
-_EMAIL_FINDING = "plaintext email found in blind packet text"
 
 
-def _paper(idx: int) -> dict[str, Any]:
-    # The title and abstract carry an email and an ORCID that displays must scrub.
-    return {
-        "signature_id": f"visibleq:s{idx}",
-        "paper_id": f"visiblep:p{idx}",
-        "title": f"Paper {idx} contact a@b.edu",
-        "abstract": f"Abstract {idx} ORCID 000000021694233X",
-        "venue": "NeurIPS",
-        "year": 2020 + (idx % 5),
-        "author_name": f"A. Author{idx}",
-        "affiliations": ["Univ"],
-    }
+def test_consortium_byline_keeps_author_neighborhood_and_marks_gaps() -> None:
+    # A source with gaps in positions must still show the right coauthors.
+    authors = [(2 * i, f"Name {i}") for i in range(1000)]
+    shown = _display_byline(authors, 500)
+    assert len(shown) < 40
+    assert shown[0] == "Name 0" and shown[-1] == "Name 999"
+    index = shown.index("Name 250")
+    assert shown[index - 1 : index + 2] == ["Name 249", "Name 250", "Name 251"]
+    assert sum("omitted" in text for text in shown) == 2
+    assert _display_byline(authors[:20], 8) == [name for _, name in authors[:20]]
 
 
-@pytest.fixture(scope="module")
-def frozen_snapshot(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    root = tmp_path_factory.mktemp("packet-snapshot")
-    records = [_paper(i) for i in range(112)]
-    columns = {field: [record[field] for record in records] for field in records[0]}
-    paper_ids, names = columns["paper_id"], columns["author_name"]
-    positions, empty = [0] * len(records), [""] * len(records)
-    signatures = {
-        "signature_id": columns["signature_id"],
-        "paper_id": paper_ids,
-        "author_position": positions,
-        "author_first": names,
-        "author_affiliations": columns["affiliations"],
-        **dict.fromkeys(("author_middle", "author_last", "author_suffix"), empty),
-    }
-    papers = {field: columns[field] for field in ("paper_id", "title", "abstract", "venue", "year")}
-    embedding = pa.array([[1.0, 0.0]] * len(records), type=pa.list_(pa.float32(), 2))
-    tables = {
-        "signatures": pa.table(signatures),
-        "papers": pa.table({**papers, "journal_name": empty}),
-        "paper_authors": pa.table({"paper_id": paper_ids, "position": positions, "author_name": names}),
-        "specter": pa.table({"paper_id": paper_ids, "embedding": embedding}),
-    }
-    datasets = ("a_smith", "a_lee", "b_lee")
-    for dataset in datasets:
-        write_arrow_tables_bundle(root / dataset, tables)
-    write_root_manifest(root, dataset_manifests={dataset: f"{dataset}/manifest.json" for dataset in datasets})
-    return root
+def test_render_scrubs_ids_emails_orcids_and_placeholder_years() -> None:
+    paper = sanitize_paper_item(
+        {
+            "signature_id": "visibleq:s1",
+            "paper_id": "visiblep:p1",
+            "title": "Study visibleq:s1 contact a@b.edu",
+            "abstract": "Abstract of visiblep:p1 ORCID 000000021694233X",
+            "authors": [{"author_name": "Alice", "author_id": "private"}],
+            "year": " 1800 ",
+            "model_score": 0.9,
+        }
+    )
+    assert paper["year"] is None
+    target = sanitize_paper_item({"year": 1801, "title": "Target"})
+    body = render_author_pair_package([(paper, [target])], private_ids={"visibleq:s1", "visiblep:p1"})
+    assert all(text in body for text in ("Study", "Alice", "Target", "1801", "## Item 1"))
+    assert all(secret not in body for secret in ("visible", "a@b.edu", "000000021694233X", "private", "1800", "0.9"))
 
 
-def test_blind_review_hides_corpus_placeholder_years() -> None:
-    record = {"item_id": "test", "block_key": "a smith", "paper_a": {"year": " 1800 "}, "paper_b": {"year": 1801}}
-    assert validate_blind_packet_records([record], packet_type="pair")
-    record["paper_a"] = sanitize_paper_item(record["paper_a"])
-    assert record["paper_a"] == {"year": None}
-    assert sanitize_paper_item(record["paper_b"]) == {"year": 1801}
-    assert validate_blind_packet_records([record], packet_type="pair") == []
-
-
-def test_blind_pair_validator_reports_top_level_and_nested_violations_together() -> None:
-    record = {
-        "item_id": "pair_1",
-        "block_key": "a_smith",
-        "model_score": 0.9,
-        "paper_a": {"authors": [{"identity": "0000000218250097", "decision": "same author"}]},
-        "paper_b": {"title": "Contact foo@bar.edu", "abstract": "Mail foo [at] bar [dot] edu"},
-    }
-    findings = validate_blind_packet_records([record], packet_type="pair")
-    assert "records[0]: disallowed top-level keys ['model_score']" in findings
-    assert "records[0].paper_a.authors: must be a list of plain strings" in findings
-    assert f"records[0].paper_a.authors[0].identity: {_ORCID_FINDING}" in findings
-    assert "records[0].paper_a.authors[0].decision: forbidden key" in findings
-    assert f"records[0].paper_b.title: {_EMAIL_FINDING}" in findings
-    assert f"records[0].paper_b.abstract: {_EMAIL_FINDING}" in findings
+@pytest.mark.parametrize(
+    "unsafe",
+    [
+        {"model_score": 0.9},
+        {"authors": [{"author_id": "private"}]},
+        {"abstract": "Contact foo [at] bar [dot] edu"},
+        {"title": "0000000218250097"},
+        {"year": 1800},
+    ],
+)
+def test_render_rejects_unsafe_fields_even_if_sanitizing_was_skipped(unsafe: dict) -> None:
+    with pytest.raises(ValueError):
+        render_author_pair_package([({"title": "Query"}, [unsafe])], private_ids=set())

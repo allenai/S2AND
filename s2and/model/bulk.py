@@ -551,8 +551,12 @@ def _build_arrow_subblocked_block_dict(
     cluster_seeds_require: Mapping[str, int | str],
     prediction_state: PredictionState | None = None,
     firsts_out: dict[str, str] | None = None,
+    use_orcid_subblocking: bool = True,
 ) -> tuple[dict[str, list[str]], dict[str, str]]:
     """Partition oversized blocks without splitting required seed components.
+
+    Evaluation can disable ORCID repair when planning on the original request.
+    Production uses the identifiers present in its input.
 
     Returns:
         The subblocks, and the key first name of the dead end of each record that the
@@ -612,7 +616,7 @@ def _build_arrow_subblocked_block_dict(
             first_k_letter_counts_sorted=self._subblocking_prefix_counts(),
             graph_subblocking_config=self._subblocking_graph_config(),
             graph_subblocking_random_seed=int(getattr(self, "random_state", 0) or 0),
-            use_orcid_subblocking=True,
+            use_orcid_subblocking=use_orcid_subblocking,
             num_threads=resolve_n_jobs(self.n_jobs),
             firsts_for_seed_ids=seed_ids,
         )

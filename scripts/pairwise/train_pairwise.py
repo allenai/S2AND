@@ -1,8 +1,8 @@
 """Train the pairwise half of a native production model bundle.
 
-The output directory is a pairwise-only ``production_model_vX.Y`` bundle with
-pending placeholder EPS. Validation-only calibration writes the calibrated
-pairwise sibling consumed by ``train_linker_and_finalize.py``.
+Search independently by mean benchmark validation AUC or replay fixed
+parameters. Both routes save a pairwise-only bundle with pending EPS.
+Stamp the training linkage before constructing linker tasks.
 """
 
 from __future__ import annotations
@@ -16,7 +16,8 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -65,6 +66,7 @@ from scripts.common.plan_datasets import (  # noqa: E402
     require_arrow_plan,
 )
 from scripts.common.unknown_signatures import (  # noqa: E402
+    LabeledPair,
     augmented_unknown_ids,
     exclude_unknown_pairs,
 )
@@ -77,8 +79,6 @@ from scripts.pairwise.augmented_leakage import (  # noqa: E402
 
 logger = logging.getLogger("s2and")
 
-# Historical plan examples use these names; each model plan declares its actual datasets.
-DEFAULT_SOURCE_DATASET_NAMES = ("aminer", "arnetminer", "inspire", "kisti", "pubmed", "qian", "zbmath")
 DEFAULT_TRAIN_PAIRS_SIZE = 100_000
 DEFAULT_VALIDATION_PAIRS_SIZE = 10_000
 DEFAULT_RANDOM_SEED = 1111
@@ -153,8 +153,17 @@ def _preflight_pairwise(args: argparse.Namespace) -> PairwisePreflightPlan:
     model_seed = getattr(args, "model_seed", None)
     if model_seed is not None and model_seed < 0:
         raise SystemExit("--model-seed must be a non-negative integer")
-    _load_fixed_parameters(args.fixed_parameters, model_seed=model_seed)
     output_dir = Path(args.output_dir).resolve()
+    if getattr(args, "search_dir", None) is not None:
+        search_dir = args.search_dir.resolve()
+        if search_dir.exists() or search_dir.is_relative_to(output_dir) or output_dir.is_relative_to(search_dir):
+            raise SystemExit("--search-dir must name a new directory separate from --output-dir")
+        _positive_int_arg(args, "trials_per_head")
+        _positive_int_arg(args, "trees")
+        if not 8 <= args.max_leaves <= MAX_FAST_PLAN_LEAVES:
+            raise SystemExit(f"Use --max-leaves in [8, {MAX_FAST_PLAN_LEAVES}]")
+    else:
+        _load_fixed_parameters(args.fixed_parameters, model_seed=model_seed)
     if output_dir.exists():
         raise SystemExit(f"--output-dir must name a new directory: {output_dir}")
     if output_dir.parent.exists() and not output_dir.parent.is_dir():
@@ -178,7 +187,7 @@ def _preflight_pairwise(args: argparse.Namespace) -> PairwisePreflightPlan:
     if "augmented" in model_plan.datasets and model_plan.datasets["augmented"].split_mode != "fixed_pairs":
         raise SystemExit("model plan augmented dataset requires fixed train and validation pairs")
     if not any(dataset.split_mode == "random_blocks" for dataset in model_plan.datasets.values()):
-        raise SystemExit("model plan requires a random-block dataset for EPS calibration")
+        raise SystemExit("model plan requires a random-block benchmark for validation")
 
     # The plan binds each Arrow manifest by digest, and ArrowDataset.open verifies the files.
     arrow_dirs = {name: model_plan.datasets[name].files["arrow"].parent for name in dataset_names}
@@ -261,8 +270,8 @@ def _stage_dataset_features(
     root: Path,
     dataset_name: str,
     *,
-    train: TupleOfArrays | None = None,
-    val: TupleOfArrays | None = None,
+    train: TupleOfArrays,
+    val: TupleOfArrays | None,
 ) -> dict[str, Path]:
     dataset_root = root / dataset_name
     dataset_root.mkdir()
@@ -292,14 +301,18 @@ def _featurize_selection(
     nameless_featurizer_info: FeaturizationInfo,
     total_ram_bytes: int | None,
     unknown_signature_ids: frozenset[str] = frozenset(),
-) -> tuple[TupleOfArrays, TupleOfArrays]:
+    include_validation: bool = True,
+) -> tuple[TupleOfArrays, TupleOfArrays | None]:
     """Featurize release train/validation pairs and never resolve a test split.
 
     The Arrow-backed dataset selects the pairs. A Rust featurizer built only for the
     selected pairs' signatures computes their features.
     """
 
+    # Check split disjointness even for augmentation. Only benchmarks need a validation matrix.
     train_pairs, val_pairs = resolve_selection_pairs(dataset)
+    if not include_validation:
+        val_pairs = []
     selected_counts = (len(train_pairs), len(val_pairs))
     train_pairs = exclude_unknown_pairs(train_pairs, unknown_signature_ids)
     val_pairs = exclude_unknown_pairs(val_pairs, unknown_signature_ids)
@@ -312,12 +325,13 @@ def _featurize_selection(
     rust_featurizer = build_verified_rust_featurizer(
         dataset,
         arrow_dataset,
-        signature_ids={str(pair[index]) for pair in (*train_pairs, *val_pairs) for index in (0, 1)},
+        signature_ids={sid for pairs in (train_pairs, val_pairs) for left, right, _ in pairs for sid in (left, right)},
         name_counts_manifest_sha256=name_counts_manifest_sha256,
         num_threads=n_jobs,
     )
-    train, val = (
-        featurize_pairs_with_rust(
+
+    def features(pairs: list[LabeledPair]) -> TupleOfArrays:
+        return featurize_pairs_with_rust(
             rust_featurizer,
             pairs,
             featurizer_info,
@@ -325,9 +339,8 @@ def _featurize_selection(
             n_jobs=n_jobs,
             total_ram_bytes=total_ram_bytes,
         )
-        for pairs in (train_pairs, val_pairs)
-    )
-    return train, val
+
+    return features(train_pairs), features(val_pairs) if include_validation else None
 
 
 def _load_staged_array(path: Path) -> np.ndarray:
@@ -414,6 +427,37 @@ def _load_fixed_parameters(path: Path, *, model_seed: int | None = None) -> dict
     }
 
 
+def _applied_parameters(fixed: Mapping[str, Any], n_jobs: int, constraints: str | None) -> dict[str, Any]:
+    applied = {**fixed, "n_jobs": n_jobs}
+    if constraints is not None:
+        applied["monotone_constraints"] = constraints
+    return applied
+
+
+def _write_search(path: Path, data: object) -> None:
+    path.write_text(json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def _rank_trials(model: PairwiseModeler, seed: int) -> list[dict[str, Any]]:
+    from hyperopt import Trials, space_eval
+
+    trials = model.hyperopt_trials_store
+    assert isinstance(trials, Trials)
+    rows = []
+    for trial in trials.trials:
+        values = {key: val[0] for key, val in trial["misc"]["vals"].items()}
+        params = space_eval(model.search_space, values)
+        rows.append(
+            {
+                "trial": trial["tid"],
+                "macro_auc": -trial["result"]["loss"],
+                "parameters": {key: model_pairwise.intify(value) for key, value in params.items()}
+                | {"random_state": seed},
+            }
+        )
+    return sorted(rows, key=lambda row: (-row["macro_auc"], row["trial"]))
+
+
 def _fit_pairwise_model(
     args: argparse.Namespace,
     arrays: Mapping[str, Path],
@@ -422,41 +466,55 @@ def _fit_pairwise_model(
     monotone_constraints: Any,
     feature_names: list[str],
     validation_groups: np.ndarray,
-    fixed: Mapping[str, Any],
+    fixed: Mapping[str, Any] | None,
 ) -> tuple[PairwiseModeler, float, dict[str, Any]]:
     head = "nameless" if feature_prefix else "main"
     role = f"{head} pairwise head"
-    model = PairwiseModeler(
-        search_space={},
-        n_jobs=int(args.n_jobs),
-        monotone_constraints=monotone_constraints,
-        random_state=int(fixed.get("random_state", DEFAULT_SEARCH_FIT_SEED)),
-    )
+    if fixed is None:
+        model = PairwiseModeler(
+            n_jobs=args.n_jobs,
+            n_iter=args.trials_per_head,
+            max_leaves=args.max_leaves,
+            random_state=args.model_seed + (1000 if feature_prefix else 0),
+            monotone_constraints=monotone_constraints,
+        )
+        # Independent proposal streams, paired LightGBM seeds.
+        model.estimator.set_params(random_state=args.model_seed)
+        model.search_space["n_estimators"] = args.trees
+    else:
+        model = PairwiseModeler(
+            search_space={},
+            n_jobs=args.n_jobs,
+            monotone_constraints=monotone_constraints,
+            random_state=int(fixed.get("random_state", DEFAULT_SEARCH_FIT_SEED)),
+        )
+        model.estimator.set_params(**_applied_parameters(fixed, args.n_jobs, monotone_constraints))
     X_train = _load_staged_array(arrays[f"{feature_prefix}X_train"])
     y_train = _load_staged_array(arrays["y_train"])
     X_val = _load_staged_array(arrays[f"{feature_prefix}X_val"])
     y_val = _load_staged_array(arrays["y_val"])
-    # Fit known parameters with no search, so a refit on corrected data repeats the recipe exactly.
-    # The run's thread budget and the featurizer's constraint string override the file.
-    applied = {**fixed, "n_jobs": int(args.n_jobs)}
-    if monotone_constraints is not None:
-        applied["monotone_constraints"] = monotone_constraints
-    model.estimator.set_params(**applied)
-    # Named fits write feature names into the saved boosters, as in the released 1.3 model.
     model.fit(X_train, y_train, X_val, y_val, feature_names=feature_names, validation_groups=validation_groups)
     _validate_native_lightgbm_model(model, role)
     probabilities = model.predict_proba(X_val)[:, 1]
     mean_auc, aucs_by_dataset = model_pairwise.validation_roc_auc_scores(y_val, probabilities, validation_groups)
     pooled_auc = roc_auc_score(y_val, probabilities)
-    # Record the applied parameters so the summary can seed a later refit.
-    model.best_params = applied
+    if fixed is None:
+        ranks = _rank_trials(model, args.model_seed)
+        fixed = ranks[0]["parameters"]
+        if fixed != {**(model.best_params or {}), "random_state": args.model_seed} or not np.isclose(
+            ranks[0]["macro_auc"], mean_auc, rtol=0, atol=1e-12
+        ):
+            raise ValueError(f"The retained {head} model did not reproduce the winning validation score")
+        _write_search(args.search_dir / f"{head}_trials.json", ranks)
+    model.best_params = _applied_parameters(fixed, args.n_jobs, monotone_constraints)
     gc.collect()
     selection: dict[str, Any] = {
-        "selected_source": "fixed",
-        "fixed_validation_dataset_mean_roc_auc": mean_auc,
+        "selected_source": "search" if model.search_space else "fixed",
         "validation_dataset_mean_roc_auc": mean_auc,
         "validation_roc_auc_by_dataset": aucs_by_dataset,
     }
+    if not model.search_space:
+        selection["fixed_validation_dataset_mean_roc_auc"] = mean_auc
     return model, _finite_validation_roc_auc(pooled_auc), selection
 
 
@@ -495,10 +553,21 @@ def _publish_result(
     }
 
 
-def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
-    """Train pairwise models and write the pairwise production bundle stage."""
+@dataclass(frozen=True, slots=True)
+class _PairwiseInputs:
+    arrays: dict[str, Path]
+    validation_groups: np.ndarray
+    validation_group_counts: dict[str, dict[str, int]]
+    main: FeaturizationInfo
+    nameless: FeaturizationInfo
+    artifact_hashes: dict[str, str]
+    unknown_signatures: dict[str, dict[str, Any]]
+    cluster_test_splits: dict[str, dict[str, Any]]
 
-    plan = _preflight_pairwise(args)
+
+@contextmanager
+def _stage_pairwise_inputs(args: argparse.Namespace, plan: PairwisePreflightPlan) -> Iterator[_PairwiseInputs]:
+    """Use identical folds, leakage checks and validation weights for fresh search and fixed refits."""
     unknown_inputs = {name: plan_unknown_signatures(plan.datasets[name]) for name in plan.dataset_names}
     unknown_ids = {name: source.ids for name, source in unknown_inputs.items()}
     augmented_members: dict[str, set[str]] = {}
@@ -535,29 +604,18 @@ def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
             )
             require_training_members(augmented_members, dataset_name, training)
             require_validation_members(augmented_validation_members, dataset_name, validation)
-    fixed_parameters = _load_fixed_parameters(args.fixed_parameters, model_seed=getattr(args, "model_seed", None))
     artifact_authority = load_packaged_artifact_authority(
         name_counts_index_root=Path(args.name_counts_index_root),
     )
     canonical_name_tuples = artifact_authority.name_tuples
     artifact_hashes = _canonical_training_artifact_hashes(artifact_authority)
-    training_config = _training_config(
-        args,
-        plan,
-        artifact_hashes=artifact_hashes,
-        fixed_parameters=fixed_parameters,
-    )
-    training_config["unknown_signature_inputs"] = {
+    unknown_signatures = {
         name: {
             **source.binding(),
             "path": relative_artifact_path(source.path, plan.release_root) if source.path else None,
         }
         for name, source in unknown_inputs.items()
     }
-    training_config["unknown_signature_policy"] = "exclude_pair_endpoints; retain_eps_inputs; score_known_members_only"
-    # Record the effective parameters: replaying them verbatim repeats this fit, including its seeds.
-    training_config["fixed_parameters"] = fixed_parameters
-    training_config["fixed_parameters_model_seed"] = getattr(args, "model_seed", None)
     os.environ["OMP_NUM_THREADS"] = str(int(args.n_jobs))
     logger.info(
         "pairwise resources n_jobs=%d matrix_work_dir=%s free_bytes=%d total_ram_bytes=%s",
@@ -569,17 +627,14 @@ def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
 
     featurizer_info = FeaturizationInfo(features_to_use=list(DEFAULT_FEATURE_GROUPS))
     nameless_featurizer_info = FeaturizationInfo(features_to_use=list(DEFAULT_NAMELESS_FEATURE_GROUPS))
-    monotone_constraints = featurizer_info.lightgbm_monotone_constraints
-    nameless_monotone_constraints = nameless_featurizer_info.lightgbm_monotone_constraints
-
     cluster_test_splits: dict[str, dict[str, Any]] = {}
-    started = time.perf_counter()
     with tempfile.TemporaryDirectory(
         prefix=f".pairwise_v{plan.release_version}_",
         dir=plan.matrix_work_dir,
     ) as matrix_work_dir_raw:
         matrix_work_dir = Path(matrix_work_dir_raw)
         staged_datasets: dict[str, dict[str, Path]] = {}
+        validation_dataset_names = tuple(name for name in plan.dataset_names if name != "augmented")
         for dataset_name in tqdm(plan.dataset_names, desc="Loading and featurizing datasets"):
             logger.info("processing dataset %s", dataset_name)
             dataset_input = plan.datasets[dataset_name]
@@ -628,6 +683,7 @@ def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
                     nameless_featurizer_info=nameless_featurizer_info,
                     total_ram_bytes=plan.total_ram_bytes,
                     unknown_signature_ids=unknown_ids[dataset_name],
+                    include_validation=dataset_name in validation_dataset_names,
                 )
             staged = _stage_dataset_features(
                 matrix_work_dir,
@@ -641,7 +697,6 @@ def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
             del anddata
             gc.collect()
 
-        validation_dataset_names = tuple(name for name in plan.dataset_names if name != "augmented")
         union_members = {
             role: [(name, staged_datasets[name][role]) for name in names]
             for split, names in (("train", plan.dataset_names), ("val", validation_dataset_names))
@@ -656,54 +711,94 @@ def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
             [name for name, _ in validation_labels],
             [_load_staged_array(path).shape[0] for _, path in validation_labels],
         )
-
-        logger.info("fitting pairwise model")
-        union_classifier, main_validation_roc_auc, main_selection = _fit_pairwise_model(
-            args,
-            union_arrays,
-            feature_prefix="",
-            monotone_constraints=monotone_constraints,
-            feature_names=featurizer_info.get_feature_names(),
+        yield _PairwiseInputs(
+            arrays=union_arrays,
             validation_groups=validation_groups,
-            fixed=fixed_parameters["main"],
+            validation_group_counts=_validation_group_counts(validation_labels),
+            main=featurizer_info,
+            nameless=nameless_featurizer_info,
+            artifact_hashes=artifact_hashes,
+            unknown_signatures=unknown_signatures,
+            cluster_test_splits=cluster_test_splits,
         )
 
-        logger.info("fitting nameless pairwise model")
-        nameless_union_classifier, nameless_validation_roc_auc, nameless_selection = _fit_pairwise_model(
-            args,
-            union_arrays,
-            feature_prefix="nameless_",
-            monotone_constraints=nameless_monotone_constraints,
-            feature_names=nameless_featurizer_info.get_feature_names(),
-            validation_groups=validation_groups,
-            fixed=fixed_parameters["nameless"],
-        )
 
+def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
+    """Train pairwise models and write the pairwise production bundle stage."""
+    plan = _preflight_pairwise(args)
+    search_dir = getattr(args, "search_dir", None)
+    if search_dir is None:
+        fixed_parameters = _load_fixed_parameters(args.fixed_parameters, model_seed=getattr(args, "model_seed", None))
+    else:
+        if args.model_seed is None:
+            args.model_seed = DEFAULT_SEARCH_FIT_SEED
+        fixed_parameters = {}
+        search_dir.mkdir(parents=True)
+    started = time.perf_counter()
+    with _stage_pairwise_inputs(args, plan) as inputs:
+        training_summary: dict[str, Any] = {
+            "cluster_test_splits": inputs.cluster_test_splits,
+            "validation_group_counts": inputs.validation_group_counts,
+        }
+        classifiers = {}
+        for head, prefix, features in (("main", "", inputs.main), ("nameless", "nameless_", inputs.nameless)):
+            logger.info("fitting %s pairwise model", head)
+            model, auc, selection = _fit_pairwise_model(
+                args,
+                inputs.arrays,
+                feature_prefix=prefix,
+                monotone_constraints=features.lightgbm_monotone_constraints,
+                feature_names=features.get_feature_names(),
+                validation_groups=inputs.validation_groups,
+                fixed=fixed_parameters.get(head),
+            )
+            classifiers[head] = model.classifier
+            if search_dir is not None:
+                fixed_parameters[head] = {
+                    k: v for k, v in (model.best_params or {}).items() if k not in {"n_jobs", "monotone_constraints"}
+                }
+            training_summary.update(
+                {
+                    f"{head}_pairwise_best_params": model.best_params,
+                    f"{head}_train_rows": int(_load_staged_array(inputs.arrays[f"{prefix}X_train"]).shape[0]),
+                    f"{head}_val_rows": int(_load_staged_array(inputs.arrays[f"{prefix}X_val"]).shape[0]),
+                    f"{head}_validation_roc_auc": auc,
+                    **{f"{head}_{key}": value for key, value in selection.items()},
+                }
+            )
+        training_config = _training_config(
+            args, plan, artifact_hashes=inputs.artifact_hashes, fixed_parameters=fixed_parameters
+        )
+        training_config["unknown_signature_inputs"] = inputs.unknown_signatures
+        training_config["unknown_signature_policy"] = (
+            "exclude_pair_endpoints; retain_eps_inputs; score_known_members_only"
+        )
+        training_config["fixed_parameters"] = fixed_parameters
+        training_config["fixed_parameters_model_seed"] = getattr(args, "model_seed", None)
+
+        if search_dir is not None:
+            _write_search(
+                search_dir / "inputs.json",
+                {
+                    **training_config,
+                    "validation_group_counts": inputs.validation_group_counts,
+                    "trials_per_head": args.trials_per_head,
+                    "max_leaves": args.max_leaves,
+                    "trees": args.trees,
+                },
+            )
+            _write_search(search_dir / "base.json", fixed_parameters)
         logger.info("building uncalibrated pairwise bundle")
         union_clusterer = Clusterer(
-            featurizer_info,
-            union_classifier.classifier,
+            inputs.main,
+            classifiers["main"],
             cluster_model=FastCluster(linkage="average", eps=PENDING_PAIRWISE_EPS),
             n_jobs=int(args.n_jobs),
-            nameless_classifier=nameless_union_classifier.classifier,
-            nameless_featurizer_info=nameless_featurizer_info,
+            nameless_classifier=classifiers["nameless"],
+            nameless_featurizer_info=inputs.nameless,
         )
-        union_clusterer.feature_contract.update(artifact_hashes)
+        union_clusterer.feature_contract.update(inputs.artifact_hashes)
 
-        training_summary: dict[str, Any] = {
-            "cluster_test_splits": cluster_test_splits,
-            "main_pairwise_best_params": dict(union_classifier.best_params or {}),
-            "main_train_rows": int(_load_staged_array(union_arrays["X_train"]).shape[0]),
-            "main_val_rows": int(_load_staged_array(union_arrays["X_val"]).shape[0]),
-            "main_validation_roc_auc": main_validation_roc_auc,
-            "nameless_pairwise_best_params": dict(nameless_union_classifier.best_params or {}),
-            "nameless_train_rows": int(_load_staged_array(union_arrays["nameless_X_train"]).shape[0]),
-            "nameless_val_rows": int(_load_staged_array(union_arrays["nameless_X_val"]).shape[0]),
-            "nameless_validation_roc_auc": nameless_validation_roc_auc,
-            "validation_group_counts": _validation_group_counts(validation_labels),
-            **{f"main_{key}": value for key, value in main_selection.items()},
-            **{f"nameless_{key}": value for key, value in nameless_selection.items()},
-        }
         logger.info("pairwise training completed in %.3f seconds", time.perf_counter() - started)
     result = _publish_result(
         plan,
@@ -715,8 +810,7 @@ def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
     return result
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+def _add_training_inputs(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument(
         "--name-counts-index-root",
@@ -733,27 +827,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_VALIDATION_PAIRS_SIZE,
     )
     parser.add_argument("--random-seed", type=int, default=DEFAULT_RANDOM_SEED)
-    parser.add_argument(
-        "--fixed-parameters",
-        type=Path,
-        required=True,
-        help="JSON of LightGBM parameters for both heads, such as pairwise_incumbent_v14.json.",
-    )
-    parser.add_argument(
-        "--model-seed",
-        type=int,
-        default=None,
-        help=(
-            "With --fixed-parameters, drop every seed the file pins and fit both heads at this seed. "
-            "Omit it to use the file verbatim and repeat its recorded seeds."
-        ),
-    )
     parser.add_argument("--matrix-work-dir", type=Path, required=True)
     parser.add_argument(
         "--model-plan",
         type=Path,
         required=True,
-        help="Arrow datasets, labels, held-out blocks, and EPS policy for this release run.",
+        help="Arrow datasets, labels, development folds and held-out blocks for this fit.",
     )
     parser.add_argument(
         "--total-ram-bytes",
@@ -766,6 +845,30 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         required=True,
         help="Acknowledge the full production training cost.",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    _add_training_inputs(parser)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--search-dir", type=Path, help="Search from scratch and write private trial records here.")
+    parser.add_argument("--trials-per-head", type=int, default=25)
+    parser.add_argument("--trees", type=int, default=400)
+    parser.add_argument("--max-leaves", type=int, default=64)
+    mode.add_argument(
+        "--fixed-parameters",
+        type=Path,
+        help="JSON of LightGBM parameters for both heads.",
+    )
+    parser.add_argument(
+        "--model-seed",
+        type=int,
+        default=None,
+        help=(
+            "With --fixed-parameters, drop every seed the file pins and fit both heads at this seed. "
+            "Omit it to use the file verbatim and repeat its recorded seeds."
+        ),
     )
     return parser
 

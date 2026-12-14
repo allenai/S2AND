@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import patch
 from urllib.parse import quote
 
@@ -19,9 +19,11 @@ import pyarrow.parquet as pq
 
 from s2and.incremental_linking import production, runtime
 from s2and.incremental_linking.gate_buckets import QueryView
-from s2and.incremental_linking.logistic_gate import LinkerCandidateRanking, LinkerDecisionStatus
 from s2and.incremental_linking.retrieval import RawArrowPlanBundle
 from s2and.incremental_linking.seed_assignment import SeedLinkAssignment
+
+if TYPE_CHECKING:
+    from s2and.incremental_linking.logistic_gate import LinkerCandidateRanking
 
 Exclusion = Literal["forced_link", "all_vetoed", "no_candidate", "name_conflict", "in_pass_rejection"]
 
@@ -63,6 +65,8 @@ class _Choice:
 def _choice(
     status: int, best: int, alternative: int, probabilities: np.ndarray, keys: tuple[object, ...] | None
 ) -> _Choice:
+    from s2and.incremental_linking.logistic_gate import LinkerDecisionStatus
+
     if status == LinkerDecisionStatus.NO_CANDIDATE:
         return _Choice(exclusion="no_candidate")
     if status == LinkerDecisionStatus.ALL_VETOED:
@@ -104,7 +108,9 @@ class _Decision:
 class DecisionCapture:
     """Observe one sequential production replay and keep its last decision per signature."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, actions_only: bool = False) -> None:
+        # The released 1.4 wheel exposes accepted targets, but no ranking callback.
+        self._actions_only = actions_only
         self._pending: dict[str, _Decision] = {}
         self._final: dict[str, _Decision] = {}
         self._rejected: set[str] = set()
@@ -143,8 +149,11 @@ class DecisionCapture:
             def compact(*args: Any, **kwargs: Any) -> runtime.LinkOrAbstainCompactResult:
                 return original_compact(*args, **kwargs, capture_choices=capture_choices)
 
-            with patch.object(runtime, "_predict_incremental_link_or_abstain_compact", compact):
+            if self._actions_only:
                 result = original_score(*args, **kwargs)
+            else:
+                with patch.object(runtime, "_predict_incremental_link_or_abstain_compact", compact):
+                    result = original_score(*args, **kwargs)
             self._record_batch(
                 result,
                 choices,
@@ -202,7 +211,7 @@ class DecisionCapture:
             index = decision.query_signature_index
             sid = str(ids[index])
             view = views.pop(sid)
-            choice = choices.pop(index, _Choice(exclusion="no_candidate"))
+            choice = _Choice() if self._actions_only else choices.pop(index, _Choice(exclusion="no_candidate"))
             candidate = None if choice.component is None else self._components[choice.component]
             target = self._components[str(linked[sid])] if sid in linked else None
             self._pending[sid] = _Decision(view, self._pass_index, choice, candidate, target)

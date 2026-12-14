@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, cast
@@ -25,7 +25,6 @@ from s2and.production_training_contract import (
     UNKNOWN_SIGNATURES_ROLE,
     block_membership_sha256,
     load_development_splits,
-    parse_eps_policy,
 )
 from scripts.common.plan_datasets import (
     POPULATION_CORRECTIONS_NAME,
@@ -36,9 +35,8 @@ from scripts.common.plan_datasets import (
     require_gated_conversion,
 )
 from scripts.common.unknown_signatures import load_unknown_signatures, resolve_unknown_signature_sidecar
+from scripts.pairwise._pairwise_augmentation import validate_augmented_sources
 from scripts.pairwise.prepare_pairwise_inputs import DATASETS, Blocks, development_splits, members, read
-
-DEFAULT_EPS_GRID = tuple(step / 100 for step in range(101))
 
 
 def _signature_blocks(arrow: ArrowDataset) -> dict[str, str]:
@@ -134,11 +132,14 @@ def _fixed_pair_rows(path: Path) -> list[tuple[str, str, int]]:
     return [(left, right, int(label)) for left, right, label in pairs.itertuples(index=False, name=None)]
 
 
-def _check_fixed_pairs(source: Path, roles: dict[str, Path], heldout: Path) -> None:
+def _check_fixed_pairs(source: Path, roles: dict[str, Path], heldout: Path, signatures: Collection[str]) -> None:
     """Check the converted training labels and both representations of the held-out pairs."""
     for role in ("train_pairs", "val_pairs"):
-        if _fixed_pair_rows(roles[role]) != _fixed_pair_rows(source / roles[role].name):
+        rows = _fixed_pair_rows(roles[role])
+        if rows != _fixed_pair_rows(source / roles[role].name):
             raise ValueError(f"{source.name}: converted {role}.csv differs from the gated source")
+        if any(left not in signatures or right not in signatures for left, right, _ in rows):
+            raise ValueError(f"{source.name}: {role} contains a signature absent from Arrow")
     csv_path = source / "test_pairs.csv"
     if csv_path.is_file():
         csv_rows = sorted(
@@ -152,6 +153,42 @@ def _check_fixed_pairs(source: Path, roles: dict[str, Path], heldout: Path) -> N
         )
         if csv_rows != json_rows:
             raise ValueError(f"{source.name}: gated test_pairs.csv differs from test_pairs.json")
+
+
+def _signature_origins(manifest: Path) -> Iterator[tuple[str, str, int]]:
+    """Read the paper and author position actually used by the featurizer."""
+    with ArrowDataset.open(manifest.parent) as arrow, arrow.use() as lease, lease.open_file("signatures") as source:
+        reader = ipc.open_file(source)
+        for i in range(reader.num_record_batches):
+            batch = reader.get_batch(i)
+            yield from zip(
+                batch.column("signature_id").to_pylist(),
+                batch.column("paper_id").to_pylist(),
+                batch.column("author_position").to_pylist(),
+                strict=True,
+            )
+
+
+def _check_augmentation_origins(roles: dict[str, dict[str, Path]]) -> None:
+    """A reused omission or translation may not move a signature to another paper or author."""
+    variants: dict[str, dict[str, tuple[str, int]]] = {}
+    for key, paper, position in _signature_origins(roles["augmented"]["arrow"]):
+        name, _, sid = key.partition("___")
+        prefix = f"{key}___"
+        if not sid or not paper.startswith(prefix) or not paper.removeprefix(prefix):
+            raise ValueError(f"Invalid augmentation paper owner: {key}")
+        # Augmentation-only MEDLINE supplies fixed pairs but no converted benchmark.
+        if name == "medline" and name not in roles:
+            continue
+        if name == "augmented" or name not in roles:
+            raise ValueError(f"Undeclared augmentation source: {name}")
+        variants.setdefault(name, {})[sid] = (paper.removeprefix(prefix), position)
+    for name, expected in variants.items():
+        for sid, paper, position in _signature_origins(roles[name]["arrow"]):
+            if sid in expected and expected.pop(sid) != (paper, position):
+                raise ValueError(f"Stale augmentation paper or author position: {name} {sid}")
+        if expected:
+            raise ValueError(f"Augmentation source signature missing: {name} {next(iter(expected))}")
 
 
 def _dataset_roles(
@@ -197,7 +234,7 @@ def _dataset_roles(
             roles.update({role: directory / f"{role}.csv" for role in ("train_pairs", "val_pairs")})
     _check_heldout_pairs(heldout_path, pair_members)
     if not random_blocks:
-        _check_fixed_pairs(source, roles, heldout_path)
+        _check_fixed_pairs(source, roles, heldout_path, complete)
 
     label_role = "clusters" if random_blocks else "train_pairs"
     unknown = load_unknown_signatures({label_role: source / roles[label_role].name})
@@ -241,12 +278,9 @@ def write_model_plan(
     *,
     work_root: Path,
     prepared_root: Path | None = None,
+    fixed_pair_root: Path | None = None,
     release_version: str,
     datasets: Sequence[str] | None = None,
-    eps_grid: Sequence[float] = DEFAULT_EPS_GRID,
-    minimum_dataset_f1: float = 0.0,
-    minimum_signature_weighted_f1: float = 0.0,
-    precision_f1_tolerance: float = 0.001,
 ) -> dict[str, Any]:
     """Write a model plan against converted, permission-gated datasets in place."""
     work = work_root.resolve()
@@ -257,14 +291,16 @@ def write_model_plan(
         raise FileExistsError(plan)
     if not release_version or release_version.strip() != release_version:
         raise ValueError("invalid release version")
+    # Keep the published model-plan contract and its historical defaults. Only the
+    # private calibration grid on eps_cal selects the deployment cut.
     eps = {
-        "grid": list(eps_grid),
-        "minimum_dataset_f1": minimum_dataset_f1,
-        "minimum_signature_weighted_f1": minimum_signature_weighted_f1,
-        "precision_f1_tolerance": precision_f1_tolerance,
+        "grid": [step / 100 for step in range(101)],
+        "minimum_dataset_f1": 0.0,
+        "minimum_signature_weighted_f1": 0.0,
+        "precision_f1_tolerance": 0.001,
     }
-    parse_eps_policy(eps)
-    available = read(gated / "population_summary.json")["datasets"]
+    summary = read(gated / "population_summary.json")
+    available = summary["datasets"]
     selected = tuple(available if datasets is None else datasets)
     if not selected or len(set(selected)) != len(selected) or not set(selected) <= set(DATASETS) & available.keys():
         raise ValueError(f"Expected unique gated benchmark datasets: {selected}")
@@ -287,6 +323,22 @@ def write_model_plan(
         roles[name], counts[name] = _dataset_roles(
             name, gated=gated, work=work, correction=corrections.get(name), source_hashes=sources[name], copies=copies
         )
+    if "augmented" in roles:
+        # The converted copies can agree with each other even when the accepted
+        # augmentation predates a correction to the source labels or folds.
+        pairs = {split: _fixed_pair_rows(roles["augmented"][f"{split}_pairs"]) for split in ("train", "val")}
+        pairs["test"] = [
+            (row["signature_id_1"], row["signature_id_2"], row["label"])
+            for row in read(gated / "augmented/test_pairs.json")
+        ]
+        validate_augmented_sources(
+            pairs,
+            gated,
+            tuple(name for name in selected if name != "augmented"),
+            seed=summary["seed"],
+            fixed_pair_root=fixed_pair_root,
+        )
+        _check_augmentation_origins(roles)
     for target, source in copies.items():
         _place_sidecar(source, target)
     payload = {

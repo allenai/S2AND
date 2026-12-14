@@ -2,49 +2,47 @@
 
 The scorecard has four rows, pooled and per freeze size band: full-block cluster count drift,
 mention-weighted ORCID B3, author unhappiness (with author-weighted B3 F1 alongside), and a census
-of large newly joined fragments.
+of large joins and splits.
 Deltas are candidate minus incumbent in percentage points (+0.30 pts = +0.003 raw).
 """
 
 from __future__ import annotations
 
 import argparse
-import heapq
 import json
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import pandas as pd
+import pyarrow as pa
 
-from s2and.metrics import author_b3_metrics, author_b3_sums
-from scripts.intake.build_freeze_input import size_band
+from s2and._atomic_io import write_fresh_json
+from s2and._sha256 import sha256_file
+from s2and.metrics import author_b3_sums
+from scripts.common.arrow_roots import read_json_object, resolved_manifest_artifact_path
+from scripts.common.block_roles import BANDS, load_block_roles
+from scripts.common.identity_ledger import IdentityLedger, load_identity_ledger
+from scripts.common.release_evidence import paired_replays
+from scripts.eps.changes import MIN_FRAGMENT, PAIR_LIMIT, Assignments, census, draw_changes
+from scripts.eps.clustering_metrics import (
+    UPGRADE_SLICES,
+    Panel,
+    block_score,
+    compare_fits,
+    first_names,
+    pool_scores,
+    scope_blocks,
+)
+from scripts.intake.gate_public_snapshot import load_paper_id_set
 
-BANDS = ("<=1000", "1001-15000", ">15000")
 SIDES = ("candidate", "incumbent")
 VIEWS = ("repeated", "with_singletons")
-ALLOWED_ROLES = ("eps_cal", "dev_test", "final_test")
+ALLOWED_ROLES = ("dev_test", "final_test")
 METADATA_JSON_FILES = frozenset({"plan.json", "summary.json", "manifest.json"})
 B3_KEYS = ("b3_precision", "b3_recall", "b3_f1")
-AUTHOR_KEYS = (
-    "author_precision",
-    "author_recall",
-    "author_f1",
-    "author_unhappiness",
-    "author_mixed",
-    "author_split",
-    "log1p_author_unhappiness",
-    "log1p_author_mixed",
-    "log1p_author_split",
-    "clean_author_rate",
-    "swallowed_author_rate",
-    "singleton_swallowed_rate",
-    "mentions",
-    "authors",
-    "multi_authors",
-    "singleton_authors",
-)
 # Pre-registered release bars, in points except the cluster drift percentage.
 BARS = {
     "pooled_b3_f1_pts": -0.30,
@@ -54,22 +52,16 @@ BARS = {
     "band_unhappiness_pts": 1.0,
     "cluster_drift_pct": 2.0,
 }
-Assignments = dict[str, dict[str, str]]
-# (new pairs, sequence, block, larger fragment, smaller fragment)
-Join = tuple[int, int, str, list[str], list[str]]
 
 
-def read_assignments(path: Path) -> Assignments:
-    """Read per-block ``{signature_id: cluster_id}`` maps.
+def read_assignments(path: Path | Mapping[str, Path]) -> Assignments:
+    """Read a diagnostic directory or manifest, or the verified files for a frozen role."""
+    files = _assignment_files(path) if isinstance(path, Path) else path
+    return {block: _read_block_file(file) for block, file in files.items()}
 
-    Args:
-        path: A directory of ``<block>.json`` or ``<block>.parquet`` files (``signature_id`` and
-            ``cluster_id`` columns), or a JSON manifest ``{"blocks": {block: file}}`` with files
-            relative to the manifest.
 
-    Returns:
-        Signature-to-cluster maps keyed by block.
-    """
+def _assignment_files(path: Path, manifest: dict[str, Any] | None = None) -> dict[str, Path]:
+    """Resolve a block manifest before reading any block's signature assignments."""
     if path.is_dir():
         found = [
             item
@@ -80,16 +72,24 @@ def read_assignments(path: Path) -> Assignments:
         if len(files) != len(found):
             raise ValueError(f"Two assignment files share a block name in {path}")
     else:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict) or not isinstance(manifest.get("blocks"), dict):
+        if manifest is None:
+            manifest = read_json_object(path)
+        if not isinstance(manifest.get("blocks"), dict):
             raise ValueError(f"Expected a directory or a {{'blocks': {{block: file}}}} manifest: {path}")
+        if manifest.get("kind") == "natural":
+            return {
+                block: (path.parent / record["path"]).with_name("assignments.parquet")
+                for block, record in manifest["blocks"].items()
+            }
         files = {str(block): path.parent / str(file) for block, file in manifest["blocks"].items()}
-    return {block: _read_block_file(file) for block, file in files.items()}
+    return files
 
 
 def _read_block_file(path: Path) -> dict[str, str]:
     if path.suffix == ".parquet":
         frame = pd.read_parquet(path, columns=["signature_id", "cluster_id"])
+        if frame.isna().to_numpy().any():
+            raise ValueError(f"Missing signature or cluster IDs in {path}")
         pairs = list(zip(frame["signature_id"].astype(str), frame["cluster_id"].astype(str), strict=True))
         if len({signature for signature, _ in pairs}) != len(pairs):
             raise ValueError(f"Duplicate signature IDs in {path}")
@@ -131,68 +131,42 @@ def require_same_signatures(
                 )
 
 
-def _joins(candidate: Mapping[str, str], incumbent: Mapping[str, str]) -> tuple[int, list[tuple[int, list[list[str]]]]]:
-    """Return the block's newly joined pair count and, per candidate cluster, (cluster_new_pairs, fragments)."""
-    fragments: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
-    for signature, cluster in candidate.items():
-        fragments[cluster][incumbent[signature]].append(signature)
-    new_pairs = 0
-    joined: list[tuple[int, list[list[str]]]] = []
-    for parts in fragments.values():
-        sizes = [len(members) for members in parts.values()]
-        cluster_pairs = (sum(sizes) ** 2 - sum(size * size for size in sizes)) // 2
-        new_pairs += cluster_pairs
-        if len(parts) > 1:
-            joined.append((cluster_pairs, sorted(parts.values(), key=len, reverse=True)))
-    return new_pairs, joined
-
-
-def _event(
-    block: str,
-    left: list[str],
-    right: list[str],
-    gold: Mapping[str, str],
-    threshold: int,
-    min_fragment_size: int,
+def _section(
+    blocks: list[str], panels: dict[tuple[str, str], Panel], joins: Counter[str], splits: Counter[str]
 ) -> dict[str, Any]:
-    left_orcids = sorted({gold[signature] for signature in left if signature in gold})
-    right_orcids = sorted({gold[signature] for signature in right if signature in gold})
-    pairs = len(left) * len(right)
-    return {
-        "block": block,
-        "fragment_sizes": [len(left), len(right)],
-        "new_pairs": pairs,
-        "flagged": pairs > threshold and min(len(left), len(right)) >= min_fragment_size,
-        "distinct_gold_orcids": any(a != b for a in left_orcids for b in right_orcids),
-        "gold_orcids": [left_orcids, right_orcids],
-        "sample_signature_ids": [sorted(left)[:3], sorted(right)[:3]],
-    }
-
-
-def _rates(sums: Mapping[str, float]) -> dict[str, float] | None:
-    return author_b3_metrics(sums, mixed_weight=2.0) if sums.get("authors") else None
-
-
-def _section(row: Mapping[str, int], sums: Mapping[tuple[str, str], Counter]) -> dict[str, Any]:
-    rates = {(side, view): _rates(sums[(side, view)]) for side in SIDES for view in VIEWS}
+    totals = {}
+    rates = {}
+    for key, panel in panels.items():
+        totals[key], rates[key] = pool_scores(panel[b] for b in blocks)
 
     def delta(view: str, key: str) -> float | None:
         candidate, incumbent = rates[("candidate", view)], rates[("incumbent", view)]
         return None if candidate is None or incumbent is None else 100 * (candidate[key] - incumbent[key])
 
-    def pick(side: str, view: str, keys: tuple[str, ...]) -> dict[str, float] | None:
-        values = rates[(side, view)]
-        return None if values is None else {key: values[key] for key in keys}
-
-    section: dict[str, Any] = dict(row)
-    clusters = row["incumbent_clusters"]
-    section["cluster_drift_pct"] = 100 * (row["candidate_clusters"] / clusters - 1) if clusters else None
-    for side in SIDES:
-        section[f"{side}_gold_clusters"] = int(sums[(side, "with_singletons")]["clusters"])
+    new, old = totals["candidate", "with_singletons"], totals["incumbent", "with_singletons"]
+    clusters = old["total_clusters"]
+    section: dict[str, Any] = {
+        "blocks": len(blocks),
+        "signatures": int(new["signatures"]),
+        "candidate_clusters": int(new["total_clusters"]),
+        "incumbent_clusters": int(clusters),
+        "cluster_drift_pct": 100 * (new["total_clusters"] / clusters - 1) if clusters else None,
+        "candidate_gold_clusters": int(new["clusters"]),
+        "incumbent_gold_clusters": int(old["clusters"]),
+        "new_join_pairs": sum(joins[b] for b in blocks),
+        "new_split_pairs": sum(splits[b] for b in blocks),
+    }
     for view in VIEWS:
-        b3: dict[str, Any] = {side: pick(side, view, B3_KEYS) for side in SIDES}
+        b3 = {}
+        for side in SIDES:
+            metrics = rates[side, view]
+            b3[side] = {key: metrics[key] for key in B3_KEYS} if metrics else None
         section[f"b3_{view}"] = b3 | {"delta_pts": {key: delta(view, key) for key in B3_KEYS}}
-    author: dict[str, Any] = {side: pick(side, "with_singletons", AUTHOR_KEYS) for side in SIDES}
+    # Mention B3 and the Gold cluster count have their own fields on the card.
+    author = {}
+    for side in SIDES:
+        metrics = rates[side, "with_singletons"]
+        author[side] = {k: v for k, v in metrics.items() if k not in (*B3_KEYS, "clusters")} if metrics else None
     section["author"] = author | {
         "delta_unhappiness_pts": delta("with_singletons", "author_unhappiness"),
         "delta_log1p_unhappiness_pts": delta("with_singletons", "log1p_author_unhappiness"),
@@ -201,23 +175,21 @@ def _section(row: Mapping[str, int], sums: Mapping[tuple[str, str], Counter]) ->
     return section
 
 
+def _drifted(section: Mapping[str, Any]) -> bool:
+    # Avoid a floating point failure on exactly ±2%.
+    before = section["incumbent_clusters"]
+    return abs(section["candidate_clusters"] - before) * 100 > int(BARS["cluster_drift_pct"]) * before
+
+
 def _flags(
     sections: Mapping[str, Mapping[str, Any]],
-    large: int,
-    snowballs: int,
-    conflicts: int,
-    threshold: int,
-    min_fragment_size: int,
 ) -> list[str]:
     flags = []
-    drift_pct_limit = int(BARS["cluster_drift_pct"])
     for scope, section in sections.items():
-        inc_clusters = section["incumbent_clusters"]
-        cand_clusters = section["candidate_clusters"]
         drift = section["cluster_drift_pct"]
-        # Exact integer comparison prevents floating-point noise from tripping exact ±2.00% drift.
-        if inc_clusters and abs(cand_clusters - inc_clusters) * 100 > drift_pct_limit * inc_clusters:
-            flags.append(f"{scope}: cluster count drifted {drift:+.2f}%; blind-judge the marginal merges")
+        if _drifted(section):
+            direction = "candidate-only merges" if drift < 0 else "candidate splits of incumbent profiles"
+            flags.append(f"{scope}: cluster count drifted {drift:+.2f}%. Review {direction}")
         f1 = section["b3_repeated"]["delta_pts"]["b3_f1"]
         unhappiness = section["author"]["delta_unhappiness_pts"]
         f1_bar, unhappiness_bar = (
@@ -225,6 +197,8 @@ def _flags(
             if scope == "pooled"
             else (BARS["band_b3_f1_pts"], BARS["band_unhappiness_pts"])
         )
+        if scope != "pooled" and section["blocks"] and (f1 is None or unhappiness is None):
+            flags.append(f"{scope}: insufficient eligible labels for the band checks")
         if f1 is not None and f1 < f1_bar:
             flags.append(f"{scope}: B3 F1 fell {f1:+.2f} pts, below the {f1_bar:+.2f} bar")
         if unhappiness is not None and unhappiness > unhappiness_bar:
@@ -240,17 +214,6 @@ def _flags(
         flags.append(
             f"pooled: B3 precision fell {precision:+.2f} pts, below the {BARS['pooled_b3_precision_pts']:+.2f} bar"
         )
-    if large:
-        flags.append(
-            f"{large} new joins exceed {threshold} new pairs (min fragment >= {min_fragment_size}); audit each join"
-        )
-    if snowballs:
-        flags.append(
-            f"{snowballs} snowball clusters exceed {threshold} total new pairs "
-            f"(non-largest >= {min_fragment_size}); audit each cluster"
-        )
-    if conflicts:
-        flags.append(f"{conflicts} listed joins merge distinct gold ORCIDs")
     return flags
 
 
@@ -261,9 +224,11 @@ def compare(
     *,
     requests: Mapping[str, set[str]] | None = None,
     expected_blocks: set[str] | None = None,
-    large_merge_pairs: int = 5000,
-    min_fragment_size: int = 20,
     top: int = 20,
+    dataset_dirs: Mapping[str, Path] | None = None,
+    strata: Mapping[str, str] | None = None,
+    seed: int = 42,
+    shareable_titles: Mapping[str, set[str]] | None = None,
 ) -> dict[str, Any]:
     """Build the four-row scorecard.
 
@@ -273,117 +238,73 @@ def compare(
         gold: Score-eligible ``{signature_id: orcid}`` by block; blocks without gold still count.
         requests: Optional full request signature IDs by block, checked against both sides.
         expected_blocks: Optional frozen block set that candidate/incumbent must match exactly.
-        large_merge_pairs: Flag a join (or snowball cluster) with more new pairs than this.
-        min_fragment_size: Minimum smaller-fragment size (or non-largest snowball mass) to flag.
-        top: Number of largest joins to list.
+        top: Number of largest joins and splits to display per direction.
+        dataset_dirs: Frozen request directories for paired diagnostics including namesake joins.
+        strata: Optional frozen origin and size strata for the paired comparison.
+        seed: Paired block bootstrap seed.
+        shareable_titles: Eligible signature IDs with a permitted nonempty title per block, if checked.
 
     Returns:
         The pooled and per-band scorecard, the join census, and the failed bars.
     """
-    if top < 1 or large_merge_pairs < 0 or min_fragment_size < 1:
-        raise ValueError("top and min_fragment_size must be positive and large_merge_pairs non-negative")
+    if top < 1:
+        raise ValueError("top must be positive")
     require_same_signatures(candidate, incumbent, requests, expected_blocks=expected_blocks)
-    keys = ("blocks", "signatures", "candidate_clusters", "incumbent_clusters", "new_join_pairs")
-    rows = {scope: dict.fromkeys(keys, 0) for scope in ("pooled", *BANDS)}
-    sums: dict[str, dict[tuple[str, str], Counter]] = {scope: defaultdict(Counter) for scope in rows}
-    top_heap: list[Join] = []
-    large: list[Join] = []
-    snowball_merges: list[dict[str, Any]] = []
-    sequence = 0
+    joins = census(candidate, incumbent, gold, top, joins=True, shareable_titles=shareable_titles)
+    splits = census(incumbent, candidate, gold, top, joins=False, shareable_titles=shareable_titles)
+    panels: dict[tuple[str, str], Panel] = {(side, view): {} for side in SIDES for view in VIEWS}
     for block in sorted(candidate):
         block_gold = gold.get(block, {})
         labels = {signature: orcid for signature, orcid in block_gold.items() if signature in candidate[block]}
         counts = Counter(labels.values())
         # Authors are block-local, so pooled sums never join two blocks' identities.
-        references = {
-            "with_singletons": {signature: (block, orcid) for signature, orcid in labels.items()},
-            "repeated": {signature: (block, orcid) for signature, orcid in labels.items() if counts[orcid] >= 2},
-        }
-        block_sums = {
-            (side, view): author_b3_sums(reference, assignments)
-            for side, assignments in (("candidate", candidate[block]), ("incumbent", incumbent[block]))
-            for view, reference in references.items()
-        }
-        new_pairs, joined = _joins(candidate[block], incumbent[block])
-        for scope in ("pooled", size_band(len(candidate[block]))):
-            row = rows[scope]
-            row["blocks"] += 1
-            row["signatures"] += len(candidate[block])
-            row["candidate_clusters"] += len(set(candidate[block].values()))
-            row["incumbent_clusters"] += len(set(incumbent[block].values()))
-            row["new_join_pairs"] += new_pairs
-            for key_sv, values in block_sums.items():
-                sums[scope][key_sv].update(values)
-        for cluster_pairs, fragments in joined:
-            n_frags = len(fragments)
-            cluster_has_large_pair = False
-            for i in range(n_frags - 1):
-                left = fragments[i]
-                left_len = len(left)
-                for j in range(i + 1, n_frags):
-                    right = fragments[j]
-                    right_len = len(right)
-                    pairs = left_len * right_len
-                    floor = top_heap[0][0] if len(top_heap) == top else 0
-                    # Fragments are sorted descending by size, so later pairs in this row are no larger.
-                    if pairs <= min(floor, large_merge_pairs):
-                        break
-                    is_large = pairs > large_merge_pairs and right_len >= min_fragment_size
-                    if not is_large and len(top_heap) == top and pairs <= floor:
-                        continue
-                    # A falling sequence number keeps the earlier block on ties.
-                    sequence -= 1
-                    item = (pairs, sequence, block, left, right)
-                    if is_large:
-                        large.append(item)
-                        cluster_has_large_pair = True
-                    if len(top_heap) < top:
-                        heapq.heappush(top_heap, item)
-                    elif pairs > floor:
-                        heapq.heapreplace(top_heap, item)
-            total_size = sum(len(fragment) for fragment in fragments)
-            non_largest = total_size - len(fragments[0])
-            if not cluster_has_large_pair and cluster_pairs > large_merge_pairs and non_largest >= min_fragment_size:
-                cluster_orcids = sorted(
-                    {block_gold[sig] for fragment in fragments for sig in fragment if sig in block_gold}
-                )
-                snowball_merges.append(
-                    {
-                        "block": block,
-                        "cluster_size": total_size,
-                        "fragment_count": n_frags,
-                        "top_fragment_sizes": [len(fragment) for fragment in fragments[:5]],
-                        "new_pairs": cluster_pairs,
-                        "distinct_gold_orcids": len(cluster_orcids) >= 2,
-                        "gold_orcids": cluster_orcids[:10],
-                    }
-                )
-    snowball_merges.sort(key=lambda entry: (-entry["new_pairs"], entry["block"]))
-    sections = {scope: _section(row, sums[scope]) for scope, row in rows.items()}
-    listed = {item[1]: item for item in [*top_heap, *large]}
-    events = {
-        key: _event(block, left, right, gold.get(block, {}), large_merge_pairs, min_fragment_size)
-        for key, (_, _, block, left, right) in listed.items()
+        repeated = {sid: orcid for sid, orcid in labels.items() if counts[orcid] >= 2}
+        names = first_names(dataset_dirs[block], labels) if dataset_dirs is not None else {}
+        for side, assignments in (("candidate", candidate[block]), ("incumbent", incumbent[block])):
+            panels[side, "with_singletons"][block] = block_score(labels, assignments, names)
+            panels[side, "repeated"][block] = author_b3_sums(repeated, assignments)
+    new, old = panels["candidate", "with_singletons"], panels["incumbent", "with_singletons"]
+    scopes = scope_blocks(new)
+    sections = {
+        scope: _section(scopes.get(scope, []), panels, joins["counts"], splits["counts"])
+        for scope in ("pooled", *BANDS)
     }
-
-    def records(items: list[Join]) -> list[dict[str, Any]]:
-        return [events[item[1]] for item in sorted(items, reverse=True)]
-
-    conflicts = sum(event["distinct_gold_orcids"] for event in events.values()) + sum(
-        entry["distinct_gold_orcids"] for entry in snowball_merges
-    )
-    return {
-        "units": "deltas are candidate minus incumbent in percentage points; +0.30 pts = +0.003 raw",
+    failures = _flags(sections)
+    audits = []
+    for direction, events in (("joins", joins), ("splits", splits)):
+        if cases := events["reviews"]:
+            audits.append(f"Review {len(cases)} whole profiles for {direction}, including all fragments.")
+            if shareable_titles is not None and (limited := sum(0 in case["shareable_titles"] for case in cases)):
+                audits.append(f"{limited} of these profiles have fragments without a permitted title.")
+        if large := len(events["large"]):
+            audits.append(f"{large} new {direction} exceed {PAIR_LIMIT} new pairs, smaller piece >= {MIN_FRAGMENT}.")
+        if snow := len(events["snowballs"]):
+            audits.append(
+                f"{snow} snowball clusters exceed {PAIR_LIMIT} total new pairs for {direction}. Audit every fragment."
+            )
+    report = {
+        "units": "candidate minus incumbent in percentage points, except count drift in percent",
         "bars": BARS,
-        "large_merge_pairs": large_merge_pairs,
-        "min_fragment_size": min_fragment_size,
+        "large_merge_pairs": PAIR_LIMIT,
+        "min_fragment_size": MIN_FRAGMENT,
         "pooled": sections["pooled"],
         "bands": {band: sections[band] for band in BANDS},
-        "top_joins": records(top_heap),
-        "large_joins": records(large),
-        "snowball_merges": snowball_merges,
-        "flags": _flags(sections, len(large), len(snowball_merges), conflicts, large_merge_pairs, min_fragment_size),
+        "top_joins": joins["top"],
+        "large_joins": joins["large"],
+        "snowball_merges": joins["snowballs"],
+        "top_splits": splits["top"],
+        "large_splits": splits["large"],
+        "snowball_splits": splits["snowballs"],
+        "join_profiles": joins["reviews"],
+        "split_profiles": splits["reviews"],
+        "card_failures": failures,
+        "count_breaches": [scope for scope, section in sections.items() if _drifted(section)],
+        "required_audits": audits,
+        "flags": failures + audits,
     }
+    if dataset_dirs is not None:
+        report["paired"] = compare_fits({0: new}, {0: old}, draws=10000, seed=seed, strata=strata, frozen=True)
+    return report
 
 
 def _pts(value: float | None) -> str:
@@ -391,141 +312,306 @@ def _pts(value: float | None) -> str:
 
 
 def render_markdown(report: Mapping[str, Any]) -> str:
-    """Render the scorecard as Markdown tables."""
-    lines = [
-        f"Units: {report['units']}.",
+    """Lead with the primary change, then show the limits and review examples."""
+    lines = [f"**{report['status']}**", ""] if "status" in report else []
+    if report.get("role") == "dev_test" and "arms" not in report:
+        lines = ["**Development diagnostic only. Paired production replay evidence is missing.**", ""]
+    if timing := report.get("inference"):
+        lines += [
+            f"Median inference time changed by {timing['change_pct']:+.2f}% over "
+            f"{timing['runs']} repetitions of the full and incremental workload. The limit is +10%.",
+            "",
+        ]
+    paired = report.get("paired", {}).get("scopes", {})
+    lines += [
+        "Lower log-weighted author unhappiness is better. Changes are " + report["units"] + ".",
         "",
-        "| Scope | Blocks | Signatures | Clusters cand / inc | Drift % | B3 F1 | B3 P | B3 R | "
-        "Singleton B3 F1 | Author F1 | U_log1p | Unhappiness cand / inc | Unhappiness | New join pairs |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Scope | Blocks | Δ U_log1p | Paired 95% interval | Count drift | "
+        "Δ B³ F1 | Δ B³ precision | Δ Unweighted unhappiness |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for scope, section in [("pooled", report["pooled"]), *report["bands"].items()]:
+    sections = [("pooled", report["pooled"]), *report["bands"].items()]
+    for scope, section in sections:
         b3 = section["b3_repeated"]["delta_pts"]
         author = section["author"]
-        levels = " / ".join(
-            "n/a" if author[side] is None else f"{100 * author[side]['author_unhappiness']:.2f}" for side in SIDES
-        )
+        bounds = paired.get(scope, {}).get("ci95_pts")
+        interval = f"[{_pts(bounds[0])}, {_pts(bounds[1])}]" if bounds else "n/a"
+        drift = section["cluster_drift_pct"]
+        drift_text = f"{drift:+.2f}%" if drift is not None else "n/a"
         lines.append(
-            f"| {scope} | {section['blocks']} | {section['signatures']} | "
+            f"| {scope} | {section['blocks']} | {_pts(author['delta_log1p_unhappiness_pts'])} | {interval} | "
+            f"{drift_text} | {_pts(b3['b3_f1'])} | {_pts(b3['b3_precision'])} | "
+            f"{_pts(author['delta_unhappiness_pts'])} |"
+        )
+    lines += ["", *(f"- {flag}" for flag in report["flags"])]
+    if paired:
+        lines += [
+            "",
+            "The effective block count reflects how concentrated the author weights are.",
+            "",
+            "| Scope | Scored / total blocks | Effective blocks | Largest weight | Gold mentions | "
+            "Authors | Incumbent U_log1p | Candidate U_log1p |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for scope, section in sections:
+            if scope not in paired:
+                continue
+            row = paired[scope]
+            share = row["max_weight_share"]
+            weight = f"{share:.1%}" if share is not None else "n/a"
+            levels = [row[side]["u_pts"] for side in ("reference", "candidate")]
+            old, new = (f"{value:.3f}" if value is not None else "n/a" for value in levels)
+            lines.append(
+                f"| {scope} | {row['scored_blocks']} / {section['blocks']} | {row['effective_blocks']:.1f} | "
+                f"{weight} | {row['candidate']['mentions']} | {row['candidate']['authors']} | {old} | {new} |"
+            )
+    if paired and "arms" not in report:
+        notes = [f"{k} is unmeasured" for k in report["paired"]["unmeasured_upgrade_scopes"]]
+        for scope in ("pooled", *UPGRADE_SLICES):
+            if scope not in paired:
+                continue
+            row = paired[scope]
+            if scope != "pooled" and row["over_3pct_drift"]:
+                notes.append(f"{scope} cluster count changed by {row['cluster_drift_pct']:+.2f}%")
+            for key in row["over_10pct_increase"]:
+                notes.append(f"{scope} {key} rose from {row['reference'][key]} to {row['candidate'][key]}")
+        if notes:
+            lines += [
+                "",
+                "**Additional diagnostics**",
+                "",
+                "Apply the upgrade limits only after verifying that the cluster counts were matched.",
+                "",
+                *(f"- {note}" for note in notes),
+            ]
+    lines += [
+        "",
+        "| Scope | Signatures | Clusters cand / inc | Δ Author F1 | Δ B³ F1 incl. singletons | "
+        "Joined pairs | Split pairs |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for scope, section in sections:
+        lines.append(
+            f"| {scope} | {section['signatures']} | "
             f"{section['candidate_clusters']} / {section['incumbent_clusters']} | "
-            f"{_pts(section['cluster_drift_pct'])} | {_pts(b3['b3_f1'])} | {_pts(b3['b3_precision'])} | "
-            f"{_pts(b3['b3_recall'])} | {_pts(section['b3_with_singletons']['delta_pts']['b3_f1'])} | "
-            f"{_pts(author.get('delta_author_f1_pts'))} | {_pts(author.get('delta_log1p_unhappiness_pts'))} | "
-            f"{levels} | {_pts(author['delta_unhappiness_pts'])} | "
-            f"{section['new_join_pairs']} |"
+            f"{_pts(section['author']['delta_author_f1_pts'])} | "
+            f"{_pts(section['b3_with_singletons']['delta_pts']['b3_f1'])} | "
+            f"{section['new_join_pairs']} | {section['new_split_pairs']} |"
         )
-    lines += ["", "| Block | Fragments | New pairs | Large | Distinct gold | Samples |", "|---|---:|---:|---|---|---|"]
-    for event in report["top_joins"]:
-        lines.append(
-            f"| {event['block']} | {event['fragment_sizes'][0]} x {event['fragment_sizes'][1]} | "
-            f"{event['new_pairs']} | {'yes' if event['flagged'] else 'no'} | "
-            f"{'yes' if event['distinct_gold_orcids'] else 'no'} | {event['sample_signature_ids']} |"
-        )
-    lines += ["", *(f"- FLAG {flag}" for flag in report["flags"])] if report["flags"] else ["", "- No bar failed."]
+    for name in ("joins", "splits"):
+        if not report[f"top_{name}"]:
+            continue
+        lines += [
+            "",
+            f"Displayed {name}",
+            "",
+            "| Block | Fragments | Pairs | Flagged | Distinct gold | Samples |",
+            "|---|---:|---:|---|---|---|",
+        ]
+        for event in report[f"top_{name}"]:
+            lines.append(
+                f"| {event['block']} | {event['fragment_sizes'][0]} x {event['fragment_sizes'][1]} | "
+                f"{event['new_pairs']} | {'yes' if event['flagged'] else 'no'} | "
+                f"{'yes' if event['distinct_gold_orcids'] else 'no'} | {event['sample_signature_ids']} |"
+            )
     return "\n".join(lines)
 
 
-def _gold(
-    args: argparse.Namespace,
-    candidate: Assignments,
-    arrow_dirs: Mapping[str, Path],
-    roles: Any | None,
-) -> dict[str, dict[str, str]]:
-    """Read score-eligible gold per block; the ledger also checks each block's full signature population."""
-    from scripts.common.orcid_references import EXCLUDED_ORCID_GROUPS
-    from scripts.eps.orcid_b3 import load_external_reference_labels
+def role_files(
+    path: Path, ledger: IdentityLedger, role: str, *, replay: dict[str, Any] | None = None
+) -> dict[str, Path]:
+    """Check the frozen population and file digests before reading any assignments."""
+    manifest = replay
+    if manifest is None:
+        manifest = read_json_object(path) if path.is_file() else {}
+    files = _assignment_files(path, manifest)
+    if files.keys() != set(ledger.role_blocks(role)):
+        raise ValueError(f"Assignments must cover exactly the frozen {role} blocks")
+    if "role" in manifest:
+        if (
+            manifest["role"] != role
+            or not manifest["orcid_hidden"]
+            or any(manifest.get(k) != v for k, v in ledger.bindings.items())
+        ):
+            raise ValueError("Assignment archive does not match the frozen role, masking or ledger")
+        for block, file in files.items():
+            digest = (
+                manifest["blocks"][block]["assignments_sha256"]
+                if manifest.get("kind") == "natural"
+                else manifest["sha256"][block]
+            )
+            if sha256_file(file) != digest:
+                raise ValueError(f"Assignment digest mismatch for {block!r}")
+    return files
 
-    if args.external_labels is not None:
-        gold: dict[str, dict[str, str]] = {}
-        for block, assignments in candidate.items():
-            if roles is not None and args.role is not None and roles.role_for(block) != args.role:
-                raise ValueError(f"Block {block!r} is outside role {args.role!r}")
-            raw_labels = load_external_reference_labels(args.external_labels, dataset=block)
-            if unmatched := sorted(raw_labels.keys() - assignments.keys()):
-                raise ValueError(
-                    f"Unmatched external ORCID labels for {block!r}: {len(unmatched)} unmatched, e.g. {unmatched[:3]}"
-                )
-            # The loader already normalizes ORCIDs and drops empty labels.
-            gold[block] = {
-                signature_id: orcid
-                for signature_id, orcid in raw_labels.items()
-                if orcid not in EXCLUDED_ORCID_GROUPS and (roles is None or roles.scores(block, orcid))
-            }
-        return gold
-    from scripts.common.identity_ledger import load_identity_ledger
 
-    assert roles is not None
-    ledger = load_identity_ledger(args.identity_evidence, roles)
-    gold = {}
-    for block, assignments in candidate.items():
-        if args.role is not None and roles.role_for(block) != args.role:
-            raise ValueError(f"Block {block!r} is outside role {args.role!r}")
-        eligibility = ledger.for_block(block, dataset_dir=arrow_dirs.get(block))
-        eligibility.require_signatures(assignments)
-        gold[block] = eligibility.scored()
-    return gold
+def _inference_budget(candidate: dict[str, Any], incumbent: dict[str, Any]) -> dict[str, Any]:
+    """Compare median whole-workload times after pairing requests and excluding capture overhead."""
+    settings = candidate.get("timing")
+    if not settings or settings != incumbent.get("timing"):
+        raise ValueError("Use timed development replays with the same runs, thread count and memory limit")
+
+    def totals(replay: dict[str, Any]) -> dict[str, Any]:
+        blocks = []
+        for block in replay["blocks"].values():
+            timing = block["timing"]
+            incremental = timing["incremental_ns"]
+            if any(t <= 0 for t in timing["full_ns"]) or (
+                any(t <= 0 for t in incremental) if block["queries"] else any(incremental)
+            ):
+                raise ValueError("Only blocks without arrivals can have zero incremental time")
+            blocks.append(timing)
+        full = [sum(row) for row in zip(*(b["full_ns"] for b in blocks), strict=True)]
+        incremental = [sum(row) for row in zip(*(b["incremental_ns"] for b in blocks), strict=True)]
+        combined = [a + b for a, b in zip(full, incremental, strict=True)]
+        if len(combined) != settings["runs"] or not combined:
+            raise ValueError("Each run needs complete full and incremental prediction times")
+        return {"full_ns": full, "incremental_ns": incremental, "median_total_ns": median(combined)}
+
+    new, old = totals(candidate), totals(incumbent)
+    after, before = new["median_total_ns"], old["median_total_ns"]
+    return {
+        **settings,
+        "candidate": new,
+        "incumbent": old,
+        "change_pct": 100 * (after - before) / before,
+        "passed": after * 10 <= before * 11,
+    }
+
+
+def read_pair(
+    ledger: IdentityLedger, role: str, candidate: Path, incumbent: Path, *, diagnostic: bool = False
+) -> tuple[Assignments, Assignments, dict[str, Any]]:
+    """Use paired production replays for release work. Only development diagnostics accept bare partitions."""
+    provenance: dict[str, Any] = {**ledger.bindings, "role": role}
+    first, second, arms = paired_replays(ledger, role, candidate, incumbent, diagnostic=diagnostic)
+    left = role_files(candidate, ledger, role, replay=first)
+    right = role_files(incumbent, ledger, role, replay=second)
+    if arms:
+        provenance.update(
+            arms=arms,
+            batching_threshold=first["batching_threshold"],
+            development_sha256=first.get("development_sha256"),
+        )
+        if "timing" in first or "timing" in second:
+            provenance["inference"] = _inference_budget(first, second)
+    new, old = read_assignments(left), read_assignments(right)
+    require_same_signatures(new, old)
+    return new, old, provenance
+
+
+def _permitted_titles(directory: Path, allowed: frozenset[str]) -> set[str]:
+    """Count only titles on the explicit sharing list, independently of training permissions."""
+    manifest = directory / "manifest.json"
+    data = read_json_object(manifest)
+    path = resolved_manifest_artifact_path(manifest, data["paths"]["papers"], key="papers")
+    if sha256_file(path) != data["files"]["papers"]["sha256"]:
+        raise ValueError(f"Paper table differs from the intake manifest in {directory}")
+    with pa.memory_map(str(path), "r") as source:
+        papers = pa.ipc.open_file(source).read_all().select(["paper_id", "title"])
+        return {
+            pid
+            for pid, title in zip(papers["paper_id"].to_pylist(), papers["title"].to_pylist(), strict=True)
+            if pid in allowed and title and title.strip()
+        }
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Run the comparison CLI."""
+    """Rehearse or apply the fixed card and optionally freeze a blind development draw."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--candidate", type=Path, required=True, help="Candidate assignment directory or manifest.")
-    parser.add_argument("--incumbent", type=Path, required=True, help="Incumbent assignment directory or manifest.")
-    gold = parser.add_mutually_exclusive_group(required=True)
-    gold.add_argument("--identity-evidence", type=Path, help="Identity ledger; needs --block-role-assignments.")
-    gold.add_argument("--external-labels", type=Path, help="Parquet of signature_id, orcid[, dataset].")
-    parser.add_argument("--block-role-assignments", type=Path)
+    parser.add_argument("--candidate", type=Path, required=True)
+    parser.add_argument("--incumbent", type=Path, required=True)
+    parser.add_argument("--identity-evidence", type=Path, required=True)
+    parser.add_argument("--block-role-assignments", type=Path, required=True)
+    parser.add_argument("--role", choices=ALLOWED_ROLES, required=True)
+    parser.add_argument("--top", type=int, default=20, help="Display limit only.")
+    parser.add_argument("--output-json", type=Path, required=True)
+    parser.add_argument("--draw", type=Path, help="Freeze the ordinary blind sample on dev_test.")
+    parser.add_argument("--shareable-papers", type=Path, help="Paper ID allowlist for private title coverage counts.")
+    parser.add_argument("--require-timing", action="store_true", help="Require the development upgrade time check.")
     parser.add_argument(
-        "--role",
-        choices=ALLOWED_ROLES,
-        help="Require assignments to match every frozen block holding this role (needs --block-role-assignments).",
+        "--review-drift",
+        action="store_true",
+        help="Draw only the development merge review after a sealed drift failure.",
     )
-    parser.add_argument("--arrow-root", type=Path, help="Arrow collection; checks each block's full request IDs.")
-    parser.add_argument("--large-merge-pairs", type=int, default=5000)
-    parser.add_argument("--min-fragment-size", type=int, default=20)
-    parser.add_argument("--top", type=int, default=20)
-    parser.add_argument("--output-json", type=Path)
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
-    if args.identity_evidence is not None and args.block_role_assignments is None:
-        parser.error("--identity-evidence requires --block-role-assignments")
-    if args.role is not None and args.block_role_assignments is None:
-        parser.error("--role requires --block-role-assignments")
-    roles = None
-    expected_blocks: set[str] | None = None
-    if args.block_role_assignments is not None:
-        from scripts.common.block_roles import load_block_roles
-
-        roles = load_block_roles(args.block_role_assignments)
-        if args.role is not None:
-            expected_blocks = {block for block, assigned in roles.block_to_role.items() if assigned == args.role}
-    candidate = read_assignments(args.candidate)
-    incumbent = read_assignments(args.incumbent)
-    requests = None
-    arrow_dirs: dict[str, Path] = {}
-    if args.arrow_root is not None:
-        from s2and.arrow_inputs import ArrowDataset
-        from s2and.feature_port import read_arrow_signature_ids
-        from scripts.eps.sweep_curves import arrow_dataset_dir
-
-        blocks_to_check = expected_blocks if expected_blocks is not None else set(candidate)
-        requests = {}
-        for block in sorted(blocks_to_check):
-            arrow_dirs[block] = arrow_dataset_dir(args.arrow_root.resolve(), block)
-            with ArrowDataset.open(arrow_dirs[block]) as arrow:
-                requests[block] = read_arrow_signature_ids(arrow)
+    if args.review_drift and not args.draw:
+        parser.error("Use --review-drift with the development --draw")
+    if args.draw and args.role != "dev_test":
+        parser.error("Ordinary blind draws are restricted to dev_test")
+    if args.require_timing and args.role != "dev_test":
+        parser.error("Measure inference only on dev_test")
+    if args.output_json.exists() or (args.draw and args.draw.exists()):
+        raise FileExistsError("Use fresh report and draw paths")
+    ledger = load_identity_ledger(args.identity_evidence, load_block_roles(args.block_role_assignments))
+    candidate, incumbent, provenance = read_pair(
+        ledger, args.role, args.candidate, args.incumbent, diagnostic=args.draw is None
+    )
+    if args.require_timing:
+        if "inference" not in provenance:
+            raise ValueError("The upgrade budget requires two replays with --timing-runs")
+        if not any(provenance["inference"]["candidate"]["incremental_ns"]):
+            raise ValueError("Include natural arrivals to measure incremental linking in the upgrade time check")
+        if not any(len(block) > provenance["batching_threshold"] for block in candidate.values()):
+            raise ValueError("Include a production request large enough to exercise the giant route")
+    dirs = ledger.evidence.dataset_dirs(candidate.keys())
+    gold, eligible = {}, {}
+    allowed = load_paper_id_set(args.shareable_papers) if args.shareable_papers else None
+    shareable_titles: dict[str, set[str]] = {}
+    for block in sorted(candidate):
+        view = ledger.for_block(block, dataset_dir=dirs[block])
+        view.require_signatures(candidate[block])
+        gold[block] = view.scored()
+        if args.draw or allowed is not None:
+            permitted = {sid for sid in view.rows if view.eligibility(sid).fit_ok}
+            if args.draw:
+                eligible[block] = permitted
+            if allowed is not None:
+                titled = _permitted_titles(dirs[block], allowed)
+                shareable_titles[block] = {s for s in permitted if view.rows[s]["corpus_paper_id"] in titled}
     report = compare(
         candidate,
         incumbent,
-        _gold(args, candidate, arrow_dirs, roles),
-        requests=requests,
-        expected_blocks=expected_blocks,
-        large_merge_pairs=args.large_merge_pairs,
-        min_fragment_size=args.min_fragment_size,
+        gold,
         top=args.top,
+        dataset_dirs=dirs,
+        strata=ledger.roles.block_strata,
+        seed=args.seed,
+        shareable_titles=shareable_titles if allowed is not None else None,
     )
-    if args.output_json is not None:
-        args.output_json.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    if args.shareable_papers:
+        report["shareable_papers_sha256"] = sha256_file(args.shareable_papers)
+    report.update(provenance)
+    if "inference" in report and not report["inference"]["passed"]:
+        failure = "End-to-end inference exceeded the 10% upgrade budget"
+        report["flags"].append(failure)
+        report["card_failures"].append(failure)
+    missing = [name for name, row in report["bands"].items() if not row["blocks"]]
+    report["unmeasured_bands"] = missing
+    if missing:
+        report["flags"].append(f"No blocks in required size bands {missing}")
+    pooled = report["paired"]["scopes"]["pooled"]
+    interval = pooled["ci95_pts"]
+    report["improvement_established"] = interval is not None and interval[1] < 0
+    if report["card_failures"]:
+        report["status"] = "STOP" if args.role == "final_test" else "HOLD"
+    elif missing:
+        report["status"] = "HOLD"
+    elif report["required_audits"] or (pooled["delta_u_pts"] or 0) > 0:
+        report["status"] = "REVIEW"
+    else:
+        report["status"] = "Card clear, pending independent checks"
+    if args.draw:
+        drift = bool(report["count_breaches"]) or args.review_drift
+        draw = draw_changes(candidate, incumbent, gold, eligible, seed=args.seed, marginal_only=drift)
+        write_fresh_json(args.draw, draw | provenance, private=True)
+        report["blind_draw_sha256"] = sha256_file(args.draw)
+        report["ordinary_changes"] = draw["cells"]
+    write_fresh_json(args.output_json, report, private=True)
     print(render_markdown(report))
+    if args.require_timing and (not report["inference"]["passed"] or missing):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

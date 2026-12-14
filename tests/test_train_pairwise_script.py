@@ -35,16 +35,19 @@ def test_documented_pairwise_refit_uses_the_released_recipe(document: str) -> No
         r"python (?:-m scripts\.pairwise\.train_pairwise|scripts/pairwise/train_pairwise\.py) (.+)", text
     )
     assert commands
+    variables = {"$N": "1", "$MODEL_SEED": "101", "$FIT_POOL_EPS": "0.44", "$MODEL_EPS": "0.51"}
     for command in commands:
-        flags = ["1" if part == "$N" else part for part in shlex.split(command)]
+        flags = [variables.get(part, part) for part in shlex.split(command)]
         args = train_pairwise.build_parser().parse_args(flags)
         assert (args.random_seed, args.train_pairs_size, args.validation_pairs_size) == (1111, 100000, 10000)
+        assert args.model_seed == (101 if document == "docs/release.md" else None)
     calibrations = re.findall(r"python -m scripts\.pairwise\.release_pairwise (calibrate-eps .+)", text)
     assert calibrations
     for command in calibrations:
-        flags = ["1" if part == "$N" else part for part in shlex.split(command)]
+        flags = [variables.get(part, part) for part in shlex.split(command)]
         args = release_pairwise.build_parser().parse_args(flags)
-        assert (args.pin_eps, args.pin_close_pair) == (0.38, [8.0, 0.05])
+        assert args.pin_eps == (0.44 if document == "docs/release.md" else 0.51)
+        assert args.pin_close_pair == [8.0, 0.05]
         assert args.pin_large_merge == ["0.32", "20"]
 
 
@@ -66,7 +69,18 @@ def _plan_template(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
 
     root = tmp_path_factory.mktemp("pairwise-model-plan")
     datasets = {}
-    names = (*train_pairwise.DEFAULT_SOURCE_DATASET_NAMES, "inventors_s2and", "patents", "augmented")
+    names = (
+        "aminer",
+        "arnetminer",
+        "inspire",
+        "kisti",
+        "pubmed",
+        "qian",
+        "zbmath",
+        "inventors_s2and",
+        "patents",
+        "augmented",
+    )
     for name in names:
         dataset_dir = root / "planned_inputs" / name
         dataset_dir.mkdir(parents=True)
@@ -278,15 +292,8 @@ def test_selected_validation_roc_auc_must_be_finite() -> None:
         train_pairwise._finite_validation_roc_auc(np.nan)
 
 
-def test_train_pairwise_bundle_replays_its_recorded_parameters(
-    tmp_path: Path, model_plan: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    plan_path = _select_datasets(model_plan, "qian")
-    # Bagging makes the fit depend on the seed.
-    recipe = {"num_leaves": 8, "n_estimators": 6, "min_child_samples": 10, "subsample": 0.5, "subsample_freq": 1}
-    recipe_file = tmp_path / "recipe.json"
-    recipe_file.write_text(json.dumps({"main": recipe, "nameless": recipe}), encoding="utf-8")
-    args = _args(tmp_path, model_plan=plan_path, fixed_parameters=recipe_file, model_seed=101, n_jobs=1)
+@pytest.fixture
+def synthetic_fit(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     rng = np.random.default_rng(21)
     n_main = len(
         train_pairwise.FeaturizationInfo(
@@ -334,6 +341,62 @@ def test_train_pairwise_bundle_replays_its_recorded_parameters(
         lambda *_a, **_kw: ((X_tr_m, y_tr, X_tr_n), (X_va_m, y_va, X_va_n)),
     )
     monkeypatch.setattr(train_pairwise, "_publish_result", fake_publish)
+    return published
+
+
+def test_fresh_search_replays_the_same_validation_scores(
+    tmp_path: Path, model_plan: Path, synthetic_fit: dict[str, Any]
+) -> None:
+    plan_path = _select_datasets(model_plan, "qian")
+    matrix = tmp_path / "matrix"
+    matrix.mkdir()
+    out = tmp_path / "search"
+    options = [
+        "--model-plan",
+        str(plan_path),
+        "--matrix-work-dir",
+        str(matrix),
+        "--name-counts-index-root",
+        str(tmp_path / "counts"),
+        "--n-jobs=1",
+        "--run-full",
+        "--output-dir",
+        str(tmp_path / "pending"),
+        "--search-dir",
+        str(out),
+        "--trials-per-head=5",
+        "--trees=8",
+        "--model-seed=42",
+    ]
+    with pytest.raises(SystemExit):
+        train_pairwise.main([*options, "--max-leaves=7"])
+    train_pairwise.main([*options, "--max-leaves=8"])
+    base = train_pairwise._load_fixed_parameters(out / "base.json")
+    assert synthetic_fit["config"]["fixed_parameters"] == base
+    winners = synthetic_fit["clusterer"]
+    args = _args(tmp_path, model_plan=plan_path, fixed_parameters=out / "base.json")
+    summary = train_pairwise.train_pairwise_bundle(args)["training_summary"]
+    for head, attr in (("main", "classifier"), ("nameless", "nameless_classifier")):
+        assert (
+            lightgbm_booster(getattr(winners, attr)).model_to_string()
+            == lightgbm_booster(getattr(synthetic_fit["clusterer"], attr)).model_to_string()
+        )
+        trials = json.loads((out / f"{head}_trials.json").read_bytes())
+        best = max(trial["macro_auc"] for trial in trials)
+        assert summary[f"{head}_validation_dataset_mean_roc_auc"] == pytest.approx(best)
+        assert synthetic_fit["config"]["model_random_seeds_by_head"][head] == 42
+
+
+def test_train_pairwise_bundle_replays_its_recorded_parameters(
+    tmp_path: Path, model_plan: Path, synthetic_fit: dict[str, Any]
+) -> None:
+    plan_path = _select_datasets(model_plan, "qian")
+    # Bagging makes the fit depend on the seed.
+    recipe = {"num_leaves": 8, "n_estimators": 6, "min_child_samples": 10, "subsample": 0.5, "subsample_freq": 1}
+    recipe_file = tmp_path / "recipe.json"
+    recipe_file.write_text(json.dumps({"main": recipe, "nameless": recipe}), encoding="utf-8")
+    args = _args(tmp_path, model_plan=plan_path, fixed_parameters=recipe_file, model_seed=101, n_jobs=1)
+    published = synthetic_fit
 
     def boosters() -> list[str]:
         clusterer = published["clusterer"]

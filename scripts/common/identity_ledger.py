@@ -9,7 +9,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 
 import pyarrow.parquet as pq
 
-from s2and._sha256 import sha256_file
+from s2and._sha256 import is_lowercase_sha256, sha256_file
 from s2and.incremental_linking.contracts import canonical_json_digest
 from scripts.common.arrow_roots import generic_dataset_manifests, read_json_object, resolved_manifest_artifact_path
 from scripts.common.block_roles import ROLE_SHA256_FIELD, BlockRoles, normalize_block_key
@@ -238,6 +238,16 @@ class IdentityLedger:
         """Return the provenance fields shared by downstream manifests."""
         return {EVIDENCE_SHA256_FIELD: self.evidence.sha256, ROLE_SHA256_FIELD: self.roles.sha256}
 
+    def role_blocks(self, role: str) -> list[str]:
+        """Validate a whole role before any consumer reads its block data."""
+        if role == "final_test" and not is_lowercase_sha256(self.roles.holdout_exclusions_sha256):
+            raise ValueError("Final replay needs a freeze with the historical holdout exclusions")
+        blocks = sorted(b for b, assigned in self.roles.block_to_role.items() if assigned == role)
+        split = "holdout" if role == "final_test" else "development"
+        if not blocks or any(self.roles.source_splits[b] != split for b in blocks):
+            raise ValueError(f"Expected a nonempty frozen {split} cohort for {role}")
+        return blocks
+
     def for_block(self, block: str, *, dataset_dir: Path | None = None) -> BlockEligibility:
         """Return the eligibility view for an assigned block."""
         block = normalize_block_key(block)
@@ -257,15 +267,6 @@ def require_evidence_for_roles(evidence: IdentityEvidence, roles: BlockRoles) ->
         raise ValueError("Frozen roles do not match the identity evidence and intake snapshot")
     if (receipt := evidence.assignment_receipt()) and receipt != roles.sha256:
         raise ValueError("Frozen roles do not match the recorded master block role assignment")
-
-
-def ledger_for_roles(path: Path | None, roles: BlockRoles | None) -> IdentityLedger | None:
-    """Require the identity ledger whenever frozen ledger-backed roles apply."""
-    if path is None and (roles is None or roles.evidence_sha256 is None):
-        return None
-    if path is None or roles is None:
-        raise ValueError("Ledger-backed roles require --identity-evidence and --block-role-assignments")
-    return load_identity_ledger(path, roles)
 
 
 def load_identity_ledger(path: Path, roles: BlockRoles) -> IdentityLedger:

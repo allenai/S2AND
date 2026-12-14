@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import hashlib
 import json
 import os
 import shutil
@@ -31,6 +32,7 @@ from scripts.intake.convert_to_arrow import join_canonical_benchmark_names  # no
 
 DATASETS = ("aminer", "arnetminer", "inspire", "kisti", "medline", "pubmed", "qian", "zbmath")
 Blocks = dict[str, list[str]]
+BENCHMARK_ROLES = ("train", "validation", "unused_internal_test", "external_test")
 
 
 @dataclass(frozen=True)
@@ -183,6 +185,56 @@ def development_splits(populations: Mapping[str, Blocks]) -> dict[str, list[str]
     }
 
 
+def _new_block_role(name: str, block: str, seed: int) -> str:
+    """Match the nested 10% holdout and 80/10/10 development proportions in expectation."""
+    key = orjson.dumps([seed, name, block])
+    bucket = int.from_bytes(hashlib.sha256(key).digest()[:8], "big") % 100
+    if bucket < 72:
+        return "train"
+    if bucket < 81:
+        return "validation"
+    if bucket < 90:
+        return "unused_internal_test"
+    return "external_test"
+
+
+def _pinned_populations(path: Path, blocks: Blocks, seed: int) -> dict[str, Blocks]:
+    """Keep prior block and signature folds, including when a corrected name changes block."""
+    prior: dict[str, Blocks] = read(path)
+    if prior.keys() != set(BENCHMARK_ROLES):
+        raise ValueError(f"Expected four unreserved benchmark folds in {path}")
+    by_block: dict[str, str] = {}
+    by_signature: dict[str, str] = {}
+    for role, fold in prior.items():
+        for block, ids in fold.items():
+            if block in by_block:
+                raise ValueError(f"Repeated pinned block in {path}: {block!r}")
+            by_block[block] = role
+            for sid in ids:
+                if sid in by_signature:
+                    raise ValueError(f"Repeated pinned signature in {path}: {sid!r}")
+                by_signature[sid] = role
+
+    # Keep the prior fold order for sampling. Append new keys independent of input order.
+    result: dict[str, Blocks] = {role: {} for role in BENCHMARK_ROLES}
+    for block in (*by_block, *sorted(blocks.keys() - by_block.keys())):
+        if block not in blocks:
+            continue
+        ids = blocks[block]
+        role = by_block.get(block)
+        for sid in ids:
+            previous = by_signature.get(sid)
+            if previous is None:
+                continue
+            if role is not None and previous != role:
+                raise ValueError(f"{path.stem}: block {block!r} would mix {role} with {previous} at signature {sid!r}")
+            role = previous
+        result[role or _new_block_role(path.stem, block, seed)][block] = ids
+    if not all(result.values()):
+        raise ValueError(f"Empty benchmark fold after applying {path}")
+    return result
+
+
 def medline_pair_splits(source: Path, seed: int) -> dict[str, pd.DataFrame]:
     """Read frozen Medline pairs, or split the upstream training CSV once."""
 
@@ -213,6 +265,7 @@ def prepare_benchmark(
     evaluation_pairs: int = 10000,
     n_jobs: int = 1,
     model_exclusions: ModelExclusions | None = None,
+    pinned_identities: Path | None = None,
 ) -> dict:
     """Prepare accepted raw names, current gold, and nested release splits."""
     validate_unknown_filename(unknown_filename)
@@ -235,6 +288,8 @@ def prepare_benchmark(
     rows = []
     scalar_emails = 0
     for sid, signature in signatures.items():
+        if signature.get("repeat_of") is not None or signature.get("author_provenance") == "AUTHOR_NOT_ON_LIST":
+            raise ValueError(f"{name}: resolve repeated or unplaced signature {sid!r} in the master before intake")
         info = signature["author_info"]
         rows.append(
             {"signature_id": sid, "first": info.get("first"), "middle": info.get("middle"), "last": info.get("last")}
@@ -306,8 +361,15 @@ def prepare_benchmark(
         write(destination / sidecar.name, sorted(unknown))
         report["unknown_count"] = len(unknown)
         dataset = dataset_for_split(name, signatures, clusters, seed=seed, n_jobs=n_jobs)
-        outer_train, outer_val, heldout = dataset.split_cluster_signatures()
-        development_ids = {sid for block in (*outer_train.values(), *outer_val.values()) for sid in block}
+        if pinned_identities is None:
+            outer_train, outer_val, heldout = dataset.split_cluster_signatures()
+            development_ids = {sid for block in (*outer_train.values(), *outer_val.values()) for sid in block}
+        else:
+            path = pinned_identities / f"{name}.json"
+            populations = _pinned_populations(path, dataset.get_blocks(), seed)
+            report["pinned_identities_sha256"] = sha256_file(path)
+            heldout = populations["external_test"]
+            development_ids = {sid for role in BENCHMARK_ROLES[:3] for ids in populations[role].values() for sid in ids}
         heldout_ids = {sid for block in heldout.values() for sid in block}
         if development_ids & heldout_ids or development_ids | heldout_ids != set(signatures):
             raise ValueError(f"Population overlap or loss: {name}")
@@ -323,16 +385,24 @@ def prepare_benchmark(
                 "excluded_development_signatures": len(reserved_ids),
                 "scope_in_external_test_signatures": len(heldout_ids & excluded),
             }
-        model_signatures = {sid: row for sid, row in signatures.items() if sid in development_ids}
-        model_clusters = subset_clusters(clusters, development_ids)
-        model_dataset = dataset_for_split(name, model_signatures, model_clusters, seed=seed, n_jobs=n_jobs)
-        model_train, model_val, model_unused = model_dataset.split_cluster_signatures()
-        populations = {
-            "train": model_train,
-            "validation": model_val,
-            "unused_internal_test": model_unused,
-            "external_test": heldout,
-        }
+        if pinned_identities is None:
+            model_signatures = {sid: row for sid, row in signatures.items() if sid in development_ids}
+            model_clusters = subset_clusters(clusters, development_ids)
+            model_dataset = dataset_for_split(name, model_signatures, model_clusters, seed=seed, n_jobs=n_jobs)
+            model_train, model_val, model_unused = model_dataset.split_cluster_signatures()
+            populations = {
+                "train": model_train,
+                "validation": model_val,
+                "unused_internal_test": model_unused,
+                "external_test": heldout,
+            }
+        elif reserved_ids:
+            for role in BENCHMARK_ROLES[:3]:
+                populations[role] = {
+                    block: kept
+                    for block, ids in populations[role].items()
+                    if (kept := [sid for sid in ids if sid not in reserved_ids])
+                }
         if model_exclusions is not None:
             populations["reserved_incremental"] = dataset.group_signature_helper(
                 [sid for sid in signatures if sid in reserved_ids]
@@ -383,6 +453,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     benchmark.add_argument("--correction-root", type=Path)
     benchmark.add_argument("--evaluation-pairs", type=int, default=10000)
     benchmark.add_argument(
+        "--pinned-identities",
+        type=Path,
+        help="Prior populations/identities directory. Preserve benchmark folds and assign only new blocks.",
+    )
+    benchmark.add_argument(
         "--model-exclusions",
         type=Path,
         help="Dataset-keyed JSON with reserved block, gold author, and query paper IDs; preserve the outer test split.",
@@ -408,22 +483,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     finalize.add_argument("--models-root", type=Path)
     finalize.add_argument("--batch-size", type=int, default=16)
     finalize.add_argument("--device", default="cuda")
-    from scripts.pairwise._pairwise_plan import DEFAULT_EPS_GRID, write_model_plan
+    from scripts.pairwise._pairwise_plan import write_model_plan
 
     plan = stages.add_parser("plan", help="Write a model plan against the final gated Arrow datasets")
     plan.add_argument("--work-root", type=Path, required=True)
     plan.add_argument("--prepared-root", type=Path, help="Gated source root. Defaults to --work-root.")
+    plan.add_argument("--fixed-pair-root", type=Path, help="Current fixed pairs for augmentation-only MEDLINE.")
     plan.add_argument("--release-version", required=True)
     plan.add_argument("--datasets", nargs="+", choices=DATASETS, help="Default: all gated benchmarks.")
-    plan.add_argument("--eps-grid", type=float, nargs="+", default=DEFAULT_EPS_GRID)
-    plan.add_argument("--minimum-dataset-f1", type=float, default=0.0)
-    plan.add_argument("--minimum-signature-weighted-f1", type=float, default=0.0)
-    plan.add_argument(
-        "--precision-f1-tolerance",
-        type=float,
-        default=0.001,
-        help="F1 that EPS selection may give up to gain precision. Zero selects the best F1.",
-    )
     plan.add_argument("--n-jobs", type=int, default=1)
     for stage in (benchmark, augmentation, finalize):
         stage.add_argument("--datasets", nargs="+", default=DATASETS)

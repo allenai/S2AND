@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+# The 1.4 reference is bound to the published inference bundle, including its linkage settings.
+SHIPPED_MANIFEST_SHA256 = "7b8fc77341a0061eac3b4b24805d55e84a47b1f47cb0e7bef0738bcc9461db2b"
+
 
 def hash_directory(path: Path) -> tuple[int, int, str]:
     """Return the total size, latest modification time, and directory content digest."""

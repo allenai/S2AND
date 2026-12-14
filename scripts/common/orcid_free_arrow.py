@@ -5,19 +5,32 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from collections import defaultdict
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.ipc as ipc
 
 from s2and._sha256 import sha256_file
+from s2and.arrow_inputs import ArrowDataset, arrow_block_name
 
 
-def write_orcid_free_dataset(source_dir: Path, target_dir: Path) -> Path:
+def read_blocks(arrow_dataset: ArrowDataset) -> dict[str, list[str]]:
+    """Keep the whole request, including subblocks without any eligible evidence."""
+    with arrow_dataset.use() as lease, lease.open_file("signatures") as infile:
+        with pa.PythonFile(infile, mode="r") as source:
+            data = ipc.open_file(source).read_all().select(["signature_id", "author_block"]).to_pydict()
+    blocks: dict[str, list[str]] = defaultdict(list)
+    for sid, block in zip(data["signature_id"], data["author_block"], strict=True):
+        blocks[arrow_block_name(block)].append(str(sid))
+    return dict(blocks)
+
+
+def write_orcid_free_dataset(source_dir: Path, target_dir: Path, *, name_counts_index: Path | None = None) -> Path:
     """Write a dataset copy whose signatures carry no ORCID; link every other table.
 
     Production code reads ORCIDs in several native ingest paths. Removing them from the data hides them
-    from every path at once, as ORCID-B3 scoring requires. The copy records the source manifest digest,
+    from every path at once. Each runtime uses its own trained index. The copy records both digests,
     and a retry reuses it only for the same source. It is built beside the target and renamed into
     place, so a stopped build never looks complete.
     """
@@ -27,6 +40,7 @@ def write_orcid_free_dataset(source_dir: Path, target_dir: Path) -> Path:
     # The manifest does not hash the name-count index it points to, so bind that too.
     source_manifest = json.loads((source_dir / "manifest.json").read_text(encoding="utf-8"))
     index_dir = source_manifest.get("paths", {}).get("name_counts_index")
+    index_dir = name_counts_index or index_dir
     index_manifest = (source_dir / index_dir / "manifest.json").resolve() if index_dir else None
     index_digest = sha256_file(index_manifest) if index_manifest is not None and index_manifest.is_file() else "none"
     source_digest = f"{sha256_file(source_dir / 'manifest.json')}:{index_digest}"
@@ -47,6 +61,8 @@ def write_orcid_free_dataset(source_dir: Path, target_dir: Path) -> Path:
     target_dir.mkdir(parents=True)
     manifest = json.loads((source_dir / "manifest.json").read_text(encoding="utf-8"))
     paths: dict[str, Path] = {key: (source_dir / value).resolve() for key, value in manifest["paths"].items()}
+    if name_counts_index is not None:
+        paths["name_counts_index"] = name_counts_index.resolve()
     for key, path in list(paths.items()):
         if key in {"signatures", "signatures_batch_index", "name_counts_index"}:
             continue

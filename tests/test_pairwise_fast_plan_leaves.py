@@ -38,11 +38,6 @@ def test_leaf_cap_matches_native_lockstep_limit() -> None:
     assert max(samples) > MAX_FAST_PLAN_LEAVES // 2
 
 
-def test_shipped_recipe_is_within_leaf_cap() -> None:
-    path = REPO_ROOT / "scripts/pairwise/pairwise_incumbent_v14.json"
-    assert set(train_pairwise._load_fixed_parameters(path)) == {"main", "nameless"}
-
-
 def test_linker_target_params_are_within_leaf_cap() -> None:
     target = json.loads(
         (REPO_ROOT / "tests/fixtures/incremental_linker_training_target.json").read_text(encoding="utf-8")

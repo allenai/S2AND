@@ -23,7 +23,6 @@ if str(REPO_ROOT) not in sys.path:
 from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.text import canonicalize_name_parts, canonicalize_name_text  # noqa: E402
 from scripts.common.arrow_roots import (  # noqa: E402
-    generic_dataset_manifests,
     read_json_object,
     resolved_manifest_artifact_path,
 )
@@ -93,15 +92,21 @@ def _arrow_rows(path: Path, columns: list[str], selector: str, values: set[str])
 def _resolve_mentions(anchors_path: Path, snapshot: Path, evidence: IdentityEvidence) -> dict[MentionKey, Resolution]:
     columns = ["corpus_paper_id", "position", "first", "last", "anchor_status"]
     anchors = pq.read_table(anchors_path, columns=columns).to_pylist()
-    anchor_papers = {str(row["corpus_paper_id"]) for row in anchors if row["anchor_status"] == "anchored"}
-    manifests = generic_dataset_manifests(snapshot)
-    if {entry["dataset"] for entry in evidence.blocks.values()} != manifests.keys():
-        raise ValueError("Identity evidence does not cover the snapshot datasets")
+    if snapshot.resolve() != evidence.snapshot_root:
+        raise ValueError("Manual label snapshot differs from the frozen evidence")
+    return resolve_anchors(anchors, evidence, list(evidence.blocks))
 
+
+def resolve_anchors(
+    anchors: Sequence[Mapping[str, Any]], evidence: IdentityEvidence, blocks: Sequence[str]
+) -> dict[MentionKey, Resolution]:
+    """Resolve corpus slots using only the caller's permitted blocks and verified author lists."""
+    anchor_papers = {str(row["corpus_paper_id"]) for row in anchors if row["anchor_status"] == "anchored"}
+    dirs = evidence.dataset_dirs(blocks)
     signatures: dict[str, dict[tuple[int, str], set[NameKey]]] = defaultdict(dict)
     author_lists: dict[str, dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
-    for block, entry in evidence.blocks.items():
-        manifest_path = manifests[entry["dataset"]]
+    for block in blocks:
+        manifest_path = dirs[block] / "manifest.json"
         rows = evidence.read_block(block, dataset_dir=manifest_path.parent)
         mentions = {sid: row for sid, row in rows.items() if row["corpus_paper_id"] in anchor_papers}
         if not mentions:

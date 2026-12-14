@@ -785,11 +785,9 @@ def test_eps_sweep_applies_the_repair_to_cached_distances(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(sweep_eps_on_linking_gold, "_build_arrow_featurizer", lambda *_args: _facts_featurizer())
     monkeypatch.setattr(sweep_eps_on_linking_gold, "_cache_metadata", lambda *_args: {})
-    monkeypatch.setattr(
-        sweep_eps_on_linking_gold, "_load_cached_distance", lambda *_args: condensed_from_square(_square())
-    )
+    monkeypatch.setattr(sweep_eps_on_linking_gold, "_block_distances", lambda *_args: condensed_from_square(_square()))
 
-    blocks, _ = sweep_eps_on_linking_gold._cluster_cached_blocks(  # noqa: SLF001
+    blocks = sweep_eps_on_linking_gold._cluster_cached_blocks(  # noqa: SLF001
         args=cast(Any, SimpleNamespace(dataset="d")),
         clusterer=_model(),
         selected_subblocks={"b": SIGNATURES},

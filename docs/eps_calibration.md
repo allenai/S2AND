@@ -207,6 +207,8 @@ uv run --offline --no-sync python -m scripts.eps.evaluate_clustering compare \
 CALIBRATED="$RUN/screen/base/$MODEL_SEED/calibrated/$BUNDLE"
 ~~~
 
+Any named arms can join `control`, for example `cand_0`, `cand_1` and `cand_2` from a
+`--top-k-candidates` search. All arms need the same two seeds.
 `versus_control.base` reports the AUC winners' loss minus the historical refit's loss. Positive
 means worse. Inspect the pooled and 6,001–15,000 results, block influence, label coverage and
 sign reversals. A missing band or zero scored blocks leaves that comparison unmeasured.

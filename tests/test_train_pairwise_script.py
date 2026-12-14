@@ -367,11 +367,14 @@ def test_fresh_search_replays_the_same_validation_scores(
         "--trials-per-head=5",
         "--trees=8",
         "--model-seed=42",
+        "--top-k-candidates=2",
     ]
     with pytest.raises(SystemExit):
         train_pairwise.main([*options, "--max-leaves=7"])
     train_pairwise.main([*options, "--max-leaves=8"])
     base = train_pairwise._load_fixed_parameters(out / "base.json")
+    assert train_pairwise._load_fixed_parameters(out / "cand_0.json") == base
+    assert train_pairwise._load_fixed_parameters(out / "cand_1.json") != base
     assert synthetic_fit["config"]["fixed_parameters"] == base
     winners = synthetic_fit["clusterer"]
     args = _args(tmp_path, model_plan=plan_path, fixed_parameters=out / "base.json")

@@ -126,6 +126,10 @@ pin_pairwise() {
 ~~~
 
 Inspect the training counts, class balance, recorded trial scores and `search/base.json`.
+With `--top-k-candidates K` the search also writes up to `K` distinct top-AUC recipes as
+`search/cand_0.json` (the same as `base.json`), `search/cand_1.json` and so on. Candidate `i`
+pairs each head's `i`-th recipe after skipping near-duplicates within 10% on every value.
+Fit each with `--fixed-parameters` into its own arm directory alongside `control`.
 Check that `validation_group_counts` lists all seven benchmarks and excludes augmentation.
 The trainer checks the augmented validation split for leakage and skips its feature matrix.
 Run the [two-seed comparison](eps_calibration.md#compare-frozen-fits) before fitting the linker.

@@ -213,6 +213,7 @@ def _home(tmp: Path) -> tuple[Path, Path]:
                     "shown_count": 0,
                     "target": [],
                     "answer": "same",
+                    "study": "sample1",
                 }
             ]
         ),

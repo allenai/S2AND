@@ -160,6 +160,7 @@ def _preflight_pairwise(args: argparse.Namespace) -> PairwisePreflightPlan:
             raise SystemExit("--search-dir must name a new directory separate from --output-dir")
         _positive_int_arg(args, "trials_per_head")
         _positive_int_arg(args, "trees")
+        _positive_int_arg(args, "top_k_candidates")
         if not 8 <= args.max_leaves <= MAX_FAST_PLAN_LEAVES:
             raise SystemExit(f"Use --max-leaves in [8, {MAX_FAST_PLAN_LEAVES}]")
     else:
@@ -456,6 +457,31 @@ def _rank_trials(model: PairwiseModeler, seed: int) -> list[dict[str, Any]]:
             }
         )
     return sorted(rows, key=lambda row: (-row["macro_auc"], row["trial"]))
+
+
+def diverse_shortlist(ranked: Sequence[Mapping[str, Any]], k: int, *, tolerance: float = 0.1) -> list[dict[str, Any]]:
+    """Take the parameters of up to ``k`` ranked trials, skipping near-duplicates of an earlier pick.
+
+    A trial duplicates a pick when it sets the same parameters and every non-seed value is equal or,
+    for numbers, within ``tolerance`` relative difference.
+    """
+
+    def close(a: Any, b: Any) -> bool:
+        numbers = all(isinstance(v, int | float) and not isinstance(v, bool) for v in (a, b))
+        return abs(a - b) <= tolerance * max(abs(a), abs(b)) if numbers else a == b
+
+    picked: list[dict[str, Any]] = []
+    for row in ranked:
+        params = row["parameters"]
+        if not any(
+            params.keys() == pick.keys()
+            and all(close(params[key], pick[key]) for key in params if not _is_seed_parameter(key))
+            for pick in picked
+        ):
+            picked.append(params)
+        if len(picked) == k:
+            break
+    return picked
 
 
 def _fit_pairwise_model(
@@ -791,6 +817,15 @@ def train_pairwise_bundle(args: argparse.Namespace) -> dict[str, Any]:
                 },
             )
             _write_search(search_dir / "base.json", fixed_parameters)
+            # Heads search independently, so candidate i pairs each head's i-th distinct recipe.
+            shortlists = {
+                head: diverse_shortlist(
+                    json.loads((search_dir / f"{head}_trials.json").read_bytes()), args.top_k_candidates
+                )
+                for head in fixed_parameters
+            }
+            for index in range(min(map(len, shortlists.values()))):
+                _write_search(search_dir / f"cand_{index}.json", {head: s[index] for head, s in shortlists.items()})
         logger.info("building uncalibrated pairwise bundle")
         union_clusterer = Clusterer(
             inputs.main,
@@ -859,6 +894,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--trials-per-head", type=int, default=25)
     parser.add_argument("--trees", type=int, default=400)
     parser.add_argument("--max-leaves", type=int, default=64)
+    parser.add_argument(
+        "--top-k-candidates",
+        type=int,
+        default=1,
+        help="With --search-dir, write up to this many distinct top-AUC recipes as search/cand_<i>.json.",
+    )
     mode.add_argument(
         "--fixed-parameters",
         type=Path,

@@ -93,6 +93,17 @@ def test_search_keeps_its_trials_when_the_refit_check_fails(
     assert len(json.loads((tmp_path / "main_trials.json").read_bytes())) == 2
 
 
+def test_shortlist_skips_near_duplicate_recipes() -> None:
+    ranked = [
+        {"parameters": {"learning_rate": 0.100, "num_leaves": 31, "random_state": 1}},
+        {"parameters": {"learning_rate": 0.105, "num_leaves": 31, "random_state": 2}},
+        {"parameters": {"learning_rate": 0.100, "num_leaves": 63, "random_state": 1}},
+        {"parameters": {"learning_rate": 0.010, "num_leaves": 31, "random_state": 1}},
+    ]
+    assert train_pairwise.diverse_shortlist(ranked, 2) == [ranked[0]["parameters"], ranked[2]["parameters"]]
+    assert len(train_pairwise.diverse_shortlist(ranked, 5)) == 3
+
+
 def test_generic_sklearn_estimator_stays_compatible(splits: tuple[np.ndarray, ...]) -> None:
     X_train, y_train, X_val, y_val, groups = splits
     model = PairwiseModeler(

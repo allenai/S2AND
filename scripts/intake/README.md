@@ -49,6 +49,10 @@ For local testing,
   displayed subsets intact and replay links on current profiles.
   Different ORCIDs are provisional evidence. Independently check consequential disagreements
   and controls. An absent ORCID supplies no negative.
+- Both case indexes skip `study=anchor_v1` rows and count them as `anchor_benchmark`.
+  Anchor-mention benchmark answers never enter diagnostics, coverage, role eligibility or
+  fitting views. `land_anchor_judgments` in `_release_cases.py` lands one round of decisive
+  answers and their original bylines under `labels/judgments/anchors/`.
 - Keep `labels/` for corrected benchmark masters, fixed pairs, folds, training augmentation,
   Gold and review cases with their original author anchors. Keep `policy/` for source settings,
   exposure, review decisions and allocation rules. `audit/` is excluded from intake. Review any

@@ -330,9 +330,11 @@ def compare(
         return compare_fits(candidate, reference, draws=draws, seed=seed, strata=ledger.roles.block_strata)
 
     if v14 is None:
-        if arms.keys() != {"base", "control"} or len(arms["base"]) != 2:
-            raise ValueError("Compare the AUC base and historical control on two paired seeds")
-        report["versus_control"] = {"base": paired(arms["base"], arms["control"])}
+        if "control" not in arms or len(arms) < 2 or len(arms["control"]) != 2:
+            raise ValueError("Compare named arms with the historical control on two paired seeds")
+        report["versus_control"] = {
+            name: paired(rows, arms["control"]) for name, rows in arms.items() if name != "control"
+        }
     else:
         reference, digest = _reference(ledger, v14)
         report["v14_assignments_sha256"] = digest

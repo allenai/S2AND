@@ -141,8 +141,8 @@ def test_bulk_origin_slice_reveals_a_regression_hidden_by_both_parent_groups() -
 def test_better_refit_control_is_diagnostic_at_its_own_cut(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ledger = build_stage0_world(tmp_path).ledger
     gold = {"a": "one", "b": "one", "c": "two", "d": "two"}
-    assignments = {"base": {sid: sid for sid in gold}, "control": gold}
-    cuts = {"base": 0.4, "control": 0.5}
+    assignments = {"base": {sid: sid for sid in gold}, "control": gold, "cand_1": gold}
+    cuts = {"base": 0.4, "control": 0.5, "cand_1": 0.45}
 
     def panel(_ledger, role, root, model_sha, *, screen_limit):
         assert role == "dev_test"
@@ -178,6 +178,9 @@ def test_better_refit_control_is_diagnostic_at_its_own_cut(tmp_path: Path, monke
 
     report = evaluate_clustering.compare(ledger, None, fits, draws=50, seed=42)
     assert report["versus_control"]["base"]["scopes"]["pooled"]["delta_u_pts"] == pytest.approx(50)
+    assert report["versus_control"]["cand_1"]["scopes"]["pooled"]["delta_u_pts"] == pytest.approx(0)
+    with pytest.raises(ValueError):
+        evaluate_clustering.compare(ledger, None, [f for f in fits if f[0] != "control"], draws=50, seed=42)
     # Swapping a valid but unrelated refit into the control slot invalidates the comparison.
     with pytest.raises(ValueError):
         evaluate_clustering.compare(

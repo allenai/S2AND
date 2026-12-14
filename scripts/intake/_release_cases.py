@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +13,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from s2and._atomic_io import replace_json
 from s2and._sha256 import sha256_file
 from s2and.text import canonicalize_name_text
 from scripts.common.arrow_roots import generic_dataset_manifests, read_json_object
@@ -27,6 +30,12 @@ from scripts.intake.attach_manual_labels import (
 from scripts.intake.build_freeze_input import _read_origins, _source_splits
 
 _BANDS = ("<=1000", "1001-6000", "6001-15000", ">15000")
+# Anchor-mention benchmark answers. They never enter historical diagnostics, coverage or fitting views.
+ANCHOR_STUDY = "anchor_v1"
+
+
+def _size_band(count: int) -> str:
+    return _BANDS[sum(count > n for n in (1000, 6000, 15000))]
 
 
 def _slots(
@@ -260,11 +269,16 @@ def _case_index(
     cases: dict[str, list[dict[str, Any]]] = defaultdict(list)
     exclusions: Counter[str] = Counter()
     missing: dict[str, set[str]] = defaultdict(set)
-    fields = ["block", "source", "kind", "reference", "ids", "target", "shown_count", "answer"]
+    fields = ["block", "source", "kind", "reference", "ids", "target", "shown_count", "answer", "study"]
     included = pc.SetLookupOptions(pa.array(sorted(dirs), type=pa.string()))
     for batch in pq.ParquetFile(labels / "cases.parquet").iter_batches(
         batch_size=4096, columns=fields, use_threads=False
     ):
+        study = pc.call_function("equal", [batch.column("study"), pa.scalar(ANCHOR_STUDY)])
+        historical = batch.filter(pc.call_function("invert", [pc.fill_null(study, False)]))
+        if benchmark_rows := batch.num_rows - historical.num_rows:
+            exclusions["anchor_benchmark"] += benchmark_rows
+        batch = historical
         allowed = pc.call_function("is_in", [batch.column("block")], options=included)
         for row in batch.filter(allowed).to_pylist():
             cases[row["block"]].append(row)
@@ -314,7 +328,7 @@ def _case_index(
                 origin = (origins or {}).get(block.partition(" ")[2], "other")
                 role = "gathering"
                 gold = None
-            band = _BANDS[sum(count > n for n in (1000, 6000, 15000))]
+            band = _size_band(count)
             cell = f"{role}/{band}/{origin}"
             direct = sum(row["kind"] == "direct" for row in kept)
             details[block] = dict(cell=cell, signatures=count, scored=gold, direct=direct, cases=len(kept))
@@ -336,6 +350,116 @@ def _case_index(
         "cells": cells,
         "missing_blocks_by_source": {k: len(v) for k, v in missing.items()},
     }
+
+
+def anchor_reference(snapshot: str, block: str, ids: Sequence[str], evidence_version: str) -> str:
+    """Name one direct anchor question by its frozen inputs, independent of the judge or source."""
+    text = json.dumps([snapshot, block, sorted(ids), evidence_version], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def land_anchor_judgments(
+    judgments: Path,
+    answers: Sequence[Mapping[str, Any]],
+    bylines: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    snapshot: str,
+    evidence_version: str,
+) -> dict[str, int]:
+    """Land one round of decisive anchor answers with the original bylines that rebind them.
+
+    Args:
+        judgments: The ``labels/judgments`` folder to update.
+        answers: Direct pair answers with ``block``, two original ``ids``, ``answer``, ``cohort``,
+            ``size``, ``origin`` and ``role``. Uncertain answers stay in the review audit only.
+        bylines: Per block, original ``signature_id``, ``paper_id``, zero-based ``author_position``,
+            ``author_first`` and ``author_last`` for every landed ID.
+        snapshot: Export snapshot of the drawn requests.
+        evidence_version: Version of the evidence shown to the judge.
+
+    Returns:
+        Counts of landed and skipped answers.
+
+    Raises:
+        ValueError: An answer is not a pair with original bylines, or its question was already landed.
+    """
+    cases = pq.read_table(judgments / "cases.parquet")
+    landed = set(cases.column("reference").to_pylist())
+    rows: list[dict[str, Any]] = []
+    blocks: set[str] = set()
+    for answer in answers:
+        block, ids = answer["block"], sorted(answer["ids"])
+        known = {str(r["signature_id"]) for r in bylines.get(block, ())}
+        if len(set(ids)) != 2 or not set(ids) <= known:
+            raise ValueError(f"An anchor answer in {block!r} needs two distinct IDs with original bylines")
+        if answer["answer"] not in {"same", "different"}:
+            continue
+        reference = anchor_reference(snapshot, block, ids, evidence_version)
+        if reference in landed:
+            raise ValueError(f"Anchor question already landed in {block!r}: {reference}")
+        landed.add(reference)
+        blocks.add(block)
+        rows.append(
+            {
+                "block": block,
+                "source": ANCHOR_STUDY,
+                "kind": "direct",
+                "reference": reference,
+                "ids": ids,
+                "answer": answer["answer"],
+                "shown_count": 0,
+                "target": [],
+                "historical_backing": answer["cohort"],
+                "historical_role": answer["role"],
+                "historical_request_size": answer["size"],
+                "historical_size_band": _size_band(answer["size"]),
+                "surname_origin": answer["origin"],
+                "gold_source_split": "development",
+                "study": ANCHOR_STUDY,
+            }
+        )
+    index = read_json_object(judgments / "source-signatures.json")
+    # A shared file maps every non-November source of its block. November uses its own anchors.
+    sources: dict[str, set[str]] = defaultdict(set)
+    for block, source in zip(cases.column("block").to_pylist(), cases.column("source").to_pylist(), strict=True):
+        if source != "november":
+            sources[block].add(source)
+    for block in sorted(blocks):
+        key = f"anchors/{ANCHOR_STUDY}-{block.replace(' ', '_')}.arrow"
+        path = local_path(judgments, key)
+        previous = []
+        if path.exists():
+            with pa.memory_map(str(path), "r") as stream:
+                previous = pa.ipc.open_file(stream).read_all().to_pylist()
+        records: dict[str, dict[str, Any]] = {}
+        for r in [*previous, *bylines[block]]:
+            record = {
+                "signature_id": str(r["signature_id"]),
+                "paper_id": str(r["paper_id"]),
+                "author_position": int(r["author_position"]),
+                "author_block": block,
+                "author_first": r["author_first"],
+                "author_last": r["author_last"],
+            }
+            if records.setdefault(record["signature_id"], record) != record:
+                raise ValueError(f"Conflicting original bylines in {block!r}")
+        table = pa.Table.from_pylist(list(records.values()))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        staging = path.with_name(f".{path.name}.tmp")
+        with pa.OSFile(str(staging), "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+            writer.write_table(table)
+        staging.replace(path)
+        current = index.get(block)
+        if isinstance(current, str):
+            current = dict.fromkeys(sorted(sources[block]), current)
+        index[block] = {**(current or {}), ANCHOR_STUDY: key}
+    replace_json(judgments / "source-signatures.json", index, private=True)
+    staging = judgments / ".cases.parquet.tmp"
+    pq.write_table(
+        pa.concat_tables([cases, pa.Table.from_pylist(rows, schema=cases.schema)]), staging, compression="zstd"
+    )
+    staging.replace(judgments / "cases.parquet")
+    return {"landed": len(rows), "abstained": len(answers) - len(rows)}
 
 
 def coverage_markdown(coverage: Mapping[str, Any]) -> str:

@@ -128,6 +128,8 @@ def _freeze(
     linker: Path, policy: Path, gold: Path, pins: dict[str, str], prior: Path | None, *, append: bool
 ) -> tuple[IdentityLedger, dict[str, Any]]:
     """Freeze an unpublished generation, preserving roles through an expanded permission query."""
+    # Role tables use normalized keys. Compare pins in the same form as pin_conflicts.
+    pins = {normalize_block_key(k): role for k, role in pins.items()}
     evidence = linker / "evidence/manifest.json"
     blocks = linker / "blocks.parquet"
     build_freeze_input(evidence, gold / "blocks.parquet", blocks, surname_origin_csv=policy / "surname_origin.csv")
@@ -140,7 +142,8 @@ def _freeze(
     leakage = policy / "leakage-pool.json"
     if leakage.is_file():
         # Historical fitting blocks may arrive with a later revision. Never move a previous role.
-        fit = set(read_json_object(leakage)["development_fit_pins"]) & read_json_object(evidence)["blocks"].keys()
+        pool = {normalize_block_key(k) for k in read_json_object(leakage)["development_fit_pins"]}
+        fit = pool & read_json_object(evidence)["blocks"].keys()
         if previous:
             fit.difference_update(previous.block_to_role)
     result = assign_block_roles.freeze_identity_roles(

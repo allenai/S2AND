@@ -266,10 +266,25 @@ def test_frozen_request_population_and_native_sweep(tmp_path: Path, monkeypatch:
     with pytest.raises(ValueError, match="dev_test"):
         evaluate_clustering._reference(ledger, wrong_role)
     ref = tmp_path / "archive"
-    replace_json(ref / "g hopper.json", {"wrong": "x"})
-    with pytest.raises(ValueError, match="coverage"):
-        evaluate_clustering._reference(ledger, ref)
     replace_json(ref / "g hopper.json", {"5-0": "x"})
+    # A bare partition has no ORCID-hidden ledger binding. Only the card's diagnostic accepts one.
+    with pytest.raises(ValueError):
+        evaluate_clustering._reference(ledger, ref)
+    evaluate_clustering._reference(ledger, tmp_path / "dev_test/assignments.json")
+    bound = tmp_path / "bound"
+    replace_json(bound / "g hopper.json", {"wrong": "x"})
+    replace_json(
+        bound / "assignments.json",
+        {
+            **ledger.bindings,
+            "role": "dev_test",
+            "orcid_hidden": True,
+            "blocks": {"g hopper": "g hopper.json"},
+            "sha256": {"g hopper": sha256_file(bound / "g hopper.json")},
+        },
+    )
+    with pytest.raises(ValueError, match="coverage"):
+        evaluate_clustering._reference(ledger, bound / "assignments.json")
     report = tmp_path / "card.json"
     compare_assignments.main(
         [

@@ -500,16 +500,27 @@ def test_prepare_export_includes_denials_and_all_benchmark_origins(tmp_path: Pat
     assert read_json_object(generation / "private/benchmark-recheck.json")["now_in_s2ag"] == ["31"]
 
 
-def test_quota_change_cannot_move_a_previous_development_block_into_training(tmp_path: Path) -> None:
+def test_quota_policy_or_label_change_cannot_move_a_previous_block(tmp_path: Path) -> None:
     root, folder = _home(tmp_path)
     source = Source(str(folder.parent))
-    _write(root / "policy/pins.json", {"a ross": "fit_pool"})
+    # Pins may use either key convention, as in pin_conflicts.
+    _write(root / "policy/pins.json", {"A_Ross": "fit_pool"})
     refresh_data.refresh(root, source)
+    expected = {"a ross": "fit_pool", "b crane": "dev_test"}
     _write(root / "policy/targets.json", {"fit_pool": 2, "dev_test": 0})
     refresh_data.refresh(root, source)
     updated, _ = refresh_data.current(root, verify=True)
-    roles = load_block_roles(updated / "work/linker/freeze/assignments.json")
-    assert roles.block_to_role == {"a ross": "fit_pool", "b crane": "dev_test"}
+    assert load_block_roles(updated / "work/linker/freeze/assignments.json").block_to_role == expected
+    # A fresh draw at these quotas would move the development block into training.
+    _write(root / "policy/reviewed.json", [])
+    refresh_data.refresh(root, source)
+    reviewed, _ = refresh_data.current(root, verify=True)
+    assert load_block_roles(reviewed / "work/linker/freeze/assignments.json").block_to_role == expected
+    cases = root / "labels/judgments/cases.parquet"
+    pq.write_table(pa.Table.from_pylist([{**pq.read_table(cases).to_pylist()[0], "reference": "corrected"}]), cases)
+    refresh_data.refresh(root, source, accept_label_update=True)
+    relabeled, _ = refresh_data.current(root, verify=True)
+    assert load_block_roles(relabeled / "work/linker/freeze/assignments.json").block_to_role == expected
 
 
 def test_reviewed_policy_or_label_update_rebuilds_the_same_export(tmp_path: Path) -> None:

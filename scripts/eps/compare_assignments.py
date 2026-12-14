@@ -418,19 +418,41 @@ def render_markdown(report: Mapping[str, Any]) -> str:
 
 
 def role_files(
-    path: Path, ledger: IdentityLedger, role: str, *, replay: dict[str, Any] | None = None
+    path: Path,
+    ledger: IdentityLedger,
+    role: str,
+    *,
+    replay: dict[str, Any] | None = None,
+    require_binding: bool = False,
 ) -> dict[str, Path]:
-    """Check the frozen population and file digests before reading any assignments."""
+    """Check the frozen population and file digests before reading any assignments.
+
+    Args:
+        path: An assignment directory or manifest.
+        ledger: The frozen identity ledger.
+        role: The frozen role the assignments must cover.
+        replay: An already read replay manifest for ``path``.
+        require_binding: Reject a bare directory or a manifest without a role binding, so that only
+            ORCID-hidden assignments of this ledger can serve as a reference.
+
+    Returns:
+        The assignment file for each block of the role.
+
+    Raises:
+        ValueError: The assignments do not cover the role, or their binding or digests do not match.
+    """
     manifest = replay
     if manifest is None:
         manifest = read_json_object(path) if path.is_file() else {}
     files = _assignment_files(path, manifest)
     if files.keys() != set(ledger.role_blocks(role)):
         raise ValueError(f"Assignments must cover exactly the frozen {role} blocks")
+    if require_binding and "role" not in manifest:
+        raise ValueError("Use an ORCID-hidden assignment manifest bound to this ledger and role")
     if "role" in manifest:
         if (
             manifest["role"] != role
-            or not manifest["orcid_hidden"]
+            or not manifest.get("orcid_hidden")
             or any(manifest.get(k) != v for k, v in ledger.bindings.items())
         ):
             raise ValueError("Assignment archive does not match the frozen role, masking or ledger")

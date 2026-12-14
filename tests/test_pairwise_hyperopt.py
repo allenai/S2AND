@@ -1,6 +1,7 @@
 """Exercise the public pairwise search and its fixed-parameter replay on small fits."""
 
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
@@ -65,6 +66,31 @@ def test_searched_recipe_replays_exactly_as_fixed_parameters(splits: tuple[np.nd
     )
     assert fixed.classifier.get_params()["random_state"] == train_pairwise.DEFAULT_SEARCH_FIT_SEED
     np.testing.assert_allclose(fixed.predict_proba(X_val)[:, 1], searched.predict_proba(X_val)[:, 1], rtol=1e-13)
+
+
+def test_search_keeps_its_trials_when_the_refit_check_fails(
+    splits: tuple[np.ndarray, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    X_train, y_train, X_val, y_val, groups = splits
+    arrays: dict[str, Path] = {}
+    for key, values in (("X_train", X_train), ("y_train", y_train), ("X_val", X_val), ("y_val", y_val)):
+        arrays[key] = tmp_path / f"{key}.npy"
+        np.save(arrays[key], values)
+    # Reverse the retained model's scores so its validation AUC cannot match the winning trial.
+    original = PairwiseModeler.predict_proba
+    monkeypatch.setattr(PairwiseModeler, "predict_proba", lambda self, X: original(self, X)[:, ::-1])
+    args = argparse.Namespace(n_jobs=1, trials_per_head=2, max_leaves=8, model_seed=3, trees=5, search_dir=tmp_path)
+    with pytest.raises(ValueError):
+        train_pairwise._fit_pairwise_model(
+            args,
+            arrays,
+            feature_prefix="",
+            monotone_constraints=None,
+            feature_names=[f"f{i}" for i in range(X_train.shape[1])],
+            validation_groups=groups,
+            fixed=None,
+        )
+    assert len(json.loads((tmp_path / "main_trials.json").read_bytes())) == 2
 
 
 def test_generic_sklearn_estimator_stays_compatible(splits: tuple[np.ndarray, ...]) -> None:

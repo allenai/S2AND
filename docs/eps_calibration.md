@@ -221,7 +221,9 @@ The control is diagnostic. [Fit one linker](release.md#fit-the-linker) for the A
 at the release seed and repeat full calibration including giants.
 
 For an upgrade experiment with complete models, omit `--screen` and `--screen-limit`, and
-supply `--v14-assignments` to `compare` with the development reference. Preserve independent
+supply `--v14-assignments` to `compare` with the development reference: the `assignments.json`
+of a frozen `dev_test` sweep or replay of this ledger. A bare directory or a manifest without
+its role and ORCID-hidden binding is rejected. Preserve independent
 selections, the registered cohorts and the [additional gates](release.md#promotion-gates-for-recipe-upgrades).
 
 ## Compare two models

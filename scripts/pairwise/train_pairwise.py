@@ -500,12 +500,15 @@ def _fit_pairwise_model(
     pooled_auc = roc_auc_score(y_val, probabilities)
     if fixed is None:
         ranks = _rank_trials(model, args.model_seed)
+        # Keep the whole search even if the refit check below fails. The estimator settings are
+        # left unchanged (no deterministic/force_col_wise): they are part of the recorded recipe,
+        # and the refit already runs in the same process with the same seed and thread count.
+        _write_search(args.search_dir / f"{head}_trials.json", ranks)
         fixed = ranks[0]["parameters"]
         if fixed != {**(model.best_params or {}), "random_state": args.model_seed} or not np.isclose(
             ranks[0]["macro_auc"], mean_auc, rtol=0, atol=1e-12
         ):
             raise ValueError(f"The retained {head} model did not reproduce the winning validation score")
-        _write_search(args.search_dir / f"{head}_trials.json", ranks)
     model.best_params = _applied_parameters(fixed, args.n_jobs, monotone_constraints)
     gc.collect()
     selection: dict[str, Any] = {

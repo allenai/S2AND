@@ -258,7 +258,7 @@ def calibrate(
 
 def _reference(ledger: IdentityLedger, path: Path) -> tuple[Panel, str]:
     blocks = _blocks(ledger, "dev_test")
-    files = role_files(path, ledger, "dev_test")
+    files = role_files(path, ledger, "dev_test", require_binding=True)
     dirs = ledger.evidence.dataset_dirs(blocks)
     reference = {}
     digests = {}

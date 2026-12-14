@@ -131,17 +131,15 @@ def _reuse(root: Path, export: Export, labels: dict[str, str], *, use: str, acce
     elif not same:
         return result
     before, after = inventory(prior / "policy"), inventory(root / "policy")
-    changed = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
-    if changed_labels or changed - {"targets.json", "giant-caps.json"}:
-        return result
-    if same and metadata["use"] == use and not changed:
+    if same and metadata["use"] == use and before == after and not changed_labels:
         result.unchanged = prior.name
         return result
     if metadata["use"] == "gated_intake":
         if use == "data_only":
             result.deferred = {"snapshot": prior.name, "sha256": sha256_file(prior / CATALOG)}
         else:
-            # Changing only quotas may fill unassigned blocks. Keep all prior decisions,
+            # A quota, policy or accepted label change rebuilds the same export. Keep all prior
+            # decisions so a block already fitted on or viewed can never move into another role,
             # even if the owner has not yet supplied an additional block revision.
             result.freeze = prior
     elif parent := metadata.get("previous_freeze"):

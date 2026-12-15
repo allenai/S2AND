@@ -33,7 +33,7 @@ from scripts.intake._release_export import (
     checked_permissions,
     recheck_paper_ids,
 )
-from scripts.intake.build_freeze_input import _source_splits, build_freeze_input
+from scripts.intake.build_freeze_input import _read_origins, _source_splits, _write_freeze_input
 from scripts.intake.build_identity_evidence import build_identity_evidence
 from scripts.intake.check_v14_training_overlap import check_training_overlap
 from scripts.intake.convert_to_arrow import benchmark_dataset_sources, convert_runtime_dataset_to_arrow
@@ -132,18 +132,29 @@ def _freeze(
     pins = {normalize_block_key(k): role for k, role in pins.items()}
     evidence = linker / "evidence/manifest.json"
     blocks = linker / "blocks.parquet"
-    build_freeze_input(evidence, gold / "blocks.parquet", blocks, surname_origin_csv=policy / "surname_origin.csv")
+    leakage = policy / "leakage-pool.json"
+    development: dict[str, set[str]] = {}
+    rows = _write_freeze_input(
+        evidence,
+        gold / "blocks.parquet",
+        blocks,
+        _read_origins(policy / "surname_origin.csv"),
+        development_exposure=development if leakage.is_file() else None,
+    )
     assignments = linker / "freeze/assignments.json"
     previous = load_block_roles(prior) if prior else None
     extra = {} if append else dict(pins)
     if previous and not append:
         extra.update(previous.block_to_role)
     fit: set[str] = set()
-    leakage = policy / "leakage-pool.json"
     if leakage.is_file():
         # Historical fitting blocks may arrive with a later revision. Never move a previous role.
         pool = {normalize_block_key(k) for k in read_json_object(leakage)["development_fit_pins"]}
-        fit = pool & read_json_object(evidence)["blocks"].keys()
+        # Legacy fitting suggestions cannot override the independent anchor panels.
+        reserved = assign_block_roles._anchor_reservations(
+            read_json_object(policy / "history.json")["sources"], development
+        )
+        fit = (pool & {row["block_key"] for row in rows}) - reserved
         if previous:
             fit.difference_update(previous.block_to_role)
     result = assign_block_roles.freeze_identity_roles(

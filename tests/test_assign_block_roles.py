@@ -231,6 +231,19 @@ def test_free_development_role_cannot_consume_holdout() -> None:
     assert result["shortfalls"] == {"dev_test": 1}
 
 
+def test_excluding_a_whole_stratum_still_reports_the_coverage_gap() -> None:
+    blocks = [
+        BlockSpec("a reserved", 20_000, stratum="giant", source_split="development"),
+        BlockSpec("b free", 100, stratum="small", source_split="development"),
+        BlockSpec("c held", 2_000, stratum="medium", source_split="holdout"),
+    ]
+    result = assign_block_roles(
+        blocks, {"fit_pool": 1, "final_test": 1}, excluded_blocks={"a reserved"}, enforce_source_splits=True
+    )
+    assert result["block_to_role"] == {"b free": "fit_pool", "c held": "final_test"}
+    assert result["stratum_shortfalls"] == {"fit_pool": ["giant"]}
+
+
 @pytest.mark.parametrize("giants", [9, 1])
 def test_small_development_roles_reserve_giants(giants: int) -> None:
     blocks = [

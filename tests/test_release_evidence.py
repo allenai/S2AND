@@ -52,6 +52,24 @@ def test_exposure_guard_preserves_development_and_separates_promotion(tmp_path: 
         _holdout_exclusions(inventory, blocks, names)
 
 
+def test_anchor_identity_is_reserved_even_if_its_original_block_is_absent(tmp_path: Path) -> None:
+    world = build_stage0_world(tmp_path)
+    inventory = tmp_path / "history.json"
+    sources = {"anchor_v1_dev_eval": {"blocks": ["z absent"], "orcids": ["0000-0002-1694-233X"]}}
+    inventory.write_text(json.dumps({"sources": sources, "promotion_blocks": []}))
+    freeze_input = world.evidence_path.parent / "freeze.parquet"
+    roles = freeze_identity_roles(freeze_input, world.evidence_path, {"fit_pool": 3}, holdout_exclusions=inventory)
+    assert roles["roles"]["fit_pool"] == ["c lane"]
+    with pytest.raises(ValueError):
+        freeze_identity_roles(
+            freeze_input,
+            world.evidence_path,
+            {"gate_thresh": 1},
+            holdout_exclusions=inventory,
+            extra_pins={"a ross": "gate_thresh"},
+        )
+
+
 def test_archive_excludes_unmarked_reverse_controls_groups_training_and_conflicts(tmp_path: Path) -> None:
     package = "2026-12-05-eval26-unlabeled-test"
     base = {

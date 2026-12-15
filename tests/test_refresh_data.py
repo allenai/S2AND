@@ -330,6 +330,38 @@ def test_same_export_extension_preserves_prior_roles_and_validates_arrivals(tmp_
     assert refresh_data.inventory(previous) == before["files"]
 
 
+def test_anchor_panels_and_shared_identities_stay_out_of_fit_and_tuning(tmp_path: Path) -> None:
+    root, folder = _home(tmp_path)
+    policy = root / "policy"
+    # Only the reviewed-out mention in the calibration block links it to the
+    # arriving fit suggestion. It is exposure evidence, never a training label.
+    _requests(folder, {"a ross": [11, 12, 13, 14], "b crane": [21, 22, 23], "c lane": [31, 32, 33]})
+    _receipt(folder)
+    labels = root / "labels/gold_orcid/v2/labels.parquet"
+    gold = pq.read_table(labels).to_pylist()
+    for row in gold:
+        if row["cluster_block_key"] == "c lane" or row["corpus_paper_id"] == 13:
+            row["orcid"] = "0000-0003-3808-2083"
+    pq.write_table(pa.Table.from_pylist(gold), labels)
+    _write(policy / "pins.json", {"b crane": "dev_test"})
+    _write(policy / "leakage-pool.json", {"development_fit_pins": ["c lane"]})
+    _write(policy / "targets.json", {"fit_pool": 1, "eps_cal": 1, "dev_test": 1})
+    history = {
+        "sources": {
+            "anchor_v1_cal_select": {"blocks": ["A_ROSS"], "orcids": []},
+            "anchor_v1_dev_eval": {"blocks": ["b crane"], "orcids": []},
+        },
+        "promotion_blocks": [],
+    }
+    _write(policy / "history.json", history)
+    source = Source(str(folder.parent))
+    refresh_data.refresh(root, source, accept_label_update=True)
+    generation, _ = refresh_data.current(root, verify=True)
+    roles = read_json_object(generation / "work/linker/freeze/assignments.json")
+    assert roles["block_to_role"] == {"b crane": "dev_test"}
+    assert {"a ross", "c lane"} <= set(roles["excluded_blocks"])
+
+
 def test_more_blocks_can_expand_the_same_permission_cohort_without_changing_old_roles(tmp_path: Path) -> None:
     root, folder = _home(tmp_path)
     policy = root / "policy"

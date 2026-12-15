@@ -53,6 +53,17 @@ For local testing,
   Anchor-mention benchmark answers never enter diagnostics, coverage, role eligibility or
   fitting views. `land_anchor_judgments` in `_release_cases.py` lands one round of decisive
   answers and their original bylines under `labels/judgments/anchors/`.
+- Record the two frozen panels as `anchor_v1_cal_select` and `anchor_v1_dev_eval` sources
+  in the private exposure history. Include every panel block and all matched, deposited
+  and rejected ORCIDs, even when a judge abstains. Rejected matches and identifiers
+  from mixed groups flag possible exposure only and never supply labels. The allocator
+  reserves the panels and other development blocks sharing a recorded or current panel
+  identifier. Existing `dev_test` pins remain in that role. Reservations override historical fitting
+  suggestions in `leakage-pool.json`. A conflicting explicit training or tuning pin
+  stops the freeze. Check the resulting exclusions and role shortfalls before fitting.
+  Missing strata include groups present in the input for that split even when every
+  block in the group was excluded. Compare against the planned sampling grid separately
+  to find groups absent from the input itself.
 - Keep `labels/` for corrected benchmark masters, fixed pairs, folds, training augmentation,
   Gold and review cases with their original author anchors. Keep `policy/` for source settings,
   exposure, review decisions and allocation rules. `audit/` is excluded from intake. Review any

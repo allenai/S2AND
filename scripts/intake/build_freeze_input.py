@@ -17,6 +17,7 @@ from scripts.common.identity_ledger import (
     EVIDENCE_SHA256_FIELD,
     MentionEvidence,
     evidence_identities,
+    gate_veto_identities,
     load_identity_evidence,
 )
 from scripts.common.orcid_references import EXCLUDED_ORCID_GROUPS
@@ -89,13 +90,23 @@ def build_freeze_input(
 
 
 def _write_freeze_input(
-    evidence_path: Path, gold_blocks: Path, output: Path, origins: dict[str, str]
+    evidence_path: Path,
+    gold_blocks: Path,
+    output: Path,
+    origins: dict[str, str],
+    *,
+    development_exposure: dict[str, set[str]] | None = None,
 ) -> list[dict[str, Any]]:
     evidence = load_identity_evidence(evidence_path)
     source_splits = _source_splits(gold_blocks, set(evidence.blocks))
     rows = []
     for block, entry in sorted(evidence.blocks.items()):
-        identities = mention_counts(evidence.read_block(block))
+        mentions = evidence.read_block(block)
+        identities = mention_counts(mentions)
+        if development_exposure is not None and source_splits[block] == "development":
+            # Collect vetoes during the existing read. Never put rejected identities in the scoring input.
+            development_exposure[block] = {oid for row in mentions.values() for oid in gate_veto_identities(row)}
+        del mentions
         count = entry["signature_count"]
         surname = block.partition(" ")[2]
         rows.append(

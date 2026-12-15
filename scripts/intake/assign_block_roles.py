@@ -433,10 +433,11 @@ def assign_block_roles(
         for role in target_order
     }
 
+    # Measure coverage against the input even when exclusions remove an entire stratum.
     strata_by_role = {
         role: {
             block.stratum
-            for block in active_blocks
+            for block in norm_blocks
             if block_to_role.get(block.block_key) == role
             or (
                 (role != FINAL_TEST_ROLE or block.block_key not in block_to_role)
@@ -503,7 +504,7 @@ def assign_block_roles(
             remaining.update(targets)
 
     verification = verify_role_assignments(
-        active_blocks,
+        norm_blocks,
         block_to_role,
         excluded_blocks=excluded_set,
         dev_test_blocks=dev_test_set,
@@ -611,7 +612,29 @@ def load_blocks(path: Path) -> list[BlockSpec]:
     return specs
 
 
-def _holdout_exclusions(path: Path, blocks: Sequence[BlockSpec], identities: Mapping[str, set[str]]) -> dict[str, str]:
+def _anchor_reservations(sources: Mapping[str, Any], block_orcids: Mapping[str, Collection[str]]) -> set[str]:
+    """Reserve both anchor panels, including historical and newly observed panel identities."""
+    panels: set[str] = set()
+    authors: set[str] = set()
+    for name in ("anchor_v1_cal_select", "anchor_v1_dev_eval"):
+        if name in sources:
+            panels.update(normalize_block_key(b) for b in sources[name]["blocks"])
+            # Even a rejected or mixed identity can flag exposure. It supplies no positive label.
+            authors.update(oid for raw in sources[name]["orcids"] if (oid := normalize_orcid(raw)))
+    if not panels and not authors:
+        return set()
+    for block in panels & block_orcids.keys():
+        authors.update(block_orcids[block])
+    return {b for b, ids in block_orcids.items() if b in panels or not authors.isdisjoint(ids)}
+
+
+def _holdout_exclusions(
+    path: Path,
+    blocks: Sequence[BlockSpec],
+    identities: Mapping[str, set[str]],
+    *,
+    dev_test_pins: Collection[str] = (),
+) -> dict[str, str]:
     """Reserve the separate promotion sample and remove exposed blocks and authors before allocation."""
     data = read_json_object(path)
     history = data["sources"]
@@ -646,7 +669,11 @@ def _holdout_exclusions(path: Path, blocks: Sequence[BlockSpec], identities: Map
     ):
         raise ValueError("Promotion blocks must be unique, unexposed holdout blocks with separate identities")
     reserved = {identity for key in promotion for identity in identities[key]}
-    exclusions = {}
+    # Keep explicit development-test commitments. Leave the other panel blocks outside
+    # allocation, so they cannot supply training, validation, EPS or gate examples.
+    development = {b.block_key: identities[b.block_key] for b in blocks if b.source_split == "development"}
+    reserved_anchors = _anchor_reservations(history, development) - LEGACY_DEV_TEST_BLOCKS - set(dev_test_pins)
+    exclusions = dict.fromkeys(sorted(reserved_anchors), "anchor_benchmark")
     for key in sorted(holdout):
         if key in promotion:
             exclusions[key] = "reserved_promotion"
@@ -765,7 +792,8 @@ def freeze_identity_roles(
                 b.block_key: {o for r in evidence.read_block(b.block_key).values() for o in gate_veto_identities(r)}
                 for b in blocks
             }
-            excluded_reasons.update(_holdout_exclusions(holdout_exclusions, blocks, identities))
+            dev_pins = {key for key, role in pins.items() if role == "dev_test"}
+            excluded_reasons.update(_holdout_exclusions(holdout_exclusions, blocks, identities, dev_test_pins=dev_pins))
         while True:
             roles = assign_block_roles(
                 blocks,

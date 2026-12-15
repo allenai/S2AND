@@ -24,4 +24,7 @@ class PredictionState:
     # Signatures whose surname block in the request's dataset has under MIN_BLOCK_SIZE mentions.
     # The year-gap split's first-name bridge reads it; None treats each request block as whole.
     small_block_signatures: frozenset[str] | None = None
+    # Signatures whose canonicalized first name is empty; blocks dominated by them
+    # disable close_pair_bonus so mononym blocks do not snowball-chain.
+    empty_first_signature_ids: frozenset[str] | None = None
     telemetry: dict[str, dict[str, Any]] = field(default_factory=dict)

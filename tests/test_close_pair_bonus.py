@@ -156,3 +156,170 @@ def test_native_transform_produces_the_same_linkage_bits(monkeypatch: pytest.Mon
 def test_invalid_settings_are_rejected(params: dict, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         FastCluster(**params).fit(_two_groups([0.5] * 9))
+
+
+def _fake_sig(first: str, middle: str = "", last: str = "Yu", *, first_normalized: str | None = None):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        author_info_first=first,
+        author_info_middle=middle,
+        author_info_last=last,
+        author_info_first_normalized=first_normalized,
+    )
+
+
+def _fake_dataset(signatures: dict):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        signatures=signatures,
+        cluster_seeds_require={},
+        cluster_seeds_disallow=set(),
+        altered_cluster_signatures=[],
+        mode="inference",
+    )
+
+
+def _bonus_clusterer(*, corrections: bool = True, features_to_use: list[str] | None = None):
+    from s2and.featurizer import FeaturizationInfo
+    from s2and.model import Clusterer
+
+    info = FeaturizationInfo() if features_to_use is None else FeaturizationInfo(features_to_use=features_to_use)
+    clusterer = Clusterer(
+        featurizer_info=info,
+        classifier=None,
+        cluster_model=FastCluster(
+            linkage="average",
+            eps=0.41,
+            preserve_input=True,
+            close_pair_bonus=BONUS,
+            close_pair_distance=CLOSE,
+        ),
+        use_default_constraints_as_supervision=False,
+    )
+    if not corrections:
+        clusterer.name_conflict_repair_max_distance = None
+        clusterer.year_gap_split = False
+        clusterer.orcid_spelling_split = False
+    return clusterer
+
+
+def test_empty_first_block_disables_close_pair_bonus_in_predict_and_eps_grid() -> None:
+    distances = _two_groups([0.01, 0.01, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7])
+    sig_ids = [f"s{i}" for i in range(6)]
+    clusterer = _bonus_clusterer(corrections=False)
+
+    # Empty and punctuation-only raw first names canonicalize to "".
+    empty_ds = _fake_dataset({sid: _fake_sig("†" if i == 0 else "") for i, sid in enumerate(sig_ids)})
+    normal_ds = _fake_dataset(
+        {sid: _fake_sig("J" if i % 2 == 0 else "John", last="Smith") for i, sid in enumerate(sig_ids)}
+    )
+
+    empty_labels = clusterer._cluster_one_block(sig_ids, distances.copy(), None, empty_ds, {})
+    normal_labels = clusterer._cluster_one_block(sig_ids, distances.copy(), None, normal_ds, {})
+    override_labels = clusterer._cluster_one_block(
+        sig_ids,
+        distances.copy(),
+        {"close_pair_bonus": BONUS, "close_pair_distance": CLOSE},
+        empty_ds,
+        {},
+    )
+    assert len(set(empty_labels)) == 2
+    assert len(set(normal_labels)) == 1
+    assert len(set(override_labels)) == 1
+
+    _, empty_grid = clusterer.predict_eps_grid({"yu": sig_ids}, empty_ds, {"yu": distances.copy()}, [0.41])
+    _, normal_grid = clusterer.predict_eps_grid({"j smith": sig_ids}, normal_ds, {"j smith": distances.copy()}, [0.41])
+    assert len(set(empty_grid[0.41])) == 2
+    assert len(set(normal_grid[0.41])) == 1
+
+
+def test_empty_first_block_threshold_boundary() -> None:
+    from s2and.model.bulk import _is_empty_first_block
+
+    sig_ids = [f"s{i}" for i in range(10)]
+    # 9/10 empty (including a '§' -> 'ss' outlier like real 'lee' data) disables bonus; 8/10 keeps it.
+    nine_empty = _fake_dataset({sid: _fake_sig("§" if i == 0 else "", last="Lee") for i, sid in enumerate(sig_ids)})
+    eight_empty = _fake_dataset({sid: _fake_sig("J" if i < 2 else "", last="Lee") for i, sid in enumerate(sig_ids)})
+    assert _is_empty_first_block(sig_ids, nine_empty) is True
+    assert _is_empty_first_block(sig_ids, eight_empty) is False
+
+
+def test_predict_from_arrow_disables_close_pair_bonus_on_empty_first_block(tmp_path) -> None:
+    import pyarrow as pa
+    import pyarrow.ipc as ipc
+
+    from s2and.arrow_inputs import ArrowDataset
+
+    yu_ids = [f"yu_{i}" for i in range(6)]
+    smith_ids = [f"sm_{i}" for i in range(6)]
+    all_ids = yu_ids + smith_ids
+
+    firsts = ["†", "", "", "", "", ""] + ["J", "John", "J.", "John", "J", "John"]
+    sig_table = pa.table(
+        {
+            "signature_id": pa.array(all_ids, type=pa.string()),
+            "paper_id": pa.array([str(i) for i in range(len(all_ids))], type=pa.string()),
+            "author_first": pa.array(firsts, type=pa.string()),
+            "author_middle": pa.array([""] * len(all_ids), type=pa.string()),
+            "author_last": pa.array(["Yu"] * 6 + ["Smith"] * 6, type=pa.string()),
+            "author_suffix": pa.array([""] * len(all_ids), type=pa.string()),
+            "author_affiliations": pa.array([[] for _ in all_ids], type=pa.list_(pa.string())),
+            "author_orcid": pa.array([None] * len(all_ids), type=pa.string()),
+            "author_position": pa.array([0] * len(all_ids), type=pa.int64()),
+            "author_block": pa.array(["yu"] * 6 + ["j smith"] * 6, type=pa.string()),
+            "author_email": pa.array([None] * len(all_ids), type=pa.string()),
+        }
+    )
+    papers_table = pa.table(
+        {
+            "paper_id": pa.array([str(i) for i in range(len(all_ids))], type=pa.string()),
+            "title": pa.array([f"Paper {i}" for i in range(len(all_ids))], type=pa.string()),
+            "abstract": pa.array([None] * len(all_ids), type=pa.string()),
+            "venue": pa.array([None] * len(all_ids), type=pa.string()),
+            "journal_name": pa.array([None] * len(all_ids), type=pa.string()),
+            "year": pa.array([2020] * len(all_ids), type=pa.int64()),
+        }
+    )
+    pa_table = pa.table(
+        {
+            "paper_id": pa.array([str(i) for i in range(len(all_ids))], type=pa.string()),
+            "position": pa.array([0] * len(all_ids), type=pa.int64()),
+            "author_name": pa.array(["Yu"] * 6 + ["John Smith"] * 6, type=pa.string()),
+        }
+    )
+
+    tables = [
+        ("signatures.arrow", sig_table),
+        ("papers.arrow", papers_table),
+        ("paper_authors.arrow", pa_table),
+    ]
+    for name, tbl in tables:
+        with ipc.new_file(tmp_path / name, tbl.schema) as writer:
+            writer.write_table(tbl)
+
+    distances = _two_groups([0.01, 0.01, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7])
+    clusterer = _bonus_clusterer(features_to_use=["name_similarity"])
+    ds = ArrowDataset.open_trusted(
+        {
+            "signatures": tmp_path / "signatures.arrow",
+            "papers": tmp_path / "papers.arrow",
+            "paper_authors": tmp_path / "paper_authors.arrow",
+        },
+        allow_in_memory_batch_indexes=True,
+    )
+    try:
+        clusters, _ = clusterer.predict_from_arrow(
+            {"yu": yu_ids, "j smith": smith_ids},
+            ds,
+            dists={"yu": distances.copy(), "j smith": distances.copy()},
+            load_name_counts=False,
+        )
+    finally:
+        ds.close()
+
+    yu_clusters = [k for k in clusters if k.startswith("yu_")]
+    smith_clusters = [k for k in clusters if k.startswith("j smith_")]
+    assert len(yu_clusters) == 2
+    assert len(smith_clusters) == 1

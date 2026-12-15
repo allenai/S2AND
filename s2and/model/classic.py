@@ -26,7 +26,11 @@ from s2and.supervision import normalize_partial_supervision, validate_seed_group
 from s2and.thread_config import resolve_n_jobs
 
 from ._shared import _clusterer_with_prediction_params, _prediction_cluster_model_params, logger
-from .bulk import _cluster_precomputed_blocks
+from .bulk import (
+    _cluster_model_params_for_block,
+    _cluster_precomputed_blocks,
+    _empty_first_signature_ids_from_featurizer,
+)
 from .constraints import _cluster_seeds_require_from_rust_featurizer, _RustFeaturizerPredictDataset
 from .distances import _request_rust_featurizer
 from .incremental import _dataset_altered_cluster_signatures
@@ -384,13 +388,25 @@ def _block_labels_for_eps_grid(
         getattr(self.cluster_model, "large_merge_min_size", None),
     )
     cuts = list(dict.fromkeys(map(float, eps_grid)))
+    empty_first_ids = (
+        _empty_first_signature_ids_from_featurizer(getattr(dataset, "rust_featurizer", None))
+        if float(getattr(self.cluster_model, "close_pair_bonus", 0.0) or 0.0) > 0.0
+        else None
+    )
     for block_key, block_signatures in block_dict.items():
         if len(block_signatures) < 2:
             yield block_key, {eps: np.zeros(len(block_signatures), dtype=np.int64) for eps in cuts}
             continue
         cluster_model = clone_cluster_model(self.cluster_model)
         # predict clusters reused matrices with preserve_input=True; so does this.
-        cluster_model.set_params(preserve_input=True)
+        block_params = _cluster_model_params_for_block(
+            self.cluster_model,
+            {"preserve_input": True},
+            block_signatures,
+            dataset,
+            empty_first_ids=empty_first_ids,
+        )
+        cluster_model.set_params(**block_params)
         block_distances = load_distances(block_key)
         linkage_matrix = np.ascontiguousarray(cluster_model.linkage_matrix(block_distances), dtype=np.float64)
         # The matrix is preserved, so one copy of its codes serves the corrections at every EPS.

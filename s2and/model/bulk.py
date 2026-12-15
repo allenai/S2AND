@@ -94,6 +94,120 @@ if TYPE_CHECKING:
     from .clusterer import Clusterer
 
 
+# Blocks where at least this share of signatures have an empty canonical first name
+# (e.g. mononym / missing-first blocks) disable close_pair_bonus to prevent snowball
+# chaining when there is no first-name veto.
+EMPTY_FIRST_BLOCK_NO_BONUS_SHARE = 0.9
+
+
+def _arrow_empty_first_signature_ids(arrow_lease: Any, signature_ids: Sequence[str]) -> frozenset[str]:
+    """Return signature IDs in ``signature_ids`` whose canonicalized first name is empty."""
+    if not signature_ids:
+        return frozenset()
+    import pyarrow as pa
+
+    requested = {str(signature_id) for signature_id in signature_ids}
+    empty_ids: set[str] = set()
+    canonical_empty: dict[tuple[str | None, str | None, str | None], bool] = {}
+    with arrow_lease.open_file("signatures") as source_file, pa.PythonFile(source_file, mode="r") as source:
+        reader = pa.ipc.open_file(source)
+        schema_names = set(reader.schema.names)
+        if "signature_id" not in schema_names or "author_first" not in schema_names:
+            return frozenset()
+        id_index = reader.schema.get_field_index("signature_id")
+        first_index = reader.schema.get_field_index("author_first")
+        middle_index = reader.schema.get_field_index("author_middle") if "author_middle" in schema_names else -1
+        last_index = reader.schema.get_field_index("author_last") if "author_last" in schema_names else -1
+        for batch_index in _signature_batch_indices_for_request(arrow_lease, signature_ids):
+            batch = reader.get_batch(batch_index)
+            ids_col = batch.column(id_index).to_pylist()
+            first_col = batch.column(first_index).to_pylist()
+            middle_col = batch.column(middle_index).to_pylist() if middle_index >= 0 else [None] * len(ids_col)
+            last_col = batch.column(last_index).to_pylist() if last_index >= 0 else [None] * len(ids_col)
+            for signature_id, first, middle, last in zip(ids_col, first_col, middle_col, last_col, strict=True):
+                sid = str(signature_id)
+                if sid not in requested:
+                    continue
+                if not first or not str(first).strip():
+                    empty_ids.add(sid)
+                    continue
+                key = (first, middle, last)
+                is_empty = canonical_empty.get(key)
+                if is_empty is None:
+                    is_empty = not canonicalize_name_parts(first, middle, last).first.strip()
+                    canonical_empty[key] = is_empty
+                if is_empty:
+                    empty_ids.add(sid)
+    return frozenset(empty_ids)
+
+
+def _empty_first_signature_ids_from_featurizer(rust_featurizer: object | None) -> frozenset[str] | None:
+    """Return signature IDs with an empty canonical first name from a Rust featurizer, if available."""
+    if rust_featurizer is None or not hasattr(rust_featurizer, "empty_first_signature_ids"):
+        return None
+    return frozenset(str(sid) for sid in cast(Any, rust_featurizer).empty_first_signature_ids())
+
+
+def _signature_has_empty_canonical_first(signature: Any) -> bool:
+    first_normalized = getattr(signature, "author_info_first_normalized", None)
+    if first_normalized is not None:
+        return not str(first_normalized).strip()
+    first = getattr(signature, "author_info_first", None) or ""
+    middle = getattr(signature, "author_info_middle", None) or ""
+    last = getattr(signature, "author_info_last", None) or ""
+    return not canonicalize_name_parts(str(first), str(middle), str(last)).first.strip()
+
+
+def _is_empty_first_block(
+    block_signatures: Sequence[str],
+    dataset: Any,
+    *,
+    empty_first_ids: Set[str] | None = None,
+) -> bool:
+    """Return True when at least EMPTY_FIRST_BLOCK_NO_BONUS_SHARE of block signatures lack a canonical first name."""
+    total = len(block_signatures)
+    if total < 2:
+        return False
+    if empty_first_ids is None:
+        empty_first_ids = _empty_first_signature_ids_from_featurizer(getattr(dataset, "rust_featurizer", None))
+    if empty_first_ids is not None:
+        empty_count = sum(1 for sid in block_signatures if sid in empty_first_ids)
+        return empty_count >= EMPTY_FIRST_BLOCK_NO_BONUS_SHARE * total
+    signatures = getattr(dataset, "signatures", None)
+    if not signatures:
+        return False
+    known = 0
+    empty_count = 0
+    for sid in block_signatures:
+        signature = signatures.get(sid)
+        if signature is None:
+            continue
+        known += 1
+        if _signature_has_empty_canonical_first(signature):
+            empty_count += 1
+    return known > 0 and empty_count >= EMPTY_FIRST_BLOCK_NO_BONUS_SHARE * total
+
+
+def _cluster_model_params_for_block(
+    cluster_model: Any,
+    cluster_model_params: Mapping[str, Any] | None,
+    block_signatures: Sequence[str],
+    dataset: Any,
+    *,
+    empty_first_ids: Set[str] | None = None,
+) -> dict[str, Any]:
+    """Resolve per-block FastCluster params, disabling close_pair_bonus on empty-first blocks."""
+    params = dict(cluster_model_params or {})
+    if (
+        "close_pair_bonus" not in params
+        and float(getattr(cluster_model, "close_pair_bonus", 0.0) or 0.0) > 0.0
+        and _is_empty_first_block(block_signatures, dataset, empty_first_ids=empty_first_ids)
+    ):
+        params["close_pair_bonus"] = 0.0
+        params["close_pair_distance"] = 0.0
+    return params
+
+
 def _load_arrow_canonical_name_parts(arrow_dataset: Any, signature_ids: Sequence[str]) -> list[tuple[str, str]]:
     """Return canonical (first, middle) for each signature, in the order of ``signature_ids``."""
 
@@ -360,6 +474,18 @@ def _predict_from_prepared_rust_featurizer(
         )
         effective_cluster_model_params: dict[str, Any] = dict(cluster_model_params or {})
         effective_cluster_model_params.setdefault("preserve_input", False)
+        empty_first_ids = (
+            prediction_state.empty_first_signature_ids
+            if prediction_state.empty_first_signature_ids is not None
+            else (
+                _empty_first_signature_ids_from_featurizer(rust_featurizer)
+                if (
+                    "close_pair_bonus" not in effective_cluster_model_params
+                    and float(getattr(self.cluster_model, "close_pair_bonus", 0.0) or 0.0) > 0.0
+                )
+                else None
+            )
+        )
         make_dists_seconds = 0.0
         cluster_seconds = 0.0
         make_dists_telemetry: dict[str, int | float | str] = {}
@@ -396,6 +522,7 @@ def _predict_from_prepared_rust_featurizer(
                     block_key=block_key,
                     incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
                     corrections=corrections,
+                    empty_first_ids=empty_first_ids,
                     **_profile_exclusion_kwargs(prediction_state),
                 )
             finally:
@@ -906,6 +1033,12 @@ def _predict_from_arrow(
     # Only the year-gap split reads them, and it runs only with a close-pair bonus.
     if year_gap_split_enabled(self):
         prediction_state.small_block_signatures = arrow_small_block_signatures(arrow_lease, block_dict)
+    if (
+        prediction_state.empty_first_signature_ids is None
+        and "close_pair_bonus" not in (cluster_model_params or {})
+        and float(getattr(self.cluster_model, "close_pair_bonus", 0.0) or 0.0) > 0.0
+    ):
+        prediction_state.empty_first_signature_ids = _arrow_empty_first_signature_ids(arrow_lease, signature_ids)
 
     arrow_subblocking_seconds = 0.0
     block_dict_multiple_letter: dict[str, list[str]] | None = None
@@ -1093,6 +1226,7 @@ def _predict_from_arrow(
                 cluster_seeds_require=effective_cluster_seeds_require,
                 cluster_seeds_disallow=cluster_seed_disallows,
                 signatures={},
+                rust_featurizer=rust_featurizer,
                 repair_cluster_seeds_require=dict(prediction_cluster_seeds_require or {}),
             )
             pred_clusters = self._predict_subblocked_multiple_letter_groups(
@@ -1538,6 +1672,7 @@ def _cluster_one_block(
     profile_exclusions: Mapping[str, frozenset[str]] | None = None,
     corrections: BlockCorrections | None = None,
     block_key: str = "",
+    empty_first_ids: Set[str] | None = None,
 ) -> np.ndarray | list[int]:
     """Cluster one block from a distance matrix and return labels.
 
@@ -1566,9 +1701,22 @@ def _cluster_one_block(
     )
     scratch = dist_matrix if block_exclusions and not preserve_input and dist_matrix.flags.writeable else None
 
+    resolved_empty_first_ids = (
+        empty_first_ids
+        if empty_first_ids is not None
+        else (None if prediction_state is None else prediction_state.empty_first_signature_ids)
+    )
+    block_cluster_model_params = _cluster_model_params_for_block(
+        self.cluster_model,
+        cluster_model_params,
+        block_signatures,
+        dataset,
+        empty_first_ids=resolved_empty_first_ids,
+    )
+
     def relabel(matrix: np.ndarray) -> np.ndarray | list[int]:
         cluster_model = clone_cluster_model(self.cluster_model)
-        params = {k: intify(v) for k, v in (cluster_model_params or {}).items()}
+        params = {k: intify(v) for k, v in block_cluster_model_params.items()}
         cluster_model.set_params(**params)
         return self._finish_block_labels(
             block_signatures,
@@ -1690,6 +1838,7 @@ def _cluster_one_block_with_logging(
     prediction_state: PredictionState | None = None,
     profile_exclusions: Mapping[str, frozenset[str]] | None = None,
     corrections: BlockCorrections | None = None,
+    empty_first_ids: Set[str] | None = None,
 ) -> np.ndarray | list[int]:
     """Cluster one block and emit explicit entry/exit logs around the cluster-model fit."""
     cluster_model_name = type(self.cluster_model).__name__
@@ -1711,6 +1860,7 @@ def _cluster_one_block_with_logging(
         profile_exclusions=profile_exclusions,
         corrections=corrections,
         block_key=block_key,
+        empty_first_ids=empty_first_ids,
     )
     logger.info(
         "Finished cluster_model.fit for block %s using %s in %.3fs (clusters=%d)",

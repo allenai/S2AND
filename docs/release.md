@@ -130,6 +130,11 @@ With `--top-k-candidates K` the search also writes up to `K` distinct top-AUC re
 `search/cand_0.json` (the same as `base.json`), `search/cand_1.json` and so on. Candidate `i`
 pairs each head's `i`-th recipe after skipping near-duplicates within 10% on every value.
 Fit each with `--fixed-parameters` into its own arm directory alongside `control`.
+For a private comparison of complete models, use the
+[anchor benchmark](eps_calibration.md#private-anchor-benchmark). AUC proposes recipes there.
+The historical refit can win and shipped 1.4 can be retained. Keep that comparison separate
+from the baseline release procedure below.
+
 Check that `validation_group_counts` lists all seven benchmarks and excludes augmentation.
 The trainer checks the augmented validation split for leakage and skips its feature matrix.
 Run the [two-seed comparison](eps_calibration.md#compare-frozen-fits) before fitting the linker.

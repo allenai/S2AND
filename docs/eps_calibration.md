@@ -228,6 +228,27 @@ of a frozen `dev_test` sweep or replay of this ledger. A bare directory or a man
 its role and ORCID-hidden binding is rejected. Preserve independent
 selections, the registered cohorts and the [additional gates](release.md#promotion-gates-for-recipe-upgrades).
 
+## Private anchor benchmark
+
+Use [the anchor scorer](../scripts/eps/anchor_benchmark.py) to compare complete models
+on mentions with and without Gold. Keep benchmark answers out of fitting and release
+diagnostics. Account for any existing `dev_test` pins in the development panel.
+This private experiment cannot grant release approval.
+
+1. [Reserve both panels](../scripts/intake/README.md) and screen training exposure before
+   fitting. Freeze the shortlist, historical refit, EPS grid and shipped comparator.
+   Predict on the same ORCID-masked requests, including giants, for every system.
+2. Use the same anchor sample and discovered neighbors across systems. Check
+   `find_missing_judgments` before scoring. When adding systems, recompute inclusion
+   probabilities and all scores on the expanded sample. Keep abstentions for sensitivity
+   checks. Validate the blind judges on difficult examples before relying on their labels.
+3. Run `score_systems` and `cal_select`. Report precision and recall separately alongside
+   loss, profile counts and uncertainty. Show block sizes, surname-origin groups, sparse
+   bylines, Gold coverage and empty cells. Recall only measures matches in the discovered
+   pool. Pairs missed by every system and the frozen neighbor search remain invisible.
+4. Stop if the incumbent is retained. Otherwise lock one recipe and cut before the
+   one-time `dev_eval` comparison. Keep the sealed test separate.
+
 ## Compare two models
 
 Use [paired production replays](release.md#replay-both-arms) and [the card](release.md#acceptance-card)

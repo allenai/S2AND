@@ -647,6 +647,7 @@ def _predict_from_prepared_rust_featurizer(
             incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
             runtime_context=runtime_context,
             total_ram_bytes=total_ram_bytes,
+            prediction_state=prediction_state,
         )
         cluster_seconds = time.perf_counter() - cluster_start
         make_dists_telemetry = {}

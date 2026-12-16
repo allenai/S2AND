@@ -43,7 +43,7 @@ def write_orcid_free_dataset(source_dir: Path, target_dir: Path, *, name_counts_
     index_dir = name_counts_index or index_dir
     index_manifest = (source_dir / index_dir / "manifest.json").resolve() if index_dir else None
     index_digest = sha256_file(index_manifest) if index_manifest is not None and index_manifest.is_file() else "none"
-    source_digest = f"{sha256_file(source_dir / 'manifest.json')}:{index_digest}"
+    source_digest = f"{sha256_file(source_dir / 'manifest.json')}:{index_digest}:orcid_free_v2"
     marker_name = "source_manifest.sha256"
     if target_dir.exists():
         marker = target_dir / marker_name
@@ -79,14 +79,18 @@ def write_orcid_free_dataset(source_dir: Path, target_dir: Path, *, name_counts_
     with pa.memory_map(str(paths["signatures"]), "r") as source:
         reader = ipc.open_file(source)
         schema = reader.schema
-        orcid_index = schema.get_field_index("author_orcid")
+        scrub_indices = [
+            idx
+            for col in ("author_orcid", "source_author_ids")
+            if (idx := schema.get_field_index(col)) >= 0
+        ]
         with signatures_path.open("wb") as sink, ipc.new_file(sink, schema) as writer:
-            # Keep the batch layout so only the ORCID column differs.
+            # Keep the batch layout so only the stripped identifier columns differ.
             for batch_index in range(reader.num_record_batches):
                 batch = reader.get_batch(batch_index)
                 columns = list(batch.columns)
-                if orcid_index >= 0:
-                    columns[orcid_index] = pa.nulls(batch.num_rows, type=schema.field(orcid_index).type)
+                for col_index in scrub_indices:
+                    columns[col_index] = pa.nulls(batch.num_rows, type=schema.field(col_index).type)
                 writer.write_batch(pa.RecordBatch.from_arrays(columns, schema=schema))
                 rows += batch.num_rows
     index_path = target_dir / "signatures.signatures_batch_index.bin"
@@ -96,8 +100,9 @@ def write_orcid_free_dataset(source_dir: Path, target_dir: Path, *, name_counts_
     write_arrow_artifact_manifest(build_arrow_artifact_manifest(paths, target_dir), target_dir)
     with pa.memory_map(str(signatures_path), "r") as written:
         table = ipc.open_file(written).read_all()
-        keeps_rows_without_orcids = table.num_rows == rows and (
-            "author_orcid" not in table.column_names or table["author_orcid"].null_count == rows
+        keeps_rows_without_orcids = table.num_rows == rows and all(
+            col not in table.column_names or table[col].null_count == rows
+            for col in ("author_orcid", "source_author_ids")
         )
     del table
     if not keeps_rows_without_orcids:

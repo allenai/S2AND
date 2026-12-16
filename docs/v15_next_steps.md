@@ -11,6 +11,20 @@ See the [1.5 release runbook](release.md) for commands, the [training design](v1
 
 ## 1. Validate the release on fresh exports
 
+**December 15 rehearsal — confirmed 1.5 pairwise recipe (`B + L` on `main`, `EPS = 0.44`, Contract 4).**
+On the frozen stratified anchor-mention benchmark (`U = 1.5(1 − P) + (1 − R)`, ORCID-masked), appending
+`gold_fit` sparse-view exact-first Gold pairs (`B`, ~9.8k pairs) and clean direct LLM-judged pairs (`L`,
+~7.9k pairs) exclusively to the `main` head — while keeping `Clean7`, `Current Aug`, `nameless`, Contract 4's
+`en|un` SPECTER2 gate, `close_pair = (8.0, 0.05)`, `large_merge = (0.32, 20)`, and linker gates `(0.868, 0.791718)`
+unchanged — beat shipped 1.4 across two independent seeds on both `cal_select` (65 blocks, 11,447 pairs:
+`U = 0.2146 → 0.1710`, `−20.3%`, `P +2.51pp`, `R +0.59pp`, `z = −3.16 / −2.92`) and unopened `dev_eval`
+(97 blocks, 14,071 pairs: `U = 0.2312 → 0.1918`, `−17.0%`, seed spread `0.00011`, `P +2.28pp`, `R +0.51pp`,
+`z = −4.63 / −3.60`, `+3.4%` profiles; independent cross-family blind judge agreement `97.2%`, `κ = 0.944`).
+Ungating SPECTER2 on non-English pairs (Contract 5), `(b1)` `Clean7` positive-thinning, and synthetic `Aug_v2`
+all lost head-to-head against `Clean7 + Current Aug + B + L` and were rejected. Build the `main`-only extra
+training bundle with `scripts/pairwise/production_supervision.py` and pass `--extra-main-train` to
+`scripts/pairwise/train_pairwise.py` once fresh 1.4-refreshed exports land.
+
 **December 13 rehearsal — keep 1.4.** On 223 reused development blocks the seed-42
 refit of the historical recipe, with its own G0 linker and provisional gates, cleared
 the numeric card at EPS 0.38. Weighted author unhappiness fell 0.804 points against 1.4,

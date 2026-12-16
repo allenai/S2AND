@@ -76,6 +76,10 @@ from scripts.pairwise.augmented_leakage import (  # noqa: E402
     require_validation_members,
     source_members,
 )
+from scripts.pairwise.production_supervision import (  # noqa: E402
+    LoadedExtraMainTrain,
+    load_extra_main_train_bundle,
+)
 
 logger = logging.getLogger("s2and")
 
@@ -100,6 +104,7 @@ class PairwisePreflightPlan:
     matrix_work_dir: Path
     matrix_work_free_bytes: int
     total_ram_bytes: int | None
+    extra_main_train: LoadedExtraMainTrain | None = None
 
 
 def _canonical_training_artifact_hashes(authority: ProductionArtifactAuthority) -> dict[str, str]:
@@ -193,6 +198,14 @@ def _preflight_pairwise(args: argparse.Namespace) -> PairwisePreflightPlan:
     # The plan binds each Arrow manifest by digest, and ArrowDataset.open verifies the files.
     arrow_dirs = {name: model_plan.datasets[name].files["arrow"].parent for name in dataset_names}
 
+    extra_main_train_arg = getattr(args, "extra_main_train", None)
+    extra_main_train: LoadedExtraMainTrain | None = None
+    if extra_main_train_arg is not None:
+        try:
+            extra_main_train = load_extra_main_train_bundle(Path(extra_main_train_arg))
+        except (OSError, TypeError, ValueError) as error:
+            raise SystemExit(str(error)) from error
+
     return PairwisePreflightPlan(
         output_dir=output_dir,
         release_version=model_plan.release_version,
@@ -204,6 +217,7 @@ def _preflight_pairwise(args: argparse.Namespace) -> PairwisePreflightPlan:
         matrix_work_dir=matrix_work_dir,
         matrix_work_free_bytes=matrix_work_free_bytes,
         total_ram_bytes=None if requested_total_ram is None else int(requested_total_ram),
+        extra_main_train=extra_main_train,
     )
 
 
@@ -217,7 +231,7 @@ def _training_config(
     model_seed_by_head = {
         head: parameters.get("random_state", DEFAULT_SEARCH_FIT_SEED) for head, parameters in fixed_parameters.items()
     }
-    return {
+    config = {
         "dataset_inputs": {
             name: {
                 "arrow_dir": relative_artifact_path(plan.arrow_dirs[name], plan.release_root),
@@ -245,6 +259,18 @@ def _training_config(
         "uses_monotone_constraints": True,
         "validation_pairs_size": int(args.validation_pairs_size),
     }
+    if plan.extra_main_train is not None:
+        config["extra_main_train"] = {
+            "manifest_sha256": plan.extra_main_train.manifest_sha256,
+            "npz_sha256": plan.extra_main_train.npz_sha256,
+            "name_counts_manifest_sha256": plan.extra_main_train.name_counts_manifest_sha256,
+            "rows": plan.extra_main_train.rows,
+            "positives": plan.extra_main_train.positives,
+            "negatives": plan.extra_main_train.negatives,
+            "nameless_untouched": True,
+            "sources": plan.extra_main_train.sources,
+        }
+    return config
 
 
 def _require_disk_for_write(path: Path, payload_bytes: int) -> None:
@@ -516,7 +542,7 @@ def _fit_pairwise_model(
         )
         model.estimator.set_params(**_applied_parameters(fixed, args.n_jobs, monotone_constraints))
     X_train = _load_staged_array(arrays[f"{feature_prefix}X_train"])
-    y_train = _load_staged_array(arrays["y_train"])
+    y_train = _load_staged_array(arrays.get(f"{feature_prefix}y_train", arrays["y_train"]))
     X_val = _load_staged_array(arrays[f"{feature_prefix}X_val"])
     y_val = _load_staged_array(arrays["y_val"])
     model.fit(X_train, y_train, X_val, y_val, feature_names=feature_names, validation_groups=validation_groups)
@@ -638,6 +664,13 @@ def _stage_pairwise_inputs(args: argparse.Namespace, plan: PairwisePreflightPlan
     )
     canonical_name_tuples = artifact_authority.name_tuples
     artifact_hashes = _canonical_training_artifact_hashes(artifact_authority)
+    if plan.extra_main_train is not None:
+        expected_index = artifact_hashes["name_counts_manifest_sha256"]
+        if plan.extra_main_train.name_counts_manifest_sha256 != expected_index:
+            raise ValueError(
+                "Extra main training bundle was featurized with a different name_counts_index "
+                f"({plan.extra_main_train.name_counts_manifest_sha256} != {expected_index})"
+            )
     unknown_signatures = {
         name: {
             **source.binding(),
@@ -731,10 +764,29 @@ def _stage_pairwise_inputs(args: argparse.Namespace, plan: PairwisePreflightPlan
             for split, names in (("train", plan.dataset_names), ("val", validation_dataset_names))
             for role in (f"X_{split}", f"y_{split}", f"nameless_X_{split}")
         }
+        nameless_y_train_sources = list(union_members["y_train"])
+        if plan.extra_main_train is not None:
+            extra_features, extra_labels = plan.extra_main_train.load_arrays()
+            extra_dir = matrix_work_dir / "_extra_main_train"
+            extra_dir.mkdir()
+            union_members["X_train"].append(
+                ("_extra_main_train", _stage_array(extra_dir / "X_train.npy", extra_features))
+            )
+            union_members["y_train"].append(
+                ("_extra_main_train", _stage_array(extra_dir / "y_train.npy", extra_labels))
+            )
+            del extra_features, extra_labels
         union_arrays: dict[str, Path] = {
             role: _concatenate_staged_arrays(matrix_work_dir / f"union_{role}.npy", [path for _, path in sources])
             for role, sources in union_members.items()
         }
+        if plan.extra_main_train is not None:
+            union_arrays["nameless_y_train"] = _concatenate_staged_arrays(
+                matrix_work_dir / "union_nameless_y_train.npy",
+                [path for _, path in nameless_y_train_sources],
+            )
+        else:
+            union_arrays["nameless_y_train"] = union_arrays["y_train"]
         validation_labels = union_members["y_val"]
         validation_groups = np.repeat(
             [name for name, _ in validation_labels],
@@ -877,6 +929,15 @@ def _add_training_inputs(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help="Optional explicit RAM budget; autodetected RAM is safety-capped when omitted.",
+    )
+    parser.add_argument(
+        "--extra-main-train",
+        type=Path,
+        default=None,
+        help=(
+            "Optional validated extra_main_train.json manifest (e.g., B sparse Gold + L judged pairs) "
+            "appended to the main head's training split only; nameless and validation splits stay unchanged."
+        ),
     )
     parser.add_argument(
         "--run-full",

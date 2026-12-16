@@ -421,3 +421,80 @@ def test_train_pairwise_bundle_replays_its_recorded_parameters(
     for head in ("main", "nameless"):
         assert replayed[f"{head}_selected_source"] == "fixed"
         assert replayed[f"{head}_pairwise_best_params"] == summary[f"{head}_pairwise_best_params"]
+
+
+def test_extra_main_train_appends_only_to_main_leaving_nameless_untouched(
+    tmp_path: Path, model_plan: Path, synthetic_fit: dict[str, Any]
+) -> None:
+    from scripts.pairwise.production_supervision import write_extra_main_train_bundle
+
+    plan_path = _select_datasets(model_plan, "qian")
+    recipe = {"num_leaves": 8, "n_estimators": 6, "min_child_samples": 10}
+    recipe_file = tmp_path / "recipe.json"
+    recipe_file.write_text(json.dumps({"main": recipe, "nameless": recipe}), encoding="utf-8")
+
+    base_args = _args(
+        tmp_path,
+        output_dir=tmp_path / "base_out",
+        model_plan=plan_path,
+        fixed_parameters=recipe_file,
+        model_seed=42,
+        n_jobs=1,
+    )
+    base_summary = train_pairwise.train_pairwise_bundle(base_args)["training_summary"]
+    base_nameless_model = lightgbm_booster(synthetic_fit["clusterer"].nameless_classifier).model_to_string()
+    base_main_model = lightgbm_booster(synthetic_fit["clusterer"].classifier).model_to_string()
+
+    n_main = len(
+        train_pairwise.FeaturizationInfo(
+            features_to_use=list(train_pairwise.DEFAULT_FEATURE_GROUPS)
+        ).get_feature_names()
+    )
+    rng = np.random.default_rng(7)
+    extra_x = rng.normal(size=(24, n_main)).astype(np.float32)
+    extra_y = np.asarray([1, 0] * 12, dtype=np.int8)
+    extra_manifest = write_extra_main_train_bundle(
+        tmp_path / "extra_main",
+        extra_x,
+        extra_y,
+        name_counts_manifest_sha256="d" * 64,
+        sources={"B_sparse_gold": {"rows": 24}},
+    )
+
+    extra_args = _args(
+        tmp_path,
+        output_dir=tmp_path / "extra_out",
+        model_plan=plan_path,
+        fixed_parameters=recipe_file,
+        model_seed=42,
+        n_jobs=1,
+        extra_main_train=extra_manifest,
+    )
+    extra_summary = train_pairwise.train_pairwise_bundle(extra_args)["training_summary"]
+    assert extra_summary["main_train_rows"] == base_summary["main_train_rows"] + 24
+    assert extra_summary["nameless_train_rows"] == base_summary["nameless_train_rows"]
+    assert extra_summary["validation_group_counts"] == base_summary["validation_group_counts"]
+    assert synthetic_fit["config"]["extra_main_train"]["rows"] == 24
+    assert synthetic_fit["config"]["extra_main_train"]["nameless_untouched"] is True
+    assert lightgbm_booster(synthetic_fit["clusterer"].nameless_classifier).model_to_string() == base_nameless_model
+    assert lightgbm_booster(synthetic_fit["clusterer"].classifier).model_to_string() != base_main_model
+
+    # Mismatched name_counts_manifest_sha256 must be rejected before featurization.
+    bad_manifest = write_extra_main_train_bundle(
+        tmp_path / "extra_wrong_index",
+        extra_x,
+        extra_y,
+        name_counts_manifest_sha256="f" * 64,
+        sources={},
+    )
+    bad_args = _args(
+        tmp_path,
+        output_dir=tmp_path / "bad_out",
+        model_plan=plan_path,
+        fixed_parameters=recipe_file,
+        model_seed=42,
+        n_jobs=1,
+        extra_main_train=bad_manifest,
+    )
+    with pytest.raises(ValueError, match="different name_counts_index"):
+        train_pairwise.train_pairwise_bundle(bad_args)

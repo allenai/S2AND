@@ -10,6 +10,7 @@ Confirmed S2AND 1.5 recipe (Contract 4, ``EPS = 0.44``):
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import sys
@@ -107,6 +108,18 @@ def should_strip_coauthors(
     return int.from_bytes(digest, "big") * 10_000 < threshold * (1 << 256)
 
 
+def load_block_dirs_from_requests_csv(requests_csv: Path, data_home: Path) -> dict[str, Path]:
+    """Resolve ``block -> dataset_dir`` from a snapshot's ``private/gathering/requests.csv``."""
+    mapping: dict[str, Path] = {}
+    with requests_csv.open(encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            block = str(row["block"]).strip()
+            rel = str(row["manifest_relative_to_data_home"]).strip()
+            if block and rel:
+                mapping[block] = (data_home / rel).parent
+    return mapping
+
+
 def given_name_relation(
     first_a: str,
     first_b: str,
@@ -166,9 +179,11 @@ def _label_stats(labels: Sequence[int] | np.ndarray) -> dict[str, Any]:
 
 
 def sample_sparse_gold_pairs(
-    request_datasets_dir: Path,
+    request_datasets_dir: Path | None,
     *,
-    gold_fit_blocks: AbstractSet[str],
+    gold_fit_blocks: AbstractSet[str] | None = None,
+    allowed_blocks: AbstractSet[str] | None = None,
+    block_dirs: Mapping[str, Path] | None = None,
     scored_orcids_by_block: Mapping[str, Mapping[str, str]],
     origin_by_block: Mapping[str, str],
     forbidden_orcids: AbstractSet[str],
@@ -178,14 +193,19 @@ def sample_sparse_gold_pairs(
     max_per_orcid: int = DEFAULT_MAX_PER_ORCID,
     max_per_origin_cell: int = DEFAULT_MAX_PER_ORIGIN_CELL,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Sample exact-first ``B`` Gold ORCID pairs from ``gold_fit`` under shared A+B caps.
+    """Sample exact-first ``B`` Gold ORCID pairs from allowed pairwise-fit blocks under shared A+B caps.
 
+    Keep ``allowed_blocks`` strictly disjoint from ``linker_fit`` whenever training or calibrating
+    the incremental linker so linker inputs use out-of-sample pairwise distances.
     Compatible-name (``A``) pairs participate only in cap accounting to reproduce the verified
     Phase 2 allocation; only exact-first (``B``) pairs are emitted.
     """
-    outside = set(scored_orcids_by_block) - set(gold_fit_blocks)
+    permitted_blocks = allowed_blocks if allowed_blocks is not None else gold_fit_blocks
+    if permitted_blocks is None:
+        raise ValueError("Provide allowed_blocks or gold_fit_blocks")
+    outside = set(scored_orcids_by_block) - set(permitted_blocks)
     if outside:
-        raise ValueError(f"Sparse Gold sampling received blocks outside gold_fit: {sorted(outside)[:5]}")
+        raise ValueError(f"Sparse Gold sampling received blocks outside allowed fit blocks: {sorted(outside)[:5]}")
     allowed_orcids: set[str] = set().union(*(mapping.values() for mapping in scored_orcids_by_block.values()))
     leaked_orcids = allowed_orcids & set(forbidden_orcids)
     if leaked_orcids:
@@ -199,9 +219,14 @@ def sample_sparse_gold_pairs(
         if not scored_map:
             continue
         if block not in origin_by_block:
-            raise ValueError(f"Missing surname origin for gold_fit block {block!r}")
+            raise ValueError(f"Missing surname origin for allowed block {block!r}")
         origin = origin_by_block[block]
-        block_dir = request_datasets_dir / block.replace(" ", "_")
+        if block_dirs is not None and block in block_dirs:
+            block_dir = block_dirs[block]
+        elif request_datasets_dir is not None:
+            block_dir = request_datasets_dir / block.replace(" ", "_")
+        else:
+            raise ValueError(f"Missing dataset directory for block {block!r}")
         sig_rows = _read_arrow_table(
             block_dir / "signatures.arrow",
             key_column="signature_id",
@@ -313,12 +338,22 @@ def sample_sparse_gold_pairs(
 def filter_judged_direct_pairs(
     records: Iterable[Mapping[str, Any]],
     *,
-    gold_fit_blocks: AbstractSet[str],
+    gold_fit_blocks: AbstractSet[str] | None = None,
+    allowed_blocks: AbstractSet[str] | None = None,
+    allowed_sources: AbstractSet[str] | None = None,
+    excluded_strata: AbstractSet[str] = frozenset(),
     forbidden_blocks: AbstractSet[str] = frozenset(),
     forbidden_signatures: AbstractSet[str] = frozenset(),
     denied_signatures_by_block: Mapping[str, AbstractSet[str]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Filter direct judged pairs (``L``) to leakage-free ``gold_fit`` pairs only."""
+    """Filter direct judged pairs (``L``) to leakage-free allowed pairwise-fit blocks.
+
+    Keep ``allowed_blocks`` strictly disjoint from ``linker_fit`` whenever training or calibrating
+    the incremental linker so linker distances remain out-of-sample.
+    """
+    permitted_blocks = allowed_blocks if allowed_blocks is not None else gold_fit_blocks
+    if permitted_blocks is None:
+        raise ValueError("Provide allowed_blocks or gold_fit_blocks")
     denied_map = denied_signatures_by_block or {}
     deduped: dict[tuple[str, str, str], dict[str, Any]] = {}
     conflicts: set[tuple[str, str, str]] = set()
@@ -331,6 +366,12 @@ def filter_judged_direct_pairs(
         if record.get("kind", "direct") != "direct":
             skipped["non_direct"] += 1
             continue
+        if allowed_sources is not None and record.get("source") not in allowed_sources:
+            skipped["excluded_source"] += 1
+            continue
+        if excluded_strata and record.get("stratum") in excluded_strata:
+            skipped["excluded_stratum"] += 1
+            continue
         answer = record.get("answer")
         if answer not in ("same", "different"):
             skipped["non_decisive_answer"] += 1
@@ -339,8 +380,8 @@ def filter_judged_direct_pairs(
         if block in forbidden_blocks:
             skipped["forbidden_block"] += 1
             continue
-        if block not in gold_fit_blocks:
-            skipped["outside_gold_fit"] += 1
+        if block not in permitted_blocks:
+            skipped["outside_allowed_blocks"] += 1
             continue
         if "ids" in record and record["ids"] is not None:
             raw_ids = list(record["ids"])
@@ -551,13 +592,14 @@ def featurize_main_pairs(
 
 
 def featurize_block_pairs(
-    request_datasets_dir: Path,
+    request_datasets_dir: Path | None,
     rows: Sequence[Mapping[str, Any]],
     *,
     authority: ProductionArtifactAuthority,
     name_counts_index: Path,
     n_jobs: int,
     sparse_view: bool,
+    block_dirs: Mapping[str, Path] | None = None,
     seed: int = DEFAULT_SPARSE_VIEW_SEED,
     solo_fraction: float = DEFAULT_SOLO_FRACTION,
     total_ram_bytes: int | None = None,
@@ -581,7 +623,12 @@ def featurize_block_pairs(
     with tempfile.TemporaryDirectory(prefix="s2and_prod_sup_") as tmp_raw:
         tmp_root = Path(tmp_raw)
         for block, block_rows in grouped.items():
-            src_dir = request_datasets_dir / block.replace(" ", "_")
+            if block_dirs is not None and block in block_dirs:
+                src_dir = block_dirs[block]
+            elif request_datasets_dir is not None:
+                src_dir = request_datasets_dir / block.replace(" ", "_")
+            else:
+                raise ValueError(f"Missing dataset directory for block {block!r}")
             if sparse_view:
                 sig_ids = {str(row[col]) for row in block_rows for col in ("left_id", "right_id")}
                 view_dir, solo_count = write_sparse_gold_arrow_view(
@@ -764,7 +811,19 @@ def load_extra_main_train_bundle(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--request-datasets-dir", type=Path, required=True)
+    parser.add_argument("--request-datasets-dir", type=Path, default=None)
+    parser.add_argument(
+        "--requests-csv",
+        type=Path,
+        default=None,
+        help="Optional snapshot private/gathering/requests.csv mapping blocks across cohorts.",
+    )
+    parser.add_argument(
+        "--data-home",
+        type=Path,
+        default=None,
+        help="Data home root for resolving manifest_relative_to_data_home in --requests-csv.",
+    )
     parser.add_argument("--name-counts-index-root", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument(
@@ -790,8 +849,17 @@ def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     if args.b_pairs_parquet is None and args.l_pairs_parquet is None:
         raise SystemExit("Provide at least one of --b-pairs-parquet or --l-pairs-parquet")
+    if (args.requests_csv is None) != (args.data_home is None):
+        raise SystemExit("Provide both --requests-csv and --data-home together")
+    if args.request_datasets_dir is None and args.requests_csv is None:
+        raise SystemExit("Provide --request-datasets-dir or both --requests-csv and --data-home")
     if args.n_jobs <= 0:
         raise SystemExit("--n-jobs must be positive")
+    block_dirs = (
+        load_block_dirs_from_requests_csv(args.requests_csv, args.data_home)
+        if args.requests_csv is not None and args.data_home is not None
+        else None
+    )
     authority = load_packaged_artifact_authority(name_counts_index_root=args.name_counts_index_root)
 
     x_parts: list[np.ndarray] = []
@@ -807,6 +875,7 @@ def main(argv: list[str] | None = None) -> None:
             name_counts_index=args.name_counts_index_root,
             n_jobs=args.n_jobs,
             sparse_view=True,
+            block_dirs=block_dirs,
             seed=args.sparse_seed,
             solo_fraction=args.solo_fraction,
             total_ram_bytes=args.total_ram_bytes,
@@ -828,6 +897,7 @@ def main(argv: list[str] | None = None) -> None:
             name_counts_index=args.name_counts_index_root,
             n_jobs=args.n_jobs,
             sparse_view=False,
+            block_dirs=block_dirs,
             total_ram_bytes=args.total_ram_bytes,
         )
         x_parts.append(lx)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -33,10 +34,10 @@ def _write_block_dataset(
     *,
     name_counts_index: Path,
     block_name: str,
-    sig_rows: list[dict[str, object]],
-    paper_rows: list[dict[str, object]],
-    author_rows: list[dict[str, object]],
-    specter_rows: list[tuple[str, list[float]]],
+    sig_rows: Sequence[Mapping[str, object]],
+    paper_rows: Sequence[Mapping[str, object]],
+    author_rows: Sequence[Mapping[str, object]],
+    specter_rows: Sequence[tuple[str, list[float]]],
 ) -> Path:
     block_dir.mkdir(parents=True, exist_ok=True)
     sig_schema = pa.schema(
@@ -427,3 +428,62 @@ def test_orcid_free_dataset_scrubs_both_author_orcid_and_source_author_ids(tmp_p
         table = ipc.open_file(fh).read_all()
     assert table["author_orcid"].null_count == table.num_rows == 4
     assert table["source_author_ids"].null_count == table.num_rows == 4
+
+
+def test_filter_judged_direct_pairs_supports_allowed_blocks_and_source_allowlist() -> None:
+    records = [
+        {
+            "block": "a smith",
+            "ids": ["p1-0", "p2-1"],
+            "kind": "direct",
+            "answer": "same",
+            "source": "v6_clean",
+            "stratum": "S1_disagree",
+        },
+        {
+            "block": "c jones",
+            "ids": ["r1-0", "r2-0"],
+            "kind": "direct",
+            "answer": "different",
+            "source": "v6_clean",
+            "stratum": "S2_close",
+        },
+        {
+            "block": "c jones",
+            "ids": ["r1-0", "r4-0"],
+            "kind": "direct",
+            "answer": "different",
+            "source": "v6_clean",
+            "stratum": "S1_init1_disagree",
+        },
+        {
+            "block": "c jones",
+            "ids": ["r1-0", "r3-0"],
+            "kind": "direct",
+            "answer": "same",
+            "source": "legacy_v483",
+            "stratum": "S1_disagree",
+        },
+        {
+            "block": "d eval",
+            "ids": ["e1-0", "e2-0"],
+            "kind": "direct",
+            "answer": "same",
+            "source": "v6_clean",
+            "stratum": "S1_disagree",
+        },
+    ]
+    clean, summary = filter_judged_direct_pairs(
+        records,
+        allowed_blocks={"a smith", "c jones", "d eval"},
+        allowed_sources={"v6_clean"},
+        excluded_strata={"S1_init1_disagree", "S2_init1_close"},
+        forbidden_blocks={"d eval"},
+    )
+    assert [(r["block"], r["left_id"], r["right_id"], r["label"]) for r in clean] == [
+        ("a smith", "p1-0", "p2-1", 1),
+        ("c jones", "r1-0", "r2-0", 0),
+    ]
+    assert summary["skipped"]["excluded_source"] == 1
+    assert summary["skipped"]["excluded_stratum"] == 1
+    assert summary["skipped"]["forbidden_block"] == 1

@@ -76,12 +76,17 @@ def test_complete_lifecycle_records_thread_budget_and_output(tmp_path: Path, mon
     monkeypatch.setenv("POLARS_MAX_THREADS", "7")
     monkeypatch.setenv("LOKY_MAX_CPU_COUNT", "7")
     output = tmp_path / "complete"
+    # The command stays alive until the supervisor records its first memory sample.
     code = (
-        "import json, os, sys, time; from pathlib import Path; "
-        "time.sleep(0.12); Path('made.txt').write_text('ok'); "
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "events, deadline = Path('complete/events.jsonl'), time.monotonic() + 20\n"
+        "while time.monotonic() < deadline and not (events.exists() and 'progress' in events.read_text()):\n"
+        "    time.sleep(0.02)\n"
+        "Path('made.txt').write_text('ok')\n"
         "Path('env.json').write_text(json.dumps({k: os.environ.get(k) for k in "
         "['OMP_NUM_THREADS','RAYON_NUM_THREADS','POLARS_MAX_THREADS','LOKY_MAX_CPU_COUNT',"
-        "'OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS']})); "
+        "'OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS']}))\n"
         "print('out'); print('err', file=sys.stderr)"
     )
     args = [

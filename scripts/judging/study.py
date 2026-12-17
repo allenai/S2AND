@@ -109,15 +109,12 @@ def package(args: argparse.Namespace, ledger: IdentityLedger) -> Row:
         same, different, hard = _control_counts(fresh)
         if fresh + same + different + hard > protocol["max_items"]:
             raise ValueError("The predeclared study budget is exhausted")
-        if draw["study"] in {"cutoff", "linker"}:
-            max_shown = draw["design"]["max_shown"]
-        else:
-            # Ordinary and upgrade comparisons show pairs. Drift reviews can also show whole fragments.
-            max_shown = max(len(item.shown_group_signature_ids) for item in chosen)
-        pool = read_controls(args.controls, blocks, used, rng, max_shown)
-        controls = plant_controls(
-            pool, {"same": same, "different": different, "different_same_name": hard}, ledger, args.orcid_cache, rng
-        )
+        # Controls easier than the new items would overstate judge accuracy. Offer the sample's
+        # display sizes, and match its query affiliation presence too.
+        sizes = [len(item.shown_group_signature_ids) for item in chosen]
+        pool = read_controls(args.controls, blocks, used, rng, sizes)
+        quotas = {"same": same, "different": different, "different_same_name": hard}
+        controls = plant_controls(pool, quotas, ledger, args.orcid_cache, rng, natural=chosen)
         chosen.extend(controls)
     rng.shuffle(chosen)
     count = {"decisions": len(draw["decisions"]), "new_items": fresh, "controls": len(controls)}

@@ -126,7 +126,10 @@ ORCID_CACHE="$D/controls/orcid-cache"
   control flags and gold answers to the assembler, which verifies every candidate against the
   ledger again. Never pass historical verdicts as controls. For a development event review,
   include both single-paper and multi-paper controls. When the displayed members are
-  unspecified, the assembler samples up to the largest group shown in the draw.
+  unspecified, the assembler offers each display size the new items show, capped by the
+  target. Within same-person and within different-person controls, it prefers candidates
+  whose shown paper count and query affiliation presence follow the new items, and falls
+  back to any verified candidate when a kind runs short.
 - `ORCID_CACHE` is a private directory of `<orcid>.json` files with `status` and `person`.
   The builder fills in each identity's most common spelled-out given name from the frozen
   bylines. Records from the ORCID person endpoint also work. The names only sort
@@ -145,9 +148,8 @@ uv run --offline --no-sync python -m scripts.judging.study package \
 Reconcile decisions, switched targets, controls and new items with the key.
 If any new question shows three or more Group B papers, at least one planted control must
 also do so. If any query lacks an affiliation, at least one control query must lack one too.
-Assembly checks the controls drawn with the frozen seed. A rare control in the pool can
-miss the draw. On a gap, assembly stops before writing the key or packet. Improve coverage
-in the verified pool and keep the sample and seed fixed. Check the negative controls
+Assembly picks such controls first when the verified pool has them. On a gap, assembly
+stops before writing the key or packet. Improve coverage in the verified pool and keep the sample and seed fixed. Check the negative controls
 separately since the coverage check combines both classes. Finer gaps in exact display
 size and affiliation availability produce a private warning. Compare frequencies, initials
 and shared coauthors as well.

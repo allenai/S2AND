@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from random import Random
@@ -24,6 +25,9 @@ from scripts.common.arrow_roots import read_json_object, resolved_manifest_artif
 from scripts.common.block_roles import load_block_roles, normalize_block_key
 from scripts.common.identity_ledger import IdentityLedger, load_identity_ledger
 from scripts.judging.review_packets import Question
+
+# Question difficulty: shown target papers, and whether the query shows an affiliation.
+Cell = tuple[int, bool]
 
 
 def _required_text(value: object, field: str) -> str:
@@ -42,9 +46,16 @@ def _signature_ids(value: Any, field: str) -> tuple[str, ...]:
 
 
 def read_controls(
-    path: Path, blocks: set[str], used: set[tuple[str, ...]], rng: Random, max_shown: int
+    path: Path, blocks: set[str], used: set[tuple[str, ...]], rng: Random, shown_sizes: Collection[int]
 ) -> list[Question]:
-    """Validate external candidates and exclude any question already shown in the study."""
+    """Validate external candidates and exclude any question already shown in the study.
+
+    A row without its own display offers one display per size the sample shows, capped by its
+    target, so `plant_controls` can match the sample's mix of display sizes.
+    """
+    sizes = sorted(set(shown_sizes))
+    if not sizes or sizes[0] < 1:
+        raise ValueError("Give the number of target papers each sampled question shows")
     pool = []
     for batch in pq.ParquetFile(path).iter_batches(batch_size=1024, use_threads=False):
         for row in batch.to_pylist():
@@ -59,20 +70,105 @@ def read_controls(
                 raise ValueError("Provide an unlabeled control pool without sampling weights")
             query = _required_text(row["query_signature_id"], "query_signature_id")
             target = _signature_ids(row["target_signature_ids"], "target_signature_ids")
-            shown = row.get("shown_group_signature_ids")
-            if shown is None:
-                shown = rng.sample(sorted(target), min(len(target), max_shown))
-            group = _signature_ids(shown, "shown_group_signature_ids")
-            if not group or query in target or not set(group) <= set(target):
-                raise ValueError(f"Invalid control target for {query!r}")
             component = row.get("target_component")
             if component is not None:
                 component = _required_text(component, "target_component")
-            item = Question(block, query, target, group, "control_pool", target_component=component)
-            if item.identity not in used:
-                used.add(item.identity)
-                pool.append(item)
+            shown = row.get("shown_group_signature_ids")
+            if shown is None:
+                displays = [rng.sample(sorted(target), n) for n in sorted({min(len(target), n) for n in sizes})]
+            else:
+                displays = [shown]
+            for display in displays:
+                group = _signature_ids(display, "shown_group_signature_ids")
+                if not group or query in target or not set(group) <= set(target):
+                    raise ValueError(f"Invalid control target for {query!r}")
+                item = Question(block, query, target, group, "control_pool", target_component=component)
+                if item.identity not in used:
+                    used.add(item.identity)
+                    pool.append(item)
     return pool
+
+
+def _has_affiliation(value: object) -> bool:
+    # The packet drops blank affiliations, so only text counts.
+    if isinstance(value, str):
+        return bool(value.strip())
+    return isinstance(value, (list, tuple)) and any(isinstance(text, str) and text.strip() for text in value)
+
+
+def _signature_rows(directory: Path, ids: Collection[str], columns: list[str]) -> list[dict[str, Any]]:
+    manifest = directory / "manifest.json"
+    path = resolved_manifest_artifact_path(
+        manifest, read_json_object(manifest)["paths"]["signatures"], key="signatures"
+    )
+    # A plain read releases the file on return. A memory map keeps it locked on Windows.
+    with pa.OSFile(str(path), "rb") as source:
+        table = pa.ipc.open_file(source).read_all()
+    table = table.select([column for column in columns if column in table.column_names])
+    return table.filter(pc.field("signature_id").isin(pa.array(sorted(ids), type=pa.string()))).to_pylist()
+
+
+def _query_affiliations(ledger: IdentityLedger, items: Collection[Question]) -> dict[tuple[str, str], bool]:
+    """Read from the frozen signatures whether each query shows an affiliation."""
+    queries: dict[str, set[str]] = defaultdict(set)
+    for item in items:
+        queries[item.block].add(item.query_signature_id)
+    found = {}
+    for block, directory in ledger.evidence.dataset_dirs(queries.keys()).items():
+        for row in _signature_rows(directory, queries[block], ["signature_id", "author_affiliations"]):
+            found[block, row["signature_id"]] = _has_affiliation(row.get("author_affiliations"))
+    if sum(map(len, queries.values())) != len(found):
+        raise ValueError("Query signatures are missing from the frozen Arrow dataset")
+    return found
+
+
+def _matched_order(
+    pool: Sequence[Question],
+    same_person: Mapping[Question, bool],
+    cells: Mapping[Question, Cell],
+    natural: Collection[Cell],
+) -> list[Question]:
+    """Order verified candidates so the controls of each answer follow the sample's difficulty mix.
+
+    Within same-person and within different-person candidates, a candidate's key is its rank in
+    its cell plus one half, over the sample's count for that cell. Any prefix then splits the
+    cells in proportion to the sample. Cells the sample lacks follow as the fallback, and ties
+    keep pool order. Publishing requires a control showing at least three papers, and one
+    without a query affiliation, whenever the sample has such a question. Candidates that
+    supply these go first, same-person ones before others.
+
+    Args:
+        pool: Candidates in their shuffled order.
+        same_person: Whether each verified candidate's query and target are one identity.
+        cells: Shown paper count and query affiliation presence of each verified candidate.
+        natural: The cell of every sampled question.
+
+    Returns:
+        The verified candidates in order of preference.
+    """
+    counts = Counter(natural)
+    ranks: Counter[tuple[bool, Cell]] = Counter()
+    keys: dict[Question, tuple[float, int]] = {}
+    for index, item in enumerate(pool):
+        if item not in same_person:
+            continue
+        group = same_person[item], cells[item]
+        keys[item] = ((ranks[group] + 0.5) / counts[cells[item]] if counts[cells[item]] else math.inf, index)
+        ranks[group] += 1
+    ordered = sorted(keys, key=keys.__getitem__)
+    rules: list[Callable[[Cell], bool]] = [lambda cell: cell[0] >= 3, lambda cell: not cell[1]]
+    unmet = [rule for rule in rules if any(map(rule, counts))]
+    first: list[Question] = []
+    for group in (True, False):
+        members = [item for item in ordered if same_person[item] is group]
+        while unmet:
+            best = max(members, key=lambda item: sum(rule(cells[item]) for rule in unmet), default=None)
+            if best is None or not any(rule(cells[best]) for rule in unmet):
+                break
+            first.append(best)
+            members.remove(best)
+            unmet = [rule for rule in unmet if not rule(cells[best])]
+    return first + [item for item in ordered if item not in first]
 
 
 def _given_names(orcid: str, cache: Path) -> str:
@@ -123,44 +219,62 @@ def plant_controls(
     ledger: IdentityLedger,
     cache: Path,
     rng: Random,
+    natural: Sequence[Question] = (),
 ) -> list[Question]:
-    """Reserve ambiguous negatives for whichever quota still needs them."""
+    """Reserve ambiguous negatives for whichever quota still needs them.
+
+    With sampled questions given, prefer controls whose shown paper count and query affiliation
+    presence follow the sample within each answer, and fall back to any verified control. Use
+    one display of each candidate question at most.
+    """
     verified = _control_identities(pool, ledger)
     rng.shuffle(pool)
+    if natural:
+        affiliated = _query_affiliations(ledger, [*natural, *verified])
+
+        def cell(item: Question) -> Cell:
+            return len(item.shown_group_signature_ids), affiliated[item.block, item.query_signature_id]
+
+        same_person = {item: query == target for item, (query, target) in verified.items()}
+        pool = _matched_order(pool, same_person, {item: cell(item) for item in verified}, list(map(cell, natural)))
     names: dict[str, str] = {}
     same: list[Question] = []
     different: list[Question] = []
     same_name: list[Question] = []
     either: list[Question] = []
     order: dict[tuple[str, ...], int] = {}
+    taken: set[tuple[str, str, frozenset[str]]] = set()
     for index, item in enumerate(pool):
         different_needed = max(0, quotas["different"] - len(different))
         same_name_needed = max(0, quotas["different_same_name"] - len(same_name))
         if len(same) == quotas["same"] and different_needed + same_name_needed <= len(either):
             break
-        if item not in verified:
+        question = (item.block, item.query_signature_id, frozenset(item.target_signature_ids))
+        if item not in verified or question in taken:
             continue
         query_identity, target_identity = verified[item]
         order[item.identity] = index
+        bucket = None
         if query_identity == target_identity:
             if len(same) < quotas["same"]:
-                same.append(item)
-            continue
-        if different_needed + same_name_needed <= len(either):
-            continue
-        for orcid in (query_identity, target_identity):
-            if orcid not in names:
-                names[orcid] = _given_names(orcid, cache)
-        first, second = names[query_identity], names[target_identity]
-        if not first or not second:
-            continue
-        matches_initial = first[0] == second[0] and quotas["different_same_name"] > 0
-        if matches_initial and first != second and quotas["different"]:
-            either.append(item)
-        elif matches_initial and same_name_needed:
-            same_name.append(item)
-        elif first != second and different_needed:
-            different.append(item)
+                bucket = same
+        elif different_needed + same_name_needed > len(either):
+            for orcid in (query_identity, target_identity):
+                if orcid not in names:
+                    names[orcid] = _given_names(orcid, cache)
+            first, second = names[query_identity], names[target_identity]
+            if not first or not second:
+                continue
+            matches_initial = first[0] == second[0] and quotas["different_same_name"] > 0
+            if matches_initial and first != second and quotas["different"]:
+                bucket = either
+            elif matches_initial and same_name_needed:
+                bucket = same_name
+            elif first != second and different_needed:
+                bucket = different
+        if bucket is not None:
+            bucket.append(item)
+            taken.add(question)
 
     same_name_needed = quotas["different_same_name"] - len(same_name)
     same_name.extend(either[:same_name_needed])
@@ -229,15 +343,8 @@ def build(
         ]
         if not scored:
             continue
-        manifest = directories[block] / "manifest.json"
-        path = resolved_manifest_artifact_path(
-            manifest, read_json_object(manifest)["paths"]["signatures"], key="signatures"
-        )
-        with pa.memory_map(str(path), "r") as source:
-            table = pa.ipc.open_file(source).read_all().select(["signature_id", "author_first"])
-            table = table.filter(pc.field("signature_id").isin(pa.array(sorted(scored), type=pa.string())))
-            for row in table.to_pylist():
-                names[scored[row["signature_id"]]][_normalized(row["author_first"])] += 1
+        for row in _signature_rows(directories[block], scored, ["signature_id", "author_first"]):
+            names[scored[row["signature_id"]]][_normalized(row["author_first"])] += 1
     if not pool:
         raise ValueError(f"No scored Gold group supplies controls for {role}")
     cache = output_dir / "orcid-cache"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from argparse import Namespace
+from dataclasses import replace
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -189,7 +190,43 @@ def test_marginal_review_preserves_multipaper_controls(
     pq.write_table(pa.Table.from_pylist(rows), pool)
     study.package(args, ledger)
     items = json.loads(args.key.read_bytes())["items"].values()
-    assert {len(q["shown_group_signature_ids"]) for q in items if q["gold_verdict"]} == {2, 3}
+    # The sample is mostly pairs, so one control shows one paper. The fragment needs one with three.
+    assert sorted(len(q["shown_group_signature_ids"]) for q in items if q["gold_verdict"]) == [1, 3]
+
+
+def test_controls_offer_each_sampled_display_size_up_to_the_target(tmp_path: Path) -> None:
+    pool = tmp_path / "pool.parquet"
+    rows = [(f"q{i}", [f"t{i}-{j}" for j in range(n)]) for i, n in enumerate((1, 5))]
+    pq.write_table(
+        pa.Table.from_pylist(
+            [{"block": "a smith", "query_signature_id": q, "target_signature_ids": t} for q, t in rows]
+        ),
+        pool,
+    )
+
+    def displays(sizes: list[int]) -> list[tuple[str, int]]:
+        items = controls.read_controls(pool, {"a smith"}, set(), Random(0), sizes)
+        return sorted((item.query_signature_id, len(item.shown_group_signature_ids)) for item in items)
+
+    assert displays([1, 1, 1]) == [("q0", 1), ("q1", 1)]
+    assert displays([1, 4, 1]) == [("q0", 1), ("q1", 1), ("q1", 4)]
+
+
+def test_control_order_follows_sample_affiliations_and_falls_back_when_short() -> None:
+    natural = [(1, True)] + [(1, False)] * 3
+
+    def ranked(candidates: list[tuple[bool, bool]]) -> list[tuple[bool, bool]]:
+        pool = [Question("a smith", f"q{i}", (f"t{i}",), (f"t{i}",), "pool") for i in range(len(candidates))]
+        same = {item: person for item, (person, _) in zip(pool, candidates, strict=True)}
+        cells = {item: (1, affiliated) for item, (_, affiliated) in zip(pool, candidates, strict=True)}
+        return [(same[item], cells[item][1]) for item in controls._matched_order(pool, same, cells, natural)]
+
+    # Each answer takes one affiliated query for every three bare ones, as the sample does.
+    order = ranked([(person, affiliated) for person in (True, False) for affiliated in (True, False) for _ in range(4)])
+    for person in (True, False):
+        assert sorted([affiliated for p, affiliated in order if p is person][:4]) == [False, False, False, True]
+    # Too few bare queries: affiliated ones fill the rest.
+    assert ranked([(True, True)] * 3 + [(True, False)]) == [(True, False)] + [(True, True)] * 3
 
 
 def test_missing_query_affiliation_needs_a_comparable_control() -> None:
@@ -797,3 +834,8 @@ def test_controls_check_hidden_members_and_namesake_provenance(
     person(second, second, "alex")
     with pytest.raises(ValueError):
         check([negative], other=1)
+    # Two displays of one question count once.
+    pair = Question(block, "11-0", ("14-0", "31-0"), ("14-0",), "pool")
+    assert check([pair], same=1)
+    with pytest.raises(ValueError):
+        check([pair, replace(pair, shown_group_signature_ids=("31-0",))], same=2)

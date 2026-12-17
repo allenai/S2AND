@@ -909,7 +909,39 @@ def test_replace_freeze_binding_allocates_anew_only_for_the_bound_unsealed_freez
     assert replaced["replaces_assignments_sha256"] == assignment_digest(first)
     assert json.loads(intake.read_text(encoding="utf-8"))[FREEZE_SHA256_FIELD] == assignment_digest(second)
 
+    # Replacing a freeze that recorded a holdout exposure inventory requires the same inventory.
+    exclusions = tmp_path / "exclusions.json"
+    exclusions.write_text(
+        json.dumps(
+            {"sources": {"anchor_v1_dev_eval": {"blocks": ["a lovelace"], "orcids": []}}, "promotion_blocks": []}
+        ),
+        encoding="utf-8",
+    )
+    with_exclusions = freeze(
+        "with_exclusions",
+        "fit_pool",
+        "--replace-freeze-binding",
+        str(second),
+        "--holdout-exclusions",
+        str(exclusions),
+    )
+    assert "a lovelace" in json.loads(with_exclusions.read_text(encoding="utf-8"))["excluded_blocks"]
+    with pytest.raises(ValueError, match="original holdout exposure inventory"):
+        freeze("dropped_exclusions", "fit_pool", "--replace-freeze-binding", str(with_exclusions))
+    kept_exclusions = freeze(
+        "kept_exclusions",
+        "fit_pool",
+        "--replace-freeze-binding",
+        str(with_exclusions),
+        "--holdout-exclusions",
+        str(exclusions),
+    )
+    assert "a lovelace" in json.loads(kept_exclusions.read_text(encoding="utf-8"))["excluded_blocks"]
+
     # A freeze that has sealed final_test blocks stays bound; only a re-ingest replaces it.
+    intake.write_text(
+        json.dumps({**json.loads(intake.read_text(encoding="utf-8")), FREEZE_SHA256_FIELD: assignment_digest(second)})
+    )
     sealed = tmp_path / "sealed.json"
     sealed.write_text(json.dumps(freeze_identity_roles(blocks, evidence, {"final_test": 1}, prior_path=second)))
     intake.write_text(

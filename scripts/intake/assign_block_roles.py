@@ -739,12 +739,14 @@ def freeze_identity_roles(
         targets or extra_pins or fit_pool_blocks or giant_caps is not None or pairwise_validation_fraction is not None
     ):
         raise ValueError("--fresh reuses the master assignment and cannot take allocation options")
+    replaced = None
     if replaces_path is not None:
         if fresh or prior_path is not None:
             raise ValueError("--replace-freeze-binding allocates anew without --fresh or --pinned-roles-json")
         if receipt is None or receipt != assignment_digest(replaces_path):
             raise ValueError("--replace-freeze-binding must name the assignments.json bound to this intake")
-        if read_json_object(replaces_path)["roles"].get(FINAL_TEST_ROLE):
+        replaced = read_json_object(replaces_path)
+        if replaced["roles"].get(FINAL_TEST_ROLE):
             raise ValueError("A freeze with sealed final_test blocks cannot be replaced; re-ingest instead")
     elif receipt:
         if prior_path is None:
@@ -814,6 +816,10 @@ def freeze_identity_roles(
     exposure_hash = sha256_file(holdout_exclusions) if holdout_exclusions else None
     if prior and not fresh and prior["verification"].get("holdout_exclusions_sha256") != exposure_hash:
         raise ValueError("Re-freeze with the original holdout exposure inventory")
+    if replaced is not None:
+        replaced_exposure = replaced["verification"].get("holdout_exclusions_sha256")
+        if replaced_exposure is not None and replaced_exposure != exposure_hash:
+            raise ValueError("Replace freeze with the original holdout exposure inventory")
     if fresh:
         assert prior is not None
         if exposure_hash and prior["verification"].get("holdout_exclusions_sha256") != exposure_hash:

@@ -17,9 +17,12 @@ See the [1.5 release runbook](release.md) for commands, the [training design](v1
   - Pooled: `Δ u_pts = −1.26 [−1.71, −0.63]` vs shipped 1.4, false joins `−22%`, B³ F1 `−0.11`, cluster drift `+5.6%`.
   - Unexposed blocks (188 blocks 1.4 never trained on): `−0.72 [−1.18, −0.31]`; 28 unexposed giants: `−0.51 [−1.13, −0.01]`.
   - Non-giant new-singleton blind audit: `14.6% [6.0%, 24.2%]` wrong splits (confirming Gold-only singletons were unrepresentative).
-- **Recent closed check:** Stop-word refit (`−4` words `{science, sciences, medical, hospital}`) finished on both `eps_cal` (`+0.26 u_pts` worse: `9.332` vs `9.074`) and `dev_test` (`Δ u_pts = −0.05 [−0.26, +0.14]` statistical tie vs control, `+1.72%` extra cluster drift, B³ F1 `−0.08`, East Asian false joins `887 → 1,038`, Slavic same-name false joins `398 → 513`). **Decision:** keep the current stop-word list; no further stop-word refits.
+- **Recent closed checks:**
+  - Stop-word refit (`−4` words `{science, sciences, medical, hospital}`): `eps_cal` regressed (`+0.26 u_pts`: `9.332` vs `9.074`) and `dev_test` tied (`Δ u_pts = −0.05 [−0.26, +0.14]`) with `+1.72%` extra drift and more East Asian/Slavic false joins. **Decision:** keep the current stop-word list.
+  - Real 195-block `dev_test` blind event review (`607` items: `300` ordinary pairs + `240` join/split events + `68` difficulty-matched controls, two independent judge families, `98.3%` decisive agreement, controls passed `66/68`): ordinary missing-Gold changed pairs won **`−30.2 / 100 [−52.2, −14.9]`**, and paired `2:1` net event cost passed at **`−8.7 / 100 [−37.4, +6.9]`** (ahead in all three size bands: `≤1k −74.8`, `1k–15k −30.3`, `>15k −5.2`). This exposed that the prior absolute `15%` join-event bar rejected valid upgrades (since `80%` of join events are re-attachments and 1.4 itself was `67.7%` wrong on the symmetric splits), leading to the paired `2:1` event-cost gate.
+  - `6001–15000/Slavic` `+46.5%` audit: all 4 blocks (`a lebedev`, `a smirnov`, `a sokolov`, `v petrov`) improved `U` (`−1.87 [−3.11, −1.35]`) and cut false joins (`2,410 → 1,875`); watch `a sokolov` (`B³ F1 −1.37`, same-name false joins `105 → 183`).
 - **In flight on existing data:**
-  - 3-fold holdout rotation over the 260 trained-only blocks (20 giants; full-block Gold clustering only) to validate recipe generalization without new exports.
+  - 3-fold holdout rotation over the 260 trained-only blocks (20 giants; full-block Gold clustering only): Fold 0 finished (`Δ u_pts = −2.03 [−2.97, −0.98]`), Fold 1 finished (`−0.29 [−0.98, +0.08]`), Fold 2 in progress.
 - **External gate (waiting):** Full-corpus production rerun of **1.4**. Until that finishes, do not pull new production exports. Once it completes, we can replace our existing local blocks with refreshed 1.4-consistent exports (including current incremental bundles) and export any additional blocks we want—including a clean unexposed `final_test` sealed set.
 
 ---
@@ -28,18 +31,14 @@ See the [1.5 release runbook](release.md) for commands, the [training design](v1
 
 Complete and merge these hardening items on PR #80 while waiting for the full-corpus 1.4 rerun:
 
-1. **Close out the in-flight 3-fold rotation run.**
-   - Read the pooled 3-fold rotation card (260 blocks) as a sanity check on recipe generalization (noting it is not a sealed release test: only 20 giants, fixed `eps_cal`/`gate_thresh`, no incremental arrivals).
-   - *(Done: stop-word refit closed — keeping the current stop-word list. If `t takeuchi`-style 1-token affiliation collisions still warrant mitigation later, test a cheap zero-refit linkage replay or 1-token affiliation guard rather than pruning stop words.)*
-2. **Validate the rebuilt event review with real two-judge verdicts on the 195-block `dev_test` card.**
-   - The event review (`joins + splits`, `k − 1` piece weighting, stratified bands, decisive-count floor, cleaned packets without `"Has Abstract"`, and difficulty-matched controls) has only been smoke-tested with synthetic votes on 12 blocks. Run one real blind study on the full 195-block `dev_test` card to verify pass/fail behavior and audit the `6001–15000/Slavic` `+46.5%` cluster-count spike.
-3. **Verify & review the PR #80 hardening commits (implemented locally; awaiting review & merge):**
-   - `decision.py` mandatory profile gate narrowed from all 877 flagged profiles to Gold false-join spikes (`≥ 100` distinct-ORCID pairs) + top-10 joins + top-10 splits (`55` mandatory on `dev_test`; `harmful` on any flagged profile still stops).
-   - `controls.py` / `study.py` difficulty-matching: planted controls now match the empirical shown-group size distribution and query affiliation presence rate of natural items (and read Arrow via `OSFile`).
-   - `assign_block_roles.py` giant-first placement (73/73 giants placed instead of stranding 5, `F3`) + `--replace-freeze-binding` safe re-freeze (`F1`) + documented sentinel handling (`F2`).
-   - `train_linker_and_finalize.py` optional `--oof-folds` block-grouped OOF report (`F17`), `archive.py` verified on real retained `bank`/`pilot100` blocks (`1,226 + 2,301` pairs, zero crashes), Windows rename/temp-dir regression tests (`F4/F5/F7/F12`), and `release.md` doc fixes (`F8/F9`).
-   - Still open if needed: pinned shipped-1.4 reference venv constraints file (`F10`).
-4. **Freeze and merge PR #80** once items 1–3 are reviewed and CI is green.
+1. **Close out the in-flight 3-fold rotation run (Fold 2 remaining).**
+   - Read the pooled 3-fold rotation card (260 blocks) once Fold 2 finishes as a sanity check on recipe generalization (noting it is not a sealed release test: only 20 giants, fixed `eps_cal`/`gate_thresh`, no incremental arrivals).
+2. **PR #80 hardening commits — complete, reviewed, and green (`1,664 passed, 2 skipped`):**
+   - `controls.py` / `study.py`: difficulty-matched controls (empirical shown-group size + query affiliation rate; verified live on 195 blocks: mean shown `2.15` vs `2.19`, query aff `32.4%` vs `32.3%`, controls passed `66/68`), `OSFile` reads, and whole-word compound/accented surname rotation check.
+   - `scoring.py` / `decision.py`: paired `2:1` net event-cost gate (`event_review`) replacing absolute `15%/30%` caps, and mandatory per-profile review narrowed from all `877` flagged profiles to Gold false-join spikes (`≥ 100` distinct-ORCID pairs) + top-10 joins + top-10 splits (`55` mandatory on `dev_test`; `harmful` on any flagged profile still stops).
+   - `assign_block_roles.py` / `train_linker_and_finalize.py` / `production_supervision.py`: giant-first placement (`73/73` giants placed, `F3`), `--replace-freeze-binding` safe re-freeze preserving holdout exposure inventories (`F1`), `--oof-folds` linker OOF report (`F17`), `archive.py` verified on real retained `bank`/`pilot100` blocks (`1,226 + 2,301` pairs), Windows regression tests (`F4/F5/F7/F12`), and `release.md` doc fixes (`F8/F9`).
+   - Still optional before fresh exports: pin shipped-1.4 reference venv with a constraints file (`F10`), and consider testing distinct fresh-sampled `B` rows / `sample_weight` vs verbatim row `repeat` on fresh exports.
+3. **Push PR #80, verify GitHub CI green, and merge** before fresh exports land.
 
 ---
 

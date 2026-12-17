@@ -159,6 +159,8 @@ more than 2% pooled or in a size band, the development draw adds an event review
 ordinary sample. It reviews candidate-only joins and candidate-only splits, whichever way the
 count moved, because the net count hides the two flows behind it. On the trial's development
 blocks a 5.6% rise was 141,860 pieces split off and 124,157 pieces joined.
+Pieces of flagged profiles are events too. Only the Gold false-join spikes and the 10 largest
+flagged profiles per direction also need a whole-profile [case review](release.md#record-case-reviews).
 
 An event is one piece set against the largest piece of its changed profile. A profile that one
 arm holds whole and the other holds in `k` pieces gives `k − 1` events, so the events count

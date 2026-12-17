@@ -14,7 +14,7 @@ from scripts.common.block_roles import ROLE_SHA256_FIELD
 from scripts.common.bundle_hashes import SHIPPED_MANIFEST_SHA256
 from scripts.common.identity_ledger import EVIDENCE_SHA256_FIELD
 from scripts.common.release_evidence import owner_disposition
-from scripts.eps.changes import EVENT_REVIEWS
+from scripts.eps.changes import EVENT_REVIEWS, mandatory_profiles
 
 Row = dict[str, Any]
 
@@ -54,6 +54,12 @@ def decide(
     warnings: list[str] = list(draw.get("warnings", [])) if final else []
     linker_supported = False
     profiles = {f"{kind}/{i}" for kind in ("join_profiles", "split_profiles") for i in range(len(card[kind]))}
+    # Every flagged profile stays a valid case, but only these need a review before CLEAR.
+    mandatory = {
+        f"{action}_profiles/{i}"
+        for action in ("join", "split")
+        for i in mandatory_profiles(card[f"{action}_profiles"], joins=action == "join")
+    }
     required: set[str] = set()
     result_sha = sha256_file(result) if result else None
     (stop if final else hold).extend(card["card_failures"])
@@ -162,10 +168,10 @@ def decide(
                 key == "concern/ordinary_missing_label" and key in required and case.get("result_sha256") != result_sha
             ):
                 hold.append("Review the exact scored study for the adverse missing-label result")
-    # Resolve an adverse study before requesting hundreds of profile reviews. Always
-    # honor severe findings already supplied, even if an earlier check failed.
+    # Resolve an adverse study before requesting profile reviews. Always honor findings
+    # already supplied for any flagged profile, even if an earlier check failed.
     if not stop and not hold and required.issubset(findings):
-        required.update(profiles)
+        required.update(mandatory)
     hold.extend(f"Missing review of {key}" for key in sorted(required - findings.keys()))
     return {
         **bindings,
@@ -183,6 +189,8 @@ def decide(
         "card_sha256": card_sha,
         "draw_sha256": draw_sha,
         "required_cases": sorted(required),
+        "flagged_profiles": len(profiles),
+        "mandatory_profiles": len(mandatory),
         "reviewed_profiles": len(profiles & findings.keys()),
         "development_sha256": card.get("development_sha256"),
         "result_sha256": result_sha,

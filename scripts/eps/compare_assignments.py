@@ -27,7 +27,16 @@ from scripts.common.arrow_roots import read_json_object, resolved_manifest_artif
 from scripts.common.block_roles import BANDS, load_block_roles
 from scripts.common.identity_ledger import IdentityLedger, load_identity_ledger
 from scripts.common.release_evidence import paired_replays
-from scripts.eps.changes import GOLD_JOIN_LIMIT, MIN_FRAGMENT, PAIR_LIMIT, Assignments, census, draw_changes
+from scripts.eps.changes import (
+    GOLD_JOIN_LIMIT,
+    MANDATORY_TOP_PROFILES,
+    MIN_FRAGMENT,
+    PAIR_LIMIT,
+    Assignments,
+    census,
+    draw_changes,
+    mandatory_profiles,
+)
 from scripts.eps.clustering_metrics import (
     UPGRADE_SLICES,
     Panel,
@@ -280,14 +289,19 @@ def compare(
             )
     for direction, events in (("joins", joins), ("splits", splits)):
         if cases := events["reviews"]:
-            audits.append(f"Review {len(cases)} whole profiles for {direction}, including all fragments.")
+            chosen = mandatory_profiles(cases, joins=direction == "joins")
+            spikes = f" and each with at least {GOLD_JOIN_LIMIT} different-Gold pairs" if direction == "joins" else ""
+            audits.append(
+                f"Review {len(chosen)} of {len(cases)} flagged whole profiles for {direction}, including all "
+                f"fragments: the {MANDATORY_TOP_PROFILES} largest{spikes}."
+            )
             if small := sum(not case["events"] for case in cases):
                 audits.append(
-                    f"{small} of these {direction} are below the size threshold. "
+                    f"{small} of the flagged {direction} are below the size threshold. "
                     f"Each joins at least {GOLD_JOIN_LIMIT} pairs of mentions with different Gold ORCIDs."
                 )
             if shareable_titles is not None and (limited := sum(0 in case["shareable_titles"] for case in cases)):
-                audits.append(f"{limited} of these profiles have fragments without a permitted title.")
+                audits.append(f"{limited} flagged {direction} profiles have fragments without a permitted title.")
         if large := len(events["large"]):
             audits.append(f"{large} new {direction} exceed {PAIR_LIMIT} new pairs, smaller piece >= {MIN_FRAGMENT}.")
         if snow := len(events["snowballs"]):

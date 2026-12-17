@@ -16,6 +16,7 @@ from scripts.common.block_roles import ROLE_SHA256_FIELD, load_block_roles
 from scripts.common.bundle_hashes import SHIPPED_MANIFEST_SHA256
 from scripts.common.identity_ledger import EVIDENCE_SHA256_FIELD, load_identity_ledger
 from scripts.common.release_evidence import require_clear
+from scripts.eps.changes import mandatory_profiles
 from scripts.intake.assign_block_roles import BlockSpec, _holdout_exclusions, freeze_identity_roles
 from scripts.judging.archive import Example, bank_examples, lookup, pilot_examples, study_sources
 from scripts.release.decision import decide
@@ -231,6 +232,64 @@ def _card(role: str, delta: float, interval: list[float]) -> dict[str, Any]:
     }
 
 
+def _profile(name: str, new_pairs: int, gold_harm_pairs: int = 0, **fields: Any) -> dict[str, Any]:
+    return {
+        "block": "a block",
+        "profile": name,
+        "new_pairs": new_pairs,
+        "gold_harm_pairs": gold_harm_pairs,
+        "unlisted_pairs": 0,
+        "events": [],
+        **fields,
+    }
+
+
+def test_mandatory_profile_reviews_are_gold_spikes_and_the_largest(write: WriteRecord) -> None:
+    # Twelve joins and splits. Join 11 is the smallest but joins 100 different-Gold pairs; join 10 only 99.
+    joins = [_profile(f"j{i}", 9000 - 100 * i, 99 if i == 10 else 0) for i in range(11)]
+    joins.append(_profile("j11", 200, gold_harm_pairs=100))
+    # Ties on new pairs fall back to the profile ID, so split 9 beats splits 10 and 11.
+    splits = [_profile(f"s{i:02}", 9000 - 100 * min(i, 9)) for i in range(12)]
+    assert mandatory_profiles(joins, joins=True) == [*range(10), 11]
+    assert mandatory_profiles(splits, joins=False) == list(range(10))
+    assert mandatory_profiles(list(reversed(splits)), joins=False) == list(range(2, 12))
+
+    draw = write("sample", {**_comparison("dev_test"), "study": "clustering"})
+    key = sha256_file(draw)
+    card = write(
+        "card",
+        {
+            **_card("dev_test", -0.3, [-0.5, -0.1]),
+            "blind_draw_sha256": key,
+            "join_profiles": joins,
+            "split_profiles": splits,
+        },
+    )
+    result = write("score", {"role": "dev_test", "study": "clustering", "draw_sha256": key, "status": "diagnostic"})
+    archive = write(
+        "archive", {"draw_sha256": key, **{s: {"measured": True, "changed": 0} for s in ("bank", "pilot100")}}
+    )
+    required = sorted([f"join_profiles/{i}" for i in (*range(10), 11)] + [f"split_profiles/{i}" for i in range(10)])
+
+    def evaluate(**extra: str) -> dict:
+        cases = {key: {"verdict": "supported", "evidence": "whole profile"} for key in required}
+        cases.update({key: {"verdict": verdict, "evidence": "whole profile"} for key, verdict in extra.items()})
+        review = write("review", {"card_sha256": sha256_file(card), "cases": cases})
+        return decide(card, draw, result=result, archive=archive, review=review)
+
+    pending = decide(card, draw, result=result, archive=archive, review=None)
+    assert pending["status"] == "HOLD" and pending["required_cases"] == required
+    assert (pending["flagged_profiles"], pending["mandatory_profiles"]) == (24, 21)
+    clear = evaluate()
+    assert clear["status"] == "CLEAR" and clear["reviewed_profiles"] == 21
+    # A finding on a profile outside the mandatory set still counts.
+    assert evaluate(**{"join_profiles/10": "harmful"})["status"] == "STOP"
+    held = evaluate(**{"split_profiles/11": "unresolved"})
+    assert held["status"] == "HOLD" and held["reviewed_profiles"] == 22
+    with pytest.raises(ValueError, match="Unknown review case"):
+        evaluate(**{"split_profiles/12": "supported"})
+
+
 def test_development_surfaces_sparse_and_excluded_ordinary_changes_without_veto(write: WriteRecord) -> None:
     draw = write(
         "sample",
@@ -294,8 +353,8 @@ def test_decision_separates_warnings_required_reviews_and_binding_failures(write
         blind_draw_sha256=key,
         large_joins=[{"new_pairs": 5940}],
         snowball_splits=[{"new_pairs": 5500}],
-        join_profiles=[{"events": ["large_joins/0"], "new_pairs": 8860, "unlisted_pairs": 2920}],
-        split_profiles=[{"events": ["snowball_splits/0"], "new_pairs": 5500, "unlisted_pairs": 0}],
+        join_profiles=[_profile("j", 8860, unlisted_pairs=2920, events=["large_joins/0"])],
+        split_profiles=[_profile("s", 5500, events=["snowball_splits/0"])],
     )
     card = write("card", report)
     result = write("score", {"role": "dev_test", "study": "clustering", "draw_sha256": key, "status": "investigate"})

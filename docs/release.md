@@ -10,8 +10,8 @@ packaging. Keep 1.4 on a failed release. Never try another seed or adjust EPS to
 | [Search](#fresh-15-search) | Compare the AUC winners with a fresh refit of the historical recipe on two seeds | None |
 | [Fit](#fit-the-linker) | Train one Gold ORCID linker on `fit_pool` | None |
 | [Calibrate](eps_calibration.md) | Set both linker cutoffs on `gate_thresh` and minimize pooled log-weighted author unhappiness on `eps_cal` | One blind cutoff study |
-| [Rehearse](#development-review) | Run the card on `dev_test` and check for past failures | On viable candidates, up to 300 ordinary changes and whole flagged profiles. After a count change past 2%, also up to 120 join and 120 split events |
-| [Decide](#sealed-comparison) | Apply the same card once on `final_test` | Blind comparison of changed linker decisions and whole flagged profiles |
+| [Rehearse](#development-review) | Run the card on `dev_test` and check for past failures | On viable candidates, up to 300 ordinary changes and the required whole profiles. After a count change past 2%, also up to 120 join and 120 split events |
+| [Decide](#sealed-comparison) | Apply the same card once on `final_test` | Blind comparison of changed linker decisions and the required whole profiles |
 
 This is the baseline 1.5 procedure. For changes to supervision, blend, linkage or assignment
 rules, including wheel-only corrections, complete the [promotion gates](#promotion-gates-for-recipe-upgrades)
@@ -295,7 +295,7 @@ uv run --offline --no-sync python -m scripts.judging.archive \
    candidate's joins and splits. Both must pass before the candidate advances.
 2. On a viable card, [package and score](judged_bank.md#build-a-package) `$DEV/draw.json`.
    Stop spending on failed controls. Resolve an adverse ordinary result before continuing.
-3. Review every [flagged profile](#record-case-reviews), starting with the most labeled harm
+3. Review the [required profiles](#record-case-reviews), starting with the most labeled harm
    and then the largest changes. Stop on the first verified severe harm.
 
 Use `REVIEW=()`
@@ -355,7 +355,7 @@ estimate requires an explicit [owner decision](#accept-a-tradeoff) even if its i
 | Cluster count | No bar. A count has no cost of its own. When it changes by more than 2% pooled or in a band, judges review the [events behind it](v15_training_design.md#review-production-eps) on development: split events for a rise, join events for a fall. |
 | Mention-weighted B³ on repeated Gold identities | Pooled F1 ≥ −0.30 points, precision ≥ −0.10 points and each band F1 ≥ −1.00 point. Report the singleton-inclusive scores too. |
 | Unweighted author unhappiness, mixed weight 2, with singletons | Pooled ≤ +0.30 points and each band ≤ +1.00 point. |
-| Large joins and splits | Review each whole flagged profile once per direction. Stop on verified severe harm at that scale. |
+| Large joins and splits | Review the required whole profiles once per direction. Stop on verified severe harm at that scale. |
 | New linker or cutoffs | Run the [paired 4:1 study](v15_training_design.md#validate-on-fresh-blocks) for both views. Worse stops, unresolved or unmeasured holds. |
 
 Check support in each changed view. Passing controls alone cannot clear a sparse study.
@@ -381,7 +381,11 @@ Also review any candidate join that puts **at least 100** pairs of mentions with
 ORCIDs in one profile, whatever its size. Such a case lists no events.
 When no pair qualifies, flag a profile with more than 5,000 total new pairs and at least 20 signatures
 outside its largest piece. This includes `260 + 10 + 10` and exempts `1,000 + 3 + 3`. The display
-limit never changes the audit list. Inspect the whole flagged profile from both assignment
+limit never changes the audit list. The card lists every flagged profile, but only two kinds
+need a case review: every join with at least 100 different-Gold pairs and the 10 largest flagged
+profiles in each direction by new pairs, ties broken by block and profile ID. On the 195
+development blocks of the 1.5 trial this kept 55 of 877 profiles. On development the event
+review samples pieces of the rest when the count moves. Inspect each reviewed profile from both assignment
 tables, including unlabeled pieces and fragments absent from the event list. In a
 `270 + 22 + 10` profile only the first two pieces form a listed event. The other 2,920
 changed pairs are also excluded from the ordinary draw. Both roles report this gap by
@@ -396,7 +400,8 @@ Bind the private review to the card SHA-256. Use zero-based positions in `join_p
 and `split_profiles`, regardless of how many events each contains. For development status
 `investigate`, also review `concern/ordinary_missing_label` against the exact scored result.
 Record `supported` when independent evidence supports proceeding, `harmful` for verified
-severe harm, or `unresolved` for an open case. Missing or unresolved cases hold. Use
+severe harm, or `unresolved` for an open case. Missing required cases hold. A finding on any
+flagged profile, required or not, counts: `harmful` stops and `unresolved` holds. Use
 `concern/<name>` for other findings. An `author_loss` finding cannot authorize a tradeoff.
 Older fragment-only clearances need new decisions from the frozen evidence.
 

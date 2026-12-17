@@ -236,6 +236,7 @@ def test_small_join_of_distinct_gold_authors_is_reviewed() -> None:
     assert not report["large_joins"]
     [case] = report["join_profiles"]
     assert (case["block"], case["gold_harm_pairs"], case["events"]) == ("a", 300, [])
+    assert any(audit.startswith("Review 1 of 1 flagged whole profiles") for audit in report["required_audits"])
     # The reverse comparison splits one Gold author, which the blind study covers instead.
     assert not compare.compare({"a": parts}, {"a": merged}, {"a": dict.fromkeys(parts, "first")})["split_profiles"]
 

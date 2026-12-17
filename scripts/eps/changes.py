@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import heapq
 from collections import Counter, defaultdict
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from random import Random
 from typing import Any
@@ -14,6 +14,8 @@ from scripts.common.block_roles import BANDS, size_band
 PAIR_LIMIT = 5000
 MIN_FRAGMENT = 20
 GOLD_JOIN_LIMIT = 100
+# Largest whole profiles per direction that always need an individual review.
+MANDATORY_TOP_PROFILES = 10
 # Draw key of the event review for the candidate's joins and for its splits.
 EVENT_REVIEWS = {"join": "marginal_merges", "split": "marginal_splits"}
 EVENTS_PER_BAND = 40
@@ -154,6 +156,20 @@ def census(
         "reviews": sorted(reviews.values(), key=lambda case: (-case["gold_harm_pairs"], -case["new_pairs"])),
         "counts": counts,
     }
+
+
+def mandatory_profiles(cases: Sequence[Mapping[str, Any]], *, joins: bool) -> list[int]:
+    """Return positions of the profiles a release needs reviewed one by one, in card order.
+
+    These are the MANDATORY_TOP_PROFILES largest by new pairs and, for joins, every profile that
+    joins at least GOLD_JOIN_LIMIT pairs of mentions with different Gold ORCIDs. The event review
+    and the census cover the rest.
+    """
+    ranked = sorted(range(len(cases)), key=lambda i: (-cases[i]["new_pairs"], cases[i]["block"], cases[i]["profile"]))
+    chosen = set(ranked[:MANDATORY_TOP_PROFILES])
+    if joins:
+        chosen.update(i for i, case in enumerate(cases) if case["gold_harm_pairs"] >= GOLD_JOIN_LIMIT)
+    return sorted(chosen)
 
 
 @dataclass

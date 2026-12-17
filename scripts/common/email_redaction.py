@@ -88,6 +88,14 @@ _PLAINTEXT_EMAIL_RE = re.compile(
 # Avoid flagging chemical nanoparticle formulas like "Fe3O4@SiO2.The" in abstracts: both sides
 # are element formulas and the shell side carries a count. "X1@MIT.edu" is still an address.
 _CHEMICAL_FORMULA_PREFIX_RE = re.compile(r"^[A-Z][a-z]?\d+(?:[A-Z][a-z]?\d*)*[@＠](?=[A-Za-z]*\d)(?:[A-Z][a-z]?\d*)+\.")
+# An address that a source length limit cut at or before its first dot ("first.last@gm", "name@uni."),
+# at the end of the text. The local part is lowercase or dotted and the domain part lowercase, so a
+# repository name ("ScholarWorks@UARK") or a formula that ends a title ("Au@SiO2.") stays. A path
+# component of a DOI or link ("10.1000/xyz@abc") is not a local part.
+_CUT_ADDRESS_RE = re.compile(
+    rf"(?<!{_LOCAL_CHAR})(?<![/\\])(?P<local>[A-Za-z0-9_+\-]+(?:\.[A-Za-z0-9_+\-]+)*)[@＠](?P<domain>[a-z0-9\-]*)"
+    r"""\.?["'’”)\]}]*\s*(?:…|\.\.\.)?\s*\Z"""
+)
 # An affiliation ID glued after the address ("user@uni.edu60032882") is kept, not scrubbed.
 _TRAILING_ID = re.compile(r"(?<=[^\W\d_]{2})\d+$")
 _JSON_ESCAPED_AT_RE = re.compile(r"\\u0040|\\uff20", re.IGNORECASE)
@@ -116,8 +124,8 @@ def hash_feature_email(value: str | None) -> str | None:
 
 
 def _ends_cut_off(text: str, end: int) -> bool:
-    """Whether ``text`` stops at ``end`` or an ellipsis marks a cut there."""
-    rest = text[end:].lstrip()
+    """Whether ``text`` stops at ``end`` (closing quotes and brackets aside) or an ellipsis marks a cut there."""
+    rest = text[end:].lstrip(" \t\r\n\"'’”)]}")
     return not rest or rest.startswith(("…", "...")) or text[:end].endswith("…")
 
 
@@ -133,14 +141,36 @@ def _is_real_plaintext_email(token: str, *, cut_off: bool = False) -> bool:
     if len(letters) >= 2 or any(not character.isascii() for character in letters):
         return True
     # A source length limit can cut an address after one letter of its last label ("name@uni.ac.j").
-    # Element symbols are uppercase, so a formula that ends a title stays.
+    # Element symbols are uppercase, so a formula that ends a title ("Pd@Ni.B") stays; an uppercase
+    # letter still ends an address when nothing before it is uppercase.
     return (
         cut_off
         and len(labels) >= 2
-        and labels[-1].islower()
         and len(labels[-1]) == 1
+        and (labels[-1].islower() or not any(character.isupper() for label in labels[:-1] for character in label))
         and sum(character.isalnum() for character in labels[-2].split("@")[-1]) >= 2
     )
+
+
+def _cut_address_span(text: str) -> tuple[int, int, str] | None:
+    """Return the span of an address cut at or before its first dot at the end of ``text``."""
+    # The pattern is anchored at the end, so only the tail is searched; the lookbehind still sees all of ``text``.
+    match = _CUT_ADDRESS_RE.search(text, max(0, len(text) - 512))
+    if match is None:
+        return None
+    local, domain = match["local"], match["domain"]
+    # A window of a scanned file can end inside the second half of a hashed address.
+    if len(local) < 2 or re.fullmatch(r"[0-9a-f]{64}", local):
+        return None
+    # "ratio 3@1" has no letter.
+    if not any(character.isalpha() for character in local + domain):
+        return None
+    # With an uppercase letter only "First.Last@" counts: "Watson@work" and "Ni0.5Co0.5@carbon" are not addresses.
+    if any(character.isupper() for character in local) and not (
+        "." in local and all(piece[:1].isalpha() for piece in local.split("."))
+    ):
+        return None
+    return match.start(), match.end("domain"), text[match.start() : match.end("domain")]
 
 
 def _split_trailing_id(token: str) -> tuple[str, str]:
@@ -163,6 +193,9 @@ def _find_plaintext_emails_with_offsets(text: str) -> list[tuple[int, int, str]]
             continue
         address, _glued_id = _split_trailing_id(token)
         found.append((match.start(), match.start() + len(address), address))
+    cut = _cut_address_span(text)
+    if cut is not None and not any(start <= cut[0] < end for start, end, _ in found):
+        found.append(cut)
     return found
 
 
@@ -171,7 +204,8 @@ def scrub_text_emails(value: str | None, *, replacement: str = EMAIL_REDACTED_TO
 
     Handles dotted domains in any script, the fullwidth at-sign, bracketed ``[at]``/``[dot]``,
     spaces around the at-sign, addresses whose dots were lost (``user@uni edu``), brace-grouped,
-    quoted and parenthesized locals, and malformed ``user@.domain.tld`` variants. Existing
+    quoted and parenthesized locals, malformed ``user@.domain.tld`` variants, and an address
+    that a length limit cut at the end of the text (``first.last@gm``, ``name@uni.``). Existing
     hashes, chemical formulas and glued affiliation IDs are kept. Everything the independent
     scan detector flags is removed too, so a scrubbed value cannot fail the publication scan.
     """

@@ -156,8 +156,12 @@ def sanitize_paper_item(raw: Mapping[str, Any], *, max_abstract_chars: int = 120
                 clean[key] = None
         elif isinstance(value, str):
             text = _clean_text(value)
-            if key == "abstract" and len(text) > max_abstract_chars:
-                text = text[:max_abstract_chars].rstrip() + "..."
+            if key == "abstract":
+                # Release datasets hold a marker in place of a withheld abstract. It is not evidence.
+                if text.strip() in {"", "Has Abstract"}:
+                    continue
+                if len(text) > max_abstract_chars:
+                    text = text[:max_abstract_chars].rstrip() + "..."
             clean[key] = text
         else:
             clean[key] = _clean_text(str(value))
@@ -227,7 +231,8 @@ def render_author_pair_package(
                     text = " · ".join(value) if isinstance(value, list) else str(value)
                     if isinstance(value, (str, list)):
                         text = redact(text)
-                    escaped = re.sub(r"([\\`*_[\]~|])", r"\\\1", escape(" ".join(text.split())))
+                    # Quotes need no escape outside an HTML attribute; "O&#x27;Brien" only hinders the judge.
+                    escaped = re.sub(r"([\\`*_[\]~|])", r"\\\1", escape(" ".join(text.split()), quote=False))
                     lines.append(f"- **{field.replace('_', ' ').capitalize()}** {escaped}")
                 lines.append("")
     return "\n".join(lines)

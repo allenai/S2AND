@@ -15,6 +15,7 @@ from scripts.common.email_redaction import (
     independent_email_findings,
     scan_tree_for_plaintext_emails,
     scrub_text_emails,
+    text_email_findings,
 )
 
 # Masked shapes of forms seen in real benchmark and request text.
@@ -59,18 +60,40 @@ def test_non_addresses_are_kept(text: str) -> None:
     assert independent_email_findings(text) == []
 
 
-@pytest.mark.parametrize("tail", ["", "…", "..."])
-def test_address_cut_after_one_letter_of_its_last_label_is_caught(tail: str) -> None:
-    # Source length limits cut affiliations and titles mid-address.
-    text = f"Dept. of Physics, Seoul; x.yz@163.c{tail}"
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "x.yz@163.c",  # one letter of the last label is left
+        "x.yz@163.c…",
+        'x.yz@163.c"',
+        "abc99@uni.edu.A",
+        "name@uni.",  # cut at the first dot
+        "first.last@gm",  # cut before it
+        "First.Last@uni-koeln",
+        "12345678@qq.",
+    ],
+)
+def test_address_cut_by_a_length_limit_is_caught(tail: str) -> None:
+    # Source length limits cut affiliations and titles mid-address. What is left still names a person.
+    text = f"Dept. of Physics, Seoul; {tail}"
     assert scrub_text_emails(text).startswith(f"Dept. of Physics, Seoul; {EMAIL_REDACTED_TOKEN}")
-    assert independent_email_findings(text)
+    assert text_email_findings(text)
 
 
-def test_one_letter_last_label_is_kept_inside_text_and_in_a_formula() -> None:
-    for text in ("ratio x@abc.k of the sample", "Hollow spheres of Pd@Ni.B"):
+def test_text_that_only_resembles_a_cut_address_is_kept() -> None:
+    kept = [
+        "ratio x@abc.k of the sample",  # a one-letter label inside the text
+        "x@abc of the sample",
+        "Hollow spheres of Pd@Ni.B",
+        "Synthesis of Au@SiO2.",
+        "Records of ScholarWorks@UARK",
+        "Anodes of Ni0.5Co0.5@carbon",
+        "ratio 3@1",
+        "a" * 64 + "@" + "b" * 20,  # a scan window that ends inside a hashed address
+    ]
+    for text in kept:
         assert scrub_text_emails(text) == text
-        assert independent_email_findings(text) == []
+        assert text_email_findings(text) == []
 
 
 def test_marker_adds_no_text_features() -> None:

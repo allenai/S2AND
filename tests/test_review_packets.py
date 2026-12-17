@@ -34,9 +34,11 @@ def test_render_scrubs_ids_emails_orcids_and_placeholder_years() -> None:
         }
     )
     assert paper["year"] is None
-    target = sanitize_paper_item({"year": 1801, "title": "Target"})
+    # The dataset's marker for a withheld abstract is not shown as if it were one.
+    target = sanitize_paper_item({"year": 1801, "title": "Target", "abstract": "Has Abstract"})
     body = render_author_pair_package([(paper, [target])], private_ids={"visibleq:s1", "visiblep:p1"})
     assert all(text in body for text in ("Study", "Alice", "Target", "1801", "## Item 1"))
+    assert "Has Abstract" not in body
     assert all(secret not in body for secret in ("visible", "a@b.edu", "000000021694233X", "private", "1800", "0.9"))
 
 

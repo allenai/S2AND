@@ -36,6 +36,7 @@ from scripts.common.block_roles import (  # noqa: E402
     FINAL_TEST_ROLE,
     GIANT_SIGNATURE_COUNT,
     LEGACY_DEV_TEST_BLOCKS,
+    PAIRWISE_FIT_ROLE,
     PERMANENT_EXCLUDED_BLOCKS,
     VALID_ROLES,
     BlockRoles,
@@ -63,9 +64,10 @@ ASSIGNABLE_ROLES = (
     "eps_cal",
     "gate_thresh",
     "fit_pool",
+    PAIRWISE_FIT_ROLE,
     "dev_test",
 )
-TRAINING_AND_TUNING_ROLES = frozenset({"fit_pool", "gate_thresh", "eps_cal"})
+TRAINING_AND_TUNING_ROLES = frozenset({"fit_pool", PAIRWISE_FIT_ROLE, "gate_thresh", "eps_cal"})
 DEFAULT_PAIRWISE_VALIDATION_FRACTION = 0.15
 
 

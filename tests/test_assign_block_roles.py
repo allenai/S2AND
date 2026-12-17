@@ -159,6 +159,33 @@ def test_sealed_role_respects_giant_cap() -> None:
     assert result["verification"]["role_block_counts_by_stratum"]["final_test"]["giant"] == 1
 
 
+def test_pairwise_fit_role_stays_disjoint_from_fit_pool_and_respects_giant_cap() -> None:
+    blocks = [
+        *[BlockSpec(f"s {i}", 1_000, stratum="small", source_split="development") for i in range(4)],
+        *[BlockSpec(f"g {i}", 20_000, stratum="giant", source_split="development") for i in range(2)],
+        BlockSpec("h 0", 1_000, stratum="small", source_split="holdout"),
+    ]
+    capped = assign_block_roles(
+        blocks,
+        {"fit_pool": 4, "pairwise_fit": 2, "final_test": 1},
+        giant_caps={"pairwise_fit": 0},
+        enforce_source_splits=True,
+    )
+    assert len(capped["roles"]["pairwise_fit"]) == 2 and len(capped["roles"]["fit_pool"]) == 4
+    assert capped["verification"]["role_block_counts_by_stratum"]["pairwise_fit"]["giant"] == 0
+    assert capped["verification"]["role_block_counts_by_stratum"]["fit_pool"]["giant"] == 2
+    assert capped["roles"]["final_test"] == ["h 0"]
+
+    # Without giant_caps, pairwise_fit allocates from the development cohort via TRAINING_AND_TUNING_ROLES.
+    uncapped = assign_block_roles(
+        blocks,
+        {"fit_pool": 4, "pairwise_fit": 2, "final_test": 1},
+        enforce_source_splits=True,
+    )
+    assert len(uncapped["roles"]["pairwise_fit"]) == 2 and len(uncapped["roles"]["fit_pool"]) == 4
+    assert uncapped["roles"]["final_test"] == ["h 0"]
+
+
 def test_block_roles_do_not_follow_shared_orcids() -> None:
     shared_orcid = "0000-0002-1694-233X"
     blocks = [

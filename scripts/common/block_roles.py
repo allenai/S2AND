@@ -23,8 +23,9 @@ def assignment_digest(path: Path) -> str:
     return canonical_json_digest(json.loads(path.read_text(encoding="utf-8")))
 
 
+PAIRWISE_FIT_ROLE = "pairwise_fit"
 FINAL_TEST_ROLE = "final_test"
-VALID_ROLES = ("fit_pool", "eps_cal", "gate_thresh", "dev_test", FINAL_TEST_ROLE)
+VALID_ROLES = (PAIRWISE_FIT_ROLE, "fit_pool", "eps_cal", "gate_thresh", "dev_test", FINAL_TEST_ROLE)
 GIANT_SIGNATURE_COUNT = 15_000
 BANDS = ("<=1000", "1001-15000", ">15000")
 FIT_POOL_PROJECTION_VERSION = 3

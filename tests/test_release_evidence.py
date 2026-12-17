@@ -17,7 +17,7 @@ from scripts.common.bundle_hashes import SHIPPED_MANIFEST_SHA256
 from scripts.common.identity_ledger import EVIDENCE_SHA256_FIELD, load_identity_ledger
 from scripts.common.release_evidence import require_clear
 from scripts.intake.assign_block_roles import BlockSpec, _holdout_exclusions, freeze_identity_roles
-from scripts.judging.archive import Example, bank_examples, lookup, pilot_examples
+from scripts.judging.archive import Example, bank_examples, lookup, pilot_examples, study_sources
 from scripts.release.decision import decide
 from tests.stage0_world import build_stage0_world
 
@@ -130,6 +130,18 @@ def test_historical_pilot_exception_is_limited_to_original_cascade(tmp_path: Pat
     pq.write_table(pa.Table.from_pylist([{**row, "label_source": "new"}]), path)
     with pytest.raises(ValueError):
         pilot_examples(path)
+
+
+def test_archive_reads_one_file_per_block_and_the_label_store_map_by_study(tmp_path: Path) -> None:
+    index = {
+        "A Ross": "anchors/shared.arrow",
+        "b crane": {"v483": "anchors/old.arrow", "anchor_v1": "anchors/new.arrow"},
+    }
+    assert study_sources(index, tmp_path, "v483") == {
+        "a ross": tmp_path / "anchors/shared.arrow",
+        "b crane": tmp_path / "anchors/old.arrow",
+    }
+    assert study_sources(index, tmp_path, "pilot100") == {"a ross": tmp_path / "anchors/shared.arrow"}
 
 
 def test_archive_reattaches_only_dev_slots_and_names_the_original_error(tmp_path: Path) -> None:

@@ -59,6 +59,20 @@ def test_non_addresses_are_kept(text: str) -> None:
     assert independent_email_findings(text) == []
 
 
+@pytest.mark.parametrize("tail", ["", "…", "..."])
+def test_address_cut_after_one_letter_of_its_last_label_is_caught(tail: str) -> None:
+    # Source length limits cut affiliations and titles mid-address.
+    text = f"Dept. of Physics, Seoul; x.yz@163.c{tail}"
+    assert scrub_text_emails(text).startswith(f"Dept. of Physics, Seoul; {EMAIL_REDACTED_TOKEN}")
+    assert independent_email_findings(text)
+
+
+def test_one_letter_last_label_is_kept_inside_text_and_in_a_formula() -> None:
+    for text in ("ratio x@abc.k of the sample", "Hollow spheres of Pd@Ni.B"):
+        assert scrub_text_emails(text) == text
+        assert independent_email_findings(text) == []
+
+
 def test_marker_adds_no_text_features() -> None:
     from s2and.text import normalize_text
 

@@ -177,6 +177,18 @@ def _attach(block: str, path: Path, ids: set[str], ledger: IdentityLedger) -> di
     return {sid: current for sid, slot in slots.items() if (current := matches[slot][1]) is not None}
 
 
+def study_sources(index: Mapping[str, Any], root: Path, study: str) -> dict[str, Path]:
+    """Resolve each block's original signature file for one study.
+
+    The label store keys a block's files by study once it holds more than one. Older maps name one file per block.
+    """
+    return {
+        normalize_block_key(block): root / path
+        for block, entry in index.items()
+        if (path := entry.get(study) if isinstance(entry, dict) else entry)
+    }
+
+
 def lookup(
     examples: Sequence[Example],
     ledger: IdentityLedger,
@@ -291,10 +303,7 @@ def main(argv: list[str] | None = None) -> None:
     candidate, incumbent, provenance = read_pair(ledger, "dev_test", args.candidate, args.incumbent)
     if draw["arms"] != provenance["arms"]:
         raise ValueError("Freeze the blind sample for these exact production replays")
-    sources = {
-        normalize_block_key(k): args.source_signatures.parent / v
-        for k, v in read_json_object(args.source_signatures).items()
-    }
+    index = read_json_object(args.source_signatures)
     bank, counts = bank_examples(args.bank_version, args.panels)
     pilot = pilot_examples(args.pilot)
     if {e.block for e in pilot} & {e.block for e in bank}:
@@ -312,7 +321,8 @@ def main(argv: list[str] | None = None) -> None:
         },
         "inventory": counts,
     }
-    for name, rows in (("bank", bank), ("pilot100", pilot)):
+    for name, study, rows in (("bank", "v483", bank), ("pilot100", "pilot100", pilot)):
+        sources = study_sources(index, args.source_signatures.parent, study)
         report[name] = lookup(rows, ledger, sources, candidate, incumbent)
     write_fresh_json(args.output_json, report, private=True)
     print(json.dumps({k: report[k]["retained"] for k in ("bank", "pilot100")}))

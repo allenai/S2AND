@@ -115,16 +115,32 @@ def hash_feature_email(value: str | None) -> str | None:
     return "@".join(hashlib.sha256(part.encode("utf-8")).hexdigest() for part in (local, domain))
 
 
-def _is_real_plaintext_email(token: str) -> bool:
+def _ends_cut_off(text: str, end: int) -> bool:
+    """Whether ``text`` stops at ``end`` or an ellipsis marks a cut there."""
+    rest = text[end:].lstrip()
+    return not rest or rest.startswith(("…", "...")) or text[:end].endswith("…")
+
+
+def _is_real_plaintext_email(token: str, *, cut_off: bool = False) -> bool:
     if _HASHED_EMAIL.fullmatch(token):
         return False
     if _CHEMICAL_FORMULA_PREFIX_RE.match(token):
         return False
     # A top-level label has letters; "rate @ 1.5%" or "x@1.2" is not an address.
-    last_label = re.split(r"[.\s\])}>]", token.rstrip(".,;:!?%"))[-1]
-    letters = [character for character in last_label if character.isalpha()]
+    labels = re.split(r"[.\s\])}>]", token.rstrip(".,;:!?%…"))
+    letters = [character for character in labels[-1] if character.isalpha()]
     # Internationalized top-level labels can be one character ("中").
-    return len(letters) >= 2 or any(not character.isascii() for character in letters)
+    if len(letters) >= 2 or any(not character.isascii() for character in letters):
+        return True
+    # A source length limit can cut an address after one letter of its last label ("name@uni.ac.j").
+    # Element symbols are uppercase, so a formula that ends a title stays.
+    return (
+        cut_off
+        and len(labels) >= 2
+        and labels[-1].islower()
+        and len(labels[-1]) == 1
+        and sum(character.isalnum() for character in labels[-2].split("@")[-1]) >= 2
+    )
 
 
 def _split_trailing_id(token: str) -> tuple[str, str]:
@@ -143,7 +159,7 @@ def _find_plaintext_emails_with_offsets(text: str) -> list[tuple[int, int, str]]
         return found
     for match in _PLAINTEXT_EMAIL_RE.finditer(text):
         token = match.group(0)
-        if not _is_real_plaintext_email(token):
+        if not _is_real_plaintext_email(token, cut_off=_ends_cut_off(text, match.end())):
             continue
         address, _glued_id = _split_trailing_id(token)
         found.append((match.start(), match.start() + len(address), address))
@@ -244,7 +260,7 @@ def _independent_email_spans(text: str) -> list[tuple[int, int, str]]:
         if not domain_like:
             continue
         candidate = f"{left}@{right}".replace("＠", "@")
-        if not _is_real_plaintext_email(candidate):
+        if not _is_real_plaintext_email(candidate, cut_off=_ends_cut_off(masked, end)):
             continue
         address, _glued_id = _split_trailing_id(text[left_start:end])
         spans.append((left_start, left_start + len(address), candidate))

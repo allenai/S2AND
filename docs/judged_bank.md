@@ -240,7 +240,9 @@ nonempty direction. These floors leave the separate cutoff and event-review rule
 Use `scripts.judging.archive` only after [freezing the development sample](release.md#development-review).
 Supply the original version directory, the parent of `panel*/private/item_meta.json` indexes,
 the combined Pilot-100 file and a JSON map from canonical block name to the original
-`signatures.arrow` file relative to that map. Keep both sources separate.
+`signatures.arrow` file relative to that map. The label store's `source-signatures.json` also works.
+Where it lists a block's files by study, the lookup reads the `v483` and `pilot100` entries.
+Keep both sources separate.
 
 - Version 483 has 328,401 votes on 251,196 distinct questions in 115 blocks. Reconcile
   the original sampling indexes and retries to remove all 8,100 controls, including 7,794 without

@@ -14,7 +14,7 @@ from scripts.common.block_roles import BANDS, size_band
 PAIR_LIMIT = 5000
 MIN_FRAGMENT = 20
 GOLD_JOIN_LIMIT = 100
-# Draw key of the event review for each direction in which the cluster count can move.
+# Draw key of the event review for the candidate's joins and for its splits.
 EVENT_REVIEWS = {"join": "marginal_merges", "split": "marginal_splits"}
 EVENTS_PER_BAND = 40
 Assignments = dict[str, dict[str, str]]
@@ -220,7 +220,7 @@ def draw_changes(
     include_flagged: bool = False,
     event_reviews: Collection[str] = (),
 ) -> dict[str, Any]:
-    """Sample missing-label pairs, then add the event review for each direction the cluster count moved."""
+    """Sample missing-label pairs, then add the event review for each requested direction."""
     rng = Random(seed)
     cells = {}
     decisions = []

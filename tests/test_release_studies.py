@@ -410,28 +410,36 @@ def test_event_review_needs_decided_events_across_blocks_and_gives_splits_twice_
     packed = [0] * 12 + [1 + i % 9 for i in range(108)]
     assert check(votes(12, 108))["passed"] and not check(votes(12, 108), blocks=packed)["passed"]
     assert not check(votes(0, 120), blocks=[0] * 120)["supported"]
+    # A direction in which the candidate changed nothing has nothing to judge.
+    assert check([])["passed"]
 
 
 def test_event_review_weights_each_band_by_its_events() -> None:
-    # Half of a censused band is wrong, but it holds 40 of 4,040 events.
-    rows = [
-        {"block": "small" if i < 40 else f"giant{i % 4}", "committed": {"pair": "different" if i < 20 else "same"}}
-        for i in range(80)
-    ]
-    design = {
-        "eligible": 4040,
-        "by_block": {"small": 40, **{f"giant{i}": 1000 for i in range(4)}},
-        "bands": {
-            "<=1000": {"eligible": 40, "drawn": 40, "inclusion_probability": 1.0},
-            ">15000": {"eligible": 4000, "drawn": 40, "inclusion_probability": 0.01},
-        },
-        "events": [{"decision": i, "band": "<=1000" if i < 40 else ">15000"} for i in range(80)],
-    }
-    review = scoring._event_review("marginal_merges", design, rows, 42)
+    def check(wrong: int) -> dict[str, Any]:
+        # The censused small band holds 40 of 4,040 events.
+        verdicts = ["different"] * wrong + ["same"] * (80 - wrong)
+        rows = [
+            {"block": "small" if i < 40 else f"giant{i % 4}", "committed": {"pair": verdict}}
+            for i, verdict in enumerate(verdicts)
+        ]
+        design = {
+            "eligible": 4040,
+            "by_block": {"small": 40, **{f"giant{i}": 1000 for i in range(4)}},
+            "bands": {
+                "<=1000": {"eligible": 40, "drawn": 40, "inclusion_probability": 1.0},
+                ">15000": {"eligible": 4000, "drawn": 40, "inclusion_probability": 0.01},
+            },
+            "events": [{"decision": i, "band": "<=1000" if i < 40 else ">15000"} for i in range(80)],
+        }
+        return scoring._event_review("marginal_merges", design, rows, 42)
+
+    review = check(20)
     assert review["bands"]["<=1000"]["wrong_rate"] == 0.5
     assert review["wrong_rate"] == pytest.approx(20 / 4040)
-    # The pooled share is tiny, but the small band is over the limit on its own.
+    # The pooled share is tiny, but half of the small band is wrong, past the 25% bound for a band.
     assert review["bands_over_limit"] == ["<=1000"] and not review["passed"]
+    # A band at 20% is over the pooled 15% limit and inside the bound, so it does not stop the review.
+    assert check(8)["bands_over_limit"] == [] and check(8)["passed"]
 
 
 def test_upgrade_includes_flagged_profiles_and_preserves_each_draws_pair_weights() -> None:

@@ -156,7 +156,9 @@ and bootstrap paired blocks. A supported wholly positive interval requires a doc
 
 A cluster count has no cost of its own, so a count change is not a bar. When the count moves by
 more than 2% pooled or in a size band, the development draw adds an event review next to the
-ordinary sample. A fall adds candidate-only joins. A rise adds candidate-only splits.
+ordinary sample. It reviews candidate-only joins and candidate-only splits, whichever way the
+count moved, because the net count hides the two flows behind it. On the trial's development
+blocks a 5.6% rise was 141,860 pieces split off and 124,157 pieces joined.
 
 An event is one piece set against the largest piece of its changed profile. A profile that one
 arm holds whole and the other holds in `k` pieces gives `k − 1` events, so the events count
@@ -176,7 +178,9 @@ each event by the inverse of its band's sampling rate. Its 95% interval resample
 
 A wrong join costs twice a wrong split in the pair cost above, so splits get twice the room.
 Giants hold most events, so each band with at least 20 decided events must also keep its own
-wrong share within the first limit. The review is inconclusive without
+wrong share within the second limit. A band has at most 40 events. Held to the first limit, a
+candidate at 10% wrong joins would trip some band by chance in more than half of all reviews.
+A direction with no events passes. The review is inconclusive without
 [decisive support](judged_bank.md#decisive-support): half the drawn events decided by number
 and by weight, in at least two blocks. A failed or inconclusive event review holds development.
 A sealed count change is reported and does not stop release, because judges see development

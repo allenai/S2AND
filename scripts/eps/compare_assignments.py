@@ -177,14 +177,11 @@ def _section(
     return section
 
 
-def _count_review(section: Mapping[str, Any]) -> str | None:
-    """Name the direction to review when the cluster count moved past the limit."""
+def _count_moved(section: Mapping[str, Any]) -> bool:
+    """Tell whether the cluster count moved past the review limit."""
     # Integer arithmetic avoids a floating point trigger on exactly ±2%.
     before = section["incumbent_clusters"]
-    change = section["candidate_clusters"] - before
-    if abs(change) * 100 <= COUNT_REVIEW_PCT * before:
-        return None
-    return "split" if change > 0 else "join"
+    return abs(section["candidate_clusters"] - before) * 100 > COUNT_REVIEW_PCT * before
 
 
 def _flags(
@@ -273,13 +270,13 @@ def compare(
     }
     failures = _flags(sections)
     audits = []
-    count_reviews = set()
+    count_moved = False
     for scope, section in sections.items():
-        if direction := _count_review(section):
-            count_reviews.add(direction)
+        if _count_moved(section):
+            count_moved = True
             audits.append(
                 f"{scope}: cluster count changed {section['cluster_drift_pct']:+.2f}%. "
-                f"Judge the candidate's {direction} events blind."
+                "Judge the candidate's join and split events blind."
             )
     for direction, events in (("joins", joins), ("splits", splits)):
         if cases := events["reviews"]:
@@ -313,7 +310,8 @@ def compare(
         "join_profiles": joins["reviews"],
         "split_profiles": splits["reviews"],
         "card_failures": failures,
-        "count_reviews": sorted(count_reviews),
+        # The net count hides the two flows behind it, so a change in either direction reviews both.
+        "count_reviews": ["join", "split"] if count_moved else [],
         "required_audits": audits,
         "flags": failures + audits,
     }

@@ -10,7 +10,7 @@ packaging. Keep 1.4 on a failed release. Never try another seed or adjust EPS to
 | [Search](#fresh-15-search) | Compare the AUC winners with a fresh refit of the historical recipe on two seeds | None |
 | [Fit](#fit-the-linker) | Train one Gold ORCID linker on `fit_pool` | None |
 | [Calibrate](eps_calibration.md) | Set both linker cutoffs on `gate_thresh` and minimize pooled log-weighted author unhappiness on `eps_cal` | One blind cutoff study |
-| [Rehearse](#development-review) | Run the card on `dev_test` and check for past failures | On viable candidates, up to 300 ordinary changes and whole flagged profiles. After a count change past 2%, also up to 120 join or split events |
+| [Rehearse](#development-review) | Run the card on `dev_test` and check for past failures | On viable candidates, up to 300 ordinary changes and whole flagged profiles. After a count change past 2%, also up to 120 join and 120 split events |
 | [Decide](#sealed-comparison) | Apply the same card once on `final_test` | Blind comparison of changed linker decisions and whole flagged profiles |
 
 This is the baseline 1.5 procedure. For changes to supervision, blend, linkage or assignment
@@ -291,8 +291,8 @@ uv run --offline --no-sync python -m scripts.judging.archive \
    spending on judgments. Reconcile one-sided captures and check attainable support.
    The baseline linker check needs no judgments. Hold on numeric failures or missing bands.
    Skip ordinary and profile review on a failed card. After a count change past 2%, the draw
-   also contains the [event review](v15_training_design.md#review-production-eps) for that
-   direction. It must pass before the candidate advances.
+   also contains the [event review](v15_training_design.md#review-production-eps) of the
+   candidate's joins and splits. Both must pass before the candidate advances.
 2. On a viable card, [package and score](judged_bank.md#build-a-package) `$DEV/draw.json`.
    Stop spending on failed controls. Resolve an adverse ordinary result before continuing.
 3. Review every [flagged profile](#record-case-reviews), starting with the most labeled harm

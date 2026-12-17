@@ -154,7 +154,8 @@ def _paired(
 # Wrong verdict, largest wrong share and largest 95% upper bound for each event review. The pair cost
 # charges a wrong join twice a wrong split, so split events get twice the room.
 _EVENT_LIMITS = {"marginal_merges": ("different", 0.15, 0.25), "marginal_splits": ("same", 0.30, 0.50)}
-# A size band's own wrong share is held to the first limit once this many of its events are decided.
+# A size band's own wrong share is held to the looser bound once this many of its events are decided.
+# A band has at most 40 events, so the first limit would stop a sound candidate by chance too often.
 _MIN_BAND_EVENTS = 20
 
 
@@ -164,7 +165,8 @@ def _event_review(name: str, design: Row, rows: list[Row], seed: int) -> Row:
     Each event counts once, never by its pairs. Bands are sampled at different rates, so events expand
     by inverse inclusion probability. Whole blocks are resampled for the interval, because the events
     of one block share its mistakes. Too few decided events leave the review inconclusive. A band with
-    enough decided events must also keep its own wrong share within the limit.
+    enough decided events must also keep its own wrong share within the looser bound. A direction with
+    no events has nothing to judge and passes.
     """
     wrong_verdict, rate_limit, bound_limit = _EVENT_LIMITS[name]
     blocks = sorted(design["by_block"])
@@ -206,6 +208,8 @@ def _event_review(name: str, design: Row, rows: list[Row], seed: int) -> Row:
         "supported": False,
         "passed": False,
     }
+    if not drawn:
+        return {**report, "supported": True, "passed": True}
     if rate is None:
         return report
     resamples = _resample(len(blocks), seed)
@@ -219,9 +223,11 @@ def _event_review(name: str, design: Row, rows: list[Row], seed: int) -> Row:
     num, den = (resamples @ totals).T
     valid = den > 1e-8
     interval = np.quantile(num[valid] / den[valid], [0.025, 0.975]).tolist()
-    # Giants hold most events, so the pooled share alone could hide a band that the count change came from.
+    # Giants hold most events, so the pooled share alone could hide a band that fails badly.
     over = sorted(
-        name for name, band in bands.items() if band["decisive"] >= _MIN_BAND_EVENTS and band["wrong_rate"] > rate_limit
+        name
+        for name, band in bands.items()
+        if band["decisive"] >= _MIN_BAND_EVENTS and band["wrong_rate"] > bound_limit
     )
     report.update(
         interval95=interval,

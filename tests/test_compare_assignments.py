@@ -115,8 +115,8 @@ def test_bands_pool_every_block_and_census_finds_labeled_and_unlabeled_joins() -
     assert (unlabeled["block"], unlabeled["new_pairs"], unlabeled["distinct_gold_orcids"]) == ("mid", 10000, False)
     assert report["top_joins"] == report["large_joins"]
     assert any("2 new joins exceed 5000" in flag for flag in report["flags"])
-    # A count change asks for a blind review of that direction. It is never a failed bar.
-    assert report["count_reviews"] == ["join"]
+    # A count change asks for a blind review of the joins and the splits. It is never a failed bar.
+    assert report["count_reviews"] == ["join", "split"]
     assert any(audit.startswith("<=1000: cluster count changed") for audit in report["required_audits"])
     assert not any("cluster count" in failure for failure in report["card_failures"])
 
@@ -195,9 +195,8 @@ def test_directional_audits_are_independent_of_top_and_cover_every_fragment() ->
     assert report["split_profiles"][0]["events"] == ["snowball_splits/0"]
     assert report["join_profiles"][0]["gold_harm_pairs"] == 1  # The adverse pair is outside the listed event.
     assert report["pooled"]["new_split_pairs"] == 5500
-    # Five clusters become four, so the fall asks for join events. The reverse asks for split events.
-    assert report["count_reviews"] == ["join"]
-    assert compare.compare(i, c, labels)["count_reviews"] == ["split"]
+    # Four clusters become five in the reverse comparison. A rise also reviews both directions.
+    assert compare.compare(i, c, labels)["count_reviews"] == ["join", "split"]
 
 
 def test_profile_reviews_group_events_without_losing_small_fragments_or_crossing_blocks() -> None:

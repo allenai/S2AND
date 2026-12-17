@@ -15,6 +15,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from s2and._atomic_io import rename_with_retry
 from s2and._sha256 import sha256_file
 from s2and.arrow_tables import _write_sorted_name_count_records
 from s2and.consts import PUBLIC_DATA_FORMAT_VERSION
@@ -334,7 +335,7 @@ def build_name_counts_from_parquet(
             index_sha256 = str(index.name_counts_manifest_sha256)
             # Windows blocks the directory move while the native index holds open files.
             del index
-        pending.rename(index_dir)
+        rename_with_retry(pending, index_dir)
     except (ValueError, OSError, RuntimeError, duckdb.Error, pa.ArrowException) as error:
         report.update(status="failed", error=str(error), exit_code=1, finished_utc=datetime.now(UTC).isoformat())
         emit("name_counts_failed", error=str(error))

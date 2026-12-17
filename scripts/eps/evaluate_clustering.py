@@ -121,7 +121,8 @@ def _sweep_role(args: argparse.Namespace, ledger: IdentityLedger) -> None:
             options.arrow_root = ledger.evidence.snapshot_root
             options.eps_values = cuts
             options.write_assignments = role != "eps_cal" and not args.screen
-            options.compute_missing_dists = not args.dry_run
+            # A role sweep always covers whole blocks. Only --dry-run stops before scoring.
+            options.compute_missing_dists = options.allow_full_run = not args.dry_run
             if args.distance_cache_dir:
                 options.distance_cache_dir = args.distance_cache_dir / dataset
             summary = sweep.run(options, ledger, dataset_root=dirs[block])
@@ -374,12 +375,10 @@ def main(argv: list[str] | None = None) -> None:
         overwrite_dists=False,
         pair_chunk_size=1_000_000,
     )
-    action = run.add_mutually_exclusive_group(required=True)
-    action.add_argument("--dry-run", action="store_true")
-    action.add_argument("--allow-full-run", action="store_true")
+    run.add_argument("--dry-run", action="store_true", help="Write each block's plan without scoring.")
     run.add_argument("--n-jobs", type=int, required=True)
-    run.add_argument("--batching-threshold", type=int, required=True)
-    run.add_argument("--total-ram-bytes", type=int, required=True)
+    run.add_argument("--batching-threshold", type=int, default=15_000)
+    run.add_argument("--total-ram-bytes", type=int, default=None)
     run.add_argument("--distance-cache-dir", type=Path)
     cal = commands.add_parser("calibrate", help="Minimize pooled author unhappiness on eps_cal.")
     cal.add_argument("--screen-limit", type=int, help="Batching threshold for the two-seed pairwise comparison.")

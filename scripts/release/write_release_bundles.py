@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from s2and._atomic_io import write_fresh_json  # noqa: E402
+from s2and._atomic_io import rename_with_retry, write_fresh_json  # noqa: E402
 from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.arrow_inputs import RAW_PLANNER_ARROW_BATCH_INDEX_KEYS  # noqa: E402
 from s2and.arrow_provenance import PROVENANCE_FILENAME  # noqa: E402
@@ -266,7 +266,7 @@ def write_release_bundles(
             "bytes": {name: sum(path.stat().st_size for path in paths) for name, paths in bundle_files.items()},
             "model_plan_sha256": sha256_file(dataset / "pairwise/model_plan.json"),
         }
-        staging.rename(final)
+        rename_with_retry(staging, final)
     return result
 
 

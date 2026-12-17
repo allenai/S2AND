@@ -1,21 +1,28 @@
-"""Select verified same-person, different-person and namesake controls for a blind release study."""
+"""Select verified same-person, different-person and namesake controls for a blind release study.
+
+Run as a module to build the unlabeled candidate pool and the given names for one frozen role.
+"""
 
 from __future__ import annotations
 
+import argparse
 import json
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from random import Random
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from s2and.text import normalize_orcid
-from scripts.common.block_roles import normalize_block_key
-from scripts.common.identity_ledger import IdentityLedger
+from scripts.common.arrow_roots import read_json_object, resolved_manifest_artifact_path
+from scripts.common.block_roles import load_block_roles, normalize_block_key
+from scripts.common.identity_ledger import IdentityLedger, load_identity_ledger
 from scripts.judging.review_packets import Question
 
 
@@ -84,7 +91,11 @@ def _given_names(orcid: str, cache: Path) -> str:
     if person_path is not None and person_path != f"/{orcid}/person":
         raise ValueError(f"ORCID person record does not match the requested ID {orcid}")
     names = (person.get("name") or {}).get("given-names") or {}
-    return " ".join(unicodedata.normalize("NFKC", names.get("value") or "").casefold().split())
+    return _normalized(names.get("value"))
+
+
+def _normalized(name: str | None) -> str:
+    return " ".join(unicodedata.normalize("NFKC", name or "").casefold().split())
 
 
 def _control_identities(pool: list[Question], ledger: IdentityLedger) -> dict[Question, tuple[str, str]]:
@@ -169,3 +180,96 @@ def plant_controls(
         for item in items
     ]
     return sorted(selected, key=lambda item: order[item.identity])
+
+
+def build(
+    ledger: IdentityLedger, role: str, output_dir: Path, *, per_block: int = 60, seed: int = 42
+) -> dict[str, int]:
+    """Write unlabeled Gold candidates from one role and each identity's usual byline given name.
+
+    The packet assembler verifies every candidate again and assigns the answers. Given names
+    only sort different-author candidates into namesakes and ordinary negatives. They come
+    from the frozen bylines, in the layout of the ORCID person records they replace.
+
+    Args:
+        ledger: Frozen identity ledger.
+        role: Role that supplies the candidates. Use the role of the study.
+        output_dir: Fresh private directory for `controls.parquet` and `orcid-cache`.
+        per_block: Most candidates kept from one block.
+        seed: Sampling seed.
+
+    Returns:
+        Counts of candidates and named identities.
+
+    Raises:
+        ValueError: If the role has no scored Gold group.
+    """
+    rng = Random(seed)
+    blocks = ledger.role_blocks(role)
+    directories = ledger.evidence.dataset_dirs(blocks)
+    pool: list[dict[str, Any]] = []
+    names: dict[str, Counter[str]] = defaultdict(Counter)
+    for block in blocks:
+        scored = ledger.for_block(block).scored()
+        groups: dict[str, list[str]] = defaultdict(list)
+        for sid in sorted(scored):
+            groups[scored[sid]].append(sid)
+        orcids = sorted(groups)
+        candidates = []
+        for query in rng.sample(sorted(scored), min(len(scored), per_block)):
+            own = scored[query]
+            targets = [[sid for sid in groups[own] if sid != query]]
+            if len(orcids) > 1:
+                targets.append(groups[rng.choice([orcid for orcid in orcids if orcid != own])])
+            candidates += [(query, target) for target in targets if target]
+        rng.shuffle(candidates)
+        pool += [
+            {"block": block, "query_signature_id": query, "target_signature_ids": target}
+            for query, target in candidates[:per_block]
+        ]
+        if not scored:
+            continue
+        manifest = directories[block] / "manifest.json"
+        path = resolved_manifest_artifact_path(
+            manifest, read_json_object(manifest)["paths"]["signatures"], key="signatures"
+        )
+        with pa.memory_map(str(path), "r") as source:
+            table = pa.ipc.open_file(source).read_all().select(["signature_id", "author_first"])
+            table = table.filter(pc.field("signature_id").isin(pa.array(sorted(scored), type=pa.string())))
+            for row in table.to_pylist():
+                names[scored[row["signature_id"]]][_normalized(row["author_first"])] += 1
+    if not pool:
+        raise ValueError(f"No scored Gold group supplies controls for {role}")
+    cache = output_dir / "orcid-cache"
+    cache.mkdir(parents=True)
+    pq.write_table(pa.Table.from_pylist(pool), output_dir / "controls.parquet")
+    for orcid, counts in names.items():
+        ranked = [name for name, _ in counts.most_common()]
+        # Prefer a spelled-out name. An initial cannot separate namesakes from ordinary negatives.
+        value = next((name for name in ranked if len(name.replace(".", "")) > 1), ranked[0])
+        record = {
+            "status": 200,
+            "source": "frozen bylines",
+            "person": {"path": f"/{orcid}/person", "name": {"given-names": {"value": value}}},
+        }
+        (cache / f"{orcid}.json").write_text(json.dumps(record), encoding="utf-8", newline="\n")
+    return {"candidates": len(pool), "identities": len(names)}
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Build the control inputs that `scripts.judging.study package` requires."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--identity-evidence", type=Path, required=True)
+    parser.add_argument("--block-role-assignments", type=Path, required=True)
+    parser.add_argument("--role", required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--per-block", type=int, default=60)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args(argv)
+    ledger = load_identity_ledger(args.identity_evidence, load_block_roles(args.block_role_assignments))
+    counts = build(ledger, args.role, args.output_dir, per_block=args.per_block, seed=args.seed)
+    print(json.dumps(counts))
+
+
+if __name__ == "__main__":
+    main()

@@ -105,6 +105,7 @@ class PairwisePreflightPlan:
     matrix_work_free_bytes: int
     total_ram_bytes: int | None
     extra_main_train: LoadedExtraMainTrain | None = None
+    extra_main_train_repeat: int = 1
 
 
 def _canonical_training_artifact_hashes(authority: ProductionArtifactAuthority) -> dict[str, str]:
@@ -199,6 +200,11 @@ def _preflight_pairwise(args: argparse.Namespace) -> PairwisePreflightPlan:
     arrow_dirs = {name: model_plan.datasets[name].files["arrow"].parent for name in dataset_names}
 
     extra_main_train_arg = getattr(args, "extra_main_train", None)
+    extra_main_train_repeat = int(getattr(args, "extra_main_train_repeat", 1))
+    if extra_main_train_repeat <= 0:
+        raise SystemExit(f"--extra-main-train-repeat must be positive, got {extra_main_train_repeat}")
+    if extra_main_train_arg is None and extra_main_train_repeat != 1:
+        raise SystemExit("--extra-main-train-repeat requires --extra-main-train")
     extra_main_train: LoadedExtraMainTrain | None = None
     if extra_main_train_arg is not None:
         try:
@@ -218,6 +224,7 @@ def _preflight_pairwise(args: argparse.Namespace) -> PairwisePreflightPlan:
         matrix_work_free_bytes=matrix_work_free_bytes,
         total_ram_bytes=None if requested_total_ram is None else int(requested_total_ram),
         extra_main_train=extra_main_train,
+        extra_main_train_repeat=extra_main_train_repeat,
     )
 
 
@@ -265,6 +272,8 @@ def _training_config(
             "npz_sha256": plan.extra_main_train.npz_sha256,
             "name_counts_manifest_sha256": plan.extra_main_train.name_counts_manifest_sha256,
             "rows": plan.extra_main_train.rows,
+            "repeat": int(plan.extra_main_train_repeat),
+            "effective_rows": int(plan.extra_main_train.rows * plan.extra_main_train_repeat),
             "positives": plan.extra_main_train.positives,
             "negatives": plan.extra_main_train.negatives,
             "nameless_untouched": True,
@@ -769,12 +778,11 @@ def _stage_pairwise_inputs(args: argparse.Namespace, plan: PairwisePreflightPlan
             extra_features, extra_labels = plan.extra_main_train.load_arrays()
             extra_dir = matrix_work_dir / "_extra_main_train"
             extra_dir.mkdir()
-            union_members["X_train"].append(
-                ("_extra_main_train", _stage_array(extra_dir / "X_train.npy", extra_features))
-            )
-            union_members["y_train"].append(
-                ("_extra_main_train", _stage_array(extra_dir / "y_train.npy", extra_labels))
-            )
+            extra_x_path = _stage_array(extra_dir / "X_train.npy", extra_features)
+            extra_y_path = _stage_array(extra_dir / "y_train.npy", extra_labels)
+            for _ in range(plan.extra_main_train_repeat):
+                union_members["X_train"].append(("_extra_main_train", extra_x_path))
+                union_members["y_train"].append(("_extra_main_train", extra_y_path))
             del extra_features, extra_labels
         union_arrays: dict[str, Path] = {
             role: _concatenate_staged_arrays(matrix_work_dir / f"union_{role}.npy", [path for _, path in sources])
@@ -937,6 +945,15 @@ def _add_training_inputs(parser: argparse.ArgumentParser) -> None:
         help=(
             "Optional validated extra_main_train.json manifest (e.g., B sparse Gold + L judged pairs) "
             "appended to the main head's training split only; nameless and validation splits stay unchanged."
+        ),
+    )
+    parser.add_argument(
+        "--extra-main-train-repeat",
+        type=int,
+        default=1,
+        help=(
+            "Positive integer number of times to replicate --extra-main-train rows in the main training matrix "
+            "(exact row replication, not LightGBM sample_weight; requires --extra-main-train when > 1)."
         ),
     )
     parser.add_argument(

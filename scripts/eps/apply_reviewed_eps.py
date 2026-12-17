@@ -34,41 +34,32 @@ def apply_reviewed_eps(
     clear_large_merge: bool = False,
     release_version: str | None = None,
     cutoff_study: Path | None = None,
-    stable_frame: Path | None = None,
+    calibration: Path | None = None,
 ) -> dict[str, Any]:
     """Write a reviewed model and return a summary of what changed."""
     source, output = source.resolve(), output.resolve()
-    if sum(value is not None for value in (eps, cutoff_study, stable_frame)) != 1:
-        raise ValueError("Choose exactly one of linkage review, applied cutoff study, or stable frame")
+    if sum(value is not None for value in (eps, cutoff_study, calibration)) != 1:
+        raise ValueError("Choose exactly one of linkage review, judged cutoffs, or the EPS re-selected with them")
     gate_cutoffs = None
     marker_path = source / PROVISIONAL_CUTOFFS_MARKER
-    if (review := cutoff_study or stable_frame) is not None:
+    if (review := cutoff_study or calibration) is not None:
         if any((close_pair, large_merge, clear_large_merge, release_version)) or not marker_path.exists():
             raise ValueError("Cutoff calibration requires a private provisional model with unchanged linkage")
         record = read_json_object(review)
-        marker = read_json_object(marker_path)
-        if (
-            record["study"] != "cutoff"
-            or record["role"] != "gate_thresh"
-            or record["model_manifest_sha256"] != sha256_file(source / "manifest.json")
-            or record["round"] not in (1, 2)
-            or record.get("previous_sha256") != marker.get("cutoff_study_sha256")
-        ):
-            raise ValueError("The study does not match the provisional model or its review history")
-        eps = float(record["eps"])
+        judged = "cutoff_study_sha256" in read_json_object(marker_path)
+        if record["model_manifest_sha256"] != sha256_file(source / "manifest.json"):
+            raise ValueError("The review does not belong to this provisional model")
         if cutoff_study:
-            if record["status"] != "ready" or record["round"] != marker.get("round", 0) + 1:
-                raise ValueError("Require supported cutoffs from the first study or its single redraw")
+            if record["study"] != "cutoff" or record["role"] != "gate_thresh" or record["status"] != "ready" or judged:
+                raise ValueError("Require one supported cutoff study of the preliminary model")
+            eps = float(record["eps"])
             gate_cutoffs = (float(record["cutoffs"]["full"]), float(record["cutoffs"]["initial_only"]))
-        elif (
-            record["status"] != "stable"
-            or record["changed_views"]
-            or record["round"] != marker.get("round")
-            or record["frame_sha256"] != marker["frame_sha256"]
-        ):
-            raise ValueError("A complete re-sweep with stable sampling frames is required before release")
+        else:
+            if record["role"] != "eps_cal" or record["screen"] or not judged:
+                raise ValueError("Re-select EPS on the full calibration role with the judged cutoffs applied")
+            eps = float(record["selected_eps"])
     elif marker_path.exists():
-        raise ValueError("A provisional model needs a cutoff study and a stable frame before stamping")
+        raise ValueError("A provisional model needs a cutoff study and a re-selected EPS before stamping")
     if eps is None or not math.isfinite(eps) or not 0 <= eps <= 1:
         raise ValueError("EPS must be finite and within [0, 1]")
     if close_pair is not None:
@@ -122,14 +113,9 @@ def apply_reviewed_eps(
             assert cutoff_study is not None
             _write_json(
                 staging / PROVISIONAL_CUTOFFS_MARKER,
-                {
-                    "provisional_cutoffs": True,
-                    "cutoff_study_sha256": sha256_file(cutoff_study),
-                    "round": record["round"],
-                    "frame_sha256": record["frame_sha256"],
-                },
+                {"provisional_cutoffs": True, "cutoff_study_sha256": sha256_file(cutoff_study)},
             )
-        elif stable_frame:
+        elif calibration:
             (staging / PROVISIONAL_CUTOFFS_MARKER).unlink()
             cleared_provisional_cutoffs = True
         _write_json(staging / "manifest.json", manifest)
@@ -154,7 +140,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--eps", type=float, help="Linkage-only review of a previously approved complete bundle.")
     mode.add_argument("--cutoff-study", type=Path, help="Apply a judged cutoff result provisionally.")
-    mode.add_argument("--stable-frame", type=Path, help="Stamp the re-swept optimum after frame stability.")
+    mode.add_argument(
+        "--calibration", type=Path, help="Stamp the EPS re-selected with the judged cutoffs and clear the marker."
+    )
     parser.add_argument(
         "--close-pair",
         type=float,
@@ -191,7 +179,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         clear_large_merge=bool(args.no_large_merge),
         release_version=args.release_version,
         cutoff_study=args.cutoff_study,
-        stable_frame=args.stable_frame,
+        calibration=args.calibration,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
 

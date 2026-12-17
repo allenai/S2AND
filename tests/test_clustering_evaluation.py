@@ -229,7 +229,6 @@ def test_frozen_request_population_and_native_sweep(tmp_path: Path, monkeypatch:
         "--n-jobs=1",
         "--batching-threshold=15000",
         "--total-ram-bytes=1000000000",
-        "--allow-full-run",
     ]
     calibration = [*run, "--sweep-root", str(tmp_path / "eps_cal"), "--eps-values", "0.27", "0.49"]
     evaluate_clustering.main(calibration)

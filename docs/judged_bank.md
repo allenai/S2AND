@@ -23,11 +23,12 @@ Freeze priors, design files and spending limits before observing outcomes. These
 the file shapes. Choose quotas and minimum support on development and get approval for the budget.
 
 ~~~json
-{"seed":42,"score_edges":[0.4,0.6,0.7,0.8,0.9],"per_band":40,"max_shown":5,"min_labels":100,"min_blocks":5,"min_band":20}
+{"seed":42,"score_edges":[0.4,0.6,0.7,0.8,0.9],"per_band":40,"max_shown":5,"min_near":40,"min_blocks":5}
 ~~~
 
 Use this format for `CUTOFF_DESIGN`. Each view gets an independent stratum per band. An exact edge
-enters the higher band. Keep the same seed and design through any redraw. For `LINKER_DESIGN`
+enters the higher band. A cutoff needs `min_near` labelled answers from `min_blocks` blocks
+within 0.10 of its crossing. For `LINKER_DESIGN`
 specify a decision budget per view and a minimum per nonempty disagreement direction.
 
 ~~~json
@@ -102,33 +103,46 @@ protocols for calibration, development and final. `PROTOCOL` is a private JSON f
 {"study_id":"cutoff-v15","families":["family-a","family-b"],"max_items":1200}
 ~~~
 
-Replace the family names with two independent judge families. The item cap includes controls
-and both cutoff rounds combined. It counts questions, not judge calls. Budget separately for
+Replace the family names with two independent judge families. The item cap includes controls.
+It counts questions, not judge calls. Budget separately for
 two initial votes per new item, one medium retry per judge abstention and any full-packet rejudging.
 Do not spend past the approved cap.
 
-- `CONTROLS` is a pre-screened Parquet pool from this role. Include `block`, `query_signature_id`,
-  `target_signature_ids` (all members) and optionally `shown_group_signature_ids`. Use the same
-  difficulty and display rules as the natural items. Use fully verified shown members. Screen
-  namesakes for duplicate ORCIDs and misattributed papers. Leave control flags and gold answers
-  to the assembler. Never pass historical verdicts as controls. For a development drift review,
-  include both single-paper and multi-paper controls. When the displayed members are unspecified,
-  the assembler samples up to the largest group shown in the clustering draw.
-- `ORCID_CACHE` is a private frozen directory of `<orcid>.json` files containing `status` and
-  `person` from the ORCID person endpoint. Verify provenance before use. A missing record for
-  a checked identity stops assembly. Hard negatives require distinct identities and shared
+Build both control inputs from the study's own role. The command writes `controls.parquet` and
+`orcid-cache/` into a fresh private directory outside `$D/blind`.
+
+~~~bash
+uv run --offline --no-sync python -m scripts.judging.controls \
+  "${LEDGER[@]}" --role gate_thresh --output-dir "$D/controls"
+CONTROLS="$D/controls/controls.parquet"
+ORCID_CACHE="$D/controls/orcid-cache"
+~~~
+
+- `CONTROLS` is an unlabeled Parquet pool from this role. The builder pairs scored Gold queries
+  with the rest of their own Gold group and with one other Gold group from the same block.
+  A hand-built pool needs `block`, `query_signature_id`, `target_signature_ids` (all members)
+  and optionally `shown_group_signature_ids`. Use the same difficulty and display rules as
+  the natural items. Screen namesakes for duplicate ORCIDs and misattributed papers. Leave
+  control flags and gold answers to the assembler, which verifies every candidate against the
+  ledger again. Never pass historical verdicts as controls. For a development drift review,
+  include both single-paper and multi-paper controls. When the displayed members are
+  unspecified, the assembler samples up to the largest group shown in the draw.
+- `ORCID_CACHE` is a private directory of `<orcid>.json` files with `status` and `person`.
+  The builder fills in each identity's most common spelled-out given name from the frozen
+  bylines. Records from the ORCID person endpoint also work. The names only sort
+  different-author candidates. Hard negatives require distinct identities and a shared
   normalized given name or initial. Ordinary negatives require nonempty different given names.
-- Use `CARRY=()`. Only on the single authorized cutoff redraw use
-  `CARRY=(--previous "$PREVIOUS")` with the first successful result and the original protocol.
+  A missing record for a checked identity stops assembly. Raise `--per-block` when assembly
+  reports a shortfall.
 
 ~~~bash
 uv run --offline --no-sync python -m scripts.judging.study package \
   "${LEDGER[@]}" --draw "$D/draw.json" --protocol "$PROTOCOL" \
-  --controls "$CONTROLS" --orcid-cache "$ORCID_CACHE" "${CARRY[@]}" \
+  --controls "$CONTROLS" --orcid-cache "$ORCID_CACHE" \
   --output-dir "$D/blind" --key "$D/key.json"
 ~~~
 
-Reconcile decisions, switched targets, controls, prior votes and new items with the key.
+Reconcile decisions, switched targets, controls and new items with the key.
 If any new question shows three or more Group B papers, at least one planted control must
 also do so. If any query lacks an affiliation, at least one control query must lack one too.
 Assembly checks the controls drawn with the frozen seed. A rare control in the pool can
@@ -138,11 +152,8 @@ separately since the coverage check combines both classes. Finer gaps in exact d
 size and affiliation availability produce a private warning. Compare frequencies, initials
 and shared coauthors as well.
 Never replace controls in response to their verdicts.
-A cutoff redraw reuses only verified answers within that study with the same frozen metadata,
-block, query, view, complete target, display and protocol. A new score or stratum can change
-the weight. Sample first and use the new probability. Between 1 and 11 new items cannot fit
-both control classes at 10–15%. Hold and record the shortfall. With no new items skip sending
-the packet and score with no vote arguments.
+Between 1 and 11 new items cannot fit both control classes at 10–15%. Hold and record the
+shortfall. With no new items skip sending the packet and score with no vote arguments.
 
 ## Web-assisted judging and packet hygiene
 
@@ -152,8 +163,7 @@ the packet and score with no vote arguments.
    before dispatch. For bylines over 40 names, the packet shows the first and last eight
    names and up to four neighbors on either side of the focal author when the position
    matches. Gaps are marked. A name absent from an excerpt is not evidence of absence.
-   The same rule applies to controls and natural questions. Keep the rendering fixed
-   through any redraw, including for carried answers.
+   The same rule applies to controls and natural questions.
 2. Give each family only `blind/package.md` in isolation. Keep the private key, controls,
    design, verdicts and input metadata outside its directory. Use low-effort web-assisted
    review with one medium-effort retry of each judge's own `cannot_tell` items.
@@ -188,13 +198,23 @@ The scorer archives exact vote bytes and writes `frozen.json` before unblinding.
 consensus on same-person controls. Retain every planted control in its check. Controls never
 enter estimates. Failed controls produce a hold without an estimate. Return to the relevant
 [calibration](eps_calibration.md#apply-the-reviewed-settings) or [decision](release.md#development-review)
-step with `scored/result.json`. Opposing decisive votes or unresolved retries are undecided.
+step with `scored/result.json`. In paired studies, opposing decisive votes or unresolved
+retries are undecided.
 
-For each cutoff, also inspect the sampled choices at or above it. The design checks the
-number of labels in the **entire score band** and the number of blocks in the **entire view**.
-The scorer warns if the decisive answers at or above the cutoff fall short of those counts.
-A passing band can contain very few choices above its crossing. Check the target concentration
-and how many provisional links remain above that score. These diagnostics do not select a cutoff.
+A cutoff answer is labelled when at least one judge commits and none commits the other way.
+Opposing committed votes are a conflict. Conflicts and answers nobody commits on stay out of
+the fit. Because one judge can label an answer alone, a cutoff study also fails when either
+judge's own committed answers are wrong on more than 10% of either control class.
+
+Each view fits `P(same) = sigmoid(a + b × logit(score))` on its labelled answers without
+sampling weights. The cutoff is the score where the fit reaches 80%, the break-even for a 4:1
+false-link cost. The crossing must rise with the score, lie inside the judged scores and have
+`min_near` labels from `min_blocks` blocks within 0.10. Otherwise the view reports `hold` with
+the reason and no cutoff. A supported view also reports a whole-block bootstrap interval, the
+crossing with every unlabelled answer counted as same and as different, the largest block's
+share of labels and the crossing without that block. These describe how far the estimate could
+move. None of them selects the cutoff. Bring a wide interval, wide bounds or a dominant block
+to the release owner before applying the result.
 
 ### Decisive support
 

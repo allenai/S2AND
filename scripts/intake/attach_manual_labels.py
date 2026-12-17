@@ -20,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from s2and._atomic_io import rename_with_retry  # noqa: E402
 from s2and._sha256 import sha256_file  # noqa: E402
 from s2and.text import canonicalize_name_parts, canonicalize_name_text  # noqa: E402
 from scripts.common.arrow_roots import (  # noqa: E402
@@ -253,7 +254,7 @@ def attach_manual_labels(
             "outputs_sha256": {path.name: sha256_file(path) for path in staging.iterdir()},
         }
         (staging / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        staging.rename(output)
+        rename_with_retry(staging, output)
     return report
 
 

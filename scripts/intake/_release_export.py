@@ -250,7 +250,8 @@ def _paper_ids(labels: Path, requests: Mapping[str, Path]) -> Iterator[str]:
     for bundle in requests.values():
         with tempfile.TemporaryDirectory() as tmp:
             table = extract_request_tables(bundle, Path(tmp), ("papers",))["papers"]
-            with pa.memory_map(table, "r") as source:
+            # A mapped table can outlive this block and stop Windows from deleting the temporary files.
+            with pa.OSFile(table, "rb") as source:
                 for batch in pa.ipc.open_file(source).read_all().select(["paper_id"]).to_batches():
                     yield from batch.column(0).to_pylist()
 

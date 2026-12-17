@@ -17,8 +17,8 @@ Check the year histogram of each `gate_thresh` block before registering the simu
 `--recent-years` selects the newest distinct years **within each block** through the required
 `--max-year`. Later and undated records enter neither seeds nor queries. Inspect `future_dated`,
 `undated`, `held_out_years` and counts per year. A sparse year within the window still counts
-as a whole year. Keep the ceiling and window fixed across checkpoints and any redraw. Rebuild
-old simulations lacking a ceiling before starting a new study.
+as a whole year. Keep the ceiling and window fixed across checkpoints. Rebuild old simulations
+lacking a ceiling before starting a new study.
 
 The sweep reads the full `eps_cal` role. It hides ORCIDs during pair scoring, subblocking,
 constraints and linker attachment. Keep every unknown signature in the request. The ledger
@@ -40,36 +40,44 @@ uv run --offline --no-sync python -m scripts.eps.sweep_eps_on_linking_gold \
   --max-subblocks 1 --subblock-selection smallest --compute-missing-dists --eps-values "${GRID[@]}"
 ~~~
 
-After approval, perform the complete sweep and construct the two cutoff populations.
-The helper runs once with provisional gates and again after each reviewed change.
-Each invocation uses a fresh directory. Set the arrival window in UTC, inclusive start and
-exclusive end. Keep the same requests, quotas, seeds, batching threshold and grid throughout.
+After approval, perform the complete sweep and construct the two cutoff populations **once**,
+with the provisional gates. Set the arrival window in UTC, inclusive start and exclusive end.
+The same helper selects EPS again after the judged cutoffs are applied. Keep the requests,
+batching threshold and grid fixed across both passes.
 
 ~~~bash
-build_cutoff_frame() {
-  local model=$1 dir=$2
-  shift 2
-  local fit=("${LEDGER[@]}" --model-path "$model" --sweep-root "$dir/sweep")
-  local gate=("${LEDGER[@]}" "${RESOURCES[@]}" --model-path "$model"
-    --role gate_thresh --calibration "$dir/selection.json")
+select_eps() {
+  local fit=("${LEDGER[@]}" --model-path "$1" --sweep-root "$2/sweep")
   uv run --offline --no-sync python -m scripts.eps.evaluate_clustering sweep \
-    "${fit[@]}" "${RESOURCES[@]}" --eps-values "${GRID[@]}" --allow-full-run \
+    "${fit[@]}" "${RESOURCES[@]}" --eps-values "${GRID[@]}" \
     --distance-cache-dir "$RUN/calibration-distances"
   uv run --offline --no-sync python -m scripts.eps.evaluate_clustering calibrate \
-    "${fit[@]}" --output-json "$dir/selection.json"
-  uv run --offline --no-sync python -m scripts.linker.replay "${gate[@]}" \
+    "${fit[@]}" --output-json "$2/selection.json"
+}
+D="$RUN/preliminary"
+select_eps "$INITIAL" "$D"
+GATE=("${LEDGER[@]}" "${RESOURCES[@]}" --model-path "$INITIAL"
+  --role gate_thresh --calibration "$D/selection.json")
+uv run --offline --no-sync python -m scripts.linker.replay "${GATE[@]}" \
+  --recent-years "$RECENT_YEARS" --max-year "$SNAPSHOT_YEAR" --output-dir "$D/simulated"
+NATURAL=()
+if [ -f "${ARRIVAL_ROOT:-}/gate_thresh.parquet" ]; then
+  uv run --offline --no-sync python -m scripts.linker.replay "${GATE[@]}" \
     --incremental-requests "$INCREMENTAL_ROOT/gate_thresh" \
     --arrivals "$ARRIVAL_ROOT/gate_thresh.parquet" --since "$SINCE" --until "$UNTIL" \
-    --requests-per-block "$REQUESTS_PER_BLOCK" --output-dir "$dir/natural"
-  uv run --offline --no-sync python -m scripts.linker.replay "${gate[@]}" \
-    --recent-years "$RECENT_YEARS" --max-year "$SNAPSHOT_YEAR" --output-dir "$dir/simulated"
-  uv run --offline --no-sync python -m scripts.judging.draw cutoff \
-    "${LEDGER[@]}" --model-path "$model" --calibration "$dir/selection.json" \
-    --natural "$dir/natural/replay.json" --simulated "$dir/simulated/replay.json" \
-    --design "$CUTOFF_DESIGN" --output-json "$dir/draw.json" "$@"
-}
-build_cutoff_frame "$INITIAL" "$RUN/preliminary"
+    --requests-per-block "$REQUESTS_PER_BLOCK" --output-dir "$D/natural"
+  NATURAL=(--natural "$D/natural/replay.json")
+fi
+uv run --offline --no-sync python -m scripts.judging.draw cutoff \
+  "${LEDGER[@]}" --model-path "$INITIAL" --calibration "$D/selection.json" \
+  "${NATURAL[@]}" --simulated "$D/simulated/replay.json" \
+  --design "$CUTOFF_DESIGN" --output-json "$D/draw.json"
 ~~~
+
+Without arrival logs, both views come from the simulated replay and `draw.json` records
+`initial_only_source` as `simulated`. Those initial-only queries are recent papers in giant
+blocks, not production arrivals. State this beside the resulting `T_INIT`, and repeat the study
+with natural arrivals when they exist.
 
 Resume incomplete stages with their exact arguments. Skip completed stages. Each block gets a
 `plan.json` before scoring. A completed block has a `summary.json` containing the plan and all
@@ -111,43 +119,28 @@ The same grid must be used after applying the new gates.
 
 ## Apply the reviewed settings
 
-[Package and score](judged_bank.md#build-a-package) the first draw with `D="$RUN/preliminary"`.
+[Package and score](judged_bank.md#build-a-package) the draw with `D="$RUN/preliminary"`.
 Only a `ready` cutoff study may be applied. The input and the newly gated model remain private.
+The gated model keeps `PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json` until its EPS is selected again.
 
 ~~~bash
-PREVIOUS="$RUN/preliminary/scored/result.json"
 GATED="$RUN/gated/$BUNDLE"
 uv run --offline --no-sync python -m scripts.eps.apply_reviewed_eps \
-  --source-model "$INITIAL" --output-model "$GATED" --cutoff-study "$PREVIOUS"
-CHECK="$RUN/recalibrated"
-build_cutoff_frame "$GATED" "$CHECK" --previous "$PREVIOUS"
-~~~
-
-Read `$CHECK/draw.json`. A `stable` result needs no new questions. A `draw` result allows **one**
-[redraw](judged_bank.md#build-a-package) with `D="$CHECK"` and `--previous "$PREVIOUS"`.
-Only in that case, after scoring the redraw, run this block.
-
-~~~bash
-PREVIOUS="$CHECK/scored/result.json"
-SECOND="$RUN/gated-again/$BUNDLE"
-uv run --offline --no-sync python -m scripts.eps.apply_reviewed_eps \
-  --source-model "$GATED" --output-model "$SECOND" --cutoff-study "$PREVIOUS"
-GATED="$SECOND"
-CHECK="$RUN/rechecked"
-build_cutoff_frame "$GATED" "$CHECK" --previous "$PREVIOUS"
-~~~
-
-Hold on another change, inadequate support, failed controls or insufficient budget. Only a
-`stable` frame can stamp the deployment minimum and clear `PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json`.
-
-~~~bash
+  --source-model "$INITIAL" --output-model "$GATED" --cutoff-study "$D/scored/result.json"
+select_eps "$GATED" "$RUN/recalibrated"
 REVIEWED="$RUN/reviewed/$BUNDLE"
 uv run --offline --no-sync python -m scripts.eps.apply_reviewed_eps \
-  --source-model "$GATED" --output-model "$REVIEWED" --stable-frame "$CHECK/draw.json"
+  --source-model "$GATED" --output-model "$REVIEWED" \
+  --calibration "$RUN/recalibrated/selection.json"
 ~~~
 
-The separate `--eps` mode changes only linkage and optionally release version on an already
-reviewed model. It cannot approve a provisional model or set gate cutoffs.
+The second command stamps the EPS selected with the judged gates and clears the marker. It
+rejects a selection made for another model, a screen or another role. There is no second
+cutoff study. The cutoffs describe decisions at the preliminary EPS, and new gates usually move
+the selected EPS by a grid step or two. Compare `selected_eps`, the loss and its mixing and
+splitting parts between the two selections. Hold and bring the comparison to the release owner
+when the judged gates raise the calibration loss. `--eps` alone applies only to a model whose
+cutoffs are already reviewed.
 
 ## Compare frozen fits
 
@@ -188,12 +181,12 @@ for ARM in base control; do
     PANEL=("${LEDGER[@]}" --model-path "$PAIRWISE")
     uv run --offline --no-sync python -m scripts.eps.evaluate_clustering sweep \
       "${PANEL[@]}" "${RESOURCES[@]}" --sweep-root "$FIT/cal" \
-      --screen --eps-values "${GRID[@]}" --allow-full-run
+      --screen --eps-values "${GRID[@]}"
     uv run --offline --no-sync python -m scripts.eps.evaluate_clustering calibrate \
       "${PANEL[@]}" --sweep-root "$FIT/cal" --screen-limit "$LIMIT" --output-json "$FIT/selection.json"
     uv run --offline --no-sync python -m scripts.eps.evaluate_clustering sweep \
       "${PANEL[@]}" "${RESOURCES[@]}" --sweep-root "$FIT/dev" \
-      --screen --calibration "$FIT/selection.json" --allow-full-run
+      --screen --calibration "$FIT/selection.json"
     FITS+=(--fit "$ARM" "$FIT/selection.json" "$FIT/dev")
   done
 done

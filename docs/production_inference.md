@@ -581,8 +581,8 @@ containing the verified pairwise files, the new linker, and
 directory with one rename to a new final path. A failed finalization leaves
 the pairwise source intact and keeps partial files out of the final path.
 Fresh fits carry `PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json` through cutoff review
-and the repeat EPS sweep. The marker clears only when the sampling frame
-stabilizes. Packaging then requires a clear [final decision](release.md#sealed-comparison)
+and the repeat EPS sweep. The marker clears when that sweep's selected EPS
+is stamped. Packaging then requires a clear [final decision](release.md#sealed-comparison)
 for the reviewed model and frozen roles.
 
 See the [production command reference](../scripts/release/README.md) for

@@ -17,7 +17,7 @@ from uuid import uuid4
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from s2and._atomic_io import exclusive_file_lock
+from s2and._atomic_io import exclusive_file_lock, rename_with_retry
 from s2and._sha256 import is_lowercase_sha256, sha256_file
 from s2and.arrow_inputs import (
     RAW_PLANNER_ARROW_MAX_RECORD_BATCH_ROWS,
@@ -338,7 +338,7 @@ def _convert_datasets(
             results[name] = {"source_bundle_sha256": digest, "reused": reused}
         _replace_json(root / SNAPSHOT_BINDING, intake)
         for staging, target in pending.items():
-            staging.rename(target)
+            rename_with_retry(staging, target)
 
     write_root_manifest(root, dataset_manifests=manifests)
     return results

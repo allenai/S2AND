@@ -39,7 +39,7 @@
 - Linker task tables contain fitting windows only. Private production replays capture cutoff
   and evaluation questions. Fresh fits carry `PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json`.
   `apply_reviewed_eps --cutoff-study` updates both gates provisionally. After recalibration,
-  `--stable-frame` stamps the selected EPS and clears the marker. A [published refit](reproduce.md)
+  `--calibration` stamps the selected EPS and clears the marker. A [published refit](reproduce.md)
   with its own target and cutoffs needs no new review.
 - The standalone research bank writer and the 1.4 incremental Gold benchmark have been retired.
   Use [blind studies and read-only historical evidence](judged_bank.md) for 1.5 and

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
@@ -26,7 +27,7 @@ from scripts.common.arrow_roots import read_json_object, resolved_manifest_artif
 from scripts.common.block_roles import BANDS, load_block_roles
 from scripts.common.identity_ledger import IdentityLedger, load_identity_ledger
 from scripts.common.release_evidence import paired_replays
-from scripts.eps.changes import MIN_FRAGMENT, PAIR_LIMIT, Assignments, census, draw_changes
+from scripts.eps.changes import GOLD_JOIN_LIMIT, MIN_FRAGMENT, PAIR_LIMIT, Assignments, census, draw_changes
 from scripts.eps.clustering_metrics import (
     UPGRADE_SLICES,
     Panel,
@@ -274,6 +275,11 @@ def compare(
     for direction, events in (("joins", joins), ("splits", splits)):
         if cases := events["reviews"]:
             audits.append(f"Review {len(cases)} whole profiles for {direction}, including all fragments.")
+            if small := sum(not case["events"] for case in cases):
+                audits.append(
+                    f"{small} of these {direction} are below the size threshold. "
+                    f"Each joins at least {GOLD_JOIN_LIMIT} pairs of mentions with different Gold ORCIDs."
+                )
             if shareable_titles is not None and (limited := sum(0 in case["shareable_titles"] for case in cases)):
                 audits.append(f"{limited} of these profiles have fragments without a permitted title.")
         if large := len(events["large"]):
@@ -538,6 +544,13 @@ def _permitted_titles(directory: Path, allowed: frozenset[str]) -> set[str]:
         }
 
 
+def _emit(text: str) -> None:
+    # A redirected Windows stream uses the ANSI code page, which cannot encode the card's symbols.
+    sys.stdout.flush()
+    sys.stdout.buffer.write(f"{text}\n".encode())
+    sys.stdout.buffer.flush()
+
+
 def main(argv: list[str] | None = None) -> None:
     """Rehearse or apply the fixed card and optionally freeze a blind development draw."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -631,7 +644,7 @@ def main(argv: list[str] | None = None) -> None:
         report["blind_draw_sha256"] = sha256_file(args.draw)
         report["ordinary_changes"] = draw["cells"]
     write_fresh_json(args.output_json, report, private=True)
-    print(render_markdown(report))
+    _emit(render_markdown(report))
     if args.require_timing and (not report["inference"]["passed"] or missing):
         raise SystemExit(1)
 

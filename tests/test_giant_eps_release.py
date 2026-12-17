@@ -83,17 +83,12 @@ def stamp_test_model(source: Path, output: Path, eps: float, cutoffs: tuple[floa
     directory.mkdir(parents=True)
     gated = directory / source.name
     result = directory / "cutoffs.json"
-    shared = {
-        "study": "cutoff",
-        "role": "gate_thresh",
-        "eps": eps,
-        "round": 1,
-        "frame_sha256": {"full": "f" * 64, "initial_only": "a" * 64},
-    }
     replace_json(
         result,
         {
-            **shared,
+            "study": "cutoff",
+            "role": "gate_thresh",
+            "eps": eps,
             "status": "ready",
             "model_manifest_sha256": sha256_file(source / "manifest.json"),
             "cutoffs": {"full": cutoffs[0], "initial_only": cutoffs[1]},
@@ -101,19 +96,15 @@ def stamp_test_model(source: Path, output: Path, eps: float, cutoffs: tuple[floa
     )
     apply_reviewed_eps(source, gated, cutoff_study=result)
     assert (gated / "PROVISIONAL_CUTOFFS_DO_NOT_SHIP.json").exists()
-    stable = directory / "stable.json"
-    replace_json(
-        stable,
-        {
-            **shared,
-            "status": "stable",
-            "model_manifest_sha256": sha256_file(gated / "manifest.json"),
-            "changed_views": [],
-            "previous_sha256": sha256_file(result),
-        },
-    )
+    selection = {"role": "eps_cal", "screen": False, "selected_eps": eps}
+    reselected = directory / "selection.json"
+    # An EPS selected for any other model cannot finish this one.
+    replace_json(reselected, {**selection, "model_manifest_sha256": "0" * 64})
+    with pytest.raises(ValueError):
+        apply_reviewed_eps(gated, output, calibration=reselected)
+    replace_json(reselected, {**selection, "model_manifest_sha256": sha256_file(gated / "manifest.json")})
     apply_reviewed_eps_module.main(
-        ["--source-model", str(gated), "--output-model", str(output), "--stable-frame", str(stable)]
+        ["--source-model", str(gated), "--output-model", str(output), "--calibration", str(reselected)]
     )
 
 

@@ -17,6 +17,7 @@ import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
+from s2and._atomic_io import rename_with_retry
 from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
 from scripts.common.arrow_roots import generic_dataset_manifests, read_json_object
@@ -272,7 +273,7 @@ def build_training_inventory(
                 if count == 0:
                     raise ValueError(f"No training rows in {path}")
                 counts[str(path)] = count
-        staging.rename(output)
+        rename_with_retry(staging, output)
     return counts
 
 

@@ -16,7 +16,6 @@ from typing import Any
 
 from s2and._atomic_io import write_fresh_json
 from s2and._sha256 import sha256_file
-from s2and.incremental_linking.contracts import canonical_json_digest
 from scripts.common.arrow_roots import read_json_object
 from scripts.common.block_roles import load_block_roles, normalize_block_key
 from scripts.common.identity_ledger import IdentityLedger, load_identity_ledger
@@ -56,12 +55,6 @@ def _items(index: int, row: Row) -> list[Question]:
     ]
 
 
-def _evidence(row: Row) -> str:
-    # A new score can move an unchanged question between strata. Its new weight comes from
-    # the redraw. The protocol and immutable metadata generation are checked separately.
-    return canonical_json_digest({k: row[k] for k in ("block", "query_signature_id", "view", "targets", "shown")})
-
-
 def _control_counts(natural: int) -> tuple[int, int, int]:
     total = max(2, math.ceil(natural / 8))
     if not 0.10 <= total / (natural + total) <= 0.15:
@@ -91,63 +84,29 @@ def package(args: argparse.Namespace, ledger: IdentityLedger) -> Row:
         raise ValueError("Predeclare a study ID, two independent judge families and an item budget")
     if args.orcid_cache.resolve().is_relative_to(args.output_dir.resolve()):
         raise ValueError("The ORCID cache must be private")
-    protocol_sha = sha256_file(args.protocol)
-    prior_votes = {}
-    spent = 0
-    if draw.get("previous_sha256"):
-        if (
-            draw["study"] != "cutoff"
-            or draw["round"] != 2
-            or not args.previous
-            or sha256_file(args.previous) != draw["previous_sha256"]
-        ):
-            raise ValueError("Only the one cutoff redraw can carry over verified votes")
-        previous = read_json_object(args.previous)
-        if (
-            previous["protocol_sha256"] != protocol_sha
-            or previous["ledger"] != ledger.bindings
-            or previous["status"] != "ready"
-            or previous["study"] != "cutoff"
-            or previous["round"] != 1
-        ):
-            raise ValueError("Carryover requires the same successful study and protocol")
-        prior_votes = previous["verified_votes"]
-        spent = previous["items_used"]
-    elif args.previous:
-        raise ValueError("Every independent study starts empty")
     required: dict[str, set[str]] = defaultdict(set)
     chosen = []
-    carried = {}
     used = set()
     for index, row in enumerate(draw["decisions"]):
-        items = _items(index, row)
-        for item in items:
+        for item in _items(index, row):
             if item.block not in blocks:
                 raise ValueError("Review evidence outside the frozen role")
             required[item.block].update((item.query_signature_id, *item.target_signature_ids))
             if item.identity in used:
                 raise ValueError("Duplicate blind question")
             used.add(item.identity)
-        if prior_votes and (evidence := _evidence(row)) in prior_votes:
-            carried[str(index)] = prior_votes[evidence]
-        else:
-            chosen.extend(items)
+            chosen.append(item)
     fresh = len(chosen)
-    # Check complete targets (including carried decisions) without keeping every giant's ledger.
-    # Redact against a fixed population on both cutoff rounds, even when the sample changes.
-    frozen_ids: set[str] | None = set() if draw["study"] == "cutoff" and fresh else None
-    for block in sorted(blocks if frozen_ids is not None else required):
+    # Check complete targets without keeping every giant's ledger.
+    for block in sorted(required):
         view = ledger.for_block(block)
         if any(not view.eligibility(sid).fit_ok for sid in required[block]):
             raise ValueError("Ineligible drawn evidence. Rebuild the frame before judging")
-        if frozen_ids is not None:
-            frozen_ids.update(view.rows)
-            frozen_ids.update(m["corpus_paper_id"] for m in view.rows.values())
     rng = Random(draw["seed"])
     controls = []
     if fresh:
         same, different, hard = _control_counts(fresh)
-        if spent + fresh + same + different + hard > protocol["max_items"]:
+        if fresh + same + different + hard > protocol["max_items"]:
             raise ValueError("The predeclared study budget is exhausted")
         if draw["study"] in {"cutoff", "linker"}:
             max_shown = draw["design"]["max_shown"]
@@ -160,20 +119,13 @@ def package(args: argparse.Namespace, ledger: IdentityLedger) -> Row:
         )
         chosen.extend(controls)
     rng.shuffle(chosen)
-    count = {
-        "decisions": len(draw["decisions"]),
-        "new_items": fresh,
-        "carried_decisions": len(carried),
-        "controls": len(controls),
-        "items_used": spent + len(chosen),
-    }
+    count = {"decisions": len(draw["decisions"]), "new_items": fresh, "controls": len(controls)}
     study = {
         **count,
         "draw_sha256": sha256_file(args.draw),
-        "protocol_sha256": protocol_sha,
+        "protocol_sha256": sha256_file(args.protocol),
         "families": families,
         "control_pool_sha256": sha256_file(args.controls) if fresh else None,
-        "carried": carried,
     }
     publish_package(
         chosen,
@@ -182,7 +134,7 @@ def package(args: argparse.Namespace, ledger: IdentityLedger) -> Row:
         key_path=args.key,
         ledger=ledger,
         study=study,
-        frozen_ids=frozen_ids,
+        frozen_ids=None,
     )
     return count
 
@@ -265,7 +217,17 @@ def _freeze(args: argparse.Namespace, key: Row) -> tuple[dict[int, Row], list[di
     return records, votes, archive
 
 
-def _check_controls(records: Mapping[int, Row], votes: list[dict[int, str]], outcomes: dict[int, str]) -> Row:
+def _outcome(first: str, second: str, any_committed: bool) -> str:
+    """Paired studies need agreement. A cutoff label needs one committed judge and no opposing one."""
+    committed = {first, second} - {"cannot_tell"}
+    if len(committed) == 2:
+        return "conflict" if any_committed else "undecided"
+    if committed and (any_committed or first == second):
+        return committed.pop()
+    return "undecided"
+
+
+def _check_controls(records: Mapping[int, Row], votes: list[dict[int, str]], any_committed: bool) -> Row:
     by_gold = {label: [i for i, r in records.items() if r["gold_verdict"] == label] for label in ("same", "different")}
     same, different = by_gold["same"], by_gold["different"]
     if (
@@ -276,17 +238,27 @@ def _check_controls(records: Mapping[int, Row], votes: list[dict[int, str]], out
     ):
         raise ValueError("Insufficient planted controls or missing hard negatives")
     individual = [sum(v[i] == "different" for i in different) for v in votes]
-    agree_diff = sum(outcomes[i] == "different" for i in different)
-    agree_same = sum(outcomes[i] == "same" for i in same)
+    agree_diff = sum(all(v[i] == "different" for v in votes) for i in different)
+    agree_same = sum(all(v[i] == "same" for v in votes) for i in same)
+    # A lone committed answer becomes a cutoff label, so each judge's own wrong answers count there.
+    wrong = [
+        {"same": sum(v[i] == "different" for i in same), "different": sum(v[i] == "same" for i in different)}
+        for v in votes
+    ]
     return {
         "same": len(same),
         "different": len(different),
         "different_correct": individual,
+        "committed_wrong": wrong,
         "consensus_same": agree_same,
         "consensus_different": agree_diff,
         "passed": min(individual) * 100 >= 80 * len(different)
         and agree_diff * 100 >= 70 * len(different)
-        and agree_same * 100 >= 85 * len(same),
+        and agree_same * 100 >= 85 * len(same)
+        and (
+            not any_committed
+            or all(w["same"] * 10 <= len(same) and w["different"] * 10 <= len(different) for w in wrong)
+        ),
     }
 
 
@@ -306,41 +278,25 @@ def score(args: argparse.Namespace) -> Row:
         "study": draw["study"],
         "role": draw["role"],
         "ledger": key["ledger"],
-        "items_used": study["items_used"],
         "protocol_sha256": study["protocol_sha256"],
     }
     write_fresh_json(args.output_dir / "frozen.json", provenance, private=True)
     first, second = votes
-    outcomes = {i: v if v == second[i] and v != "cannot_tell" else "undecided" for i, v in first.items()}
+    any_committed = draw["study"] == "cutoff"
+    outcomes = {i: _outcome(v, second[i], any_committed) for i, v in first.items()}
     if records:
-        checks = _check_controls(records, votes, outcomes)
+        checks = _check_controls(records, votes, any_committed)
         provenance["controls"] = checks
         if not checks["passed"]:
             return {**provenance, "status": "hold", "reason": "failed_controls"}
-    rows = [{**row, "votes": dict(study["carried"].get(str(i), {}))} for i, row in enumerate(draw["decisions"])]
+    rows: list[Row] = [{**row, "votes": {}} for row in draw["decisions"]]
     for number, record in records.items():
         if record["gold_verdict"] is None:
             rows[record["decision"]]["votes"][record["arm"]] = outcomes[number]
     if any(row["votes"].keys() != row["targets"].keys() for row in rows):
         raise ValueError("Missing paired answers")
     if draw["study"] == "cutoff":
-        provenance.update(
-            {
-                k: draw[k]
-                for k in (
-                    "model_manifest_sha256",
-                    "calibration_sha256",
-                    "eps",
-                    "round",
-                    "frame_sha256",
-                    "request_sha256",
-                    "design_sha256",
-                    "grid",
-                )
-            }
-        )
-        provenance["previous_sha256"] = draw.get("previous_sha256")
-        provenance["verified_votes"] = {_evidence(row): row["votes"] for row in rows}
+        provenance.update(model_manifest_sha256=draw["model_manifest_sha256"], eps=draw["eps"])
         return {**provenance, **cutoff_report(draw, rows)}
     return {**provenance, **paired_report(draw, rows)}
 
@@ -355,7 +311,6 @@ def main(argv: list[str] | None = None) -> None:
             cmd.add_argument("--" + name, type=Path, required=True)
     for name in ("identity-evidence", "block-role-assignments", "protocol", "controls", "orcid-cache"):
         build.add_argument("--" + name, type=Path, required=True)
-    build.add_argument("--previous", type=Path)
     evaluate.add_argument("--packet", type=Path, required=True)
     for name in ("judge", "medium"):
         evaluate.add_argument("--" + name, action="append", nargs=2, metavar=("FAMILY", "JSONL"), default=[])

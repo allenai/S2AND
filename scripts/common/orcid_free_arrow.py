@@ -11,6 +11,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.ipc as ipc
 
+from s2and._atomic_io import rename_with_retry
 from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset, arrow_block_name
 
@@ -80,9 +81,7 @@ def write_orcid_free_dataset(source_dir: Path, target_dir: Path, *, name_counts_
         reader = ipc.open_file(source)
         schema = reader.schema
         scrub_indices = [
-            idx
-            for col in ("author_orcid", "source_author_ids")
-            if (idx := schema.get_field_index(col)) >= 0
+            idx for col in ("author_orcid", "source_author_ids") if (idx := schema.get_field_index(col)) >= 0
         ]
         with signatures_path.open("wb") as sink, ipc.new_file(sink, schema) as writer:
             # Keep the batch layout so only the stripped identifier columns differ.
@@ -98,7 +97,7 @@ def write_orcid_free_dataset(source_dir: Path, target_dir: Path, *, name_counts_
     paths["signatures"] = signatures_path
     paths["signatures_batch_index"] = index_path
     write_arrow_artifact_manifest(build_arrow_artifact_manifest(paths, target_dir), target_dir)
-    with pa.memory_map(str(signatures_path), "r") as written:
+    with pa.OSFile(str(signatures_path), "r") as written:
         table = ipc.open_file(written).read_all()
         keeps_rows_without_orcids = table.num_rows == rows and all(
             col not in table.column_names or table[col].null_count == rows
@@ -108,5 +107,5 @@ def write_orcid_free_dataset(source_dir: Path, target_dir: Path, *, name_counts_
     if not keeps_rows_without_orcids:
         raise ValueError(f"ORCID-free dataset copy kept ORCID values or lost rows: {target_dir}")
     (target_dir / marker_name).write_text(source_digest + "\n", encoding="utf-8", newline="\n")
-    target_dir.rename(final_dir)
+    rename_with_retry(target_dir, final_dir)
     return final_dir

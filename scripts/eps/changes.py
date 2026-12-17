@@ -13,6 +13,7 @@ from scripts.common.block_roles import BANDS, size_band
 
 PAIR_LIMIT = 5000
 MIN_FRAGMENT = 20
+GOLD_JOIN_LIMIT = 100
 Assignments = dict[str, dict[str, str]]
 
 
@@ -93,12 +94,19 @@ def census(
                         heapq.heappush(largest, item)
                     elif pairs > largest[0][0]:
                         heapq.heapreplace(largest, item)
-            if not profile.flagged:
+            # Reuse the ordinary pair counter on just the labeled mentions, including
+            # the pieces that did not reach the individual event threshold.
+            scored = _Cell()
+            if labels:
+                scored.add(profile, labels, labels.keys(), include_flagged=True)
+            harm = scored.different if joins else scored.same
+            # A join of distinct Gold authors needs the same review below the size threshold.
+            if not profile.flagged and not (joins and harm >= GOLD_JOIN_LIMIT):
                 continue
             pieces = [apart[block][part[0]] for part in profile.fragments]
             sizes = list(map(len, profile.fragments))
             events = large[start:]
-            if not events:
+            if profile.flagged and not events:
                 identities_all = sorted({labels[sid] for part in profile.fragments for sid in part if sid in labels})
                 snowballs.append(
                     {
@@ -112,10 +120,6 @@ def census(
                         "gold_orcids": identities_all,
                     }
                 )
-            # Reuse the ordinary pair counter on just the labeled mentions, including
-            # the pieces that did not reach the individual event threshold.
-            scored = _Cell()
-            scored.add(profile, labels, labels.keys(), include_flagged=True)
             listed = {piece for event in events for piece in event["fragments"]}
             reviews[block, profile.cluster] = {
                 "block": block,
@@ -126,7 +130,7 @@ def census(
                 "events": [],
                 "unlisted_fragments": len(pieces) - len(listed) if events else 0,
                 "unlisted_pairs": profile.pairs - sum(e["new_pairs"] for e in events) if events else 0,
-                "gold_harm_pairs": scored.different if joins else scored.same,
+                "gold_harm_pairs": harm,
                 "shareable_titles": (
                     [sum(s in shareable_titles[block] for s in part) for part in profile.fragments]
                     if shareable_titles is not None

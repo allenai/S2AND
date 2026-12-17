@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import io
 import json
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -213,6 +215,26 @@ def test_profile_reviews_group_events_without_losing_small_fragments_or_crossing
     assert joins[0]["unlisted_pairs"] == 25 * 22 + 10 * (270 + 25 + 22)
     assert joins[0]["shareable_titles"] == [1, 1, 0, 0]
     assert report["split_profiles"][0]["gold_harm_pairs"] == 1
+
+
+def test_card_prints_to_a_redirected_windows_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", stream)
+    compare._emit("| Δ Author F1 | B³ |")
+    assert stream.buffer.getvalue().decode() == "| Δ Author F1 | B³ |\n"
+
+
+def test_small_join_of_distinct_gold_authors_is_reviewed() -> None:
+    # 30 x 10 new pairs stay far below the size threshold. Only the Gold conflict queues the review.
+    parts = _block("s", [30, 10])
+    merged = dict.fromkeys(parts, "one")
+    gold = {sid: "first" if sid.startswith("s0") else "second" for sid in parts}
+    report = compare.compare({"a": merged, "b": merged}, {"a": parts, "b": parts}, {"a": gold})
+    assert not report["large_joins"]
+    [case] = report["join_profiles"]
+    assert (case["block"], case["gold_harm_pairs"], case["events"]) == ("a", 300, [])
+    # The reverse comparison splits one Gold author, which the blind study covers instead.
+    assert not compare.compare({"a": parts}, {"a": merged}, {"a": dict.fromkeys(parts, "first")})["split_profiles"]
 
 
 def test_title_coverage_requires_both_permission_and_a_nonempty_title(tmp_path: Path) -> None:

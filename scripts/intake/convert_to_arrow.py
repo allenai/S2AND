@@ -29,7 +29,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from s2and._atomic_io import exclusive_file_lock  # noqa: E402
+from s2and._atomic_io import exclusive_file_lock, rename_with_retry  # noqa: E402
 from s2and.arrow_inputs import (  # noqa: E402
     ArrowDataset,
     build_arrow_artifact_manifest,
@@ -784,7 +784,7 @@ def _swap_into_place(staging: Path, output_dir: Path) -> Path | None:
     points at the new output (or to put back with ``_restore_previous_output``); None if there was none.
     """
     if not output_dir.exists():
-        staging.replace(output_dir)
+        rename_with_retry(staging, output_dir)
         return None
     backup = Path(tempfile.mkdtemp(dir=output_dir.parent, prefix=f".{output_dir.name}.previous-"))
     backup.rmdir()

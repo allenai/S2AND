@@ -20,7 +20,7 @@ from s2and.model_pairwise import lightgbm_booster
 from s2and.name_counts_index import NameCountsIndex
 from s2and.name_tuple_artifact import NameTupleArtifact
 from s2and.orcid_prefix_counts import ORCID_PREFIX_DATA_FILENAME, LoadedOrcidPrefixCounts
-from scripts.pairwise import release_pairwise, train_pairwise
+from scripts.pairwise import production_supervision, release_pairwise, train_pairwise
 from tests.fixture_templates import copy_template
 from tests.helpers import pairwise_training_args as _args
 
@@ -35,12 +35,28 @@ def test_documented_pairwise_refit_uses_the_released_recipe(document: str) -> No
         r"python (?:-m scripts\.pairwise\.train_pairwise|scripts/pairwise/train_pairwise\.py) (.+)", text
     )
     assert commands
-    variables = {"$N": "1", "$MODEL_SEED": "101", "$FIT_POOL_EPS": "0.44", "$MODEL_EPS": "0.51"}
+    variables = {
+        "$N": "1",
+        "$MODEL_SEED": "101",
+        "$FIT_POOL_EPS": "0.44",
+        "$MODEL_EPS": "0.51",
+        "$EXTRA_REPEAT": "1",
+        "$SUPERVISION_SEED": "20261214",
+    }
     for command in commands:
         flags = [variables.get(part, part) for part in shlex.split(command)]
         args = train_pairwise.build_parser().parse_args(flags)
         assert (args.random_seed, args.train_pairs_size, args.validation_pairs_size) == (1111, 100000, 10000)
         assert args.model_seed == (101 if document == "docs/release.md" else None)
+    if document == "docs/release.md":
+        sup_commands = re.findall(r"python -m scripts\.pairwise\.production_supervision (.+)", text)
+        assert sup_commands
+        for command in sup_commands:
+            flags = [variables.get(part, part) for part in shlex.split(command)]
+            sup_args = production_supervision.build_parser().parse_args(flags)
+            assert sup_args.cases_parquet and sup_args.case_links_parquet
+            assert sup_args.block_roles_json and sup_args.identity_evidence
+            assert sup_args.allowed_sources
     calibrations = re.findall(r"python -m scripts\.pairwise\.release_pairwise (calibrate-eps .+)", text)
     assert calibrations
     for command in calibrations:
@@ -478,6 +494,51 @@ def test_extra_main_train_appends_only_to_main_leaving_nameless_untouched(
     assert synthetic_fit["config"]["extra_main_train"]["nameless_untouched"] is True
     assert lightgbm_booster(synthetic_fit["clusterer"].nameless_classifier).model_to_string() == base_nameless_model
     assert lightgbm_booster(synthetic_fit["clusterer"].classifier).model_to_string() != base_main_model
+
+    # Row replication matches a manually tiled extra_main_train bundle byte-for-byte.
+    tiled_manifest = write_extra_main_train_bundle(
+        tmp_path / "extra_tiled",
+        np.tile(extra_x, (3, 1)),
+        np.tile(extra_y, 3),
+        name_counts_manifest_sha256="d" * 64,
+        sources={"B_sparse_gold": {"rows": 72}},
+    )
+    tiled_args = _args(
+        tmp_path,
+        output_dir=tmp_path / "tiled_out",
+        model_plan=plan_path,
+        fixed_parameters=recipe_file,
+        model_seed=42,
+        n_jobs=1,
+        extra_main_train=tiled_manifest,
+    )
+    train_pairwise.train_pairwise_bundle(tiled_args)
+    tiled_main_model = lightgbm_booster(synthetic_fit["clusterer"].classifier).model_to_string()
+
+    repeat_args = _args(
+        tmp_path,
+        output_dir=tmp_path / "repeat_out",
+        model_plan=plan_path,
+        fixed_parameters=recipe_file,
+        model_seed=42,
+        n_jobs=1,
+        extra_main_train=extra_manifest,
+        extra_main_train_repeat=3,
+    )
+    repeat_summary = train_pairwise.train_pairwise_bundle(repeat_args)["training_summary"]
+    assert repeat_summary["main_train_rows"] == base_summary["main_train_rows"] + 72
+    assert repeat_summary["nameless_train_rows"] == base_summary["nameless_train_rows"]
+    assert lightgbm_booster(synthetic_fit["clusterer"].nameless_classifier).model_to_string() == base_nameless_model
+    assert lightgbm_booster(synthetic_fit["clusterer"].classifier).model_to_string() == tiled_main_model
+
+    with pytest.raises(SystemExit):
+        train_pairwise._preflight_pairwise(
+            _args(tmp_path, output_dir=tmp_path / "bad_rep0", model_plan=plan_path, extra_main_train_repeat=0)
+        )
+    with pytest.raises(SystemExit):
+        train_pairwise._preflight_pairwise(
+            _args(tmp_path, output_dir=tmp_path / "bad_rep3", model_plan=plan_path, extra_main_train_repeat=3)
+        )
 
     # Mismatched name_counts_manifest_sha256 must be rejected before featurization.
     bad_manifest = write_extra_main_train_bundle(

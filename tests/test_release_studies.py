@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from argparse import Namespace
-from itertools import combinations
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -74,91 +73,77 @@ def test_paired_block_weights_keep_agreements_and_hold_missing_views() -> None:
     assert scoring.paired_report(design, rows)["status"] == "stop"
 
 
-def test_isotonic_uses_inclusion_probabilities_and_supported_scores(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(scoring, "DRAWS", 100)
-    design = {"score_edges": [0.5], "seed": 5, "min_blocks": 2, "min_labels": 3, "min_band": 2}
-    rows = [
-        {"block": b, "score": x, "inclusion_probability": p, "votes": {"choice": v}}
-        for b in ("a", "b")
-        for x, p, v in ((0.2, 0.1, "same"), (0.3, 1.0, "different"), (0.8, 1.0, "same"))
+def _judged(rates: dict[float, float], *, per_score: int = 20) -> list[dict[str, Any]]:
+    """Give each score the stated share of "same" answers, spread evenly over three blocks."""
+    return [
+        {"block": "abc"[i % 3], "score": score, "votes": {"choice": "same" if i < rate * per_score else "different"}}
+        for score, rate in rates.items()
+        for i in range(per_score)
     ]
-    report = scoring._curve(rows, design, "primary")
-    assert report["cutoff"] == 0.2
-    assert report["curve"][0]["correctness"] == pytest.approx(10 / 11)
-    assert scoring._curve(rows, {**design, "min_blocks": 3}, "primary")["cutoff"] is None
-    for row in rows:
-        row["votes"] = {"choice": "undecided"}
-    assert scoring._curve(rows, design, "primary")["cutoff"] is None
 
 
-def test_cutoff_warns_about_sparse_tail_without_identifying_blocks_or_changing_the_gate(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_cutoff_fits_committed_answers_and_holds_without_a_supported_crossing(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(scoring, "DRAWS", 20)
-    design = {"score_edges": [0.5], "seed": 5, "min_blocks": 2, "min_labels": 3, "min_band": 2}
-    rows = [
-        {"view": v, "block": b, "score": x, "inclusion_probability": 1.0, "votes": {"choice": verdict}}
-        for v in ("full", "initial_only")
-        for b, x, verdict in (
-            ("private-a", 0.6, "different"),
-            ("private-b", 0.7, "different"),
-            ("private-a", 0.9, "same"),
+    monkeypatch.setattr(scoring, "DRAWS", 50)
+    design = {"seed": 5, "min_blocks": 2, "min_near": 30}
+    rising = {0.5: 0.2, 0.6: 0.4, 0.7: 0.6, 0.8: 0.8, 0.9: 0.9, 0.95: 0.95}
+    rows = _judged(rising)
+    fit = scoring._cutoff(rows, design)
+    assert 0.75 < fit["cutoff"] < 0.85 and fit["interval95"][0] <= fit["cutoff"] <= fit["interval95"][1]
+    # Answers without a committed, unopposed judge never move the fit. Only the bounds use them.
+    unknown = [{"block": "a", "score": 0.85, "votes": {"choice": v}} for v in ("undecided", "conflict") * 10]
+    mixed = scoring._cutoff(rows + unknown, design)
+    assert mixed["cutoff"] == fit["cutoff"] and (mixed["undecided"], mixed["conflict"]) == (10, 10)
+    assert mixed["missing_bounds"]["all_same"] < fit["cutoff"] < mixed["missing_bounds"]["all_different"]
+    for unsupported in (
+        _judged({0.5: 1.0, 0.9: 1.0}),  # One class.
+        _judged({0.5: 0.0, 0.9: 1.0}),  # Separated answers have no finite slope.
+        _judged({0.5: 0.6, 0.9: 0.4}),  # Correctness falls with the score.
+        _judged({0.5: 0.1, 0.6: 0.2, 0.7: 0.3}),  # The crossing lies above every judged score.
+    ):
+        assert scoring._cutoff(unsupported, design)["cutoff"] is None
+    assert scoring._cutoff(rows, {**design, "min_near": 100})["cutoff"] is None
+    assert scoring._cutoff([{**r, "block": "a"} for r in rows], design)["cutoff"] is None
+    views = [{**r, "view": v} for v in scoring.VIEWS for r in rows]
+    assert scoring.cutoff_report({"design": design}, views)["status"] == "ready"
+    assert scoring.cutoff_report({"design": design}, views[: len(rows)])["status"] == "hold"
+
+
+def test_one_committed_judge_labels_a_cutoff_answer_but_never_a_paired_one() -> None:
+    assert study._outcome("same", "cannot_tell", True) == "same"
+    assert study._outcome("same", "cannot_tell", False) == "undecided"
+    assert study._outcome("same", "different", True) == "conflict"
+    assert study._outcome("different", "different", False) == "different"
+    assert study._outcome("cannot_tell", "cannot_tell", True) == "undecided"
+
+
+def test_cutoff_controls_also_limit_each_judges_own_wrong_answers() -> None:
+    records = {
+        i: {"gold_verdict": gold, "stratum": stratum}
+        for i, (gold, stratum) in enumerate(
+            [("same", "control_same")] * 10
+            + [("different", "control_different_same_name")] * 10
+            + [(None, "full/1")] * 140
         )
-    ]
-    result = scoring.cutoff_report({"design": design}, rows)
-    assert result["status"] == "ready" and result["cutoffs"]["full"] == 0.9
-    assert "full" in caplog.text and "private-" not in caplog.text
-    caplog.clear()
-    for row in rows:
-        row["votes"] = {"choice": "same"}
-    assert scoring.cutoff_report({"design": design}, rows)["status"] == "ready"
-    assert not caplog.text
+    }
+    right = {i: r["gold_verdict"] or "same" for i, r in records.items()}
+    careless = {**right, 10: "same", 11: "same"}
+    # Two wrong answers out of ten still satisfy the shared limits for paired studies.
+    assert study._check_controls(records, [right, careless], False)["passed"]
+    assert not study._check_controls(records, [right, careless], True)["passed"]
+    assert study._check_controls(records, [right, right], True)["passed"]
 
 
-def test_sample_precedes_reuse_and_second_changed_frame_holds() -> None:
+def test_band_sample_records_inclusion_probability() -> None:
     design = {"seed": 42, "per_band": 2, "score_edges": [0.5], "max_shown": 1}
-
-    def sample(n: int, changed: str | None = None) -> dict[str, Any]:
-        report = {
-            "study": "cutoff",
-            "role": "gate_thresh",
-            "cells": {},
-            "decisions": [],
-            "ledger": {},
-            "request_sha256": "same",
-            "design_sha256": "same",
-            "grid": [0.4, 0.5],
-        }
-        choices = [
-            {
-                **draw._decision("a ross", str(i), "full", {"choice": ["one", "two"]}, design),
-                "stratum": "full/0",
-                "score": 0.33 if str(i) == changed else 0.3,
-            }
-            for i in range(n)
-        ]
-        draw._sample(iter(choices), report, design)
-        return report
-
-    old = sample(4)
-    first = {**old, "round": 1, "status": "ready"}
-    unchanged = sample(4)
-    draw._check_frame(unchanged, first)
-    assert unchanged["status"] == "stable"
-    # Unsampled changes also invalidate the frame. Alter evidence that the draw did not include.
-    unsampled = next(str(i) for i in range(4) if str(i) not in {d["query_signature_id"] for d in old["decisions"]})
-    shifted = sample(4, changed=unsampled)
-    draw._check_frame(shifted, first)
-    assert shifted["decisions"] == old["decisions"] and shifted["status"] == "draw"
-    new = sample(5)
-    draw._check_frame(new, first)
-    assert new["status"] == "draw" and new["changed_views"] == ["full"]
-    before, after = ({study._evidence(r) for r in d["decisions"]} for d in (old, new))
-    assert before & after
-    assert all(r["inclusion_probability"] == 0.4 for r in new["decisions"])
-    changed = sample(6)
-    draw._check_frame(changed, {**new, "status": "ready"})
-    assert changed["status"] == "hold"
+    report: dict[str, Any] = {"study": "cutoff", "cells": {}, "decisions": []}
+    choices = [
+        {**draw._decision("a ross", str(i), "full", {"choice": ["one", "two"]}, design), "stratum": "full/0"}
+        for i in range(5)
+    ]
+    draw._sample(iter(choices), report, design)
+    assert [r["inclusion_probability"] for r in report["decisions"]] == [0.4, 0.4]
     assert draw._allocate({"a": 80, "b": 4, "c": 1}, 15, 4) == {"a": 10, "b": 4, "c": 1}
 
 
@@ -194,7 +179,6 @@ def test_marginal_review_preserves_multipaper_controls(
         controls=pool,
         output_dir=tmp_path / "blind",
         key=tmp_path / "key.json",
-        previous=None,
     )
     with pytest.raises(ValueError):
         study.package(args, ledger)
@@ -229,26 +213,20 @@ def test_blind_package_retries_controls_and_wrong_role(
     data = draw_changes(candidate, incumbent, {block: gold}, {block: set(ids)}, seed=42)
     data.update(ledger.bindings)
     path = _json(tmp_path / "draw.json", data)
-    cache = tmp_path / "cache"
-    cache.mkdir()
-    for i, oid in enumerate(sorted(set(gold.values()))):
-        _json(cache / f"{oid}.json", {"status": 200, "person": {"name": {"given-names": {"value": f"Alex {i}"}}}})
-    controls = tmp_path / "pool.parquet"
-    pq.write_table(
-        pa.Table.from_pylist(
-            [{"block": block, "query_signature_id": a, "target_signature_ids": [b]} for a, b in combinations(gold, 2)]
-        ),
-        controls,
-    )
+    # The builder supplies both control inputs from the role's own Gold groups and bylines.
+    built = tmp_path / "controls"
+    assert controls.build(ledger, data["role"], built)["identities"] == len(set(gold.values()))
+    # These bylines carry only the shared initial. Spell out one name so ordinary negatives exist.
+    record = built / "orcid-cache" / f"{gold['13-0']}.json"
+    _json(record, json.loads(record.read_bytes()) | {"person": {"name": {"given-names": {"value": "Gerd"}}}})
     protocol = _json(tmp_path / "protocol.json", {"study_id": "dev", "families": ["first", "other"], "max_items": 100})
     args = Namespace(
         draw=path,
         protocol=protocol,
-        orcid_cache=cache,
-        controls=controls,
+        orcid_cache=built / "orcid-cache",
+        controls=built / "controls.parquet",
         output_dir=tmp_path / "blind",
         key=tmp_path / "key.json",
-        previous=None,
     )
     _json(path, {**data, "role": "final_test"})
     with pytest.raises(ValueError):
@@ -263,7 +241,7 @@ def test_blind_package_retries_controls_and_wrong_role(
     with pytest.raises(ValueError):
         study.package(Namespace(**(vars(args) | {"key": args.output_dir / "key.json"})), ledger)
     counts = study.package(args, ledger)
-    assert counts["new_items"] == len(data["decisions"]) and counts["carried_decisions"] == 0
+    assert counts["new_items"] == len(data["decisions"])
     key = json.loads(args.key.read_bytes())
     body = (args.output_dir / "package.md").read_text(encoding="utf-8")
     assert {p.name for p in args.output_dir.iterdir()} == {"package.md"}
@@ -533,7 +511,9 @@ def test_paired_capture_uses_common_seeds_and_rejects_one_sided_attachments(
     block, ledger = packet_inputs
     design = _json(tmp_path / "design.json", {"max_shown": 5, "per_view": 10, "floor": 2, "seed": 42})
 
-    def replay(arm: str, *, skip: bool = False, seeds: str = "same", target: list[int] | None = None) -> Path:
+    def replay(
+        arm: str, *, skip: bool = False, seeds: str = "same", target: list[int] | None = None, **extra: Any
+    ) -> Path:
         root = tmp_path / arm
         (root / "attachments").mkdir(parents=True, exist_ok=True)
 
@@ -571,6 +551,7 @@ def test_paired_capture_uses_common_seeds_and_rejects_one_sided_attachments(
                 "arrivals_sha256": "shared",
                 "requests_per_block": 3,
                 "batching_threshold": 5,
+                **extra,
                 "blocks": {
                     block: {
                         "path": "all.parquet",
@@ -599,6 +580,13 @@ def test_paired_capture_uses_common_seeds_and_rejects_one_sided_attachments(
         assert not filtered["decisions"]
         [warning] = filtered["warnings"]
         assert "full" in warning and "1/1" in warning and block not in warning
+    # A development replay at a borrowed EPS or with unreviewed cutoffs stays a diagnostic.
+    for extra in ({"calibration_sha256": "sweep"}, {"provisional_cutoffs": True}):
+        replay("candidate", **extra)
+        paired_replays(ledger, "dev_test", args.candidate, args.incumbent, diagnostic=True)
+        with pytest.raises(ValueError):
+            draw.draw(args, ledger)
+    replay("candidate")
     replay("incumbent", skip=True)
     unmatched = draw.draw(args, ledger)
     assert unmatched["status"] == "hold" and unmatched["unpaired"][0]["only"] == "candidate"
@@ -626,53 +614,41 @@ def test_paired_capture_uses_common_seeds_and_rejects_one_sided_attachments(
         draw.draw(args, ledger)
 
 
-def test_gate_action_alone_is_stable_and_redraw_retains_only_identical_evidence(
+def test_cutoff_draw_follows_the_sweep_and_can_take_both_views_from_the_simulation(
     packet_inputs: tuple[str, IdentityLedger], tmp_path: Path
 ) -> None:
     from s2and._sha256 import sha256_file
-    from scripts.common.stage0_invariants import PROVISIONAL_CUTOFFS_MARKER
     from scripts.judging.decision_capture import _SCHEMA
 
     block, ledger = packet_inputs
     model = tmp_path / "model"
     model.mkdir()
     sha = sha256_file(_json(model / "manifest.json", {}))
-    marker = _json(model / PROVISIONAL_CUTOFFS_MARKER, {})
     design = _json(
         tmp_path / "design.json",
-        {
-            "max_shown": 1,
-            "per_band": 2,
-            "min_labels": 2,
-            "min_blocks": 2,
-            "min_band": 1,
-            "seed": 7,
-            "score_edges": [0.5],
-        },
+        {"max_shown": 1, "per_band": 2, "min_near": 1, "min_blocks": 2, "seed": 7, "score_edges": [0.5]},
     )
-    calibration = _json(
-        tmp_path / "cal.json",
-        {
-            "model_manifest_sha256": sha,
-            "role": "eps_cal",
-            "screen": False,
-            "selected_eps": 0.4,
-            "curve": [{"eps": 0.4}, {"eps": 0.6}],
-        },
-    )
+    selection = {
+        "model_manifest_sha256": sha,
+        "role": "eps_cal",
+        "screen": False,
+        "selected_eps": 0.4,
+        "curve": [{"eps": 0.4}, {"eps": 0.6}],
+    }
+    calibration = _json(tmp_path / "cal.json", selection)
 
-    def capture(kind: str, *, action: str = "link", score: float = 0.6, max_year: int = 2026) -> Path:
-        view, sid = ("full", "21-0") if kind == "simulated" else ("initial_only", "22-0")
+    def capture(kind: str, queries: dict[str, str]) -> Path:
         data = [
             {
                 "block": block,
                 "query_signature_id": sid,
                 "query_view": view,
                 "eps": 0.4,
-                "final_action": action,
+                "final_action": "link",
                 "candidate_signature_ids": ["11-0", "14-0"],
-                "chosen_probability": score,
+                "chosen_probability": 0.6,
             }
+            for sid, view in queries.items()
         ]
         path = tmp_path / f"{kind}.parquet"
         pq.write_table(pa.Table.from_pylist(data, schema=_SCHEMA), path)
@@ -684,24 +660,12 @@ def test_gate_action_alone_is_stable_and_redraw_retains_only_identical_evidence(
                 "model_manifest_sha256": sha,
                 "eps": 0.4,
                 "batching_threshold": 5,
-                "since": "start",
-                "until": "end",
-                "arrivals_sha256": "digest",
-                "requests_per_block": 1,
                 "recent_years": 1,
-                "max_year": max_year,
+                "max_year": 2026,
                 "orcid_hidden": True,
                 "kind": kind,
                 "calibration_sha256": sha256_file(calibration),
-                "blocks": {
-                    block: {
-                        "queries": [sid],
-                        "sha256": sha256_file(path),
-                        "path": path.name,
-                        "seed_sha256": "seeds",
-                        "binding": {"request_sha256": "input"},
-                    }
-                },
+                "blocks": {block: {"queries": sorted(queries), "sha256": sha256_file(path), "path": path.name}},
             },
         )
 
@@ -709,52 +673,19 @@ def test_gate_action_alone_is_stable_and_redraw_retains_only_identical_evidence(
         study="cutoff",
         design=design,
         model_path=model,
-        previous=None,
         calibration=calibration,
-        natural=capture("natural"),
-        simulated=capture("simulated"),
+        natural=capture("natural", {"22-0": "initial_only"}),
+        simulated=capture("simulated", {"21-0": "full", "22-0": "initial_only"}),
     )
     frame = draw.draw(args, ledger)
-    protocol = _json(tmp_path / "protocol.json", {"families": ["A", "B"], "max_items": 50, "study_id": "cutoff"})
-    verified = {study._evidence(row): {"choice": "same"} for row in frame["decisions"]}
-    args.previous = _json(
-        tmp_path / "ready.json",
-        {
-            **frame,
-            "ledger": ledger.bindings,
-            "status": "ready",
-            "verified_votes": verified,
-            "items_used": 14,
-            "protocol_sha256": sha256_file(protocol),
-        },
-    )
-    _json(marker, {"cutoff_study_sha256": sha256_file(args.previous)})
-    capture("simulated", max_year=2025)
+    assert frame["initial_only_source"] == "natural"
+    assert sorted(row["view"] for row in frame["decisions"]) == ["full", "initial_only"]
+    simulated_only = draw.draw(Namespace(**(vars(args) | {"natural": None})), ledger)
+    assert simulated_only["initial_only_source"] == "simulated"
+    assert sorted(row["view"] for row in simulated_only["decisions"]) == ["full", "initial_only"]
+    _json(calibration, {**selection, "selected_eps": 0.6})
     with pytest.raises(ValueError):
         draw.draw(args, ledger)
-    capture("simulated")
-    capture("natural", action="abstain")
-    assert draw.draw(args, ledger)["status"] == "stable"
-    capture("natural", action="abstain", score=0.3)
-    second = draw.draw(args, ledger)
-    assert second["changed_views"] == ["initial_only"] and second["round"] == 2
-    changed = second["decisions"][-1]
-    assert study._evidence(changed) in verified
-    assert study._evidence({**changed, "targets": {"choice": changed["shown"]["choice"]}}) not in verified
-    package = Namespace(
-        draw=_json(tmp_path / "draw.json", second),
-        previous=args.previous,
-        protocol=protocol,
-        key=tmp_path / "key.json",
-        output_dir=tmp_path / "blind",
-        controls=None,
-        orcid_cache=tmp_path / "cache",
-    )
-    counts = study.package(package, ledger)
-    assert counts["carried_decisions"] == 2 and counts["new_items"] == 0
-    _json(protocol, {"families": ["A", "C"], "max_items": 50, "study_id": "cutoff"})
-    with pytest.raises(ValueError):
-        study.package(package, ledger)
 
 
 def test_jsonl_is_line_based_and_flags_surname_rotation_after_url_removal(tmp_path: Path) -> None:

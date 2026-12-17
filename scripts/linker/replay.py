@@ -18,7 +18,7 @@ import pyarrow.dataset as ds
 import pyarrow.ipc as ipc
 import pyarrow.parquet as pq
 
-from s2and._atomic_io import write_fresh_json
+from s2and._atomic_io import rename_with_retry, write_fresh_json
 from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
 from s2and.arrow_tables import read_cluster_seeds_arrow
@@ -116,7 +116,8 @@ def _production_seeds(
         tables = extract_request_tables(bundle, Path(tmp), ("signatures", "cluster_seeds"))
         components = read_cluster_seeds_arrow(Path(tables["cluster_seeds"]))
         incremental = {}
-        with pa.memory_map(tables["signatures"], "r") as source:
+        # A mapped table can outlive this block and stop Windows from deleting the temporary files.
+        with pa.OSFile(tables["signatures"], "rb") as source:
             reader = ipc.open_file(source)
             for index in range(reader.num_record_batches):
                 rows = reader.get_batch(index).select(["signature_id", "paper_id", "author_position", "author_block"])
@@ -265,15 +266,29 @@ def replay(args: argparse.Namespace, ledger: IdentityLedger) -> dict[str, Any]:
             raise ValueError("The gate replay requires calibration of this production model on the frozen ledger")
         eps = result["selected_eps"]
     else:
-        if args.calibration or args.recent_years or (args.model_path / PROVISIONAL_CUTOFFS_MARKER).exists():
-            raise ValueError("Use only natural arrivals with a frozen model at its own EPS on evaluation roles")
-        eps = read_json_object(args.model_path / "clusterer.json")["cluster_model"]["eps"]
+        if args.role == "final_test" and (
+            args.calibration or args.recent_years or (args.model_path / PROVISIONAL_CUTOFFS_MARKER).exists()
+        ):
+            raise ValueError("Use only natural arrivals with a frozen reviewed model at its own EPS on final_test")
+        if args.calibration is not None:
+            result = read_json_object(args.calibration)
+            if (
+                result["role"] != "eps_cal"
+                or result["model_manifest_sha256"] != model_sha
+                or result["batching_threshold"] != threshold
+                or any(result.get(k) != v for k, v in ledger.bindings.items())
+            ):
+                raise ValueError("The replay calibration must match this production model and frozen ledger")
+            eps = result["selected_eps"]
+        else:
+            eps = read_json_object(args.model_path / "clusterer.json")["cluster_model"]["eps"]
     binding = {
         **ledger.bindings,
         "role": args.role,
         "eps": eps,
         "model_manifest_sha256": model_sha,
         "calibration_sha256": sha256_file(args.calibration) if args.calibration else None,
+        "provisional_cutoffs": (args.model_path / PROVISIONAL_CUTOFFS_MARKER).exists(),
         "orcid_hidden": True,
         "batching_threshold": threshold,
         "feature_contract_version": read_json_object(args.model_path / "manifest.json")["feature_contract_version"],
@@ -376,6 +391,8 @@ def replay(args: argparse.Namespace, ledger: IdentityLedger) -> dict[str, Any]:
                     seeds = {sid: str(cid) for cid, members in clusters.items() for sid in members}
                     if seeds.keys() != set(older) or sum(map(len, clusters.values())) != len(older):
                         raise ValueError(f"Simulated seed coverage differs for {block!r}")
+                if not requests and args.shipped_python:
+                    raise ValueError("Simulated --recent-years replay is not supported with --shipped-python")
                 with tempfile.TemporaryDirectory(dir=root) as temporary:
                     staging = Path(temporary)
                     record = _replay_block(
@@ -383,7 +400,7 @@ def replay(args: argparse.Namespace, ledger: IdentityLedger) -> dict[str, Any]:
                     )
                     record.update(binding=local, counts=stats)
                     write_fresh_json(staging / "receipt.json", record, private=True)
-                    staging.rename(target)
+                    rename_with_retry(staging, target)
         records[block] = {**record, "path": (Path(name) / record["path"]).as_posix()}
     report = {**binding, "blocks": records}
     write_fresh_json(root / "replay.json", report, private=True)

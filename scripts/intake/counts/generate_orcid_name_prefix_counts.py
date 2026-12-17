@@ -14,7 +14,7 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any
 
-from s2and._atomic_io import exclusive_file_lock, fsync_directory
+from s2and._atomic_io import exclusive_file_lock, fsync_directory, rename_with_retry
 from s2and.name_tuple_artifact import NameTupleArtifact, load_packaged_name_tuple_artifact
 from s2and.orcid_prefix_counts import (
     ORCID_PREFIX_DATA_FILENAME,
@@ -326,7 +326,7 @@ def _publish(
         with exclusive_file_lock(lock_path):
             if output_dir.exists():
                 raise FileExistsError(f"publication target already exists: {output_dir}")
-            staging_dir.rename(output_dir)
+            rename_with_retry(staging_dir, output_dir)
         fsync_directory(output_parent)
         return loaded
     finally:

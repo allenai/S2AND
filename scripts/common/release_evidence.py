@@ -80,6 +80,9 @@ def paired_replays(
         return left, right, {}
     for data in (left, right):
         _require_replay(data, ledger, role, "natural")
+        # A borrowed EPS or unreviewed cutoffs describe a model that will never ship as replayed.
+        if not diagnostic and (data.get("calibration_sha256") or data.get("provisional_cutoffs")):
+            raise ValueError("Release evidence needs each reviewed model replayed at its own EPS")
     if role == "final_test" and (
         not left.get("development_sha256")
         or left["development_sha256"] != right.get("development_sha256")

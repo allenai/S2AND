@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import gc
 import json
 import logging
 import math
@@ -223,3 +224,24 @@ def fsync_directory(path: str | Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def rename_with_retry(src: Path, dst: Path, *, attempts: int = 8) -> None:
+    """Rename a staged directory into place, retrying while Windows still holds a file inside it open.
+
+    A scanner or an Arrow buffer awaiting collection can keep a handle for a moment after the writer closes.
+
+    Args:
+        src: Staged directory or file.
+        dst: Final path, which must not exist.
+        attempts: Total tries before the last error propagates.
+    """
+    for attempt in range(attempts):
+        try:
+            src.rename(dst)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            gc.collect()
+            time.sleep(0.05 * (attempt + 1))

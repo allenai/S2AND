@@ -14,6 +14,12 @@ VIEWS = ("full", "initial_only")
 POLICIES = ("primary", "wrong", "excluded")
 DRAWS = 2000
 _MIN_USABLE = 0.975 * DRAWS
+# A link costs four times a missed link, so linking pays above 80% correctness.
+_TARGET_LOGIT = float(np.log(4))
+# Judged support is counted within this score distance of the fitted crossing.
+NEAR = 0.10
+_SCORE_FLOOR = 1e-6
+_MAX_SLOPE = 100.0
 Row = dict[str, Any]
 
 
@@ -268,75 +274,104 @@ def paired_report(draw: Row, rows: list[Row]) -> Row:
     }
 
 
-def _curve(rows: list[Row], design: Row, policy: str) -> Row:
-    """Fit weighted isotonic correctness on distinct observed scores without interpolating a threshold."""
-    from sklearn.isotonic import isotonic_regression
+def _platt(x: np.ndarray, y: np.ndarray, freq: np.ndarray) -> tuple[float, float] | None:
+    """Fit P(same) = sigmoid(a + b * x) by damped Newton steps. Return None without a finite fit."""
+    if not (freq[y == 1].any() and freq[y == 0].any()):
+        return None
+    design = np.column_stack([np.ones_like(x), x])
 
-    rows = [r for r in rows if policy != "excluded" or r["votes"]["choice"] != "undecided"]
-    blocks = sorted({r["block"] for r in rows})
-    result: Row = {"judged": len(rows), "blocks": len(blocks), "cutoff": None, "interval95": None}
-    if len(rows) < design["min_labels"] or len(blocks) < design["min_blocks"]:
-        return result
-    by_block = {b: i for i, b in enumerate(blocks)}
-    block_ids = np.array([by_block[r["block"]] for r in rows])
-    scores, ids = np.unique([r["score"] for r in rows], return_inverse=True)
-    bands = np.searchsorted(design["score_edges"], scores, side="right")
-    weights = np.array([1 / r["inclusion_probability"] for r in rows])
-    truth = np.array([_probability(r["votes"]["choice"], policy) for r in rows])
+    def loss(beta: np.ndarray) -> float:
+        z = design @ beta
+        return float(freq @ (np.logaddexp(0, z) - y * z))
 
-    def fit(freq: np.ndarray, *, record: bool = False) -> float | None:
-        w = weights * freq
-        total = np.bincount(ids, weights=w)
-        credit = np.bincount(ids, weights=w * truth)
-        used = total > 0
-        rates = isotonic_regression(credit[used] / total[used], sample_weight=total[used])
-        support = np.bincount(bands[ids], weights=freq)[bands[used]]
-        crossing = (rates >= 0.80) & (support >= design["min_band"])
-        if record:
-            result["curve"] = [
-                {"score": float(x), "correctness": float(y), "band_labels": int(n)}
-                for x, y, n in zip(scores[used], rates, support, strict=True)
-            ]
-        return float(scores[used][crossing][0]) if crossing.any() else None
+    beta = np.zeros(2)
+    value = loss(beta)
+    for _ in range(100):
+        p = 0.5 * (1 + np.tanh(0.5 * (design @ beta)))
+        curvature = (design * (freq * p * (1 - p))[:, None]).T @ design
+        if abs(np.linalg.det(curvature)) < 1e-12:
+            return None
+        step = np.linalg.solve(curvature, design.T @ (freq * (y - p)))
+        while loss(beta + step) > value and np.abs(step).max() > 1e-12:
+            step = step / 2
+        beta = beta + step
+        value = loss(beta)
+        # Separated labels have no finite maximum. The slope then grows at every step.
+        if not np.isfinite(beta).all() or abs(beta[1]) > _MAX_SLOPE:
+            return None
+        if np.abs(step).max() < 1e-9:
+            return float(beta[0]), float(beta[1])
+    return None
 
-    result["cutoff"] = fit(np.ones(len(rows)), record=True)
-    samples = [fit(freq[block_ids]) for freq in _resample(len(blocks), design["seed"])]
-    # A draw with no crossing is beyond the score range. Do not silently condition the interval on crossing.
-    ordered = sorted(x for x in samples if x is not None)
-    result["no_crossing_draws"] = len(samples) - len(ordered)
-    if result["cutoff"] is not None:
-        result["interval95"] = [
-            ordered[i] if i < len(ordered) else None for i in (int(0.025 * DRAWS), int(0.975 * DRAWS))
-        ]
+
+def _crossing(fit: tuple[float, float] | None) -> float | None:
+    """Return the score at which fitted correctness reaches the 4:1 target."""
+    if fit is None or fit[1] <= 0:
+        return None
+    return float(1 / (1 + np.exp(-(_TARGET_LOGIT - fit[0]) / fit[1])))
+
+
+def _cutoff(rows: list[Row], design: Row) -> Row:
+    """Fit unweighted Platt correctness on every answer with a committed, unopposed judge."""
+    verdicts = Counter(r["votes"]["choice"] for r in rows)
+    labelled = [r for r in rows if r["votes"]["choice"] in ("same", "different")]
+    result: Row = {
+        "sampled": len(rows),
+        **{k: verdicts[k] for k in ("same", "different", "undecided", "conflict")},
+        "cutoff": None,
+    }
+    if not labelled:
+        return {**result, "hold": "no_labels"}
+    scores = np.clip([r["score"] for r in labelled], _SCORE_FLOOR, 1 - _SCORE_FLOOR)
+    x = np.log(scores / (1 - scores))
+    y = np.array([r["votes"]["choice"] == "same" for r in labelled], dtype=float)
+    blocks = sorted({r["block"] for r in labelled})
+    block_ids = np.array([blocks.index(r["block"]) for r in labelled])
+    ones = np.ones(len(labelled))
+    fit = _platt(x, y, ones)
+    cutoff = _crossing(fit)
+    if fit is not None:
+        result.update(intercept=fit[0], slope=fit[1])
+    if cutoff is None:
+        return {**result, "hold": "no_rising_fit"}
+    near = np.abs(scores - cutoff) <= NEAR
+    result.update(
+        estimate=cutoff,
+        near_labels=int(near.sum()),
+        near_blocks=len(set(block_ids[near].tolist())),
+    )
+    if not scores.min() <= cutoff <= scores.max():
+        return {**result, "hold": "outside_judged_scores"}
+    if result["near_labels"] < design["min_near"] or result["near_blocks"] < design["min_blocks"]:
+        return {**result, "hold": "thin_support"}
+    # These describe how far the estimate could move. None of them selects the cutoff.
+    draws = [_crossing(_platt(x, y, freq[block_ids].astype(float))) for freq in _resample(len(blocks), design["seed"])]
+    usable = sorted(d for d in draws if d is not None)
+    largest = int(np.bincount(block_ids).argmax())
+    missing = np.clip(
+        [r["score"] for r in rows if r["votes"]["choice"] not in ("same", "different")], _SCORE_FLOOR, 1 - _SCORE_FLOOR
+    )
+    every_x = np.concatenate([x, np.log(missing / (1 - missing))])
+    bounds = {
+        name: _crossing(_platt(every_x, np.concatenate([y, np.full(len(missing), value)]), np.ones(len(every_x))))
+        for name, value in (("all_same", 1.0), ("all_different", 0.0))
+    }
+    result.update(
+        cutoff=round(cutoff, 3),
+        blocks=len(blocks),
+        interval95=[usable[int(q * (len(usable) - 1))] for q in (0.025, 0.975)] if usable else None,
+        failed_draws=len(draws) - len(usable),
+        missing_bounds=bounds,
+        largest_block_share=float((block_ids == largest).mean()),
+        without_largest_block=_crossing(_platt(x, y, (block_ids != largest).astype(float))),
+    )
     return result
 
 
 def cutoff_report(draw: Row, rows: list[Row]) -> Row:
-    """Hold unsupported views. Only the primary correctness crossing selects each cutoff."""
-    design = draw["design"]
-    views = {}
-    for view in VIEWS:
-        sample = [r for r in rows if r["view"] == view]
-        views[view] = {policy: _curve(sample, design, policy) for policy in POLICIES}
-        # The registered floors apply to the whole score band and view. A crossing
-        # near the top of a well-populated band may have very little evidence above it.
-        for policy, fit in views[view].items():
-            if fit["cutoff"] is None:
-                continue
-            tail = [r for r in sample if r["score"] >= fit["cutoff"]]
-            decisive = [r for r in tail if r["votes"]["choice"] != "undecided"]
-            blocks = len({r["block"] for r in decisive})
-            if len(decisive) < design["min_band"] or blocks < design["min_blocks"]:
-                logging.getLogger(__name__).warning(
-                    "%s %s has %d decisive answers from %d blocks at or above the cutoff (%d sampled). "
-                    "Check this subset separately. The support floors apply to the whole band and view.",
-                    view,
-                    policy,
-                    len(decisive),
-                    blocks,
-                    len(tail),
-                )
-    cutoffs = {k: v["primary"]["cutoff"] for k, v in views.items()}
+    """Hold unless both views have a supported correctness crossing."""
+    views = {view: _cutoff([r for r in rows if r["view"] == view], draw["design"]) for view in VIEWS}
+    cutoffs = {view: fit["cutoff"] for view, fit in views.items()}
     return {
         "status": "ready" if all(v is not None for v in cutoffs.values()) else "hold",
         "views": views,

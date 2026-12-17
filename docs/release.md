@@ -9,7 +9,7 @@ packaging. Keep 1.4 on a failed release. Never try another seed or adjust EPS to
 | [Prepare](#stage-1-prepare) | Freeze inputs, populations, designs, budgets and release seed | Resolve source errors that affect eligibility |
 | [Search](#fresh-15-search) | Compare the AUC winners with a fresh refit of the historical recipe on two seeds | None |
 | [Fit](#fit-the-linker) | Train one Gold ORCID linker on `fit_pool` | None |
-| [Calibrate](eps_calibration.md) | Set both linker cutoffs on `gate_thresh` and minimize pooled log-weighted author unhappiness on `eps_cal` | One blind cutoff study, with at most one redraw |
+| [Calibrate](eps_calibration.md) | Set both linker cutoffs on `gate_thresh` and minimize pooled log-weighted author unhappiness on `eps_cal` | One blind cutoff study |
 | [Rehearse](#development-review) | Run the card on `dev_test` and check for past failures | On viable candidates, up to 300 ordinary changes and whole flagged profiles. On count drift, only the required merge review |
 | [Decide](#sealed-comparison) | Apply the same card once on `final_test` | Blind comparison of changed linker decisions and whole flagged profiles |
 
@@ -144,6 +144,64 @@ Keep this comparison while using Hyperopt. A one-seed pilot on exposed data with
 gates cannot replace the search. Retire the search and its screen together only after a fixed
 recipe clears the [promotion gates](#promotion-gates-for-recipe-upgrades).
 
+#### Main-head production supervision (`B + L`, upgrade / recipe path)
+
+When training with production-distribution main-head additions (`B` sparse-view exact-first Gold
+ORCID pairs plus `L` clean direct judged pairs; `Clean7`, `Current Aug`, and `nameless` stay
+unchanged), allocate pairwise supervision blocks to the first-class `pairwise_fit` role in
+`scripts.intake.assign_block_roles` (separate from `fit_pool`, which remains strictly for linker
+fitting). Pass `{"pairwise_fit": 0}` in `--giant-caps-json` to keep giants out of `pairwise_fit`
+(and cap giants on calibration roles such as `eps_cal` and `gate_thresh` as well when reserving
+all development giants for `fit_pool`). Because `pairwise_fit` and `fit_pool` are disjoint roles
+in `$ROLES`, the master `IdentityLedger` automatically excludes cross-role ORCIDs across every role
+(`fit_pool`, `eps_cal`, `gate_thresh`, `dev_test`, `final_test`) and
+`scripts.linker.build_linker_inputs` trains only on `fit_pool`, keeping linker distances
+out-of-sample.
+
+Retain `$RUN/search/base.json` from the search step above. Build the extra supervision bundle once
+per seed, then loop `train_pairwise` and `pin_pairwise` over `EXTRA_REPEAT` with a fresh output
+directory per seed and repeat (never reusing `$RUN/pending-pairwise` or `$CALIBRATED`). On the
+first real run, inspect `mismatched_ids_links` and `excluded_source_links` in the emitted
+`L_judged_direct.direct_records` provenance (upstream `case-links.parquet` keeps one link per pair
+under the first source name, so `--allowed-source` filters on that source). Set `CASE_LINKS` to
+the snapshot's `case-links.parquet`, `CASES` to the master judgments `cases.parquet`,
+`JUDGED_SOURCE` to each approved clean direct source (repeat `--allowed-source` for multiple
+sources), `SUPERVISION_SEED` to the per-seed sampling seed, and `EXTRA_REPEAT` to the exact
+row-replication factor (re-test `1`, `3`, `6` on fresh exports rather than substituting LightGBM
+`sample_weight`):
+
+~~~bash
+uv run --offline --no-sync python -m scripts.pairwise.production_supervision \
+  --block-role-assignments "$ROLES" --identity-evidence "$EVIDENCE" \
+  --case-links-parquet "$CASE_LINKS" --cases-parquet "$CASES" \
+  --allowed-source "$JUDGED_SOURCE" \
+  --name-counts-index-root "$WORK/name_counts_index" \
+  --output-dir "$RUN/extra-main-train-s${MODEL_SEED}" \
+  --seed "$SUPERVISION_SEED" --n-jobs "$N"
+
+uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
+  --model-plan "$WORK/pairwise/model_plan.json" --name-counts-index-root "$WORK/name_counts_index" \
+  --matrix-work-dir "$RUN/matrix-work" \
+  --output-dir "$RUN/pending-pairwise-bl-s${MODEL_SEED}-r${EXTRA_REPEAT}" \
+  --random-seed 1111 --train-pairs-size 100000 --validation-pairs-size 10000 \
+  --fixed-parameters "$RUN/search/base.json" --model-seed "$MODEL_SEED" \
+  --extra-main-train "$RUN/extra-main-train-s${MODEL_SEED}/extra_main_train.json" \
+  --extra-main-train-repeat "$EXTRA_REPEAT" --n-jobs "$N" --run-full
+
+CALIBRATED_BL="$RUN/calibrated-bl-s${MODEL_SEED}-r${EXTRA_REPEAT}"
+pin_pairwise "$RUN/pending-pairwise-bl-s${MODEL_SEED}-r${EXTRA_REPEAT}" \
+  "$CALIBRATED_BL" "$RUN/pin-report-bl-s${MODEL_SEED}-r${EXTRA_REPEAT}.json"
+~~~
+
+Pass the selected `$CALIBRATED_BL` as `--model-path` / `--pairwise-model-path` in the linker
+commands below instead of overwriting the two-seed screen's `$CALIBRATED` directory.
+
+Fixed-parameter refits (`--fixed-parameters`) isolate supervision and repeat effects cleanly; if
+you instead run `--search-dir` Hyperopt on replicated rows, note that row replication changes
+effective `min_child_samples` scaling and may select different hyperparameters. Keep linker gate
+calibration on `gate_thresh` using the two-judge `scripts/judging/` cutoff
+procedure, and re-select global `EPS` only after gates are calibrated.
+
 ### Fit the linker
 
 Use the pinned training cut to construct fitting seeds. Select the final cut
@@ -172,7 +230,7 @@ a fresh destination. Preserve the model directory basename.
 
 Follow [EPS and cutoff calibration](eps_calibration.md#run-the-sweep) from
 `$RUN/finalized/$BUNDLE` to `$RUN/reviewed/$BUNDLE`. A judged cutoff result still leaves the
-model provisional. Only the stable sampling frame after a complete new sweep clears that marker.
+model provisional. Only the EPS selected again with the judged gates clears that marker.
 Reload the reviewed model and verify its cut, cutoffs, head hashes and frozen release seed.
 
 ### Replay both arms
@@ -319,6 +377,8 @@ disposition before advancing.
 
 For joins, split each candidate profile by incumbent membership. For splits, reverse the arms.
 Flag every pair of fragments adding **more than 5,000** pairs with a smaller piece of **at least 20**.
+Also review any candidate join that puts **at least 100** pairs of mentions with different Gold
+ORCIDs in one profile, whatever its size. Such a case lists no events.
 When no pair qualifies, flag a profile with more than 5,000 total new pairs and at least 20 signatures
 outside its largest piece. This includes `260 + 10 + 10` and exempts `1,000 + 3 + 3`. The display
 limit never changes the audit list. Inspect the whole flagged profile from both assignment

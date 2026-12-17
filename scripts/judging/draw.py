@@ -22,7 +22,6 @@ from scripts.common.arrow_roots import read_json_object
 from scripts.common.block_roles import load_block_roles
 from scripts.common.identity_ledger import BlockEligibility, IdentityLedger, load_identity_ledger
 from scripts.common.release_evidence import paired_replays, read_replay
-from scripts.common.stage0_invariants import PROVISIONAL_CUTOFFS_MARKER
 from scripts.judging.decision_capture import targets_match
 from scripts.judging.scoring import VIEWS, warn_linker_support
 
@@ -81,57 +80,36 @@ def _eligible(view: BlockEligibility, query: str, members: list[str]) -> bool:
 
 
 def _gate_rows(args: argparse.Namespace, ledger: IdentityLedger, design: Row, report: Row) -> Iterator[Row]:
-    natural, simulated = (
-        read_replay(path, ledger, "gate_thresh", kind)
-        for path, kind in ((args.natural, "natural"), (args.simulated, "simulated"))
-    )
-    _same_replay(natural, simulated)
+    simulated = read_replay(args.simulated, ledger, "gate_thresh", "simulated")
+    natural = read_replay(args.natural, ledger, "gate_thresh", "natural") if args.natural else None
+    if natural is not None:
+        _same_replay(natural, simulated)
+    primary = natural if natural is not None else simulated
     if simulated.get("max_year") is None:
         raise ValueError("Rebuild the simulated replay with the frozen snapshot year")
     calibration = read_json_object(args.calibration)
     digest = sha256_file(args.calibration)
     if (
-        natural["calibration_sha256"] != digest
+        primary["calibration_sha256"] != digest
         or simulated["calibration_sha256"] != digest
-        or natural["model_manifest_sha256"] != sha256_file(args.model_path / "manifest.json")
-        or calibration["model_manifest_sha256"] != natural["model_manifest_sha256"]
-        or calibration["selected_eps"] != natural["eps"]
+        or primary["model_manifest_sha256"] != sha256_file(args.model_path / "manifest.json")
+        or calibration["model_manifest_sha256"] != primary["model_manifest_sha256"]
+        or calibration["selected_eps"] != primary["eps"]
         or calibration["screen"]
         or calibration["role"] != "eps_cal"
     ):
         raise ValueError("Cutoff questions must follow this complete EPS sweep")
     report.update(
-        model_manifest_sha256=natural["model_manifest_sha256"],
-        calibration_sha256=digest,
-        eps=natural["eps"],
-        grid=[r["eps"] for r in calibration["curve"]],
-        request_sha256=canonical_json_digest(
-            [
-                natural["since"],
-                natural["until"],
-                natural["requests_per_block"],
-                natural["arrivals_sha256"],
-                natural["batching_threshold"],
-                simulated["recent_years"],
-                simulated["max_year"],
-                {
-                    b: [
-                        record["binding"]["request_sha256"],
-                        record["queries"],
-                        record["seed_sha256"],
-                        simulated["blocks"][b]["queries"],
-                    ]
-                    for b, record in natural["blocks"].items()
-                },
-            ]
-        ),
+        model_manifest_sha256=primary["model_manifest_sha256"],
+        eps=primary["eps"],
+        # Simulated initial-only queries are recent papers, not production arrivals.
+        initial_only_source="natural" if natural is not None else "simulated",
     )
-    # Keep action coverage outside the frozen questions. A cutoff change alone
-    # can flip a link to an abstention without changing the evidence to judge.
     omitted: dict[str, Counter[str]] = {v: Counter() for v in VIEWS}
-    for block in sorted(natural["blocks"]):
+    initial_path, initial_replay = (args.natural, natural) if natural is not None else (args.simulated, simulated)
+    for block in sorted(primary["blocks"]):
         eligibility = ledger.for_block(block)
-        for view, path, replay in (("full", args.simulated, simulated), ("initial_only", args.natural, natural)):
+        for view, path, replay in (("full", args.simulated, simulated), ("initial_only", initial_path, initial_replay)):
             counts: Counter[str] = Counter()
             report["population"][view][block] = counts
             for sid, row in _capture(path, replay, block, view).items():
@@ -265,18 +243,13 @@ def _sample(rows: Iterator[Row], report: Row, design: Row) -> None:
     limit = design["per_band" if gate else "per_view"]
     pools: dict[str, list[tuple[int, Row]]] = defaultdict(list)
     counts: Counter[str] = Counter()
-    fingerprints: dict[str, dict[str, str]] = {view: {} for view in VIEWS}
     for row in rows:
         cell = row["stratum"]
         priority = _priority(design["seed"], row["block"], row["query_signature_id"])
-        if gate:
-            fingerprints[row["view"]][priority] = canonical_json_digest(row)
         counts[cell] += 1
         heapq.heappush(pools[cell], (-int(priority, 16), row))
         if len(pools[cell]) > limit:
             heapq.heappop(pools[cell])
-    if gate:
-        report["frame_sha256"] = {view: canonical_json_digest(fingerprints[view]) for view in VIEWS}
     for view in VIEWS:
         keys = range(len(design["score_edges"]) + 1) if gate else DIRECTIONS
         sizes = {f"{view}/{key}": counts[f"{view}/{key}"] for key in keys}
@@ -289,26 +262,12 @@ def _sample(rows: Iterator[Row], report: Row, design: Row) -> None:
                 report["decisions"].append({**row, "inclusion_probability": p})
 
 
-def _check_frame(report: Row, previous: Row) -> None:
-    if (
-        previous.get("status") != "ready"
-        or previous.get("study") != "cutoff"
-        or any(report[k] != previous[k] for k in ("request_sha256", "design_sha256", "grid"))
-        or any(report.get(k) != value for k, value in previous["ledger"].items())
-    ):
-        raise ValueError("Compare only a successful cutoff study on the same requests, grid and design")
-    changed = [v for v in VIEWS if previous["frame_sha256"][v] != report["frame_sha256"][v]]
-    report["changed_views"] = changed
-    report["round"] = previous["round"] + bool(changed)
-    report["status"] = "stable" if not changed else "draw" if report["round"] == 2 else "hold"
-
-
 def draw(args: argparse.Namespace, ledger: IdentityLedger) -> Row:
-    """Compute inclusion probabilities and bind the entire eligible cutoff frame before any reuse."""
+    """Sample the questions and record their inclusion probabilities before any judgment."""
     design = read_json_object(args.design)
     gate = args.study == "cutoff"
     fields = {
-        "cutoff": ("max_shown", "per_band", "min_labels", "min_blocks", "min_band"),
+        "cutoff": ("max_shown", "per_band", "min_near", "min_blocks"),
         "linker": ("max_shown", "per_view", "floor"),
         "upgrade": ("per_cell",),
     }[args.study]
@@ -333,13 +292,7 @@ def draw(args: argparse.Namespace, ledger: IdentityLedger) -> Row:
         return report | draw_upgrade(ledger, args.candidate, args.incumbent, design)
     if gate:
         edges = design["score_edges"]
-        if (
-            not edges
-            or sorted(set(edges)) != edges
-            or not all(0 < x < 1 for x in edges)
-            or design["min_blocks"] < 2
-            or design["min_band"] > design["per_band"]
-        ):
+        if not edges or sorted(set(edges)) != edges or not all(0 < x < 1 for x in edges) or design["min_blocks"] < 2:
             raise ValueError("Expected ordered interior score edges and attainable multi-block support")
     report.update(
         {
@@ -349,25 +302,15 @@ def draw(args: argparse.Namespace, ledger: IdentityLedger) -> Row:
             "decisions": [],
             "unpaired": [],
             "status": "draw",
-            "round": 1,
         }
     )
     rows = (_gate_rows if gate else _link_rows)(args, ledger, design, report)
     _sample(rows, report, design)
-    if gate:
-        marker = read_json_object(args.model_path / PROVISIONAL_CUTOFFS_MARKER)
-        prior = marker.get("cutoff_study_sha256")
-        if prior is not None:
-            if not args.previous or sha256_file(args.previous) != prior:
-                raise ValueError("The gated model requires the original judged cutoff result for comparison")
-            report["previous_sha256"] = prior
-            _check_frame(report, read_json_object(args.previous))
-        elif args.previous:
-            raise ValueError("This preliminary model has no applied cutoff study")
-    elif report["unpaired"]:
-        report["status"] = "hold"
-    else:
-        warn_linker_support(report)
+    if not gate:
+        if report["unpaired"]:
+            report["status"] = "hold"
+        else:
+            warn_linker_support(report)
     return report
 
 
@@ -380,9 +323,11 @@ def main(argv: list[str] | None = None) -> None:
     for cmd in (gate, link, upgrade):
         for name in ("identity-evidence", "block-role-assignments", "design", "output-json"):
             cmd.add_argument("--" + name, type=Path, required=True)
-    for name in ("natural", "simulated", "calibration", "model-path"):
+    for name in ("simulated", "calibration", "model-path"):
         gate.add_argument("--" + name, type=Path, required=True)
-    gate.add_argument("--previous", type=Path)
+    gate.add_argument(
+        "--natural", type=Path, help="Optional natural arrivals replay for initial_only; falls back to --simulated."
+    )
     link.add_argument("--role", choices=("dev_test", "final_test"), required=True)
     for arm in ("candidate", "incumbent"):
         link.add_argument(f"--{arm}", type=Path, required=True)
@@ -398,7 +343,7 @@ def main(argv: list[str] | None = None) -> None:
     if report["status"] == "stop":
         raise SystemExit("No upgrade win possible against an identical partition")
     if report["status"] == "hold":
-        raise SystemExit("Hold for unresolved coverage or repeated calibration changes")
+        raise SystemExit("Hold for unresolved coverage")
 
 
 if __name__ == "__main__":

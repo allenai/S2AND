@@ -36,13 +36,15 @@ new snapshot. Verify actual block, label, giant and origin coverage before fitti
 
 | Role | Target | What Gold can decide |
 | --- | --- | --- |
+| `pairwise_fit` | Optional (0 in baseline search) | Main-head `B + L` pairwise supervision blocks, kept disjoint from `fit_pool` so linker distances remain out-of-sample. |
 | `fit_pool` | About 110 | Linker training labels including constructed whole-author holdouts. Reserve the pairwise validation fold for separate mining experiments. |
 | `eps_cal` | About 40, aiming for 10–15 giants where available | EPS selection. Each block must have a repeated scored identity. Check concentration before fitting. |
 | `gate_thresh` | 10–15 | Eligibility and control verification for the cutoff study. Sample unlabeled queries too. |
 | `dev_test` | About 40 fresh plus pins, at least 30 giants total | Paired scorecard, diagnostics and historical refit comparison. Pin legacy 1.4 giants and all 27 Batch 1–6 blocks. |
 | `final_test` | About 200 fresh, including about 60 giants | One sealed scorecard and independent blind linker comparison. |
 
-Use Gold development blocks for the first four roles and holdout blocks for the last. Stratify
+Use Gold development blocks for the development roles (`pairwise_fit`, `fit_pool`, `eps_cal`,
+`gate_thresh`, `dev_test`) and holdout blocks for `final_test`. Stratify
 by size and surname origin. Use `<=1000`, `1001-15000` and `>15000` for the card. Exclude
 `f matsen`. Resolve pin and source-split conflicts before freezing. A cross-role identity cannot
 supply labels or judged endpoints. Ineligible mentions can remain full-request context.
@@ -415,6 +417,8 @@ rank and ascending component key.
 
 - For `initial_only`, take the latest eligible natural arrivals with `inserted` in the UTC
   window `[since, until)`. Use production seed assignments after removing those queries.
+  Without arrival logs the draw takes this view from the simulation below. Those queries
+  are recent papers in giant blocks, so the cutoff then describes them and not arrivals.
 - For `full`, hold out the newest whole publication years through the frozen snapshot year in
   each block. Omit undated and future-dated signatures from this simulation. Cluster older
   papers at the current selected EPS to obtain simulated seeds.
@@ -422,17 +426,23 @@ rank and ascending component key.
   forced links, vetoes and rejections in the coverage report. A missing identity remains eligible
   unless its evidence is excluded, conflicted or crosses roles.
 
-Fit a separate isotonic correctness curve per view with inverse sampling weights. Give undecided
-half credit and report wrong and excluded sensitivities. Use the lowest observed, supported
-score reaching 80% correctness. Require the prespecified label, block and score-band support.
-Bootstrap whole blocks 2,000 times. An open endpoint records a missing crossing in the tail.
-Hold if the primary crossing is unavailable. Never select by matching link rates.
+Label an answer when at least one judge commits and none commits the other way. Leave out
+conflicts and answers nobody commits on. Per view, fit `P(same) = sigmoid(a + b × logit(score))`
+on the labelled answers without sampling weights and take the score where it reaches 80%.
+Require the prespecified labels and blocks within 0.10 of that crossing, inside the judged
+scores. Bootstrap whole blocks 2,000 times and report the crossing with every unlabelled
+answer counted each way and without the largest block. Hold if either view has no supported
+crossing. Never select by matching link rates.
 
-Rebuild the entire grid, replay both request types and compare all eligible questions after
-applying cutoffs privately. A changed action alone does not invalidate a correctness judgment.
-Changes to the eligible population, targets, displays, scores or strata trigger a single redraw.
-Reapply the original random priorities and use the new probabilities. A changed second frame holds.
-This remains calibration throughout.
+Judges abstain on a third to a half of initial-only questions. Counting an abstention as
+half correct pulled the curve below 80% and pushed that cutoff to 0.94 in the December
+rehearsal, for 0.2 points of link precision and 15 points of recall on Gold. The fit above
+gave 0.835 on the same votes.
+
+Apply the cutoffs privately, select EPS again on the same grid and stamp that selection.
+The study is not repeated. New gates move the selected EPS by a grid step or two, which
+changes some targets, and a rule that demanded an unchanged question frame never
+converged in rehearsal. This remains calibration throughout.
 
 Earlier studies with the 1.4 heads found an initial-only cutoff of 0.792, with flat cost
 from 0.74 to 0.89. The full-name 0.80 crossing was 0.868. In an offline two-judge check

@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from s2and import __version__
-from s2and._atomic_io import exclusive_file_lock
+from s2and._atomic_io import exclusive_file_lock, rename_with_retry
 from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import ArrowDataset
 from s2and.incremental_linking.contracts import canonical_json_digest
@@ -211,7 +211,7 @@ def build_linker_inputs(
                     },
                 }
                 _replace_json(staging / "manifest.json", record)
-                staging.rename(target)
+                rename_with_retry(staging, target)
         counts[block] = record["counts"]
         with exclusive_file_lock(work / ".inputs.lock"):
             entries = read_json_object(inputs_path) if inputs_path.is_file() else {}

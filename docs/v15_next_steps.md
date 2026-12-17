@@ -11,7 +11,7 @@ See the [1.5 release runbook](release.md) for commands, the [training design](v1
 
 ## 1. Validate the release on fresh exports
 
-**December 15 rehearsal — confirmed 1.5 pairwise recipe (`B + L` on `main`, `EPS = 0.44`, Contract 4).**
+**December 15 rehearsal — `B + L` on `main` (Contract 4, rehearsed at `EPS = 0.44`).**
 On the frozen stratified anchor-mention benchmark (`U = 1.5(1 − P) + (1 − R)`, ORCID-masked), appending
 `gold_fit` sparse-view exact-first Gold pairs (`B`, ~9.8k pairs) and clean direct LLM-judged pairs (`L`,
 ~7.9k pairs) exclusively to the `main` head — while keeping `Clean7`, `Current Aug`, `nameless`, Contract 4's
@@ -24,6 +24,44 @@ Ungating SPECTER2 on non-English pairs (Contract 5), `(b1)` `Clean7` positive-th
 all lost head-to-head against `Clean7 + Current Aug + B + L` and were rejected. Build the `main`-only extra
 training bundle with `scripts/pairwise/production_supervision.py` and pass `--extra-main-train` to
 `scripts/pairwise/train_pairwise.py` once fresh 1.4-refreshed exports land.
+
+**December 16 rehearsal — repeatable procedures & hypotheses to re-test on fresh exports (no frozen parameters).**
+Follow-up ablations on `historical-gathering-v8` evaluated on the frozen `historical-gathering-v2` anchor draw
+(`cal_select`, 65 blocks, `10,846` resolved verdicts; `dev_eval` and `holdout` untouched) established repeatable
+procedures and open hypotheses for the next fresh-export retrain. Because `cal_select` has seen 50+ variants, treat
+all choices below as hypotheses to re-check on fresh exports rather than frozen constants:
+1. **Main-head `B + L` (v5/v6 + `T2_gaps`) upweighting — `1×` vs `6×` tie on 2-seed mean `U`:** Keeping full `100k`
+   classic pairs and adding `gold_fit`-only `B + L` (`B` sparse-view exact-first Gold, plus `L` clean direct v5/v6 and
+   `v8 T2_gaps` pairs; no `B_init1` or synthetic `init1` Gold, both rejected) via
+   `scripts/pairwise/production_supervision.py` and `scripts/pairwise/train_pairwise.py --extra-main-train ... --extra-main-train-repeat R`
+   gave a 2-seed statistical tie between `6×` (`W2`, `U = 0.1625`, `z = −3.70` and `35/12/18` W/L/T vs `1.4`;
+   `30/18/17` vs v7 `E0`, `ΔU = −0.0081 [−0.0198, +0.0036]`) and `1×` (`E1`, `U = 0.1611`): `W2 − E1 = +0.0014`
+   (`95% CI [−0.0158, +0.0218]`, `z = +0.15`, `28/17/20` block W/L/T). Under fixed parameters, `6×` traded an
+   `initial_only` gain (`−0.0452 U`) for losses on `>15k` giants (`0.1778 → 0.1980`, dominated by `m wagner`
+   `+0.3811`) and `full_name_only` (`+0.0107`). Single-seed classic-shrink (`50k`/`25k`, `S1`/`S2`: `+0.0076` /
+   `+0.0065`, CIs crossing zero; `S3` `25k + 3×` matched `W1` `100k + 3×` and Realism AUC tracked production share
+   across both) and `10×` (`+0.0068 [−0.0041, +0.0183]`) did not beat full `100k`; keep `100k` classic for simplicity
+   and re-test `repeat ∈ {1, 3, 6}` on fresh exports (note: `B`'s sampling seed varies with the model seed, and if
+   running Hyperopt search rather than `--fixed-parameters`, replicated rows also change `min_child_samples` scaling).
+2. **Keep pairwise supervision (`pairwise_fit`, rehearsed as `gold_fit`) disjoint from `fit_pool` (`linker_fit`) and keep full `fit_pool` scale:** Dropping `100% → 65%`
+   of `linker_fit` blocks (`+0.00354` G0 Gold-candidate query log loss, `95% CI [+0.00194, +0.00520]`) or halving
+   default per-block query sampling (`50%` of the default `build_linker_inputs` query budget — which already caps at
+   half of scored mentions and `300` per block — `+0.00390 [+0.00247, +0.00536]`) degraded G0 Gold log loss; keep the
+   full disjoint `fit_pool` and default `build_linker_inputs` query density.
+3. **Use the repo's two-judge cutoff procedure (`scripts/judging/`) for linker gates:** Clean pairwise direct
+   pairs (`v5+v6+v8`) covered `0/504` near-threshold non-Gold linker winners. A single-judge `720`-item near-gate
+   query-to-cluster diagnostic on `linker_fit` (`640` non-Gold + `80` Gold controls) showed non-Gold `full_name`
+   precision trailing Gold OOF in `[0.68, 0.90)`, **but** its single-judge controls fell below `scripts/judging/study.py`'s
+   `≥ 80%` true-different bar (`16/27 = 59%` overall including `uncertain`; `16/20` decisive; `6/9` on `initial_only`),
+   `t_init` had a wide bootstrap interval (`[0.664, 0.869]`, `N = 159`), and the resulting logistic gate `w2_ng_logit_14`
+   had exact `0.000` end-to-end delta (`0/0/65`) on `cal_select` (while Track 2's Gold-only OOF `1:4:5` gate had
+   opposite signs across the 2 seeds on `E1`'s 13 giants: `s1` `0.1776 → 0.1707`, `s2` `0.1774 → 0.2137`). On fresh
+   exports, calibrate `(t_full, t_init)` with the repo's two-judge procedure (`scripts/judging/draw.py`
+   → `study.py` → `scoring.py` `cutoff_report`: a two-parameter logistic fit on answers with a committed judge,
+   planted control checks, and support near the crossing).
+4. **Re-select global `EPS` after calibrating gates** (`W2` `2`-seed `cal_select` `U` was flat across `0.42/0.44/0.46`
+   within CIs under provisional gates; re-sweep on fresh blocks after final gates are set) and confirm once on unopened
+   sealed / fresh-export blocks.
 
 **December 13 rehearsal — keep 1.4.** On 223 reused development blocks the seed-42
 refit of the historical recipe, with its own G0 linker and provisional gates, cleared
@@ -40,7 +78,7 @@ Keep the two-seed comparison while using Hyperopt. Neither recipe earned promoti
 - Budget for [decisive support](judged_bank.md#decisive-support) in each changed linker view.
 - Freeze the [five roles and historical exclusions](v15_training_design.md#freeze-block-roles) on the fresh export. Reserve the sealed incremental requests and any separate upgrade holdout.
 - Register budgets and seeds. Run the [fresh pairwise search](release.md#fresh-15-search). Fit G0 without `c3` negatives.
-- [Calibrate both cutoffs](v15_training_design.md#judge-and-set-the-gate-cutoffs) with fresh web-assisted judgments. Re-select [global EPS](eps_calibration.md#select-one-global-eps) with the reviewed gates. Verify the cutoff sampling frames.
+- [Calibrate both cutoffs](v15_training_design.md#judge-and-set-the-gate-cutoffs) with fresh web-assisted judgments. Re-select [global EPS](eps_calibration.md#select-one-global-eps) with the reviewed gates.
 - [Rehearse the card](release.md#development-review) against shipped 1.4 on the same rebuilt requests. Freeze the development draw before historical lookup. Check small European, Japanese and Korean blocks and natural full-name arrivals.
 - After clearance, run the [sealed comparison](release.md#sealed-comparison) once. A failed release keeps 1.4. A new recipe or assignment rule needs a separate [upgrade experiment](v15_training_design.md#model-upgrade-experiment).
 

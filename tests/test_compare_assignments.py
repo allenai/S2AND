@@ -115,7 +115,10 @@ def test_bands_pool_every_block_and_census_finds_labeled_and_unlabeled_joins() -
     assert (unlabeled["block"], unlabeled["new_pairs"], unlabeled["distinct_gold_orcids"]) == ("mid", 10000, False)
     assert report["top_joins"] == report["large_joins"]
     assert any("2 new joins exceed 5000" in flag for flag in report["flags"])
-    assert any(flag.startswith("<=1000: cluster count drifted") for flag in report["flags"])
+    # A count change asks for a blind review of that direction. It is never a failed bar.
+    assert report["count_reviews"] == ["join"]
+    assert any(audit.startswith("<=1000: cluster count changed") for audit in report["required_audits"])
+    assert not any("cluster count" in failure for failure in report["card_failures"])
 
 
 def test_exact_two_percent_drift_and_fragment_floor_and_snowball_merges() -> None:
@@ -126,7 +129,7 @@ def test_exact_two_percent_drift_and_fragment_floor_and_snowball_merges() -> Non
     cand["s50"] = "c50"
     gold = {"b": {"s0": "A", "s50": "A"}}
     report = compare.compare({"b": cand}, {"b": inc}, gold)
-    assert not any("cluster count drifted" in flag for flag in report["flags"])
+    assert report["count_reviews"] == []
 
     # Routine 3 x 2,501 attachment is below min_fragment_size=20 and not flagged;
     # 80 x 30 snowball has 0 pairs > 5,000 individually (30*30=900) yet 2,844,000 total new pairs.
@@ -192,8 +195,9 @@ def test_directional_audits_are_independent_of_top_and_cover_every_fragment() ->
     assert report["split_profiles"][0]["events"] == ["snowball_splits/0"]
     assert report["join_profiles"][0]["gold_harm_pairs"] == 1  # The adverse pair is outside the listed event.
     assert report["pooled"]["new_split_pairs"] == 5500
-    assert any("candidate-only merges" in flag for flag in report["card_failures"])
-    assert any("candidate splits" in flag for flag in compare.compare(i, c, labels)["card_failures"])
+    # Five clusters become four, so the fall asks for join events. The reverse asks for split events.
+    assert report["count_reviews"] == ["join"]
+    assert compare.compare(i, c, labels)["count_reviews"] == ["split"]
 
 
 def test_profile_reviews_group_events_without_losing_small_fragments_or_crossing_blocks() -> None:

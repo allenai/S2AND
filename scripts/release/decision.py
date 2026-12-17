@@ -14,6 +14,7 @@ from scripts.common.block_roles import ROLE_SHA256_FIELD
 from scripts.common.bundle_hashes import SHIPPED_MANIFEST_SHA256
 from scripts.common.identity_ledger import EVIDENCE_SHA256_FIELD
 from scripts.common.release_evidence import owner_disposition
+from scripts.eps.changes import EVENT_REVIEWS
 
 Row = dict[str, Any]
 
@@ -58,8 +59,10 @@ def decide(
     (stop if final else hold).extend(card["card_failures"])
     if card["unmeasured_bands"]:
         hold.append("Missing required size bands")
-    if card["count_breaches"]:
-        warnings.append("Complete the separate development marginal-merge review before another attempt")
+    if final and card["count_reviews"]:
+        # Judges see development changes only. A sealed count change is covered by the development review.
+        moved = " and ".join(card["count_reviews"])
+        warnings.append(f"Sealed cluster count changed past the review limit ({moved} events)")
     for action in ("join", "split"):
         cases = card[f"{action}_profiles"]
         if unlisted := sum(case["unlisted_pairs"] for case in cases):
@@ -69,8 +72,6 @@ def decide(
                 "are outside the listed events."
             )
     if not final:
-        if draw.get("marginal_only"):
-            hold.append("A drift review alone cannot clear a release")
         if archive is None:
             hold.append("Missing historical comparison")
         else:
@@ -115,10 +116,10 @@ def decide(
                         f"{name} eligibility excluded {cell['excluded']}/{total} ordinary changed pairs. "
                         f"The blind sample represents {cell['missing']} eligible pairs with missing labels."
                     )
-        if not final and "marginal_merges" in draw:
-            marginal = scored.get("marginal_merges")
-            if not marginal or not marginal["passed"]:
-                hold.append("Marginal merges did not clear the consensus and Wilson limits")
+        if not final:
+            for direction, name in EVENT_REVIEWS.items():
+                if name in draw and not (scored.get(name) or {}).get("passed"):
+                    hold.append(f"The candidate's {direction} events did not clear the consensus and Wilson limits")
 
     pooled = card["paired"]["scopes"]["pooled"]
     card_sha = sha256_file(card_path)

@@ -7,7 +7,7 @@ a person record. Arrange authorized judging separately and retain the exact inpu
 | Study | Population | Result |
 | --- | --- | --- |
 | Cutoff | `gate_thresh`, top choices from natural initial-only and simulated full-name requests | Two [supported correctness crossings](v15_training_design.md#judge-and-set-the-gate-cutoffs) |
-| Clustering | `dev_test`, ordinary missing-label changes on viable candidates or merge events after count drift | Diagnostic 2:1 cost or the [merge-event check](v15_training_design.md#review-production-eps) |
+| Clustering | `dev_test`, ordinary missing-label changes on viable candidates, plus join or split events after a count change past 2% | Diagnostic 2:1 cost and the [event check](v15_training_design.md#review-production-eps) |
 | Upgrade | `dev_test`, missing-label changes including flagged profiles against each distinct full 1.5 reference | [Binding 2:1 cost](v15_training_design.md#blind-upgrade-comparisons) per comparison |
 | Linker | Changed natural full-name decisions and giant initial-only attachments on `final_test` against 1.4 or in a [separate upgrade study](v15_training_design.md#which-cards-to-run) on `dev_test` against full 1.5 | [Paired 4:1 cost](v15_training_design.md#validate-on-fresh-blocks) for each view |
 
@@ -41,7 +41,7 @@ direction with the eligible counts. Even an apparent tie on all eligible actions
 about omitted decisions. Inspect which target sizes and blocks lost coverage. Record separate
 losses from any additional sharing restrictions. Do not use rehearsal answers to confirm the linker.
 A switch consumes two items for one decision. The development clustering draw is already produced by
-`compare_assignments --draw`. On count drift, this contains only the required merge-event review.
+`compare_assignments --draw`. After a count change past 2%, it also contains the event review for that direction.
 
 Read the private linker draw log before dispatch. The draw warns when a view is empty
 or would fall short of [decisive support](#decisive-support) even with every sampled change
@@ -124,7 +124,7 @@ ORCID_CACHE="$D/controls/orcid-cache"
   and optionally `shown_group_signature_ids`. Use the same difficulty and display rules as
   the natural items. Screen namesakes for duplicate ORCIDs and misattributed papers. Leave
   control flags and gold answers to the assembler, which verifies every candidate against the
-  ledger again. Never pass historical verdicts as controls. For a development drift review,
+  ledger again. Never pass historical verdicts as controls. For a development event review,
   include both single-paper and multi-paper controls. When the displayed members are
   unspecified, the assembler samples up to the largest group shown in the draw.
 - `ORCID_CACHE` is a private directory of `<orcid>.json` files with `status` and `person`.
@@ -233,7 +233,7 @@ decision warn about excluded disagreements and ties based on a single block.
 Such a tie describes that block alone. Quiet blocks add no evidence.
 Insufficient support holds even with passing controls. Record the decisive count, volume
 share, block count and usable draws. For upgrades also require a decisive answer in each
-nonempty direction. These floors leave the separate cutoff and marginal-merge rules intact.
+nonempty direction. These floors leave the separate cutoff and event-review rules intact.
 
 ## Look up old failures
 

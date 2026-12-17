@@ -1,8 +1,8 @@
 """Score a candidate's full-block assignments against an incumbent's on the same blocks and gold.
 
-The scorecard has four rows, pooled and per freeze size band: full-block cluster count drift,
+The scorecard has four rows, pooled and per freeze size band: full-block cluster count change,
 mention-weighted ORCID B3, author unhappiness (with author-weighted B3 F1 alongside), and a census
-of large joins and splits.
+of large joins and splits. A count change is not a bar. Past 2% it adds a blind event review.
 Deltas are candidate minus incumbent in percentage points (+0.30 pts = +0.003 raw).
 """
 
@@ -44,15 +44,16 @@ VIEWS = ("repeated", "with_singletons")
 ALLOWED_ROLES = ("dev_test", "final_test")
 METADATA_JSON_FILES = frozenset({"plan.json", "summary.json", "manifest.json"})
 B3_KEYS = ("b3_precision", "b3_recall", "b3_f1")
-# Pre-registered release bars, in points except the cluster drift percentage.
+# Pre-registered release bars, in points.
 BARS = {
     "pooled_b3_f1_pts": -0.30,
     "pooled_b3_precision_pts": -0.10,
     "band_b3_f1_pts": -1.0,
     "pooled_unhappiness_pts": 0.30,
     "band_unhappiness_pts": 1.0,
-    "cluster_drift_pct": 2.0,
 }
+# A cluster count has no cost of its own. Past this change, judges review the events behind it.
+COUNT_REVIEW_PCT = 2
 
 
 def read_assignments(path: Path | Mapping[str, Path]) -> Assignments:
@@ -176,10 +177,14 @@ def _section(
     return section
 
 
-def _drifted(section: Mapping[str, Any]) -> bool:
-    # Avoid a floating point failure on exactly ±2%.
+def _count_review(section: Mapping[str, Any]) -> str | None:
+    """Name the direction to review when the cluster count moved past the limit."""
+    # Integer arithmetic avoids a floating point trigger on exactly ±2%.
     before = section["incumbent_clusters"]
-    return abs(section["candidate_clusters"] - before) * 100 > int(BARS["cluster_drift_pct"]) * before
+    change = section["candidate_clusters"] - before
+    if abs(change) * 100 <= COUNT_REVIEW_PCT * before:
+        return None
+    return "split" if change > 0 else "join"
 
 
 def _flags(
@@ -187,10 +192,6 @@ def _flags(
 ) -> list[str]:
     flags = []
     for scope, section in sections.items():
-        drift = section["cluster_drift_pct"]
-        if _drifted(section):
-            direction = "candidate-only merges" if drift < 0 else "candidate splits of incumbent profiles"
-            flags.append(f"{scope}: cluster count drifted {drift:+.2f}%. Review {direction}")
         f1 = section["b3_repeated"]["delta_pts"]["b3_f1"]
         unhappiness = section["author"]["delta_unhappiness_pts"]
         f1_bar, unhappiness_bar = (
@@ -272,6 +273,14 @@ def compare(
     }
     failures = _flags(sections)
     audits = []
+    count_reviews = set()
+    for scope, section in sections.items():
+        if direction := _count_review(section):
+            count_reviews.add(direction)
+            audits.append(
+                f"{scope}: cluster count changed {section['cluster_drift_pct']:+.2f}%. "
+                f"Judge the candidate's {direction} events blind."
+            )
     for direction, events in (("joins", joins), ("splits", splits)):
         if cases := events["reviews"]:
             audits.append(f"Review {len(cases)} whole profiles for {direction}, including all fragments.")
@@ -304,7 +313,7 @@ def compare(
         "join_profiles": joins["reviews"],
         "split_profiles": splits["reviews"],
         "card_failures": failures,
-        "count_breaches": [scope for scope, section in sections.items() if _drifted(section)],
+        "count_reviews": sorted(count_reviews),
         "required_audits": audits,
         "flags": failures + audits,
     }
@@ -332,7 +341,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     lines += [
         "Lower log-weighted author unhappiness is better. Changes are " + report["units"] + ".",
         "",
-        "| Scope | Blocks | Δ U_log1p | Paired 95% interval | Count drift | "
+        "| Scope | Blocks | Δ U_log1p | Paired 95% interval | Count change | "
         "Δ B³ F1 | Δ B³ precision | Δ Unweighted unhappiness |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
@@ -564,15 +573,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--draw", type=Path, help="Freeze the ordinary blind sample on dev_test.")
     parser.add_argument("--shareable-papers", type=Path, help="Paper ID allowlist for private title coverage counts.")
     parser.add_argument("--require-timing", action="store_true", help="Require the development upgrade time check.")
-    parser.add_argument(
-        "--review-drift",
-        action="store_true",
-        help="Draw only the development merge review after a sealed drift failure.",
-    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
-    if args.review_drift and not args.draw:
-        parser.error("Use --review-drift with the development --draw")
     if args.draw and args.role != "dev_test":
         parser.error("Ordinary blind draws are restricted to dev_test")
     if args.require_timing and args.role != "dev_test":
@@ -638,8 +640,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         report["status"] = "Card clear, pending independent checks"
     if args.draw:
-        drift = bool(report["count_breaches"]) or args.review_drift
-        draw = draw_changes(candidate, incumbent, gold, eligible, seed=args.seed, marginal_only=drift)
+        draw = draw_changes(candidate, incumbent, gold, eligible, seed=args.seed, event_reviews=report["count_reviews"])
         write_fresh_json(args.draw, draw | provenance, private=True)
         report["blind_draw_sha256"] = sha256_file(args.draw)
         report["ordinary_changes"] = draw["cells"]

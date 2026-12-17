@@ -14,6 +14,8 @@ from scripts.common.block_roles import BANDS, size_band
 PAIR_LIMIT = 5000
 MIN_FRAGMENT = 20
 GOLD_JOIN_LIMIT = 100
+# Draw key of the event review for each direction in which the cluster count can move.
+EVENT_REVIEWS = {"join": "marginal_merges", "split": "marginal_splits"}
 Assignments = dict[str, dict[str, str]]
 
 
@@ -215,20 +217,9 @@ def draw_changes(
     seed: int,
     per_cell: int = 50,
     include_flagged: bool = False,
-    marginal_only: bool = False,
+    event_reviews: Collection[str] = (),
 ) -> dict[str, Any]:
-    """On a drift failure draw only the required merge events. Otherwise sample missing-label pairs."""
-    if marginal_only:
-        draw: dict[str, Any] = {
-            "study": "clustering",
-            "role": "dev_test",
-            "seed": seed,
-            "marginal_only": True,
-            "decisions": [],
-            "cells": {},
-        }
-        add_marginal_merges(draw, candidate, incumbent, eligible)
-        return draw
+    """Sample missing-label pairs, then add the event review for each direction the cluster count moved."""
     rng = Random(seed)
     cells = {}
     decisions = []
@@ -268,7 +259,7 @@ def draw_changes(
                         "inclusion_probability": probability,
                     }
                 )
-    return {
+    draw = {
         "study": "clustering",
         "role": "dev_test",
         "seed": seed,
@@ -276,22 +267,32 @@ def draw_changes(
         "population": population,
         "decisions": decisions,
     }
+    for direction in sorted(event_reviews):
+        add_event_review(draw, direction, candidate, incumbent, eligible)
+    return draw
 
 
-def add_marginal_merges(
+def add_event_review(
     draw: dict[str, Any],
+    direction: str,
     candidate: Assignments,
     incumbent: Assignments,
     eligible: dict[str, set[str]],
 ) -> None:
-    """Sample up to 60 candidate-only fragment joins uniformly, independently of the ordinary pair draw."""
+    """Sample up to 60 candidate-only fragment joins or splits uniformly, independently of the pair draw.
+
+    A join event is two incumbent pieces that the candidate puts in one cluster. A split event is two
+    candidate pieces that the incumbent had in one cluster.
+    """
+    joined, apart = (candidate, incumbent) if direction == "join" else (incumbent, candidate)
+    label = "marginal" if direction == "join" else "marginal_split"
     # Each row represents one smaller piece crossed with a prefix of earlier eligible larger pieces.
     # Count events, not pairs. A snowball of singletons must not materialize a quadratic list.
     rows: list[tuple[str, list[str], list[list[str]], int]] = []
     by_block = Counter()
     excluded = 0
-    for block in sorted(candidate):
-        for profile in profiles(block, candidate[block], incumbent[block]):
+    for block in sorted(joined):
+        for profile in profiles(block, joined[block], apart[block]):
             larger: list[list[str]] = []
             for i, piece in enumerate(profile.fragments):
                 queries = [s for s in piece if s in eligible[block]]
@@ -305,7 +306,7 @@ def add_marginal_merges(
     total = sum(by_block.values())
     n = min(60, total)
     probability = n / total if total else None
-    rng = Random(f"marginal/{draw['seed']}")
+    rng = Random(f"{label}/{draw['seed']}")
     ranks = sorted(rng.sample(range(total), n), reverse=True)
     decisions = draw["decisions"]
     # A singleton event can be the very same blind question as an ordinary pair. Index
@@ -313,7 +314,7 @@ def add_marginal_merges(
     ordinary = {
         (r["block"], r["query_signature_id"], r["targets"]["pair"][0]): i
         for i, r in enumerate(decisions)
-        if r["direction"] == "join"
+        if r["direction"] == direction
     }
     indices = []
     start = 0
@@ -330,14 +331,14 @@ def add_marginal_merges(
                         "query_signature_id": query,
                         "targets": {"pair": target},
                         "shown": {"pair": rng.sample(target, min(len(target), 5))},
-                        "direction": "marginal",
-                        "stratum": "marginal",
+                        "direction": label,
+                        "stratum": label,
                         "inclusion_probability": probability,
                     }
                 )
             indices.append(index)
         start += width
-    draw["marginal_merges"] = {
+    draw[EVENT_REVIEWS[direction]] = {
         "eligible": total,
         "by_block": by_block,
         "excluded": excluded,

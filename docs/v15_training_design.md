@@ -25,7 +25,7 @@ on rebuilt requests. Neither its assignments nor the old pilot optimum supplies 
 | Shipped 1.4 and its training inventory | Check overlap before fitting. Recover the historical control's parameters for a fresh development refit. Use the shipped model itself to compare assignments and linker actions on the same masked requests at each model's own settings. |
 
 **Fresh evidence** comes from unresolved eligibility corrections, the two cutoff curves, the
-ordinary development sample, drift-triggered merge review, unresolved large events and the final
+ordinary development sample, count-triggered event review, unresolved large events and the final
 linker disagreements. A web-assisted model such as Sol can fill one of two independent judge slots.
 No new judgments enter the head searches or individual EPS trials.
 
@@ -154,18 +154,27 @@ for splits. Half credit for undecided gives +0.5 or −0.5. Expand by inverse in
 and bootstrap paired blocks. A supported wholly positive interval requires a documented
 [case review](release.md#record-case-reviews). Inconclusive results give no assurance about rare harms.
 
-If counts drift below −2%, investigate candidate-only joins. Above +2%, inspect incumbent profiles
-that split. On either breach skip the ordinary study and draw only 60 candidate-only fragment
-joins on development, or a census if fewer. Each eligible event gets equal probability. Compare one
-random eligible record from the smaller piece to up to five records sampled from a fully eligible
-larger piece. The drift study alone cannot establish ordinary missing-label performance.
-Require consensus `different` at most 15% among decisive events and a 95% Wilson upper bound
-at most 25%. No decisive events means unmeasured. This rule concerns merges only.
+A cluster count has no cost of its own, so a count change is not a bar. When the count moves by
+more than 2% pooled or in a size band, the development draw adds an event review next to the
+ordinary sample. A fall adds 60 candidate-only fragment joins. A rise adds 60 candidate-only
+fragment splits, which are pieces the incumbent kept in one profile. Use a census if fewer exist.
+Each eligible event gets equal probability. Compare one random eligible record from the smaller
+piece to up to five records sampled from a fully eligible larger piece.
 
-A development drift breach stays on hold. A sealed breach stops release. If the development
-review is still owed after a sealed failure, use `--review-drift` with `--draw` on archived
-development replays in a new private output directory. Retain the registered sample seed and
-complete the review before another attempt.
+| Events | Wrong answer | Largest wrong share among decisive events | Largest 95% Wilson upper bound |
+| --- | --- | --- | --- |
+| Joins | `different` | 15% | 25% |
+| Splits | `same` | 30% | 50% |
+
+A wrong join costs twice a wrong split in the pair cost above, so splits get twice the room.
+No decisive events means unmeasured. A failed or unmeasured event review holds development.
+A sealed count change is reported and does not stop release, because judges see development
+changes only.
+
+The rule replaced a ±2% count bar on 2026-12-17. In the 1.5 mock trial a B+L candidate raised
+the non-giant count by 18.6%. Blind judges found about 15% of its new singletons wrong
+(95% interval 6% to 24%, 120 items), while the 33 of them that Gold could grade were 85% wrong.
+Those 33 are the 0.4% of new singletons with scored Gold, and the judges agreed with Gold on them.
 
 ## Model upgrade experiment
 

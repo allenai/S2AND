@@ -151,13 +151,19 @@ def _paired(
     return {**report, "outcome": outcome, "estimates": estimates}
 
 
-def _marginal_merges(design: Row, rows: list[Row]) -> Row:
-    """Use decisive two-judge consensus per event, never a pair-weighted merge rate."""
+# Wrong verdict, largest wrong rate and largest 95% Wilson bound for each event review. The pair cost
+# charges a wrong join twice a wrong split, so split events get twice the room.
+_EVENT_LIMITS = {"marginal_merges": ("different", 0.15, 0.25), "marginal_splits": ("same", 0.30, 0.50)}
+
+
+def _event_review(name: str, design: Row, rows: list[Row]) -> Row:
+    """Use decisive two-judge consensus per event, never a pair-weighted rate."""
     from scipy.stats import binomtest
 
+    wrong_verdict, rate_limit, bound_limit = _EVENT_LIMITS[name]
     verdicts = Counter(rows[i]["votes"]["pair"] for i in design["decision_indices"])
-    wrong = verdicts["different"]
-    decisive = wrong + verdicts["same"]
+    wrong = verdicts[wrong_verdict]
+    decisive = verdicts["different"] + verdicts["same"]
     rate = wrong / decisive if decisive else None
     interval = list(binomtest(wrong, decisive).proportion_ci(method="wilson")) if decisive else None
     return {
@@ -168,7 +174,7 @@ def _marginal_merges(design: Row, rows: list[Row]) -> Row:
         "undecided": verdicts["undecided"],
         "wrong_rate": rate,
         "wilson95": interval,
-        "passed": rate is not None and rate <= 0.15 and interval is not None and interval[1] <= 0.25,
+        "passed": rate is not None and rate <= rate_limit and interval is not None and interval[1] <= bound_limit,
     }
 
 
@@ -229,8 +235,6 @@ def paired_report(draw: Row, rows: list[Row]) -> Row:
             "shared_reference": draw["shared_reference"],
             "draws": DRAWS,
         }
-    if draw["study"] == "clustering" and draw.get("marginal_only"):
-        return {"status": "diagnostic", "marginal_merges": _marginal_merges(draw["marginal_merges"], rows)}
     population, seed = draw["population"], draw["seed"]
     if draw["study"] == "linker":
         if draw["unpaired"]:
@@ -252,8 +256,8 @@ def paired_report(draw: Row, rows: list[Row]) -> Row:
             "draws": DRAWS,
             "linker_supported": all(r["supported"] for r in output.values()),
         }
-    marginal = _marginal_merges(draw["marginal_merges"], rows) if "marginal_merges" in draw else None
-    rows = [r for r in rows if r["direction"] != "marginal"]
+    events = {name: _event_review(name, draw[name], rows) for name in _EVENT_LIMITS if name in draw}
+    rows = [r for r in rows if not r["direction"].startswith("marginal")]
     sections = {}
     for direction in ("join", "split", "overall"):
         sample = [r for r in rows if direction == "overall" or r["direction"] == direction]
@@ -268,7 +272,7 @@ def paired_report(draw: Row, rows: list[Row]) -> Row:
     return {
         "status": "investigate" if any(r["outcome"] == "worse" for r in sections.values()) else "diagnostic",
         "missing_gold": sections,
-        "marginal_merges": marginal,
+        **events,
         "cells": draw["cells"],
         "draws": DRAWS,
     }

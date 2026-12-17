@@ -14,7 +14,7 @@ import pytest
 
 from scripts.common.identity_ledger import IdentityLedger
 from scripts.common.release_evidence import paired_replays
-from scripts.eps.changes import add_marginal_merges, draw_changes
+from scripts.eps.changes import add_event_review, draw_changes
 from scripts.judging import controls, draw, review_packets, scoring, study, upgrade
 from scripts.judging.review_packets import Question
 from tests.test_v15_stage_zero import packet_inputs as packet_inputs
@@ -156,8 +156,9 @@ def test_marginal_review_preserves_multipaper_controls(
     prior = {**dict.fromkeys(gold, "first"), **dict.fromkeys(["21-0", "22-0", "23-0", "24-0"], "second")}
     candidate = {block: dict.fromkeys(prior, "merged")}
     eligible = {block: set(prior)}
-    data = draw_changes(candidate, {block: prior}, {block: gold}, eligible, seed=42, per_cell=12)
-    add_marginal_merges(data, candidate, {block: prior}, eligible)
+    data = draw_changes(
+        candidate, {block: prior}, {block: gold}, eligible, seed=42, per_cell=12, event_reviews=["join"]
+    )
     cache = tmp_path / "cache"
     cache.mkdir()
     for oid in set(gold.values()):
@@ -343,16 +344,14 @@ def test_linker_support_warning_distinguishes_concentration_from_parity(caplog: 
     assert "initial_only" in caplog.text
 
 
-def test_drift_draw_reuses_one_blind_question_and_counts_events_separately(tmp_path: Path) -> None:
-    from scripts.eps.changes import add_marginal_merges
-
+def test_event_review_reuses_one_blind_question_and_counts_events_separately(tmp_path: Path) -> None:
     # Two singleton fragments yield an identical blind question in both draws.
     prior = {"b": {"1": "a", "2": "b", "3": "c", "4": "c", "5": "d", "6": "e"}}
     new = {"b": dict.fromkeys(prior["b"], "z")}
     eligible = {"b": set(prior["b"]) - {"6"}}
     data = draw_changes(new, prior, {"b": {}}, eligible, seed=123)
     original = list(data["decisions"])
-    add_marginal_merges(data, new, prior, eligible)
+    add_event_review(data, "join", new, prior, eligible)
     panel = study._draw(_json(tmp_path / "sample.json", data))
     marginal = panel["marginal_merges"]
     assert marginal["eligible"] == 6 and marginal["excluded"] == 4
@@ -367,22 +366,26 @@ def test_drift_draw_reuses_one_blind_question_and_counts_events_separately(tmp_p
     assert scored["marginal_merges"]["wrong_rate"] == 0.5
     assert not scored["marginal_merges"]["passed"]
 
-    # A failed card only owes the merge review. Preserve the event population without ordinary pair votes.
-    drift = draw_changes(new, prior, {"b": {}}, eligible, seed=123, marginal_only=True)
-    assert len(drift["decisions"]) == marginal["eligible"]
-    assert all(item["direction"] == "marginal" for item in drift["decisions"])
-    check = scoring.paired_report(drift, [{**r, "votes": {"pair": "same"}} for r in drift["decisions"]])
-    assert "missing_gold" not in check and check["marginal_merges"]["decisive"] == 6
+    # With the arms swapped the same six events are candidate splits, and "same" is the wrong answer.
+    mirror = draw_changes(prior, new, {"b": {}}, eligible, seed=123, event_reviews=["split"])
+    assert mirror["marginal_splits"]["eligible"] == 6 and "marginal_merges" not in mirror
+
+    def split_review(verdict: str) -> dict[str, Any]:
+        return scoring.paired_report(mirror, [{**r, "votes": {"pair": verdict}} for r in mirror["decisions"]])
+
+    assert split_review("same")["marginal_splits"]["wrong_rate"] == 1.0
+    assert split_review("different")["marginal_splits"]["passed"]
 
 
-def test_marginal_consensus_needs_a_supported_bound_and_never_uses_split_cost() -> None:
-    def check(n: int, wrong: int) -> dict[str, Any]:
-        rows = [
-            {"votes": {"pair": v}} for v in ["different"] * wrong + ["same"] * (n - wrong) + ["undecided"] * (60 - n)
-        ]
-        return scoring._marginal_merges({"eligible": 5000, "decision_indices": list(range(60))}, rows)
+def test_event_consensus_needs_a_supported_bound_and_gives_splits_twice_the_room() -> None:
+    def check(n: int, wrong: int, name: str = "marginal_merges") -> dict[str, Any]:
+        bad, good = ("different", "same") if name == "marginal_merges" else ("same", "different")
+        rows = [{"votes": {"pair": v}} for v in [bad] * wrong + [good] * (n - wrong) + ["undecided"] * (60 - n)]
+        return scoring._event_review(name, {"eligible": 5000, "decision_indices": list(range(60))}, rows)
 
     assert check(60, 7)["passed"]
+    assert not check(60, 17)["passed"] and check(60, 17, "marginal_splits")["passed"]
+    assert not check(60, 24, "marginal_splits")["passed"]
     weak = check(20, 2)
     assert weak["wrong_rate"] < 0.15 and weak["wilson95"][1] > 0.25 and not weak["passed"]
     assert not check(0, 0)["passed"]

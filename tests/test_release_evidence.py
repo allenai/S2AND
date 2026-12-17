@@ -206,7 +206,7 @@ def _card(role: str, delta: float, interval: list[float]) -> dict[str, Any]:
         **_comparison(role),
         "batching_threshold": 15000,
         "unmeasured_bands": [],
-        "count_breaches": [],
+        "count_reviews": [],
         "paired": {"scopes": {"pooled": {"delta_u_pts": delta, "ci95_pts": interval}}},
         "improvement_established": interval[1] < 0,
         "large_joins": [],
@@ -249,26 +249,23 @@ def test_development_surfaces_sparse_and_excluded_ordinary_changes_without_veto(
     assert any("join/<=1000" in message for message in report["warnings"])
 
 
-def test_drift_review_alone_cannot_clear_development_even_if_merges_pass(write: WriteRecord) -> None:
-    draw = write(
-        "drift", {**_comparison("dev_test"), "study": "clustering", "marginal_only": True, "marginal_merges": {}}
-    )
+def test_count_change_clears_development_only_when_its_event_review_passes(write: WriteRecord) -> None:
+    draw = write("drift", {**_comparison("dev_test"), "study": "clustering", "marginal_splits": {}})
     key = sha256_file(draw)
-    card = write("card", {**_card("dev_test", -0.3, [-0.5, -0.1]), "blind_draw_sha256": key})
+    card = write(
+        "card", {**_card("dev_test", -0.3, [-0.5, -0.1]), "count_reviews": ["split"], "blind_draw_sha256": key}
+    )
     archive = write(
         "archive", {"draw_sha256": key, **{s: {"measured": True, "changed": 0} for s in ("bank", "pilot100")}}
     )
-    result = write(
-        "score",
-        {
-            "study": "clustering",
-            "role": "dev_test",
-            "draw_sha256": key,
-            "status": "diagnostic",
-            "marginal_merges": {"passed": True},
-        },
-    )
-    assert decide(card, draw, result=result, archive=archive, review=None)["status"] == "HOLD"
+
+    def status(passed: bool) -> str:
+        scored = {"study": "clustering", "role": "dev_test", "draw_sha256": key, "status": "diagnostic"}
+        result = write("score", {**scored, "marginal_splits": {"passed": passed}})
+        return decide(card, draw, result=result, archive=archive, review=None)["status"]
+
+    assert status(False) == "HOLD"
+    assert status(True) == "CLEAR"
 
 
 def test_decision_separates_warnings_required_reviews_and_binding_failures(write: WriteRecord) -> None:
@@ -339,7 +336,7 @@ def test_decision_separates_warnings_required_reviews_and_binding_failures(write
         )
     with pytest.raises(ValueError):
         require_clear(receipt, "dev_test", "another-model", REFS)
-    write("card", {**report, "count_breaches": ["pooled"], "card_failures": ["drift"]})
+    write("card", {**report, "card_failures": ["B3 F1 fell"]})
     assert evaluate("supported")["status"] == "HOLD"
     assert "join_profiles/0" not in evaluate(None)["required_cases"]
     assert evaluate("harmful")["status"] == "STOP"
@@ -349,7 +346,7 @@ def test_decision_separates_warnings_required_reviews_and_binding_failures(write
     with pytest.raises(ValueError):
         decide(write("sealed", {**report, **final}), final_draw, result=result, archive=None, review=None)
     stopped = decide(
-        write("sealed", {**report, **final, "card_failures": ["drift"]}),
+        write("sealed", {**report, **final, "card_failures": ["B3 F1 fell"]}),
         final_draw,
         result=None,
         archive=None,

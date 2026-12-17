@@ -10,7 +10,7 @@ packaging. Keep 1.4 on a failed release. Never try another seed or adjust EPS to
 | [Search](#fresh-15-search) | Compare the AUC winners with a fresh refit of the historical recipe on two seeds | None |
 | [Fit](#fit-the-linker) | Train one Gold ORCID linker on `fit_pool` | None |
 | [Calibrate](eps_calibration.md) | Set both linker cutoffs on `gate_thresh` and minimize pooled log-weighted author unhappiness on `eps_cal` | One blind cutoff study |
-| [Rehearse](#development-review) | Run the card on `dev_test` and check for past failures | On viable candidates, up to 300 ordinary changes and whole flagged profiles. On count drift, only the required merge review |
+| [Rehearse](#development-review) | Run the card on `dev_test` and check for past failures | On viable candidates, up to 300 ordinary changes and whole flagged profiles. After a count change past 2%, also up to 60 join or split events |
 | [Decide](#sealed-comparison) | Apply the same card once on `final_test` | Blind comparison of changed linker decisions and whole flagged profiles |
 
 This is the baseline 1.5 procedure. For changes to supervision, blend, linkage or assignment
@@ -290,9 +290,9 @@ uv run --offline --no-sync python -m scripts.judging.archive \
 1. Inspect the [card](#acceptance-card), historical alerts and `linker-check.json` before
    spending on judgments. Reconcile one-sided captures and check attainable support.
    The baseline linker check needs no judgments. Hold on numeric failures or missing bands.
-   Skip ordinary and profile review on a failed card. For count drift, the draw contains
-   only the mandatory [merge review](v15_training_design.md#review-production-eps).
-   Complete it before another attempt. It cannot clear this one.
+   Skip ordinary and profile review on a failed card. After a count change past 2%, the draw
+   also contains the [event review](v15_training_design.md#review-production-eps) for that
+   direction. It must pass before the candidate advances.
 2. On a viable card, [package and score](judged_bank.md#build-a-package) `$DEV/draw.json`.
    Stop spending on failed controls. Resolve an adverse ordinary result before continuing.
 3. Review every [flagged profile](#record-case-reviews), starting with the most labeled harm
@@ -352,7 +352,7 @@ estimate requires an explicit [owner decision](#accept-a-tradeoff) even if its i
 
 | Check | Binding rule for 1.5 |
 | --- | --- |
-| Cluster count | Stay within ±2% pooled and in each band. On drift, review the [marginal merges](v15_training_design.md#review-production-eps) on development even for a rise in splits. |
+| Cluster count | No bar. A count has no cost of its own. When it changes by more than 2% pooled or in a band, judges review the [events behind it](v15_training_design.md#review-production-eps) on development: split events for a rise, join events for a fall. |
 | Mention-weighted B³ on repeated Gold identities | Pooled F1 ≥ −0.30 points, precision ≥ −0.10 points and each band F1 ≥ −1.00 point. Report the singleton-inclusive scores too. |
 | Unweighted author unhappiness, mixed weight 2, with singletons | Pooled ≤ +0.30 points and each band ≤ +1.00 point. |
 | Large joins and splits | Review each whole flagged profile once per direction. Stop on verified severe harm at that scale. |

@@ -16,6 +16,7 @@ MIN_FRAGMENT = 20
 GOLD_JOIN_LIMIT = 100
 # Draw key of the event review for each direction in which the cluster count can move.
 EVENT_REVIEWS = {"join": "marginal_merges", "split": "marginal_splits"}
+EVENTS_PER_BAND = 40
 Assignments = dict[str, dict[str, str]]
 
 
@@ -279,48 +280,47 @@ def add_event_review(
     incumbent: Assignments,
     eligible: dict[str, set[str]],
 ) -> None:
-    """Sample up to 60 candidate-only fragment joins or splits uniformly, independently of the pair draw.
+    """Sample up to 40 candidate-only joins or splits per size band, independently of the pair draw.
 
-    A join event is two incumbent pieces that the candidate puts in one cluster. A split event is two
-    candidate pieces that the incumbent had in one cluster.
+    An event is one piece set against the largest piece of its changed profile. A profile in k pieces
+    gives k - 1 events, so the events count the pieces the candidate added or removed. For a join the
+    pieces are the incumbent's and the candidate put them in one cluster. For a split they are the
+    candidate's and the incumbent had them in one cluster.
     """
     joined, apart = (candidate, incumbent) if direction == "join" else (incumbent, candidate)
     label = "marginal" if direction == "join" else "marginal_split"
-    # Each row represents one smaller piece crossed with a prefix of earlier eligible larger pieces.
-    # Count events, not pairs. A snowball of singletons must not materialize a quadratic list.
-    rows: list[tuple[str, list[str], list[list[str]], int]] = []
-    by_block = Counter()
+    # Each row is one piece that left or joined a largest piece, with the eligible mentions of both.
+    rows: dict[str, list[tuple[str, list[str], list[str]]]] = {band: [] for band in BANDS}
+    by_block: Counter[str] = Counter()
     excluded = 0
     for block in sorted(joined):
+        band = size_band(len(joined[block]))
         for profile in profiles(block, joined[block], apart[block]):
-            larger: list[list[str]] = []
-            for i, piece in enumerate(profile.fragments):
+            target = [s for s in profile.fragments[0] if s in eligible[block]]
+            for piece in profile.fragments[1:]:
                 queries = [s for s in piece if s in eligible[block]]
-                width = len(larger) if queries else 0
-                excluded += i - width
-                if width:
-                    rows.append((block, queries, larger, width))
-                    by_block[block] += width
-                if len(queries) == len(piece):
-                    larger.append(piece)
-    total = sum(by_block.values())
-    n = min(60, total)
-    probability = n / total if total else None
+                if queries and target:
+                    rows[band].append((block, queries, target))
+                    by_block[block] += 1
+                else:
+                    excluded += 1
     rng = Random(f"{label}/{draw['seed']}")
-    ranks = sorted(rng.sample(range(total), n), reverse=True)
     decisions = draw["decisions"]
-    # A singleton event can be the very same blind question as an ordinary pair. Index
-    # that answer twice, once with each study's denominator, without asking twice.
+    # An event between two single mentions can be the very same blind question as an ordinary pair.
+    # Index that answer twice, once with each study's denominator, without asking twice.
     ordinary = {
         (r["block"], r["query_signature_id"], r["targets"]["pair"][0]): i
         for i, r in enumerate(decisions)
         if r["direction"] == direction
     }
-    indices = []
-    start = 0
-    for block, queries, targets, width in rows:
-        while ranks and ranks[-1] < start + width:
-            target = targets[ranks.pop() - start]
+    bands = {}
+    events = []
+    for band, candidates in rows.items():
+        chosen = sorted(rng.sample(range(len(candidates)), min(EVENTS_PER_BAND, len(candidates))))
+        probability = len(chosen) / len(candidates) if candidates else None
+        bands[band] = {"eligible": len(candidates), "drawn": len(chosen), "inclusion_probability": probability}
+        for rank in chosen:
+            block, queries, target = candidates[rank]
             query = rng.choice(queries)
             index = ordinary.get((block, query, target[0])) if len(target) == 1 else None
             if index is None:
@@ -332,16 +332,15 @@ def add_event_review(
                         "targets": {"pair": target},
                         "shown": {"pair": rng.sample(target, min(len(target), 5))},
                         "direction": label,
-                        "stratum": label,
+                        "stratum": f"{label}/{band}",
                         "inclusion_probability": probability,
                     }
                 )
-            indices.append(index)
-        start += width
+            events.append({"decision": index, "band": band})
     draw[EVENT_REVIEWS[direction]] = {
-        "eligible": total,
+        "eligible": sum(by_block.values()),
         "by_block": by_block,
         "excluded": excluded,
-        "inclusion_probability": probability,
-        "decision_indices": indices,
+        "bands": bands,
+        "events": events,
     }

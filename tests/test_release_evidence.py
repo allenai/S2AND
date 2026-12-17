@@ -271,13 +271,14 @@ def test_count_change_clears_development_only_when_its_event_review_passes(write
         "archive", {"draw_sha256": key, **{s: {"measured": True, "changed": 0} for s in ("bank", "pilot100")}}
     )
 
-    def status(passed: bool) -> str:
+    def status(supported: bool, passed: bool) -> str:
         scored = {"study": "clustering", "role": "dev_test", "draw_sha256": key, "status": "diagnostic"}
-        result = write("score", {**scored, "marginal_splits": {"passed": passed}})
+        result = write("score", {**scored, "marginal_splits": {"supported": supported, "passed": passed}})
         return decide(card, draw, result=result, archive=archive, review=None)["status"]
 
-    assert status(False) == "HOLD"
-    assert status(True) == "CLEAR"
+    assert status(False, False) == "HOLD"
+    assert status(True, False) == "HOLD"
+    assert status(True, True) == "CLEAR"
 
 
 def test_decision_separates_warnings_required_reviews_and_binding_failures(write: WriteRecord) -> None:

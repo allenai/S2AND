@@ -156,18 +156,29 @@ and bootstrap paired blocks. A supported wholly positive interval requires a doc
 
 A cluster count has no cost of its own, so a count change is not a bar. When the count moves by
 more than 2% pooled or in a size band, the development draw adds an event review next to the
-ordinary sample. A fall adds 60 candidate-only fragment joins. A rise adds 60 candidate-only
-fragment splits, which are pieces the incumbent kept in one profile. Use a census if fewer exist.
-Each eligible event gets equal probability. Compare one random eligible record from the smaller
-piece to up to five records sampled from a fully eligible larger piece.
+ordinary sample. A fall adds candidate-only joins. A rise adds candidate-only splits.
 
-| Events | Wrong answer | Largest wrong share among decisive events | Largest 95% Wilson upper bound |
+An event is one piece set against the largest piece of its changed profile. A profile that one
+arm holds whole and the other holds in `k` pieces gives `k − 1` events, so the events count
+the pieces the candidate removed or added. The draw takes 40 events from each size band, or all
+if a band has fewer, with equal probability inside a band. Each question compares one random
+eligible record of the piece with up to five eligible records of the largest piece.
+
+An event is decided when at least one judge commits and none commits the other way, as in the
+[cutoff study](judged_bank.md#freeze-verdicts-and-check-judges). Each judge's own committed
+answers must then be right on at least 90% of either control class. The wrong share expands
+each event by the inverse of its band's sampling rate. Its 95% interval resamples whole blocks.
+
+| Events | Wrong answer | Largest wrong share among decided events | Largest 95% upper bound |
 | --- | --- | --- | --- |
 | Joins | `different` | 15% | 25% |
 | Splits | `same` | 30% | 50% |
 
 A wrong join costs twice a wrong split in the pair cost above, so splits get twice the room.
-No decisive events means unmeasured. A failed or unmeasured event review holds development.
+Giants hold most events, so each band with at least 20 decided events must also keep its own
+wrong share within the first limit. The review is inconclusive without
+[decisive support](judged_bank.md#decisive-support): half the drawn events decided by number
+and by weight, in at least two blocks. A failed or inconclusive event review holds development.
 A sealed count change is reported and does not stop release, because judges see development
 changes only.
 
@@ -175,6 +186,9 @@ The rule replaced a ±2% count bar on 2026-12-17. In the 1.5 mock trial a B+L ca
 the non-giant count by 18.6%. Blind judges found about 15% of its new singletons wrong
 (95% interval 6% to 24%, 120 items), while the 33 of them that Gold could grade were 85% wrong.
 Those 33 are the 0.4% of new singletons with scored Gold, and the judges agreed with Gold on them.
+The first version drew 60 events from all pairs of pieces, so a profile in `k` pieces counted
+`k(k − 1)/2` times. It needed both judges to agree, used a Wilson interval and had no floor on
+decided events. A rehearsal on 12 blocks left 28 of its 60 events undecided.
 
 ## Model upgrade experiment
 

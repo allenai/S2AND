@@ -10,7 +10,7 @@ packaging. Keep 1.4 on a failed release. Never try another seed or adjust EPS to
 | [Search](#fresh-15-search) | Compare the AUC winners with a fresh refit of the historical recipe on two seeds | None |
 | [Fit](#fit-the-linker) | Train one Gold ORCID linker on `fit_pool` | None |
 | [Calibrate](eps_calibration.md) | Set both linker cutoffs on `gate_thresh` and minimize pooled log-weighted author unhappiness on `eps_cal` | One blind cutoff study |
-| [Rehearse](#development-review) | Run the card on `dev_test` and check for past failures | On viable candidates, up to 300 ordinary changes and whole flagged profiles. After a count change past 2%, also up to 60 join or split events |
+| [Rehearse](#development-review) | Run the card on `dev_test` and check for past failures | On viable candidates, up to 300 ordinary changes and whole flagged profiles. After a count change past 2%, also up to 120 join or split events |
 | [Decide](#sealed-comparison) | Apply the same card once on `final_test` | Blind comparison of changed linker decisions and whole flagged profiles |
 
 This is the baseline 1.5 procedure. For changes to supervision, blend, linkage or assignment

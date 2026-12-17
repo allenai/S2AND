@@ -344,51 +344,94 @@ def test_linker_support_warning_distinguishes_concentration_from_parity(caplog: 
     assert "initial_only" in caplog.text
 
 
-def test_event_review_reuses_one_blind_question_and_counts_events_separately(tmp_path: Path) -> None:
-    # Two singleton fragments yield an identical blind question in both draws.
+def test_event_review_draws_each_piece_once_against_the_largest_piece(tmp_path: Path) -> None:
+    # The candidate joins a pair with four single mentions. One of the four is not eligible.
     prior = {"b": {"1": "a", "2": "b", "3": "c", "4": "c", "5": "d", "6": "e"}}
     new = {"b": dict.fromkeys(prior["b"], "z")}
     eligible = {"b": set(prior["b"]) - {"6"}}
     data = draw_changes(new, prior, {"b": {}}, eligible, seed=123)
-    original = list(data["decisions"])
+    original = len(data["decisions"])
     add_event_review(data, "join", new, prior, eligible)
     panel = study._draw(_json(tmp_path / "sample.json", data))
-    marginal = panel["marginal_merges"]
-    assert marginal["eligible"] == 6 and marginal["excluded"] == 4
-    # Three shared singleton questions and three distinct group questions.
-    assert len(set(marginal["decision_indices"])) == 6
-    assert len(panel["decisions"]) == len(original) + 3
+    review = panel["marginal_merges"]
+    # Five pieces give four events, never the ten pairs of pieces.
+    assert review["eligible"] == 3 and review["excluded"] == 1
+    events = [panel["decisions"][event["decision"]] for event in review["events"]]
+    assert {event["query_signature_id"] for event in events} == {"1", "2", "5"}
+    assert all(sorted(event["targets"]["pair"]) == ["3", "4"] for event in events)
+    assert len(panel["decisions"]) == original + 3
+
+    # Between single mentions an event is the same blind question as an ordinary pair. Ask it once.
+    singles = {"b": {"1": "a", "2": "b", "3": "c"}}
+    shared = draw_changes(
+        {"b": dict.fromkeys("123", "z")}, singles, {"b": {}}, {"b": set("123")}, seed=123, event_reviews=["join"]
+    )
+    assert len(shared["decisions"]) == 3
+    assert len({event["decision"] for event in shared["marginal_merges"]["events"]}) == 2
+    rows = [{**r, "votes": {"pair": "same"}, "committed": {"pair": "same"}} for r in shared["decisions"]]
+    assert scoring.paired_report(shared, rows)["missing_gold"]["overall"]["drawn"] == 3
+
+    # A band with more events than its quota is sampled. With the arms swapped the events are candidate splits.
+    whole = {"g": dict.fromkeys(map(str, range(1001)), "p")}
+    cut = {"g": {sid: sid if int(sid) < 45 else "rest" for sid in whole["g"]}}
+    mirror = draw_changes(cut, whole, {"g": {}}, {"g": set(whole["g"])}, seed=123, event_reviews=["split"])
+    assert "marginal_merges" not in mirror
+    assert mirror["marginal_splits"]["bands"]["1001-15000"] == {
+        "eligible": 45,
+        "drawn": 40,
+        "inclusion_probability": 40 / 45,
+    }
+
+
+def test_event_review_needs_decided_events_across_blocks_and_gives_splits_twice_the_room() -> None:
+    def check(verdicts: list[str], name: str = "marginal_merges", blocks: list[int] | None = None) -> dict[str, Any]:
+        blocks = blocks or [i % 10 for i in range(len(verdicts))]
+        rows = [{"block": str(b), "committed": {"pair": v}} for b, v in zip(blocks, verdicts, strict=True)]
+        design = {
+            "eligible": 5000,
+            "by_block": dict.fromkeys(map(str, range(10)), 500),
+            "bands": {"all": {"eligible": 5000, "drawn": len(rows), "inclusion_probability": len(rows) / 5000}},
+            "events": [{"decision": i, "band": "all"} for i in range(len(rows))],
+        }
+        return scoring._event_review(name, design, rows, 42)
+
+    def votes(wrong: int, right: int, undecided: int = 0, *, bad: str = "different") -> list[str]:
+        good = "same" if bad == "different" else "different"
+        return [bad] * wrong + [good] * right + ["undecided"] * undecided
+
+    assert check(votes(6, 114))["passed"]
+    assert not check(votes(30, 90))["passed"]
+    assert check(votes(30, 90, bad="same"), "marginal_splits")["passed"]
+    assert not check(votes(60, 60, bad="same"), "marginal_splits")["passed"]
+    # Opposed judges and a majority of undecided events leave the review inconclusive, whatever the rest say.
+    thin = check(votes(0, 50) + ["conflict"] * 70)
+    assert thin["wrong_rate"] == 0 and not thin["supported"] and not thin["passed"]
+    # Wrong events packed into one block widen the bound past the limit. Spread evenly they clear it.
+    packed = [0] * 12 + [1 + i % 9 for i in range(108)]
+    assert check(votes(12, 108))["passed"] and not check(votes(12, 108), blocks=packed)["passed"]
+    assert not check(votes(0, 120), blocks=[0] * 120)["supported"]
+
+
+def test_event_review_weights_each_band_by_its_events() -> None:
+    # Half of a censused band is wrong, but it holds 40 of 4,040 events.
     rows = [
-        {**r, "votes": {"pair": "different" if r["direction"] == "marginal" else "same"}} for r in panel["decisions"]
+        {"block": "small" if i < 40 else f"giant{i % 4}", "committed": {"pair": "different" if i < 20 else "same"}}
+        for i in range(80)
     ]
-    scored = scoring.paired_report(panel, rows)
-    assert scored["missing_gold"]["overall"]["drawn"] == len(original)
-    assert scored["marginal_merges"]["wrong_rate"] == 0.5
-    assert not scored["marginal_merges"]["passed"]
-
-    # With the arms swapped the same six events are candidate splits, and "same" is the wrong answer.
-    mirror = draw_changes(prior, new, {"b": {}}, eligible, seed=123, event_reviews=["split"])
-    assert mirror["marginal_splits"]["eligible"] == 6 and "marginal_merges" not in mirror
-
-    def split_review(verdict: str) -> dict[str, Any]:
-        return scoring.paired_report(mirror, [{**r, "votes": {"pair": verdict}} for r in mirror["decisions"]])
-
-    assert split_review("same")["marginal_splits"]["wrong_rate"] == 1.0
-    assert split_review("different")["marginal_splits"]["passed"]
-
-
-def test_event_consensus_needs_a_supported_bound_and_gives_splits_twice_the_room() -> None:
-    def check(n: int, wrong: int, name: str = "marginal_merges") -> dict[str, Any]:
-        bad, good = ("different", "same") if name == "marginal_merges" else ("same", "different")
-        rows = [{"votes": {"pair": v}} for v in [bad] * wrong + [good] * (n - wrong) + ["undecided"] * (60 - n)]
-        return scoring._event_review(name, {"eligible": 5000, "decision_indices": list(range(60))}, rows)
-
-    assert check(60, 7)["passed"]
-    assert not check(60, 17)["passed"] and check(60, 17, "marginal_splits")["passed"]
-    assert not check(60, 24, "marginal_splits")["passed"]
-    weak = check(20, 2)
-    assert weak["wrong_rate"] < 0.15 and weak["wilson95"][1] > 0.25 and not weak["passed"]
-    assert not check(0, 0)["passed"]
+    design = {
+        "eligible": 4040,
+        "by_block": {"small": 40, **{f"giant{i}": 1000 for i in range(4)}},
+        "bands": {
+            "<=1000": {"eligible": 40, "drawn": 40, "inclusion_probability": 1.0},
+            ">15000": {"eligible": 4000, "drawn": 40, "inclusion_probability": 0.01},
+        },
+        "events": [{"decision": i, "band": "<=1000" if i < 40 else ">15000"} for i in range(80)],
+    }
+    review = scoring._event_review("marginal_merges", design, rows, 42)
+    assert review["bands"]["<=1000"]["wrong_rate"] == 0.5
+    assert review["wrong_rate"] == pytest.approx(20 / 4040)
+    # The pooled share is tiny, but the small band is over the limit on its own.
+    assert review["bands_over_limit"] == ["<=1000"] and not review["passed"]
 
 
 def test_upgrade_includes_flagged_profiles_and_preserves_each_draws_pair_weights() -> None:

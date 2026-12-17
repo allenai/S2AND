@@ -118,8 +118,13 @@ def decide(
                     )
         if not final:
             for direction, name in EVENT_REVIEWS.items():
-                if name in draw and not (scored.get(name) or {}).get("passed"):
-                    hold.append(f"The candidate's {direction} events did not clear the consensus and Wilson limits")
+                if name not in draw:
+                    continue
+                events = scored.get(name) or {}
+                if not events.get("supported"):
+                    hold.append(f"Too few of the candidate's {direction} events were decided to judge them")
+                elif not events["passed"]:
+                    hold.append(f"The candidate's {direction} events did not clear the wrong-share limits")
 
     pooled = card["paired"]["scopes"]["pooled"]
     card_sha = sha256_file(card_path)

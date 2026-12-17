@@ -205,6 +205,8 @@ A cutoff answer is labelled when at least one judge commits and none commits the
 Opposing committed votes are a conflict. Conflicts and answers nobody commits on stay out of
 the fit. Because one judge can label an answer alone, a cutoff study also fails when either
 judge's own committed answers are wrong on more than 10% of either control class.
+The development [event review](v15_training_design.md#review-production-eps) decides its
+events the same way, so a draw that contains one applies the same control limit.
 
 Each view fits `P(same) = sigmoid(a + b × logit(score))` on its labelled answers without
 sampling weights. The cutoff is the score where the fit reaches 80%, the break-even for a 4:1
@@ -233,7 +235,7 @@ decision warn about excluded disagreements and ties based on a single block.
 Such a tie describes that block alone. Quiet blocks add no evidence.
 Insufficient support holds even with passing controls. Record the decisive count, volume
 share, block count and usable draws. For upgrades also require a decisive answer in each
-nonempty direction. These floors leave the separate cutoff and event-review rules intact.
+nonempty direction. The event review uses the same three floors. The cutoff rules are separate.
 
 ## Look up old failures
 

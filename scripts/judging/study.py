@@ -19,6 +19,7 @@ from s2and._sha256 import sha256_file
 from scripts.common.arrow_roots import read_json_object
 from scripts.common.block_roles import load_block_roles, normalize_block_key
 from scripts.common.identity_ledger import IdentityLedger, load_identity_ledger
+from scripts.eps.changes import EVENT_REVIEWS
 from scripts.judging.controls import plant_controls, read_controls
 from scripts.judging.review_packets import Question, clean_separators, publish_package
 from scripts.judging.scoring import cutoff_report, paired_report
@@ -283,16 +284,19 @@ def score(args: argparse.Namespace) -> Row:
     write_fresh_json(args.output_dir / "frozen.json", provenance, private=True)
     first, second = votes
     any_committed = draw["study"] == "cutoff"
-    outcomes = {i: _outcome(v, second[i], any_committed) for i, v in first.items()}
+    # An event review also takes a lone committed answer, so each judge's own control errors count for it.
+    lone = any_committed or any(name in draw for name in EVENT_REVIEWS.values())
     if records:
-        checks = _check_controls(records, votes, any_committed)
+        checks = _check_controls(records, votes, lone)
         provenance["controls"] = checks
         if not checks["passed"]:
             return {**provenance, "status": "hold", "reason": "failed_controls"}
-    rows: list[Row] = [{**row, "votes": {}} for row in draw["decisions"]]
+    rows: list[Row] = [{**row, "votes": {}, "committed": {}} for row in draw["decisions"]]
     for number, record in records.items():
         if record["gold_verdict"] is None:
-            rows[record["decision"]]["votes"][record["arm"]] = outcomes[number]
+            row, answers = rows[record["decision"]], (first[number], second[number])
+            row["votes"][record["arm"]] = _outcome(*answers, any_committed)
+            row["committed"][record["arm"]] = _outcome(*answers, True)
     if any(row["votes"].keys() != row["targets"].keys() for row in rows):
         raise ValueError("Missing paired answers")
     if draw["study"] == "cutoff":

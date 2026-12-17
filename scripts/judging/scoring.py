@@ -151,31 +151,84 @@ def _paired(
     return {**report, "outcome": outcome, "estimates": estimates}
 
 
-# Wrong verdict, largest wrong rate and largest 95% Wilson bound for each event review. The pair cost
+# Wrong verdict, largest wrong share and largest 95% upper bound for each event review. The pair cost
 # charges a wrong join twice a wrong split, so split events get twice the room.
 _EVENT_LIMITS = {"marginal_merges": ("different", 0.15, 0.25), "marginal_splits": ("same", 0.30, 0.50)}
+# A size band's own wrong share is held to the first limit once this many of its events are decided.
+_MIN_BAND_EVENTS = 20
 
 
-def _event_review(name: str, design: Row, rows: list[Row]) -> Row:
-    """Use decisive two-judge consensus per event, never a pair-weighted rate."""
-    from scipy.stats import binomtest
+def _event_review(name: str, design: Row, rows: list[Row], seed: int) -> Row:
+    """Estimate the wrong share of all eligible events from the verdicts with a committed, unopposed judge.
 
+    Each event counts once, never by its pairs. Bands are sampled at different rates, so events expand
+    by inverse inclusion probability. Whole blocks are resampled for the interval, because the events
+    of one block share its mistakes. Too few decided events leave the review inconclusive. A band with
+    enough decided events must also keep its own wrong share within the limit.
+    """
     wrong_verdict, rate_limit, bound_limit = _EVENT_LIMITS[name]
-    verdicts = Counter(rows[i]["votes"]["pair"] for i in design["decision_indices"])
-    wrong = verdicts[wrong_verdict]
-    decisive = verdicts["different"] + verdicts["same"]
-    rate = wrong / decisive if decisive else None
-    interval = list(binomtest(wrong, decisive).proportion_ci(method="wilson")) if decisive else None
-    return {
-        "eligible": design["eligible"],
-        "drawn": sum(verdicts.values()),
-        "decisive": decisive,
-        "wrong": wrong,
-        "undecided": verdicts["undecided"],
-        "wrong_rate": rate,
-        "wilson95": interval,
-        "passed": rate is not None and rate <= rate_limit and interval is not None and interval[1] <= bound_limit,
+    blocks = sorted(design["by_block"])
+    by_block = {block: i for i, block in enumerate(blocks)}
+    totals = np.zeros((len(blocks), 2))
+    bands: dict[str, Row] = {
+        band: {**cell, "decisive": 0, "wrong": 0, "undecided": 0} for band, cell in design["bands"].items()
     }
+    decided: list[Row] = []
+    weight_drawn = 0.0
+    for event in design["events"]:
+        row = rows[event["decision"]]
+        band = bands[event["band"]]
+        weight = 1 / band["inclusion_probability"]
+        weight_drawn += weight
+        verdict = row["committed"]["pair"]
+        if verdict not in ("same", "different"):
+            band["undecided"] += 1
+            continue
+        wrong = verdict == wrong_verdict
+        band["decisive"] += 1
+        band["wrong"] += wrong
+        totals[by_block[row["block"]]] += weight * wrong, weight
+        decided.append(row)
+    for band in bands.values():
+        band["wrong_rate"] = band["wrong"] / band["decisive"] if band["decisive"] else None
+    drawn = len(design["events"])
+    numerator, denominator = map(float, totals.sum(axis=0))
+    rate = numerator / denominator if denominator else None
+    report: Row = {
+        "eligible": design["eligible"],
+        "drawn": drawn,
+        "decisive": len(decided),
+        "wrong": sum(band["wrong"] for band in bands.values()),
+        "undecided": drawn - len(decided),
+        "wrong_rate": rate,
+        "interval95": None,
+        "bands": bands,
+        "supported": False,
+        "passed": False,
+    }
+    if rate is None:
+        return report
+    resamples = _resample(len(blocks), seed)
+    contributing, usable = _block_support(resamples, by_block, decided)
+    supported = (
+        2 * len(decided) >= drawn and 2 * denominator >= weight_drawn and contributing >= 2 and usable >= _MIN_USABLE
+    )
+    report.update(decisive_blocks=contributing, decisive_draws=usable, supported=supported)
+    if not supported:
+        return report
+    num, den = (resamples @ totals).T
+    valid = den > 1e-8
+    interval = np.quantile(num[valid] / den[valid], [0.025, 0.975]).tolist()
+    # Giants hold most events, so the pooled share alone could hide a band that the count change came from.
+    over = sorted(
+        name for name, band in bands.items() if band["decisive"] >= _MIN_BAND_EVENTS and band["wrong_rate"] > rate_limit
+    )
+    report.update(
+        interval95=interval,
+        bands_over_limit=over,
+        passed=rate <= rate_limit and interval[1] <= bound_limit and not over,
+    )
+    return report
 
 
 def _upgrade_comparison(frame: Row, rows: list[Row]) -> Row:
@@ -256,7 +309,7 @@ def paired_report(draw: Row, rows: list[Row]) -> Row:
             "draws": DRAWS,
             "linker_supported": all(r["supported"] for r in output.values()),
         }
-    events = {name: _event_review(name, draw[name], rows) for name in _EVENT_LIMITS if name in draw}
+    events = {name: _event_review(name, draw[name], rows, seed) for name in _EVENT_LIMITS if name in draw}
     rows = [r for r in rows if not r["direction"].startswith("marginal")]
     sections = {}
     for direction in ("join", "split", "overall"):

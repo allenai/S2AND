@@ -56,7 +56,8 @@ Set `V14` to the original `production_model_v1.4` directory beside its `name_cou
 Set `N` and `RAM_BYTES` to the approved resources. Use `MODEL_SEED` for the release seed and
 `SCREEN_SEED` for the second fit seed. Set `FIT_POOL_EPS` to the training
 cut above 0.32, `T_FULL` and `T_INIT` to the provisional gates, and `LINKER_TARGET` to the
-reviewed G0 target. Define `GRID` as a Bash array of deployable cuts.
+reviewed G0 target, `$V14/reproducibility/incremental_linker_training_target.json`.
+Define `GRID` as a Bash array of deployable cuts.
 For each evaluation role, put its incremental archives in `$INCREMENTAL_ROOT/<role>/` and its
 timestamped Parquet in `$ARRIVAL_ROOT/<role>.parquet`. Set `SINCE`, `UNTIL` and `REQUESTS_PER_BLOCK`
 before replay. Keep `$RUN` private, including rendered packets until approved for judging.
@@ -188,7 +189,7 @@ uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --extra-main-train "$RUN/extra-main-train-s${MODEL_SEED}/extra_main_train.json" \
   --extra-main-train-repeat "$EXTRA_REPEAT" --n-jobs "$N" --run-full
 
-CALIBRATED_BL="$RUN/calibrated-bl-s${MODEL_SEED}-r${EXTRA_REPEAT}"
+CALIBRATED_BL="$RUN/calibrated-bl-s${MODEL_SEED}-r${EXTRA_REPEAT}/$BUNDLE"
 pin_pairwise "$RUN/pending-pairwise-bl-s${MODEL_SEED}-r${EXTRA_REPEAT}" \
   "$CALIBRATED_BL" "$RUN/pin-report-bl-s${MODEL_SEED}-r${EXTRA_REPEAT}.json"
 ~~~
@@ -218,13 +219,16 @@ uv run --offline --no-sync python -m scripts.linker.train_linker_and_finalize \
   --linker-task-manifest "$TASKS" --block-role-assignments "$ROLES" \
   --target-json "$LINKER_TARGET" --pairwise-model-path "$CALIBRATED" \
   --name-counts-index-root "$WORK/name_counts_index" --output-dir "$RUN/finalized" \
-  --gate-cutoffs "$T_FULL" "$T_INIT" --n-jobs "$N"
+  --gate-cutoffs "$T_FULL" "$T_INIT" --n-jobs "$N" --oof-folds 5
 ~~~
 
 Use the [frozen fitting windows](v15_training_design.md#freeze-linker-tasks) and G0 without
-`c3` negatives. Check query coverage, seed purity and `linker_training_report.json`. On a storage
-failure keep the pending pairwise output and rerun the failed stage with unchanged inputs and
-a fresh destination. Preserve the model directory basename.
+`c3` negatives. Check query coverage, seed purity and `linker_training_report.json`. Its
+`out_of_fold` entry holds block-grouped ranker AUC and top-1 accuracy, and the link rate,
+precision and recall at the gates, on Gold-labeled candidates. The five refits add about a
+minute. Drop `--oof-folds` to skip them. On a storage failure keep the pending pairwise output
+and rerun the failed stage with unchanged inputs and a fresh destination. Preserve the model
+directory basename.
 
 ### Calibrate the complete model
 

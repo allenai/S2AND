@@ -854,3 +854,66 @@ def test_refreeze_can_declare_a_previously_unassigned_dev_test_block(
     path.write_text(json.dumps(prior), encoding="utf-8")
     refrozen = freeze_identity_roles(blocks, evidence, targets, prior_path=path, extra_pins={"a_lovelace": "dev_test"})
     assert refrozen["block_to_role"]["a lovelace"] == "dev_test"
+
+
+def test_replace_freeze_binding_allocates_anew_only_for_the_bound_unsealed_freeze(
+    evidence_inputs: tuple[Path, Path], tmp_path: Path
+) -> None:
+    from scripts.common.block_roles import assignment_digest
+    from scripts.common.identity_ledger import FREEZE_SHA256_FIELD, SNAPSHOT_BINDING, load_identity_evidence
+    from scripts.intake.assign_block_roles import freeze_identity_roles
+    from scripts.intake.assign_block_roles import main as assign_main
+    from scripts.intake.build_freeze_input import build_freeze_input
+    from scripts.intake.build_identity_evidence import build_identity_evidence
+
+    snapshot, gold = evidence_inputs
+    evidence = tmp_path / "evidence" / "manifest.json"
+    build_identity_evidence(snapshot, gold, evidence.parent, max_unmatched_gold=FIXTURE_UNMATCHED_LIMIT)
+    source = tmp_path / "gold-blocks.parquet"
+    pq.write_table(
+        pa.table({"cluster_block_key": ["a lovelace", "g hopper"], "split": ["development", "holdout"]}), source
+    )
+    blocks = tmp_path / "blocks.parquet"
+    build_freeze_input(evidence, source, blocks)
+    intake = load_identity_evidence(evidence).snapshot_root / SNAPSHOT_BINDING
+
+    def freeze(name: str, role: str, *extra: str) -> Path:
+        (tmp_path / f"{name}.json").write_text(json.dumps({role: 1}), encoding="utf-8")
+        out = tmp_path / name
+        assign_main(
+            [
+                "--blocks",
+                str(blocks),
+                "--identity-evidence",
+                str(evidence),
+                "--targets-json",
+                str(tmp_path / f"{name}.json"),
+            ]
+            + ["--output-dir", str(out), *extra]
+        )
+        return out / "assignments.json"
+
+    first = freeze("first", "fit_pool")
+    with pytest.raises(ValueError, match="already has a freeze binding"):
+        freeze("plain", "dev_test")
+    unbound = tmp_path / "unbound.json"
+    unbound.write_text(json.dumps({**json.loads(first.read_text(encoding="utf-8")), "seed": 1}), encoding="utf-8")
+    with pytest.raises(ValueError, match="bound to this intake"):
+        freeze("wrong", "dev_test", "--replace-freeze-binding", str(unbound))
+    with pytest.raises(FileExistsError, match="new directory"):
+        freeze("first", "dev_test", "--replace-freeze-binding", str(first))
+
+    second = freeze("second", "dev_test", "--replace-freeze-binding", str(first))
+    replaced = json.loads(second.read_text(encoding="utf-8"))
+    assert replaced["roles"]["dev_test"] == ["a lovelace"]
+    assert replaced["replaces_assignments_sha256"] == assignment_digest(first)
+    assert json.loads(intake.read_text(encoding="utf-8"))[FREEZE_SHA256_FIELD] == assignment_digest(second)
+
+    # A freeze that has sealed final_test blocks stays bound; only a re-ingest replaces it.
+    sealed = tmp_path / "sealed.json"
+    sealed.write_text(json.dumps(freeze_identity_roles(blocks, evidence, {"final_test": 1}, prior_path=second)))
+    intake.write_text(
+        json.dumps({**json.loads(intake.read_text(encoding="utf-8")), FREEZE_SHA256_FIELD: assignment_digest(sealed)})
+    )
+    with pytest.raises(ValueError, match="sealed final_test"):
+        freeze("third", "dev_test", "--replace-freeze-binding", str(sealed))

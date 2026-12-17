@@ -462,6 +462,21 @@ def assign_block_roles(
         giant_caps=giant_budget,
     )
     if giant_budget is not None:
+        # Caps are maxima. Filling ordinary targets first can leave no capped room for giants.
+        placed_giants: dict[str, str] = {}
+        _allocate_strata(
+            [key for key in free_blocks if key in giant_budget.giants],
+            by_key,
+            {role: min(remaining[role], giant_budget.remaining[role]) for role in remaining if role in caps},
+            placed_giants,
+            seed=seed,
+            enforce_source_splits=enforce_source_splits,
+            giant_caps=giant_budget,
+        )
+        block_to_role.update(placed_giants)
+        for role in placed_giants.values():
+            remaining[role] -= 1
+        free_blocks = [key for key in free_blocks if key not in placed_giants]
         _allocate_strata(
             free_blocks,
             by_key,
@@ -540,6 +555,11 @@ def assign_block_roles(
         "block_orcids": {key: sorted(by_key[key].orcids) for key in sorted(block_to_role)},
         "block_signature_counts": {key: by_key[key].signature_count for key in sorted(block_to_role)},
         "unassigned": sorted(by_key.keys() - block_to_role.keys()),
+        "unassigned_giants": sorted(
+            key
+            for key, block in by_key.items()
+            if key not in block_to_role and block.signature_count > GIANT_SIGNATURE_COUNT
+        ),
         "shortfalls": shortfalls,
         "stratum_shortfalls": stratum_shortfalls,
         "verification": verification,
@@ -701,8 +721,12 @@ def freeze_identity_roles(
     giant_caps: Mapping[str, int] | None = None,
     pairwise_validation_fraction: float | None = None,
     seed: int = 20261123,
+    replaces_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Freeze only exported blocks and discard every cross-role identity from scoring."""
+    """Freeze only exported blocks and discard every cross-role identity from scoring.
+
+    ``replaces_path`` names the assignment bound to the intake that a new allocation replaces.
+    """
     import pyarrow.parquet as pq
 
     evidence = load_identity_evidence(evidence_path)
@@ -715,7 +739,14 @@ def freeze_identity_roles(
         targets or extra_pins or fit_pool_blocks or giant_caps is not None or pairwise_validation_fraction is not None
     ):
         raise ValueError("--fresh reuses the master assignment and cannot take allocation options")
-    if receipt:
+    if replaces_path is not None:
+        if fresh or prior_path is not None:
+            raise ValueError("--replace-freeze-binding allocates anew without --fresh or --pinned-roles-json")
+        if receipt is None or receipt != assignment_digest(replaces_path):
+            raise ValueError("--replace-freeze-binding must name the assignments.json bound to this intake")
+        if read_json_object(replaces_path)["roles"].get(FINAL_TEST_ROLE):
+            raise ValueError("A freeze with sealed final_test blocks cannot be replaced; re-ingest instead")
+    elif receipt:
         if prior_path is None:
             raise ValueError(
                 "Snapshot or evidence already has a freeze binding; pass the prior manifest even with --fresh"
@@ -898,6 +929,7 @@ def freeze_identity_roles(
     return {
         **roles,
         **({"excluded_block_reasons": excluded_reasons} if excluded_reasons else {}),
+        **({"replaces_assignments_sha256": receipt} if replaces_path is not None else {}),
         "format_version": 2,
         "excluded_orcid_groups_sha256": excluded_orcid_groups_digest(),
         EVIDENCE_SHA256_FIELD: evidence.sha256,
@@ -934,6 +966,12 @@ def main(argv: list[str] | None = None) -> int:
         "--fresh", action="store_true", help="Reproduce the master assignment without allocating blocks."
     )
     parser.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing assignments.json.")
+    parser.add_argument(
+        "--replace-freeze-binding",
+        type=Path,
+        metavar="BOUND_ASSIGNMENTS_JSON",
+        help="Allocate anew on an intake already bound to this assignments.json (no final_test) into a new directory.",
+    )
     args = parser.parse_args(argv)
     if args.targets_json is None and not args.fresh:
         parser.error("--targets-json is required unless --fresh reuses the master assignment")
@@ -949,6 +987,8 @@ def main(argv: list[str] | None = None) -> int:
     evidence = load_identity_evidence(args.identity_evidence)
     with exclusive_file_lock(fit_work_path(evidence.snapshot_root) / INTAKE_LOCK):
         out_json = args.output_dir / "assignments.json"
+        if args.replace_freeze_binding is not None and out_json.exists():
+            raise FileExistsError(f"Write a replacement freeze to a new directory, not {args.output_dir}")
         if out_json.exists() and not args.overwrite:
             raise FileExistsError(
                 f"Refusing to overwrite existing {out_json}; pass --overwrite or use a fresh directory"
@@ -970,6 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
             giant_caps=read_json_object(args.giant_caps_json) if args.giant_caps_json else None,
             pairwise_validation_fraction=args.pairwise_validation_fraction,
             seed=args.seed,
+            replaces_path=args.replace_freeze_binding,
         )
         args.output_dir.mkdir(parents=True, exist_ok=True)
         if args.fresh:
@@ -991,12 +1032,15 @@ def main(argv: list[str] | None = None) -> int:
         intake_path = evidence.snapshot_root / SNAPSHOT_BINDING
         intake = read_json_object(intake_path)
         _replace_json(intake_path, {**intake, FREEZE_SHA256_FIELD: assignment_digest(out_json)})
+    if stranded := result.get("unassigned_giants"):
+        print(f"WARNING: {len(stranded)} giant blocks are in no role: {stranded}", file=sys.stderr)
     print(
         json.dumps(
             {
                 **result["verification"],
                 "shortfalls": result["shortfalls"],
                 "stratum_shortfalls": result["stratum_shortfalls"],
+                "unassigned_giants": result.get("unassigned_giants", []),
             },
             indent=2,
             sort_keys=True,

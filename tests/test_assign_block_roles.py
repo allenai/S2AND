@@ -159,6 +159,22 @@ def test_sealed_role_respects_giant_cap() -> None:
     assert result["verification"]["role_block_counts_by_stratum"]["final_test"]["giant"] == 1
 
 
+def test_giants_fill_capped_roles_before_ordinary_blocks_and_report_any_left_over() -> None:
+    blocks = [
+        *[BlockSpec(f"g {i}", 20_000, stratum="giant") for i in range(4)],
+        *[BlockSpec(f"s {i}", 100, stratum="small") for i in range(8)],
+    ]
+    caps = {"eps_cal": 2, "dev_test": 2}
+    result = assign_block_roles(blocks, {"eps_cal": 4, "dev_test": 4}, giant_caps=caps)
+    counts = result["verification"]["role_block_counts_by_stratum"]
+    assert {role: counts[role]["giant"] for role in caps} == caps
+    assert result["unassigned_giants"] == [] and result["shortfalls"] == {}
+
+    tight = assign_block_roles(blocks, {"eps_cal": 4, "dev_test": 4}, giant_caps={"eps_cal": 1, "dev_test": 2})
+    assert len(tight["unassigned_giants"]) == 1
+    assert set(tight["unassigned_giants"]) <= set(tight["unassigned"])
+
+
 def test_pairwise_fit_role_stays_disjoint_from_fit_pool_and_respects_giant_cap() -> None:
     blocks = [
         *[BlockSpec(f"s {i}", 1_000, stratum="small", source_split="development") for i in range(4)],

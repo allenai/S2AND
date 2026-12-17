@@ -116,17 +116,23 @@ Use the surname file's `surname`, `broad` and `fine` columns. Explicit `fine=sla
 precedence. All other rows retain `broad`. Eastern European rows require a nonempty `fine`
 value. A fresh copy of a master must reproduce its strata. Check the actual 6,001–15,000
 slices after allocation since the allocator has one 1,001–15,000 band. Supply role-to-count
-maps for targets and giant caps.
+maps for targets and giant caps. Giants fill the capped roles before other blocks. The
+allocator lists any giant left in no role under `unassigned_giants` and warns.
 On the first freeze, include `a ferrari`, `a kruk` and `p wojciechowski` as explicit
 `dev_test` entries in `reviewed-blocks.json` so a missing sentinel fails allocation. The
-allocator reserves them whenever present. The role reader also rejects earlier assignments
-and fit-pool projections that place exposed names in training. Resolve conflicts with prior
+allocator reserves them whenever present. A mock or partial snapshot may lack a sentinel:
+drop only the absent names from that run's pin file and record them. The release keeps all three.
+The role reader also rejects earlier assignments and fit-pool projections that place exposed
+names in training. Resolve conflicts with prior
 assignments or source splits before fitting. Pin leakage-test blocks with `--fit-pool-blocks`.
 
 For an append, reuse the snapshot policy, index and gold file. Append evidence with `--append`,
 rebuild the block input and pass `--pinned-roles-json` with the prior file and the same exposure
 inventory. Rebuild artifacts bound to changed assignments. To reproduce an existing master use
 `--fresh --pinned-roles-json` on the same evidence. Rebuild from intake for policy changes.
+A freeze binds the intake to its `assignments.json`. To reallocate a mock or rehearsal intake
+without a re-ingest, pass that file to `--replace-freeze-binding` with a new `--output-dir`.
+The new manifest records the replaced digest. A freeze holding `final_test` blocks cannot be replaced.
 
 ## Freeze linker tasks
 

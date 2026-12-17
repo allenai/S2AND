@@ -45,8 +45,9 @@ from s2and.incremental_linking.runtime import (  # noqa: E402
 from s2and.incremental_linking_training.data_loading import load_clusterer  # noqa: E402
 from s2and.incremental_linking_training.fit import fit_linker  # noqa: E402
 from s2and.incremental_linking_training.gate import cutoff_gate_config  # noqa: E402
-from s2and.incremental_linking_training.ranker import PROMOTED_PAIRWISE_COLUMNS  # noqa: E402
+from s2and.incremental_linking_training.ranker import PROMOTED_PAIRWISE_COLUMNS, _classic_feature_matrix  # noqa: E402
 from s2and.model import Clusterer  # noqa: E402
+from s2and.model_pairwise import lightgbm_booster  # noqa: E402
 from s2and.production_bundle import finalize_production_bundle  # noqa: E402
 from s2and.production_bundle_contract import COMPLETE_MANIFEST_FILES  # noqa: E402
 from s2and.production_model import pairwise_bundle_binding  # noqa: E402
@@ -631,6 +632,100 @@ def _tuning_metadata(target: Mapping[str, Any]) -> Mapping[str, Any]:
     return metadata if isinstance(metadata, Mapping) else {}
 
 
+def _out_of_fold_summary(scored: pd.DataFrame, *, t_full: float, t_init: float) -> dict[str, Any]:
+    """Summarize out-of-fold ranker probabilities on Gold-labeled candidates.
+
+    Args:
+        scored: One row per candidate with ``fold``, ``query_group_id``, ``initial_only``, ``label`` and
+            ``probability``.
+        t_full: Full-name cutoff; a query links when its top probability is above it.
+        t_init: Initial-only cutoff.
+
+    Returns:
+        Row AUC, and per query view the top-1 accuracy and the link rate, precision and recall at the cutoffs.
+    """
+    from sklearn.metrics import roc_auc_score
+
+    def auc(frame: pd.DataFrame) -> float | None:
+        return float(roc_auc_score(frame["label"], frame["probability"])) if frame["label"].nunique() == 2 else None
+
+    top = (
+        scored.sort_values(["query_group_id", "probability"], ascending=[True, False], kind="stable")
+        .groupby("query_group_id", sort=False)
+        .head(1)
+    )
+    top = top.assign(
+        has_positive=top["query_group_id"].map(scored.groupby("query_group_id")["label"].max()).eq(1),
+        # The gate rounds a tie toward abstention.
+        linked=top["probability"].to_numpy() > np.where(top["initial_only"], t_init, t_full),
+    )
+
+    def view(frame: pd.DataFrame) -> dict[str, Any]:
+        positives = int(frame["has_positive"].sum())
+        linked = frame.loc[frame["linked"], "label"]
+        return {
+            "queries": len(frame),
+            "queries_with_positive": positives,
+            "top1_accuracy_given_positive": float(frame.loc[frame["has_positive"], "label"].mean())
+            if positives
+            else None,
+            "link_rate": float(frame["linked"].mean()) if len(frame) else None,
+            "link_precision": float(linked.mean()) if len(linked) else None,
+            "recall_of_linkable": float(linked.sum() / positives) if positives else None,
+        }
+
+    return {
+        "rows": len(scored),
+        "positive_rows": int(scored["label"].sum()),
+        "row_auc": auc(scored),
+        "per_fold_row_auc": [auc(frame) for _, frame in scored.groupby("fold", sort=True)],
+        "t_full": t_full,
+        "t_init": t_init,
+        "pooled": view(top),
+        "full": view(top[~top["initial_only"]]),
+        "initial_only": view(top[top["initial_only"]]),
+    }
+
+
+def _out_of_fold_report(
+    rows: pd.DataFrame,
+    spec: Mapping[str, Any],
+    gate_config: dict[str, Any],
+    *,
+    folds: int,
+    n_jobs: int,
+) -> dict[str, Any]:
+    """Score each block's Gold-labeled candidates with a ranker fit on the other folds' blocks."""
+    blocks = np.random.default_rng(int(spec["random_state"])).permutation(sorted(rows["dataset"].astype(str).unique()))
+    if len(blocks) < folds:
+        raise ValueError(f"--oof-folds {folds} needs at least {folds} blocks with candidate rows, got {len(blocks)}")
+    fold = rows["dataset"].astype(str).map({block: index % folds for index, block in enumerate(blocks)}).to_numpy()
+    labeled = rows["candidate_gold_scored"].astype(bool).to_numpy()
+    scored = []
+    for k in range(folds):
+        fitted = fit_linker(dict(spec), fit_pool_rows=rows.loc[fold != k], gate_config=gate_config, n_jobs=n_jobs)
+        booster = lightgbm_booster(fitted.model)
+        test = rows.loc[(fold == k) & labeled]
+        matrix = _classic_feature_matrix(test, tuple(spec["feature_columns"])).to_numpy(dtype=np.float32)
+        scored.append(
+            pd.DataFrame(
+                {
+                    "fold": k,
+                    "query_group_id": test["query_group_id"].astype(str).to_numpy(),
+                    "initial_only": test["query_view"].astype(str).eq("initial_only").to_numpy(),
+                    "label": pd.to_numeric(test["label"], errors="coerce").fillna(0).astype(int).to_numpy(),
+                    "probability": np.asarray(booster.predict(matrix, num_threads=n_jobs), dtype=np.float64),
+                }
+            )
+        )
+    summary = _out_of_fold_summary(
+        pd.concat(scored, ignore_index=True),
+        t_full=float(gate_config["training_summary"]["t_full"]),
+        t_init=float(gate_config["training_summary"]["t_init"]),
+    )
+    return {"folds": folds, "blocks": len(blocks), "candidates": "gold_scored", **summary}
+
+
 def _matches_published_bundle(
     source_bundle_dir: Path,
     *,
@@ -691,15 +786,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         total_ram_bytes=args.total_ram_bytes,
         max_query_groups=smoke_limit,
     )
-    calibrated = fit_linker(
-        {
-            "feature_columns": target["features"],
-            "best_params": target["params"],
-            "random_state": int(_tuning_metadata(target).get("primary_seed", 13)),
-        },
-        fit_pool_rows=rows,
-        gate_config=gate_config,
-        n_jobs=args.n_jobs,
+    spec = {
+        "feature_columns": target["features"],
+        "best_params": target["params"],
+        "random_state": int(_tuning_metadata(target).get("primary_seed", 13)),
+    }
+    calibrated = fit_linker(spec, fit_pool_rows=rows, gate_config=gate_config, n_jobs=args.n_jobs)
+    out_of_fold = (
+        _out_of_fold_report(rows, spec, gate_config, folds=args.oof_folds, n_jobs=args.n_jobs)
+        if args.oof_folds
+        else None
     )
 
     output_dir.mkdir(parents=True)
@@ -752,6 +848,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "component_scope": "block-local",
         "smoke_mode": smoke_limit is not None,
         "max_query_groups_per_table": smoke_limit,
+        **({"out_of_fold": out_of_fold} if out_of_fold is not None else {}),
     }
     _write_json(output_dir / "linker_training_report.json", result)
     return result
@@ -761,6 +858,13 @@ def _positive_int(value: str) -> int:
     parsed = int(value)
     if parsed <= 0:
         raise argparse.ArgumentTypeError("must be > 0")
+    return parsed
+
+
+def _fold_count(value: str) -> int:
+    parsed = int(value)
+    if parsed == 1 or parsed < 0:
+        raise argparse.ArgumentTypeError("must be 0 (off) or at least 2")
     return parsed
 
 
@@ -797,6 +901,12 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
         type=_positive_int,
         default=None,
         help="Small-sample smoke mode: cap the fit_pool table at N query groups.",
+    )
+    parser.add_argument(
+        "--oof-folds",
+        type=_fold_count,
+        default=0,
+        help="Also report block-grouped K-fold out-of-fold ranker metrics (K >= 2; adds K refits; 0 = off).",
     )
 
 

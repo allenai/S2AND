@@ -15,7 +15,7 @@ import pytest
 
 import s2and._atomic_io as atomic_io_module
 import s2and.consts as consts_module
-from s2and._atomic_io import exclusive_file_lock, replace_json, write_fresh_json
+from s2and._atomic_io import exclusive_file_lock, rename_with_retry, replace_json, write_fresh_json
 from s2and._sha256 import is_lowercase_sha256, sha256_file
 
 
@@ -86,6 +86,31 @@ def test_write_fresh_json_cleans_up_after_concurrent_create(tmp_path: Path, monk
         write_fresh_json(target, {"winner": False})
     assert target.read_bytes() == winner
     assert list(tmp_path.iterdir()) == [target]
+
+
+def test_rename_with_retry_outlasts_a_briefly_held_handle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    staged = tmp_path / "block.partial"
+    staged.mkdir()
+    (staged / "signatures.arrow").write_bytes(b"rows")
+    rename = Path.rename
+    held = {"until": time.monotonic() + 0.05}
+
+    def rename_after_release(self: Path, target: Path) -> Path:
+        # Windows refuses to rename a directory while a file inside it is open (WinError 5).
+        if time.monotonic() < held["until"]:
+            raise PermissionError(5, "Access is denied")
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename_after_release)
+    rename_with_retry(staged, tmp_path / "block")
+    assert (tmp_path / "block" / "signatures.arrow").read_bytes() == b"rows" and not staged.exists()
+
+    other = tmp_path / "other.partial"
+    other.mkdir()
+    held["until"] = float("inf")
+    with pytest.raises(PermissionError):
+        rename_with_retry(other, tmp_path / "other", attempts=2)
+    assert other.is_dir()
 
 
 def _hold_lock_until_released(path: Path, ready: Any, release: Any, retry: Any, reacquired: Any) -> None:

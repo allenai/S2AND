@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -21,7 +23,9 @@ from scripts.intake.assign_block_roles import freeze_identity_roles
 from scripts.intake.build_freeze_input import build_freeze_input
 from scripts.intake.build_identity_evidence import build_identity_evidence
 from scripts.intake.requests_to_datasets import convert_requests
+from scripts.pairwise import production_supervision
 from scripts.pairwise.production_supervision import (
+    _staging_parent,
     deduplicate_b_and_l_pairs,
     featurize_block_pairs,
     filter_judged_direct_pairs,
@@ -503,6 +507,19 @@ def test_orcid_free_dataset_scrubs_both_author_orcid_and_source_author_ids(tmp_p
     assert table["source_author_ids"].null_count == table.num_rows == 4
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Only Windows paths carry a drive")
+def test_sparse_view_staging_stays_on_the_name_counts_index_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = tmp_path / "index"
+    other = "Q:" if tmp_path.drive.upper() != "Q:" else "R:"
+    assert _staging_parent(index, None) is None
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: f"{other}\\temp")
+    assert _staging_parent(index, None) == index.resolve().parent
+    assert _staging_parent(index, Path(f"{other}\\out")) == index.resolve().parent
+    assert _staging_parent(index, tmp_path / "out") == (tmp_path / "out").resolve()
+
+
 def test_load_direct_case_records_joins_tracks_drops_shifted_and_handles_missing_stratum(tmp_path: Path) -> None:
     links_path = tmp_path / "links.parquet"
     cases_path = tmp_path / "cases.parquet"
@@ -585,7 +602,9 @@ def test_load_direct_case_records_joins_tracks_drops_shifted_and_handles_missing
     assert len(records) == 1 and records[0]["track"] == "T2_gaps" and records[0]["stratum"] == "S1_gap"
 
 
-def test_end_to_end_main_builds_b_and_l_from_first_class_pairwise_fit_role(tmp_path: Path) -> None:
+def test_end_to_end_main_builds_b_and_l_from_first_class_pairwise_fit_role(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     index_dir = Path(tiny_name_counts_index_path())
     NameCountsIndex.open(index_dir)
     snapshot = tmp_path / "requests"
@@ -832,6 +851,16 @@ def test_end_to_end_main_builds_b_and_l_from_first_class_pairwise_fit_role(tmp_p
         "--n-jobs",
         "1",
     ]
+
+    def fail_featurization(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("featurization failed")
+
+    # A failed featurization writes no pairs, so the same command can run again.
+    with monkeypatch.context() as patch:
+        patch.setattr(production_supervision, "featurize_block_pairs", fail_featurization)
+        with pytest.raises(RuntimeError, match="featurization failed"):
+            supervision_main(base_argv)
+    assert not (out_dir / "B.parquet").exists()
     supervision_main(base_argv)
     b_written = pq.read_table(out_dir / "B.parquet", use_threads=False).to_pylist()
     l_written = pq.read_table(out_dir / "L.parquet", use_threads=False).to_pylist()

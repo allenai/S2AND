@@ -869,6 +869,20 @@ def featurize_main_pairs(
     return np.asarray(features), np.asarray(labels)
 
 
+def _staging_parent(name_counts_index: Path, temp_dir: Path | None) -> Path | None:
+    """Choose a staging parent on the index's drive; ``None`` keeps the system temp directory.
+
+    A sparse view's manifest names the index by a relative path, which cannot cross Windows drives.
+    """
+    index = name_counts_index.resolve()
+    if temp_dir is not None and temp_dir.resolve().drive.lower() == index.drive.lower():
+        temp_dir.resolve().mkdir(parents=True, exist_ok=True)
+        return temp_dir.resolve()
+    if Path(tempfile.gettempdir()).resolve().drive.lower() != index.drive.lower():
+        return index.parent
+    return None
+
+
 def featurize_block_pairs(
     block_dirs: Mapping[str, Path],
     rows: Sequence[Mapping[str, Any]],
@@ -899,15 +913,9 @@ def featurize_block_pairs(
     total_unique_sigs = 0
     total_solo_sigs = 0
 
-    index_drive = name_counts_index.resolve().drive.lower()
-    tmp_parent: Path | None = None
-    if temp_dir is not None and temp_dir.resolve().drive.lower() == index_drive:
-        tmp_parent = temp_dir.resolve()
-        tmp_parent.mkdir(parents=True, exist_ok=True)
-    elif Path(tempfile.gettempdir()).resolve().drive.lower() != index_drive:
-        tmp_parent = name_counts_index.resolve().parent
-
-    with tempfile.TemporaryDirectory(prefix="s2and_prod_sup_", dir=tmp_parent) as tmp_raw:
+    with tempfile.TemporaryDirectory(
+        prefix="s2and_prod_sup_", dir=_staging_parent(name_counts_index, temp_dir)
+    ) as tmp_raw:
         tmp_root = Path(tmp_raw)
         for block, block_rows in grouped.items():
             if block not in block_dirs:

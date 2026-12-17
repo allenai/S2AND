@@ -237,7 +237,9 @@ decision warn about excluded disagreements and ties based on a single block.
 Such a tie describes that block alone. Quiet blocks add no evidence.
 Insufficient support holds even with passing controls. Record the decisive count, volume
 share, block count and usable draws. For upgrades also require a decisive answer in each
-nonempty direction. The event review uses the same three floors. The cutoff rules are separate.
+nonempty direction. In the event review each direction with events must meet the same three
+floors, and the paired net cost of both directions must meet the last two. The cutoff rules are
+separate.
 
 ## Look up old failures
 

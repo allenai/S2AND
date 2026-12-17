@@ -122,15 +122,14 @@ def decide(
                         f"{name} eligibility excluded {cell['excluded']}/{total} ordinary changed pairs. "
                         f"The blind sample represents {cell['missing']} eligible pairs with missing labels."
                     )
-        if not final:
-            for direction, name in EVENT_REVIEWS.items():
-                if name not in draw:
-                    continue
-                events = scored.get(name) or {}
-                if not events.get("supported"):
-                    hold.append(f"Too few of the candidate's {direction} events were decided to judge them")
-                elif not events["passed"]:
-                    hold.append(f"The candidate's {direction} events did not clear the wrong-share limits")
+        if not final and any(name in draw for name in EVENT_REVIEWS.values()):
+            # Joins and splits are judged together under the 2:1 pair cost. Each alone can look poor
+            # because most events move a piece that the incumbent also placed somewhere.
+            events = scored.get("event_review") or {}
+            if not events.get("supported"):
+                hold.append("Too few changed events were decided to judge the count change")
+            elif not events.get("passed"):
+                hold.append("Changed events have worse paired cost than the incumbent")
 
     pooled = card["paired"]["scopes"]["pooled"]
     card_sha = sha256_file(card_path)

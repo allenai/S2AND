@@ -167,10 +167,12 @@ def read_verdicts(payload: bytes, expected: set[int], source: Path, *, blocks: M
                 ch for ch in unicodedata.normalize("NFKD", clean_separators(reason)) if not unicodedata.combining(ch)
             )
             text = re.sub(r"(?:https?://|www\.)\S+", "", stripped.casefold())
-            compact = re.sub(r"[\s\-']+", "", text)
+            # A compound surname is one block word. Join up to four adjacent words, never parts of a word.
+            words = re.findall(r"\w+", text)
+            joined = {"".join(words[i:j]) for i in range(len(words)) for j in range(i + 1, min(i + 4, len(words)) + 1)}
             if (
                 not patterns[target].search(text)
-                and target not in compact
+                and target not in joined
                 and any(
                     pattern.search(text)
                     for surname, pattern in patterns.items()

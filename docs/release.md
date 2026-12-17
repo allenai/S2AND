@@ -296,7 +296,8 @@ uv run --offline --no-sync python -m scripts.judging.archive \
    The baseline linker check needs no judgments. Hold on numeric failures or missing bands.
    Skip ordinary and profile review on a failed card. After a count change past 2%, the draw
    also contains the [event review](v15_training_design.md#review-production-eps) of the
-   candidate's joins and splits. Both must pass before the candidate advances.
+   candidate's joins and splits. Their paired net cost must be supported and not worse before the
+   candidate advances.
 2. On a viable card, [package and score](judged_bank.md#build-a-package) `$DEV/draw.json`.
    Stop spending on failed controls. Resolve an adverse ordinary result before continuing.
 3. Review the [required profiles](#record-case-reviews), starting with the most labeled harm

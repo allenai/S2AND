@@ -320,7 +320,7 @@ def test_development_surfaces_sparse_and_excluded_ordinary_changes_without_veto(
     assert any("join/<=1000" in message for message in report["warnings"])
 
 
-def test_count_change_clears_development_only_when_its_event_review_passes(write: WriteRecord) -> None:
+def test_count_change_clears_development_only_when_its_paired_event_cost_passes(write: WriteRecord) -> None:
     draw = write("drift", {**_comparison("dev_test"), "study": "clustering", "marginal_splits": {}})
     key = sha256_file(draw)
     card = write(
@@ -330,14 +330,19 @@ def test_count_change_clears_development_only_when_its_event_review_passes(write
         "archive", {"draw_sha256": key, **{s: {"measured": True, "changed": 0} for s in ("bank", "pilot100")}}
     )
 
-    def status(supported: bool, passed: bool) -> str:
+    def status(event_review: dict[str, bool] | None) -> str:
         scored = {"study": "clustering", "role": "dev_test", "draw_sha256": key, "status": "diagnostic"}
-        result = write("score", {**scored, "marginal_splits": {"supported": supported, "passed": passed}})
+        # A failed wrong-share diagnostic in one direction does not bind. The paired net cost does.
+        scored["marginal_splits"] = {"supported": True, "wrong_rate": 0.6}
+        if event_review is not None:
+            scored["event_review"] = event_review
+        result = write("score", scored)
         return decide(card, draw, result=result, archive=archive, review=None)["status"]
 
-    assert status(False, False) == "HOLD"
-    assert status(True, False) == "HOLD"
-    assert status(True, True) == "CLEAR"
+    assert status(None) == "HOLD"
+    assert status({"supported": False, "passed": False}) == "HOLD"
+    assert status({"supported": True, "passed": False}) == "HOLD"
+    assert status({"supported": True, "passed": True}) == "CLEAR"
 
 
 def test_decision_separates_warnings_required_reviews_and_binding_failures(write: WriteRecord) -> None:

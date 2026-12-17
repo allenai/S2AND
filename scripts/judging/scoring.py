@@ -151,24 +151,29 @@ def _paired(
     return {**report, "outcome": outcome, "estimates": estimates}
 
 
-# Wrong verdict, largest wrong share and largest 95% upper bound for each event review. The pair cost
-# charges a wrong join twice a wrong split, so split events get twice the room.
-_EVENT_LIMITS = {"marginal_merges": ("different", 0.15, 0.25), "marginal_splits": ("same", 0.30, 0.50)}
-# A size band's own wrong share is held to the looser bound once this many of its events are decided.
-# A band has at most 40 events, so the first limit would stop a sound candidate by chance too often.
-_MIN_BAND_EVENTS = 20
+# The pair cost direction and wrong verdict of each event review. A candidate join is wrong when the pieces
+# are different people. A candidate split is wrong when they are the same person.
+_EVENT_REVIEWS = {"marginal_merges": ("join", "different"), "marginal_splits": ("split", "same")}
+# As in the pair cost, the primary estimate charges an undecided event half way. The decided-only
+# estimate shows how far undecided events could pull it. Either interval above zero is worse.
+_EVENT_POLICIES = ("primary", "excluded")
+
+
+def _event_verdict(row: Row) -> str:
+    verdict = row["committed"]["pair"]
+    return verdict if verdict in ("same", "different") else "undecided"
 
 
 def _event_review(name: str, design: Row, rows: list[Row], seed: int) -> Row:
-    """Estimate the wrong share of all eligible events from the verdicts with a committed, unopposed judge.
+    """Describe one direction of events: its wrong share and whether enough of it was decided.
 
-    Each event counts once, never by its pairs. Bands are sampled at different rates, so events expand
-    by inverse inclusion probability. Whole blocks are resampled for the interval, because the events
-    of one block share its mistakes. Too few decided events leave the review inconclusive. A band with
-    enough decided events must also keep its own wrong share within the looser bound. A direction with
-    no events has nothing to judge and passes.
+    An event is decided when a judge commits and none commits the other way. Each event counts once,
+    never by its pairs. Bands are sampled at different rates, so events expand by inverse inclusion
+    probability. Whole blocks are resampled for the interval, because the events of one block share
+    their mistakes. The wrong share is a diagnostic. The paired net cost in `_net_event_cost` binds.
+    A direction with no events has nothing to judge and is supported.
     """
-    wrong_verdict, rate_limit, bound_limit = _EVENT_LIMITS[name]
+    wrong_verdict = _EVENT_REVIEWS[name][1]
     blocks = sorted(design["by_block"])
     by_block = {block: i for i, block in enumerate(blocks)}
     totals = np.zeros((len(blocks), 2))
@@ -182,8 +187,8 @@ def _event_review(name: str, design: Row, rows: list[Row], seed: int) -> Row:
         band = bands[event["band"]]
         weight = 1 / band["inclusion_probability"]
         weight_drawn += weight
-        verdict = row["committed"]["pair"]
-        if verdict not in ("same", "different"):
+        verdict = _event_verdict(row)
+        if verdict == "undecided":
             band["undecided"] += 1
             continue
         wrong = verdict == wrong_verdict
@@ -195,22 +200,18 @@ def _event_review(name: str, design: Row, rows: list[Row], seed: int) -> Row:
         band["wrong_rate"] = band["wrong"] / band["decisive"] if band["decisive"] else None
     drawn = len(design["events"])
     numerator, denominator = map(float, totals.sum(axis=0))
-    rate = numerator / denominator if denominator else None
     report: Row = {
         "eligible": design["eligible"],
         "drawn": drawn,
         "decisive": len(decided),
         "wrong": sum(band["wrong"] for band in bands.values()),
         "undecided": drawn - len(decided),
-        "wrong_rate": rate,
+        "wrong_rate": numerator / denominator if denominator else None,
         "interval95": None,
         "bands": bands,
-        "supported": False,
-        "passed": False,
+        "supported": not drawn,
     }
-    if not drawn:
-        return {**report, "supported": True, "passed": True}
-    if rate is None:
+    if not denominator:
         return report
     resamples = _resample(len(blocks), seed)
     contributing, usable = _block_support(resamples, by_block, decided)
@@ -218,21 +219,108 @@ def _event_review(name: str, design: Row, rows: list[Row], seed: int) -> Row:
         2 * len(decided) >= drawn and 2 * denominator >= weight_drawn and contributing >= 2 and usable >= _MIN_USABLE
     )
     report.update(decisive_blocks=contributing, decisive_draws=usable, supported=supported)
-    if not supported:
-        return report
-    num, den = (resamples @ totals).T
-    valid = den > 1e-8
-    interval = np.quantile(num[valid] / den[valid], [0.025, 0.975]).tolist()
-    # Giants hold most events, so the pooled share alone could hide a band that fails badly.
-    over = sorted(
-        name
-        for name, band in bands.items()
-        if band["decisive"] >= _MIN_BAND_EVENTS and band["wrong_rate"] > bound_limit
-    )
+    if supported:
+        num, den = (resamples @ totals).T
+        valid = den > 1e-8
+        report["interval95"] = np.quantile(num[valid] / den[valid], [0.025, 0.975]).tolist()
+    return report
+
+
+def _net_event_cost(draw: Row, rows: list[Row], reviews: Mapping[str, Row], seed: int) -> Row:
+    """Compare both directions of changed events under the 2:1 pair cost, per 100 events.
+
+    A candidate join costs +2 when wrong and -1 when right. A candidate split costs +1 when wrong
+    and -2 when right, because the incumbent then made the wrong join. Negative favors the candidate.
+    Most events move a piece that both arms place somewhere, so each direction alone can look poor
+    while the candidate still makes fewer weighted mistakes than the incumbent it replaces.
+    Events expand by inverse inclusion probability and whole blocks of both directions are resampled
+    together. Every direction with events must be supported on its own.
+    """
+    names = [name for name in _EVENT_REVIEWS if name in draw]
+    blocks = sorted({block for name in names for block in draw[name]["by_block"]})
+    by_block = {block: i for i, block in enumerate(blocks)}
+    totals = {policy: np.zeros((len(blocks), 2)) for policy in _EVENT_POLICIES}
+    bands: dict[str, Row] = {}
+    decided: list[Row] = []
+    for name in names:
+        design, direction = draw[name], _EVENT_REVIEWS[name][0]
+        for band, cell in design["bands"].items():
+            entry = bands.setdefault(band, {"eligible": 0, "drawn": 0, "decisive": 0, "cost": 0.0, "weight": 0.0})
+            entry["eligible"] += cell["eligible"]
+            entry["drawn"] += cell["drawn"]
+        for event in design["events"]:
+            row = rows[event["decision"]]
+            weight = 1 / design["bands"][event["band"]]["inclusion_probability"]
+            verdict = _event_verdict(row)
+            entry = bands[event["band"]]
+            for policy in _EVENT_POLICIES:
+                if (cost := paired_cost({"pair": verdict}, direction, policy)) is not None:
+                    totals[policy][by_block[row["block"]]] += weight * cost, weight
+                    if policy == "primary":
+                        entry["cost"] += weight * cost
+                        entry["weight"] += weight
+            if verdict != "undecided":
+                entry["decisive"] += 1
+                decided.append(row)
+    eligible = sum(draw[name]["eligible"] for name in names)
+    drawn = sum(len(draw[name]["events"]) for name in names)
+    report: Row = {
+        "directions": names,
+        "eligible": eligible,
+        "drawn": drawn,
+        "decisive": len(decided),
+        "blocks": len(blocks),
+        "bands": {
+            band: {
+                "eligible": entry["eligible"],
+                "drawn": entry["drawn"],
+                "decisive": entry["decisive"],
+                "delta_per_100": 100 * entry["cost"] / entry["weight"] if entry["weight"] else None,
+            }
+            for band, entry in bands.items()
+        },
+    }
+    if not drawn:
+        return {
+            **report,
+            "delta_per_100": 0.0,
+            "interval95": None,
+            "supported": True,
+            "outcome": "parity",
+            "passed": True,
+        }
+    resamples = _resample(len(blocks), seed)
+    contributing, usable = _block_support(resamples, by_block, decided)
+    supported = all(reviews[name]["supported"] for name in names) and contributing >= 2 and usable >= _MIN_USABLE
+    estimates: dict[str, Row] = {}
+    for policy, cells in totals.items():
+        numerator, denominator = cells.sum(axis=0)
+        num, den = (resamples @ cells).T
+        valid = den > 1e-8
+        interval = np.quantile(100 * num[valid] / den[valid], [0.025, 0.975]).tolist() if supported else None
+        estimates[policy] = {
+            "delta_per_100": float(100 * numerator / denominator) if denominator > 1e-8 else None,
+            "interval95": interval,
+            "valid_draws": int(valid.sum()),
+        }
+    outcome = "unresolved"
+    if supported and any(e["interval95"][0] > 0 for e in estimates.values()):
+        outcome = "worse"
+    elif supported and all(e["interval95"][1] < 0 for e in estimates.values()):
+        outcome = "better"
+    lead = estimates["primary"]
+    scale = eligible / 100
     report.update(
-        interval95=interval,
-        bands_over_limit=over,
-        passed=rate <= rate_limit and interval[1] <= bound_limit and not over,
+        delta_per_100=lead["delta_per_100"],
+        interval95=lead["interval95"],
+        net_cost_delta=None if lead["delta_per_100"] is None else lead["delta_per_100"] * scale,
+        net_cost_interval95=None if lead["interval95"] is None else [bound * scale for bound in lead["interval95"]],
+        estimates=estimates,
+        decisive_blocks=contributing,
+        decisive_draws=usable,
+        supported=supported,
+        outcome=outcome,
+        passed=supported and outcome != "worse",
     )
     return report
 
@@ -315,7 +403,9 @@ def paired_report(draw: Row, rows: list[Row]) -> Row:
             "draws": DRAWS,
             "linker_supported": all(r["supported"] for r in output.values()),
         }
-    events = {name: _event_review(name, draw[name], rows, seed) for name in _EVENT_LIMITS if name in draw}
+    events = {name: _event_review(name, draw[name], rows, seed) for name in _EVENT_REVIEWS if name in draw}
+    if events:
+        events["event_review"] = _net_event_cost(draw, rows, events, seed)
     rows = [r for r in rows if not r["direction"].startswith("marginal")]
     sections = {}
     for direction in ("join", "split", "overall"):

@@ -406,7 +406,10 @@ def test_event_review_draws_each_piece_once_against_the_largest_piece(tmp_path: 
     assert len(shared["decisions"]) == 3
     assert len({event["decision"] for event in shared["marginal_merges"]["events"]}) == 2
     rows = [{**r, "votes": {"pair": "same"}, "committed": {"pair": "same"}} for r in shared["decisions"]]
-    assert scoring.paired_report(shared, rows)["missing_gold"]["overall"]["drawn"] == 3
+    shared_report = scoring.paired_report(shared, rows)
+    assert shared_report["missing_gold"]["overall"]["drawn"] == 3
+    assert shared_report["event_review"]["directions"] == ["marginal_merges"]
+    assert shared_report["event_review"]["drawn"] == 2
 
     # A band with more events than its quota is sampled. With the arms swapped the events are candidate splits.
     whole = {"g": dict.fromkeys(map(str, range(1001)), "p")}
@@ -420,9 +423,11 @@ def test_event_review_draws_each_piece_once_against_the_largest_piece(tmp_path: 
     }
 
 
-def test_event_review_needs_decided_events_across_blocks_and_gives_splits_twice_the_room() -> None:
-    def check(verdicts: list[str], name: str = "marginal_merges", blocks: list[int] | None = None) -> dict[str, Any]:
+def test_event_review_needs_decided_events_across_blocks() -> None:
+    def check(verdicts: list[str], blocks: list[int] | None = None) -> dict[str, Any]:
         blocks = blocks or [i % 10 for i in range(len(verdicts))]
+        # Shuffled verdicts give the blocks different mixes, so the block bootstrap has spread.
+        verdicts = Random(0).sample(verdicts, len(verdicts))
         rows = [{"block": str(b), "committed": {"pair": v}} for b, v in zip(blocks, verdicts, strict=True)]
         design = {
             "eligible": 5000,
@@ -430,53 +435,94 @@ def test_event_review_needs_decided_events_across_blocks_and_gives_splits_twice_
             "bands": {"all": {"eligible": 5000, "drawn": len(rows), "inclusion_probability": len(rows) / 5000}},
             "events": [{"decision": i, "band": "all"} for i in range(len(rows))],
         }
-        return scoring._event_review(name, design, rows, 42)
+        return scoring._event_review("marginal_merges", design, rows, 42)
 
-    def votes(wrong: int, right: int, undecided: int = 0, *, bad: str = "different") -> list[str]:
-        good = "same" if bad == "different" else "different"
-        return [bad] * wrong + [good] * right + ["undecided"] * undecided
-
-    assert check(votes(6, 114))["passed"]
-    assert not check(votes(30, 90))["passed"]
-    assert check(votes(30, 90, bad="same"), "marginal_splits")["passed"]
-    assert not check(votes(60, 60, bad="same"), "marginal_splits")["passed"]
-    # Opposed judges and a majority of undecided events leave the review inconclusive, whatever the rest say.
-    thin = check(votes(0, 50) + ["conflict"] * 70)
-    assert thin["wrong_rate"] == 0 and not thin["supported"] and not thin["passed"]
-    # Wrong events packed into one block widen the bound past the limit. Spread evenly they clear it.
-    packed = [0] * 12 + [1 + i % 9 for i in range(108)]
-    assert check(votes(12, 108))["passed"] and not check(votes(12, 108), blocks=packed)["passed"]
-    assert not check(votes(0, 120), blocks=[0] * 120)["supported"]
+    review = check(["different"] * 30 + ["same"] * 90)
+    assert review["supported"] and review["wrong_rate"] == pytest.approx(0.25)
+    assert review["interval95"][0] < 0.25 < review["interval95"][1] and "passed" not in review
+    # Opposed judges and a majority of undecided events leave the direction inconclusive, whatever the rest say.
+    thin = check(["same"] * 50 + ["conflict"] * 70)
+    assert thin["wrong_rate"] == 0 and not thin["supported"] and thin["interval95"] is None
+    assert not check(["same"] * 120, blocks=[0] * 120)["supported"]
     # A direction in which the candidate changed nothing has nothing to judge.
-    assert check([])["passed"]
+    assert check([])["supported"]
 
 
 def test_event_review_weights_each_band_by_its_events() -> None:
-    def check(wrong: int) -> dict[str, Any]:
-        # The censused small band holds 40 of 4,040 events.
-        verdicts = ["different"] * wrong + ["same"] * (80 - wrong)
-        rows = [
-            {"block": "small" if i < 40 else f"giant{i % 4}", "committed": {"pair": verdict}}
-            for i, verdict in enumerate(verdicts)
-        ]
-        design = {
-            "eligible": 4040,
-            "by_block": {"small": 40, **{f"giant{i}": 1000 for i in range(4)}},
-            "bands": {
-                "<=1000": {"eligible": 40, "drawn": 40, "inclusion_probability": 1.0},
-                ">15000": {"eligible": 4000, "drawn": 40, "inclusion_probability": 0.01},
-            },
-            "events": [{"decision": i, "band": "<=1000" if i < 40 else ">15000"} for i in range(80)],
-        }
-        return scoring._event_review("marginal_merges", design, rows, 42)
-
-    review = check(20)
+    # The censused small band holds 40 of 4,040 events. Half of it is wrong.
+    verdicts = ["different"] * 20 + ["same"] * 60
+    rows = [
+        {"block": "small" if i < 40 else f"giant{i % 4}", "committed": {"pair": verdict}}
+        for i, verdict in enumerate(verdicts)
+    ]
+    design = {
+        "eligible": 4040,
+        "by_block": {"small": 40, **{f"giant{i}": 1000 for i in range(4)}},
+        "bands": {
+            "<=1000": {"eligible": 40, "drawn": 40, "inclusion_probability": 1.0},
+            ">15000": {"eligible": 4000, "drawn": 40, "inclusion_probability": 0.01},
+        },
+        "events": [{"decision": i, "band": "<=1000" if i < 40 else ">15000"} for i in range(80)],
+    }
+    review = scoring._event_review("marginal_merges", design, rows, 42)
     assert review["bands"]["<=1000"]["wrong_rate"] == 0.5
     assert review["wrong_rate"] == pytest.approx(20 / 4040)
-    # The pooled share is tiny, but half of the small band is wrong, past the 25% bound for a band.
-    assert review["bands_over_limit"] == ["<=1000"] and not review["passed"]
-    # A band at 20% is over the pooled 15% limit and inside the bound, so it does not stop the review.
-    assert check(8)["bands_over_limit"] == [] and check(8)["passed"]
+
+
+def _net_events(merges: list[str], splits: list[str]) -> dict[str, Any]:
+    """Score both event directions, each shuffled over ten blocks with 5,000 eligible events."""
+    draw: dict[str, Any] = {}
+    rows: list[dict[str, Any]] = []
+    for name, verdicts in (("marginal_merges", merges), ("marginal_splits", splits)):
+        n = 5000 if verdicts else 0
+        draw[name] = {
+            "eligible": n,
+            "by_block": dict.fromkeys(map(str, range(10)), n // 10) if n else {},
+            "bands": {
+                "all": {
+                    "eligible": n,
+                    "drawn": len(verdicts),
+                    "inclusion_probability": len(verdicts) / n if n else None,
+                }
+            },
+            "events": [{"decision": len(rows) + i, "band": "all"} for i in range(len(verdicts))],
+        }
+        shuffled = Random(len(rows)).sample(verdicts, len(verdicts))
+        rows += [{"block": str(i % 10), "committed": {"pair": v}} for i, v in enumerate(shuffled)]
+    reviews = {name: scoring._event_review(name, draw[name], rows, 42) for name in draw}
+    return scoring._net_event_cost(draw, rows, reviews, 42)
+
+
+def test_event_review_gates_on_the_paired_net_cost_of_both_directions() -> None:
+    # 40% of candidate joins are wrong, but its splits undo 80% wrong incumbent joins. Under the 2:1 cost
+    # the joins add 2 x 48 - 72 = 24 and the splits save 192 - 24 = 168 per 120 events.
+    better = _net_events(["different"] * 48 + ["same"] * 72, ["same"] * 24 + ["different"] * 96)
+    assert better["delta_per_100"] == pytest.approx(-60) and better["net_cost_delta"] == pytest.approx(-6000)
+    assert better["supported"] and better["outcome"] == "better" and better["passed"]
+    assert better["bands"]["all"] == {
+        "eligible": 10000,
+        "drawn": 240,
+        "decisive": 240,
+        "delta_per_100": pytest.approx(-60),
+    }
+    # Mostly wrong joins and wrong splits are worse than the incumbent's choices.
+    worse = _net_events(["different"] * 90 + ["same"] * 30, ["same"] * 90 + ["different"] * 30)
+    assert worse["interval95"][0] > 0 and worse["outcome"] == "worse" and not worse["passed"]
+    # A balanced result is unresolved and does not hold.
+    tie = _net_events(["different"] * 40 + ["same"] * 80, ["same"] * 40 + ["different"] * 20)
+    assert tie["interval95"][0] < 0 < tie["interval95"][1] and tie["outcome"] == "unresolved" and tie["passed"]
+    # Undecided events count at half cost in the primary estimate and drop out of the decided-only one.
+    undecided = _net_events(["same"] * 100 + ["undecided"] * 20, ["same"] * 60 + ["different"] * 60)
+    assert undecided["estimates"]["primary"]["delta_per_100"] == pytest.approx(100 * (-100 + 10 - 60) / 240)
+    assert undecided["estimates"]["excluded"]["delta_per_100"] == pytest.approx(100 * (-100 - 60) / 220)
+    # Either direction without decisive support leaves the whole review inconclusive.
+    thin = _net_events(["same"] * 120, ["same"] * 20 + ["undecided"] * 100)
+    assert not thin["supported"] and thin["interval95"] is None and not thin["passed"]
+    # A direction without events needs no support. With no events at all there is nothing to judge.
+    one_way = _net_events(["same"] * 120, [])
+    assert one_way["supported"] and one_way["outcome"] == "better" and one_way["drawn"] == 120
+    empty = _net_events([], [])
+    assert empty["supported"] and empty["passed"] and empty["outcome"] == "parity"
 
 
 def test_upgrade_includes_flagged_profiles_and_preserves_each_draws_pair_weights() -> None:
@@ -780,7 +826,7 @@ def test_cutoff_draw_follows_the_sweep_and_can_take_both_views_from_the_simulati
 
 
 def test_jsonl_is_line_based_and_flags_surname_rotation_after_url_removal(tmp_path: Path) -> None:
-    blocks = {1: "a smith", 2: "a lee", 3: "m rodriguesdeoliveira", 4: "j oliveira", 5: "j mathe"}
+    blocks = {1: "a smith", 2: "a lee", 3: "m rodriguesdeoliveira", 4: "j oliveira", 5: "j mathe", 6: "k sit"}
     row = {"item": 1, "verdict": "same", "confidence": "medium", "reason": "evidence\u2028here https://web.test/lee"}
     raw = json.dumps(row, ensure_ascii=False).encode()
     assert study.read_verdicts(raw, {1}, tmp_path, blocks=blocks) == {1: "same"}
@@ -796,6 +842,14 @@ def test_jsonl_is_line_based_and_flags_surname_rotation_after_url_removal(tmp_pa
     with pytest.raises(ValueError):
         study.read_verdicts(
             json.dumps({**row, "item": 3, "reason": "Smith is the author"}).encode(), {3}, tmp_path, blocks=blocks
+        )
+    # A short surname inside a longer word does not count as naming it.
+    with pytest.raises(ValueError):
+        study.read_verdicts(
+            json.dumps({**row, "item": 6, "reason": "Lee at the same university"}).encode(),
+            {6},
+            tmp_path,
+            blocks=blocks,
         )
 
 

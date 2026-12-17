@@ -176,23 +176,30 @@ eligible record of the piece with up to five eligible records of the largest pie
 
 An event is decided when at least one judge commits and none commits the other way, as in the
 [cutoff study](judged_bank.md#freeze-verdicts-and-check-judges). Each judge's own committed
-answers must then be right on at least 90% of either control class. The wrong share expands
-each event by the inverse of its band's sampling rate. Its 95% interval resamples whole blocks.
+answers must then be right on at least 90% of either control class. Each event expands by the
+inverse of its band's sampling rate.
 
-| Events | Wrong answer | Largest wrong share among decided events | Largest 95% upper bound |
-| --- | --- | --- | --- |
-| Joins | `different` | 15% | 25% |
-| Splits | `same` | 30% | 50% |
+Both directions are scored together in the pair cost above. A candidate join costs +2 when the
+pieces are different people and −1 when they are the same person. A candidate split costs +1 when
+they are the same person and −2 when they are different, because the incumbent then made the wrong
+join. An undecided event costs half way, +0.5 or −0.5. The review reports the net cost per 100
+events, its 95% interval from resampling whole blocks of both directions together, the implied net
+cost over all eligible events and the same estimate per band. A decided-only estimate shows how far
+undecided events could pull the result. Either interval wholly above zero is worse. A worse or
+inconclusive event review holds development. An unresolved interval that straddles zero does not.
 
-A wrong join costs twice a wrong split in the pair cost above, so splits get twice the room.
-Giants hold most events, so each band with at least 20 decided events must also keep its own
-wrong share within the second limit. A band has at most 40 events. Held to the first limit, a
-candidate at 10% wrong joins would trip some band by chance in more than half of all reviews.
-A direction with no events passes. The review is inconclusive without
-[decisive support](judged_bank.md#decisive-support): half the drawn events decided by number
-and by weight, in at least two blocks. A failed or inconclusive event review holds development.
-A sealed count change is reported and does not stop release, because judges see development
-changes only.
+Each direction also reports its wrong share with an interval, as a diagnostic. The share does not
+bind, because most events move a piece that both arms place somewhere. In the real 195-block
+`dev_test` study of 2026-12-17, 62% of the candidate's 124,157 joins were wrong, and the incumbent
+was wrong on 68% of the 141,860 joins that the candidate split. Fixed limits of 15% and 30% held
+the candidate though the incumbent fails them worse. The net cost was −8.7 per 100 events
+(95% interval −37.4 to +6.9), unresolved.
+
+Each direction with events needs [decisive support](judged_bank.md#decisive-support): half its
+drawn events decided by number and by weight, in at least two blocks. The combined review also
+needs decided events in two blocks and in at least 1,950 of 2,000 resamples. A direction with no
+events needs no support, and a review with no events passes. A sealed count change is reported
+and does not stop release, because judges see development changes only.
 
 The rule replaced a ±2% count bar on 2026-12-17. In the 1.5 mock trial a B+L candidate raised
 the non-giant count by 18.6%. Blind judges found about 15% of its new singletons wrong

@@ -38,7 +38,7 @@ plots = [
   "s2and[train]",
   "matplotlib>=3.11.1,<4",
   # Matplotlib accepts older Pillow releases, so keep an explicit security floor.
-  "pillow>=12.3,<13",
+  "pillow>=13,<14",
   "seaborn>=0.12,<0.14",
   "shap>=0.51,<1",
 ]

@@ -780,12 +780,23 @@ def test_cutoff_draw_follows_the_sweep_and_can_take_both_views_from_the_simulati
 
 
 def test_jsonl_is_line_based_and_flags_surname_rotation_after_url_removal(tmp_path: Path) -> None:
-    blocks = {1: "a smith", 2: "a lee"}
+    blocks = {1: "a smith", 2: "a lee", 3: "m rodriguesdeoliveira", 4: "j oliveira", 5: "j mathe"}
     row = {"item": 1, "verdict": "same", "confidence": "medium", "reason": "evidence\u2028here https://web.test/lee"}
     raw = json.dumps(row, ensure_ascii=False).encode()
     assert study.read_verdicts(raw, {1}, tmp_path, blocks=blocks) == {1: "same"}
+    for item, reason in (
+        (3, "Oliveira: same dental clinic"),
+        (3, "Rodrigues de Oliveira: same lab"),
+        (5, "Mathé: same hospital and Lee coauthor"),
+    ):
+        payload = json.dumps({**row, "item": item, "reason": reason}, ensure_ascii=False).encode()
+        assert study.read_verdicts(payload, {item}, tmp_path, blocks=blocks) == {item: "same"}
     with pytest.raises(ValueError):
         study.read_verdicts(json.dumps({**row, "reason": "Lee is the author"}).encode(), {1}, tmp_path, blocks=blocks)
+    with pytest.raises(ValueError):
+        study.read_verdicts(
+            json.dumps({**row, "item": 3, "reason": "Smith is the author"}).encode(), {3}, tmp_path, blocks=blocks
+        )
 
 
 def test_votes_must_cover_each_requested_item_once(tmp_path: Path) -> None:

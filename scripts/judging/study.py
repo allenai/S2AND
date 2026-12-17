@@ -8,6 +8,7 @@ import io
 import json
 import math
 import re
+import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -161,9 +162,21 @@ def read_verdicts(payload: bytes, expected: set[int], source: Path, *, blocks: M
         reason = row.get("reason") or ""
         if not isinstance(reason, str):
             raise ValueError(f"{source}:{line_number}: invalid reason")
-        if reason and names.get(item):
-            text = re.sub(r"(?:https?://|www\.)\S+", "", clean_separators(reason).casefold())
-            if not patterns[names[item]].search(text) and any(pattern.search(text) for pattern in patterns.values()):
+        if reason and (target := names.get(item)):
+            stripped = "".join(
+                ch for ch in unicodedata.normalize("NFKD", clean_separators(reason)) if not unicodedata.combining(ch)
+            )
+            text = re.sub(r"(?:https?://|www\.)\S+", "", stripped.casefold())
+            compact = re.sub(r"[\s\-']+", "", text)
+            if (
+                not patterns[target].search(text)
+                and target not in compact
+                and any(
+                    pattern.search(text)
+                    for surname, pattern in patterns.items()
+                    if surname != target and surname not in target
+                )
+            ):
                 raise ValueError(f"Possible item rotation at {source}:{line_number}. Rejudge the entire packet")
         votes[item] = verdict
     if missing := expected - votes.keys():

@@ -168,7 +168,9 @@ shortfall. With no new items skip sending the packet and score with no vote argu
    The same rule applies to controls and natural questions.
 2. Give each family only `blind/package.md` in isolation. Keep the private key, controls,
    design, verdicts and input metadata outside its directory. Use low-effort web-assisted
-   review with one medium-effort retry of each judge's own `cannot_tell` items.
+   review with one medium-effort retry of each judge's own `cannot_tell` items. Instruct web
+   judges never to consult Semantic Scholar author profile pages, which reflect the incumbent
+   model's own clusters rather than independent ground truth.
 3. Return one JSON object per original integer item ID on its own UTF-8 line. Allowed
    verdicts are `same`, `different` and `cannot_tell`. Confidence is `low`, `medium` or `high`.
    Preserve the ID even in a retry. Use `reason` for the query surname and a short public evidence reference.

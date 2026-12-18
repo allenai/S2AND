@@ -241,12 +241,13 @@ Reload the reviewed model and verify its cut, cutoffs, head hashes and frozen re
 
 Use the original 1.4 inference bundle at `V14` and an isolated interpreter for the published wheel.
 An editable checkout can report the same version with a different feature contract. On Windows
-use `Scripts/python.exe` under the venv. Use a local wheelhouse for an offline installation.
+use `Scripts/python.exe` under the venv. The constraints file pins the wheel's dependencies to the
+verified reference set. Use a local wheelhouse for an offline installation.
 
 ~~~bash
 uv venv --python 3.12 "$RUN/v14"
 V14_PYTHON="$RUN/v14/bin/python"
-uv pip install --python "$V14_PYTHON" "s2and==1.0.0b14"
+uv pip install --python "$V14_PYTHON" -c scripts/release/v14_reference_constraints.txt "s2and==1.0.0b14"
 REVIEWED="$RUN/reviewed/$BUNDLE"
 
 replay_release_role() {

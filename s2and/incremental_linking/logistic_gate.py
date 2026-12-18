@@ -1,22 +1,22 @@
-"""NumPy-only logistic link-or-abstain gate for incremental linking."""
+"""Gate features and native link-or-abstain scoring for incremental linking."""
 
 from __future__ import annotations
 
+import functools
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from enum import IntEnum
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
 
 from s2and.incremental_linking.features import LinkerFeatureMatrix
 from s2and.incremental_linking.gate_buckets import first_name_bucket_array
-from s2and.incremental_linking.linker_pairwise import LinkerCandidateBatch
+from s2and.runtime import load_s2and_rust_extension
 
 LOGISTIC_GATE_MODEL_TYPE = "multiclass_logistic_numpy_v1"
-LOGISTIC_GATE_SELECTION_FEATURE_COUNT = 240
-LOGISTIC_GATE_SELECTION_C = 3.0
-LOGISTIC_GATE_FINAL_C = 0.03
 LOGISTIC_GATE_ERROR_WEIGHTS = {
     "false_abstain": 0.25,
     "false_link": 1.0,
@@ -113,6 +113,95 @@ _CATEGORICAL_FEATURES = (
     "query_view_full",
     "query_view_initial_only",
 )
+_EVIDENCE_AGGREGATE_PREFIX_TO_OP = {
+    "top_raw_": "top",
+    "delta_top_second_": "delta",
+    "list_mean_": "mean",
+    "list_std_": "std",
+    "list_min_": "min",
+    "list_max_": "max",
+}
+_DIRECT_FEATURE_SOURCES = {
+    "top_meta_retrieval_rank": "retrieval_rank",
+    "top_meta_query_first_token_len": "query_first_token",
+    "top_meta_query_author_len": "query_author",
+}
+_LIST_OPS = frozenset({"mean", "std", "min", "max"})
+_CATEGORICAL_PREFIXES = ("candidate_kind_", "first_name_bucket_", "query_view_", "gate_bucket_")
+_BUCKET_PREFIXES = ("first_name_bucket_", "gate_bucket_")
+
+
+@dataclass(frozen=True)
+class _GateFeaturePlan:
+    """Parsed gate feature names. Incremental linking re-runs the gate once per query, so parse once."""
+
+    feature_names: tuple[str, ...]
+    positions: Mapping[str, int]
+    probability_names: tuple[str, ...]
+    unsupported_probability_name: str | None
+    categorical: tuple[tuple[str, str, str], ...]
+    bucket_features: tuple[str, ...]
+    source_ops: tuple[tuple[str, frozenset[str]], ...]
+
+
+@functools.lru_cache(maxsize=32)
+def _gate_feature_plan(feature_names: tuple[str, ...]) -> _GateFeaturePlan:
+    """Parse unique gate feature names into the columns each feature family fills."""
+
+    resolved = _validate_unique_feature_names(feature_names)
+    probability_names = tuple(name for name in resolved if name.startswith("prob_"))
+    unsupported = [name for name in probability_names if name not in _PROBABILITY_FEATURES]
+    categorical = []
+    for name in resolved:
+        for prefix in _CATEGORICAL_PREFIXES:
+            if name.startswith(prefix):
+                categorical.append((name, prefix, name.removeprefix(prefix)))
+                break
+    source_ops: dict[str, set[str]] = {}
+    for name in resolved:
+        for prefix, op in _EVIDENCE_AGGREGATE_PREFIX_TO_OP.items():
+            if name.startswith(prefix):
+                source_ops.setdefault(name.removeprefix(prefix), set()).add(op)
+                break
+    return _GateFeaturePlan(
+        feature_names=resolved,
+        positions=MappingProxyType({name: index for index, name in enumerate(resolved)}),
+        probability_names=probability_names,
+        unsupported_probability_name=unsupported[0] if unsupported else None,
+        categorical=tuple(categorical),
+        bucket_features=tuple(name for name in resolved if name.startswith(_BUCKET_PREFIXES)),
+        source_ops=tuple((source, frozenset(ops)) for source, ops in source_ops.items()),
+    )
+
+
+@functools.lru_cache(maxsize=32)
+def _feature_source_requirements(
+    feature_names: tuple[str, ...],
+) -> tuple[tuple[tuple[str, str | None, bool], ...], tuple[str, ...]]:
+    """Return each feature's runtime source and whether it needs query_view, then the bucket features."""
+
+    requirements = []
+    for feature_name in feature_names:
+        source_name = _DIRECT_FEATURE_SOURCES.get(feature_name)
+        if source_name is None:
+            for prefix in _EVIDENCE_AGGREGATE_PREFIX_TO_OP:
+                if feature_name.startswith(prefix):
+                    source_name = feature_name.removeprefix(prefix)
+                    break
+        needs_query_view = feature_name.startswith("query_view_")
+        if source_name is not None or needs_query_view:
+            requirements.append((feature_name, source_name, needs_query_view))
+    bucket_features = tuple(feature_name for feature_name in feature_names if feature_name.startswith(_BUCKET_PREFIXES))
+    return tuple(requirements), bucket_features
+
+
+def _immutable_float64_array(value: Any) -> np.ndarray:
+    """Copy an array into a read-only bytes-backed NumPy view."""
+
+    array = np.asarray(value, dtype=np.float64, order="C")
+    frozen = np.frombuffer(array.tobytes(order="C"), dtype=np.float64)
+    frozen.shape = array.shape
+    return frozen
 
 
 def _validate_unique_feature_names(feature_names: Sequence[str]) -> tuple[str, ...]:
@@ -154,6 +243,34 @@ def default_logistic_gate_feature_names() -> tuple[str, ...]:
     )
 
 
+def _validate_runtime_feature_names(feature_names: Sequence[str]) -> tuple[str, ...]:
+    """Return artifact feature names after enforcing the runtime-safe universe."""
+
+    resolved = _validate_unique_feature_names(feature_names)
+    unsupported = sorted(set(resolved).difference(default_logistic_gate_feature_names()))
+    if unsupported:
+        raise ValueError(f"logistic gate feature_names contain unsupported runtime features: {unsupported[:5]}")
+    return resolved
+
+
+@dataclass(frozen=True)
+class _GroupRows:
+    offsets: np.ndarray
+    rows: np.ndarray
+    ranked: np.ndarray
+
+    @property
+    def lengths(self) -> np.ndarray:
+        return np.diff(self.offsets)
+
+    def subset(self, keep: np.ndarray) -> _GroupRows:
+        if keep.all():
+            return self
+        lengths = self.lengths
+        row_mask = np.repeat(keep, lengths)
+        return _GroupRows(np.r_[0, np.cumsum(lengths[keep])], self.rows[row_mask], self.ranked[row_mask])
+
+
 @dataclass(frozen=True)
 class LogisticGateQueryRows:
     """Per-query candidate ranking state used to build gate features."""
@@ -167,32 +284,104 @@ class LogisticGateQueryRows:
 
 
 @dataclass(frozen=True)
+class _RankedGateRows:
+    _group_rows: _GroupRows
+    best_rows: np.ndarray
+    runner_up_scores: np.ndarray
+    score_margins: np.ndarray
+    has_runner_up: np.ndarray
+
+    @property
+    def groups(self) -> tuple[np.ndarray, ...]:
+        return tuple(np.split(self._group_rows.rows, self._group_rows.offsets[1:-1])) if len(self.best_rows) else ()
+
+    @property
+    def ranked_groups(self) -> tuple[np.ndarray, ...]:
+        return tuple(np.split(self._group_rows.ranked, self._group_rows.offsets[1:-1])) if len(self.best_rows) else ()
+
+    def as_query_rows(self) -> LogisticGateQueryRows:
+        return LogisticGateQueryRows(
+            self.groups,
+            self.ranked_groups,
+            self.best_rows,
+            self.runner_up_scores,
+            self.score_margins,
+            self.has_runner_up,
+        )
+
+
+class LinkerDecisionStatus(IntEnum):
+    """Decision states returned by Rust in linker_decision::Status order."""
+
+    GATE = 0
+    GATE_NAME_CONFLICT = 1
+    REQUIRED = 2
+    ORCID = 3
+    ALL_VETOED = 4
+    NO_CANDIDATE = 5
+
+
+@dataclass(frozen=True)
+class LinkerCandidateRanking:
+    """Native grouped row indices and policy, in first-seen query order."""
+
+    all_rows: _GroupRows
+    eligible_rows: _GroupRows
+    best_rows: np.ndarray
+    runner_up_rows: np.ndarray
+    distinct_alternative_rows: np.ndarray
+    statuses: np.ndarray
+    required_counts: np.ndarray
+    excluded_counts: np.ndarray
+    margins: np.ndarray
+
+    def gate_rows(self, probabilities: np.ndarray, keep: np.ndarray) -> _RankedGateRows:
+        """Use the native eligible ranking for the queries that reach the gate."""
+        best = self.best_rows[keep]
+        runner_up = self.runner_up_rows[keep]
+        has_runner_up = runner_up >= 0
+        runner_up_scores = np.full(len(runner_up), np.nan, dtype=np.float64)
+        runner_up_scores[has_runner_up] = probabilities[runner_up[has_runner_up]]
+        return _RankedGateRows(
+            self.eligible_rows.subset(keep), best, runner_up_scores, self.margins[keep], has_runner_up
+        )
+
+
+@dataclass(frozen=True)
 class NumpyLogisticGate:
-    """Loaded logistic gate that predicts with only NumPy arrays."""
+    """Load gate parameters and score filled feature arrays in Rust."""
 
     feature_names: tuple[str, ...]
     weights: np.ndarray
     bias: np.ndarray
     missing_values: np.ndarray
     classes: tuple[int, ...]
-    error_weights: dict[str, float]
+    error_weights: Mapping[str, float]
 
     def __post_init__(self) -> None:
-        _validate_unique_feature_names(self.feature_names)
-        n_features = len(self.feature_names)
-        if self.weights.shape != (n_features, len(self.classes)):
-            raise ValueError(
-                "logistic gate weights shape must be " f"({n_features}, {len(self.classes)}), got {self.weights.shape}"
-            )
-        if self.bias.shape != (len(self.classes),):
-            raise ValueError(f"logistic gate bias shape must be ({len(self.classes)},), got {self.bias.shape}")
-        if self.missing_values.shape != (n_features,):
-            raise ValueError(
-                f"logistic gate missing_values shape must be ({n_features},), got {self.missing_values.shape}"
-            )
-        if tuple(self.classes) != LOGISTIC_GATE_CLASSES:
-            raise ValueError(f"logistic gate classes must be {LOGISTIC_GATE_CLASSES}, got {self.classes}")
-        missing_error_weights = sorted(LOGISTIC_GATE_REQUIRED_ERROR_WEIGHTS - set(self.error_weights))
+        feature_names = _validate_unique_feature_names(self.feature_names)
+        classes = tuple(self.classes)
+        weights = _immutable_float64_array(self.weights)
+        bias = _immutable_float64_array(self.bias)
+        missing_values = _immutable_float64_array(self.missing_values)
+        error_weights = MappingProxyType({key: float(value) for key, value in self.error_weights.items()})
+        object.__setattr__(self, "feature_names", feature_names)
+        object.__setattr__(self, "classes", classes)
+        object.__setattr__(self, "weights", weights)
+        object.__setattr__(self, "bias", bias)
+        object.__setattr__(self, "missing_values", missing_values)
+        object.__setattr__(self, "error_weights", error_weights)
+
+        n_features = len(feature_names)
+        if weights.shape != (n_features, len(classes)):
+            raise ValueError(f"logistic gate weights shape must be ({n_features}, {len(classes)}), got {weights.shape}")
+        if bias.shape != (len(classes),):
+            raise ValueError(f"logistic gate bias shape must be ({len(classes)},), got {bias.shape}")
+        if missing_values.shape != (n_features,):
+            raise ValueError(f"logistic gate missing_values shape must be ({n_features},), got {missing_values.shape}")
+        if classes != LOGISTIC_GATE_CLASSES:
+            raise ValueError(f"logistic gate classes must be {LOGISTIC_GATE_CLASSES}, got {classes}")
+        missing_error_weights = sorted(LOGISTIC_GATE_REQUIRED_ERROR_WEIGHTS - set(error_weights))
         if missing_error_weights:
             raise ValueError(f"logistic gate error_weights missing required keys: {missing_error_weights}")
 
@@ -211,47 +400,80 @@ class NumpyLogisticGate:
             features[row_indices, col_indices] = self.missing_values[col_indices]
         return features
 
-    def predict_proba(self, matrix: np.ndarray) -> np.ndarray:
-        """Predict calibrated outcome probabilities with the stored NumPy weights."""
+    def _score(self, matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        costs = tuple(self.error_weights[key] for key in ("false_abstain", "false_link", "wrong_candidate_link"))
+        return load_s2and_rust_extension().score_logistic_gate(
+            self.fill_missing(matrix), self.weights, self.bias.tolist(), costs
+        )
 
-        features = self.fill_missing(matrix)
-        logits = features @ self.weights + self.bias
-        shifted = logits - logits.max(axis=1, keepdims=True)
-        exp_logits = np.exp(shifted)
-        return exp_logits / exp_logits.sum(axis=1, keepdims=True)
+    def predict_proba(self, matrix: np.ndarray) -> np.ndarray:
+        """Predict calibrated outcome probabilities in native feature order."""
+        return self._score(matrix)[0]
 
     def predict_link(self, matrix: np.ndarray) -> np.ndarray:
-        """Return True for link decisions and False for abstentions."""
-
-        proba = self.predict_proba(matrix)
-        false_abstain = float(self.error_weights["false_abstain"])
-        false_link = float(self.error_weights["false_link"])
-        wrong = float(self.error_weights["wrong_candidate_link"])
-        link_cost = false_link * proba[:, 0] + wrong * proba[:, 1]
-        abstain_cost = false_abstain * (proba[:, 1] + proba[:, 2])
-        return link_cost < abstain_cost
+        """Return True when linking has strictly lower expected cost."""
+        return self._score(matrix)[1]
 
 
-def _ordered_group_indices(query_indices: np.ndarray) -> tuple[np.ndarray, ...]:
-    groups_by_query: dict[Any, list[int]] = {}
-    for row_index, query_index in enumerate(query_indices.tolist()):
-        groups_by_query.setdefault(query_index, []).append(row_index)
-    return tuple(np.asarray(indices, dtype=np.int64) for indices in groups_by_query.values())
-
-
-def _sort_group(
-    group: np.ndarray,
+def rank_linker_candidates(
+    query_indices: Sequence[Any] | np.ndarray,
+    probabilities: Sequence[float] | np.ndarray,
     *,
-    probabilities: np.ndarray,
-    retrieval_ranks: np.ndarray | None,
-    component_keys: Sequence[object] | None,
-) -> np.ndarray:
-    def sort_key(row_index: int) -> tuple[float, int, str]:
-        rank = 0 if retrieval_ranks is None else int(retrieval_ranks[row_index])
-        component_key = "" if component_keys is None else str(component_keys[row_index])
-        return (-float(probabilities[row_index]), rank, component_key)
-
-    return np.asarray(sorted((int(row_index) for row_index in group), key=sort_key), dtype=np.int64)
+    retrieval_ranks: Sequence[Any] | np.ndarray | None = None,
+    component_keys: Sequence[object] | None = None,
+    required: np.ndarray | None = None,
+    orcid: np.ndarray | None = None,
+    vetoed: np.ndarray | None = None,
+    name_conflict: np.ndarray | None = None,
+    excluded: np.ndarray | None = None,
+) -> LinkerCandidateRanking:
+    """Pass candidate arrays to the native ranking and decision policy."""
+    query_array = np.asarray(query_indices)
+    scores = np.asarray(probabilities, dtype=np.float64)
+    if query_array.ndim != 1 or scores.ndim != 1 or len(query_array) != len(scores):
+        raise ValueError(
+            "query_indices and probabilities must be 1D arrays with the same length: "
+            f"{query_array.shape} != {scores.shape}"
+        )
+    if query_array.dtype.kind not in "iu":
+        # Encode offline query labels without changing their equality or order.
+        labels: dict[object, int] = {}
+        query_array = np.fromiter((labels.setdefault(label, len(labels)) for label in query_array), dtype=np.int64)
+    ranks = None
+    if retrieval_ranks is not None:
+        ranks = np.asarray(retrieval_ranks)
+        if ranks.shape != scores.shape:
+            raise ValueError(f"retrieval_ranks must be 1D with row_count={len(scores)}, got {ranks.shape}")
+        if ranks.dtype.kind not in "iu" and (ranks.dtype.kind != "f" or not np.isfinite(ranks).all()):
+            ranks = np.fromiter(map(int, ranks), dtype=np.int64, count=len(ranks))
+        ranks = np.ascontiguousarray(ranks, dtype=np.int64)
+    if component_keys is not None and len(component_keys) != len(scores):
+        raise ValueError(f"component_keys must have row_count={len(scores)}, got {len(component_keys)}")
+    keys = None if component_keys is None else tuple(map(str, component_keys))
+    all_rows, eligible_rows, summary, margins = load_s2and_rust_extension().rank_linker_candidates(
+        np.ascontiguousarray(query_array, dtype=np.int64),
+        np.ascontiguousarray(scores),
+        ranks,
+        keys,
+        required=None if required is None else np.ascontiguousarray(required, dtype=bool),
+        orcid=None if orcid is None else np.ascontiguousarray(orcid, dtype=bool),
+        vetoed=None if vetoed is None else np.ascontiguousarray(vetoed, dtype=bool),
+        name_conflict=None if name_conflict is None else np.ascontiguousarray(name_conflict, dtype=bool),
+        excluded=None if excluded is None else np.ascontiguousarray(excluded, dtype=bool),
+    )
+    grouped = _GroupRows(*all_rows)
+    best, runner, alternative, status, required_counts, excluded_counts = summary.T
+    return LinkerCandidateRanking(
+        grouped,
+        grouped if eligible_rows is None else _GroupRows(*eligible_rows),
+        best,
+        runner,
+        alternative,
+        status,
+        required_counts,
+        excluded_counts,
+        margins,
+    )
 
 
 def ranked_query_rows(
@@ -261,55 +483,24 @@ def ranked_query_rows(
     retrieval_ranks: Sequence[Any] | np.ndarray | None = None,
     component_keys: Sequence[object] | None = None,
 ) -> LogisticGateQueryRows:
-    """Return stable per-query candidate rankings from scored candidate rows."""
+    """Return stable native rankings for unfiltered candidate rows."""
+    return _ranked_gate_rows(
+        query_indices, probabilities, retrieval_ranks=retrieval_ranks, component_keys=component_keys
+    ).as_query_rows()
 
-    query_array = np.asarray(query_indices)
-    probability_array = np.asarray(probabilities, dtype=np.float64)
-    if query_array.ndim != 1 or probability_array.ndim != 1 or len(query_array) != len(probability_array):
-        raise ValueError(
-            "query_indices and probabilities must be 1D arrays with the same length: "
-            f"{query_array.shape} != {probability_array.shape}"
-        )
-    rank_array = None if retrieval_ranks is None else np.asarray(retrieval_ranks)
-    if rank_array is not None and (rank_array.ndim != 1 or len(rank_array) != len(probability_array)):
-        raise ValueError(f"retrieval_ranks must be 1D with row_count={len(probability_array)}, got {rank_array.shape}")
-    if component_keys is not None and len(component_keys) != len(probability_array):
-        raise ValueError(f"component_keys must have row_count={len(probability_array)}, got {len(component_keys)}")
 
-    groups = _ordered_group_indices(query_array)
-    ranked_groups = tuple(
-        _sort_group(
-            group,
-            probabilities=probability_array,
-            retrieval_ranks=rank_array,
-            component_keys=component_keys,
-        )
-        for group in groups
+def _ranked_gate_rows(
+    query_indices: Sequence[Any] | np.ndarray,
+    probabilities: Sequence[float] | np.ndarray,
+    *,
+    retrieval_ranks: Sequence[Any] | np.ndarray | None = None,
+    component_keys: Sequence[object] | None = None,
+) -> _RankedGateRows:
+    scores = np.asarray(probabilities, dtype=np.float64)
+    ranking = rank_linker_candidates(
+        query_indices, scores, retrieval_ranks=retrieval_ranks, component_keys=component_keys
     )
-    best_rows = np.asarray([group[0] for group in ranked_groups], dtype=np.int64)
-    runner_up_scores = np.full(len(ranked_groups), np.nan, dtype=np.float64)
-    for query_pos, group in enumerate(ranked_groups):
-        if len(group) > 1:
-            runner_up_scores[query_pos] = float(probability_array[group[1]])
-    has_runner_up = np.asarray([len(group) > 1 for group in ranked_groups], dtype=bool)
-    score_margins = probability_array[best_rows] - runner_up_scores
-    score_margins[~has_runner_up] = np.nan
-    return LogisticGateQueryRows(
-        groups=groups,
-        ranked_groups=ranked_groups,
-        best_rows=best_rows,
-        runner_up_scores=runner_up_scores,
-        score_margins=score_margins,
-        has_runner_up=has_runner_up,
-    )
-
-
-def outcome_labels(query_safe_target: Sequence[Any], chosen_candidate_target: Sequence[Any]) -> np.ndarray:
-    """Return logistic gate class labels: 0=no safe, 1=top wrong, 2=top correct."""
-
-    safe = np.asarray(query_safe_target, dtype=np.int8)
-    chosen = np.asarray(chosen_candidate_target, dtype=np.int8)
-    return np.select([safe == 0, chosen == 0], [0, 1], default=2).astype(np.int8)
+    return ranking.gate_rows(scores, np.ones(len(ranking.best_rows), dtype=bool))
 
 
 def logistic_gate_config(
@@ -327,8 +518,9 @@ def logistic_gate_config(
     resolved_weights = np.asarray(weights, dtype=np.float64)
     resolved_bias = np.asarray(bias, dtype=np.float64)
     resolved_missing = np.asarray(missing_values, dtype=np.float64)
+    resolved_feature_names = _validate_runtime_feature_names(feature_names)
     gate = NumpyLogisticGate(
-        feature_names=tuple(str(feature) for feature in feature_names),
+        feature_names=resolved_feature_names,
         weights=resolved_weights,
         bias=resolved_bias,
         missing_values=resolved_missing,
@@ -353,7 +545,7 @@ def load_logistic_gate_config(gate_config: Mapping[str, Any]) -> NumpyLogisticGa
 
     if str(gate_config.get("model_type", "")) != LOGISTIC_GATE_MODEL_TYPE:
         raise ValueError(f"Unsupported logistic gate model_type: {gate_config.get('model_type')!r}")
-    feature_names = tuple(str(feature) for feature in gate_config["feature_names"])
+    feature_names = _validate_runtime_feature_names(gate_config["feature_names"])
     classes = tuple(int(value) for value in gate_config.get("classes", LOGISTIC_GATE_CLASSES))
     weights = np.asarray(gate_config["weights"], dtype=np.float64)
     bias = np.asarray(gate_config["bias"], dtype=np.float64)
@@ -401,15 +593,148 @@ def _optional_text_length(value: Any) -> float:
     return float(len(str(value)))
 
 
-def _normalized_entropy(values: np.ndarray) -> float:
-    if len(values) <= 1:
-        return 0.0
-    total = float(values.sum())
-    if total <= 0.0:
-        return 0.0
-    probabilities = values / total
-    entropy = -float(np.sum(probabilities * np.log(np.clip(probabilities, 1e-12, 1.0))))
-    return entropy / math.log(len(probabilities))
+def _equal_length_blocks(
+    grouped_values: np.ndarray,
+    group_of_value: np.ndarray,
+    group_count: int,
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Yield group positions and one 2-D value block per group length.
+
+    ``grouped_values`` holds each group's values in order, group after group, and
+    ``group_of_value`` gives the group of each value. Each block row holds one group's
+    values in their original order. NumPy reduces each row of the C-contiguous block
+    along axis 1 as it reduces that group alone, so the results match a per-group loop.
+    One reduction per group length replaces one NumPy call per group and feature.
+    """
+
+    lengths = np.bincount(group_of_value, minlength=group_count)
+    for positions, index in _length_buckets(lengths):
+        yield positions, grouped_values[index]
+
+
+def _length_buckets(lengths: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Return the positions of the groups of each nonzero length and their value indices.
+
+    The value indices assume the groups' values lie group after group in one array.
+    """
+
+    starts = np.cumsum(lengths) - lengths
+    buckets = []
+    for length in np.unique(lengths[lengths > 0]).tolist():
+        positions = np.flatnonzero(lengths == length)
+        buckets.append((positions, starts[positions, None] + np.arange(length)))
+    return buckets
+
+
+def _divide_where(numerator: np.ndarray, denominator: np.ndarray, where: np.ndarray) -> np.ndarray:
+    """Divide where ``where`` holds and return 0.0 elsewhere."""
+
+    result = np.zeros(len(numerator), dtype=np.float64)
+    np.divide(numerator, denominator, out=result, where=where)
+    return result
+
+
+def _probability_feature_columns(probs: np.ndarray, feature_names: Sequence[str]) -> dict[str, np.ndarray]:
+    """Compute probability features for equal-length rows of ranked candidate probabilities.
+
+    Each row holds one query's candidate probabilities, highest first. Each feature uses
+    the same element operations as its per-query definition, including how a NaN sum
+    meets each guard.
+    """
+
+    row_count, n_probs = probs.shape
+    zeros = np.zeros(row_count, dtype=np.float64)
+    top = probs[:, 0]
+    second = probs[:, 1] if n_probs > 1 else zeros
+    third = probs[:, 2] if n_probs > 2 else zeros
+    prob_sum = np.sum(probs, axis=1)
+    count_thresholds = {
+        "prob_count_ge_0_25": 0.25,
+        "prob_count_ge_0_50": 0.50,
+        "prob_count_ge_0_75": 0.75,
+    }
+    top_margins = {
+        "prob_count_within_0_01": 0.01,
+        "prob_count_within_0_05": 0.05,
+        "prob_count_within_0_10": 0.10,
+    }
+    columns: dict[str, np.ndarray] = {}
+    for feature_name in feature_names:
+        if feature_name == "prob_top":
+            value = top
+        elif feature_name == "prob_second":
+            value = second
+        elif feature_name == "prob_third":
+            value = third
+        elif feature_name == "prob_top2_gap":
+            value = top - second
+        elif feature_name == "prob_second_third_gap":
+            value = second - third
+        elif feature_name == "prob_top_share":
+            value = _divide_where(top, prob_sum, prob_sum > 0)
+        elif feature_name == "prob_top2_share":
+            value = _divide_where(np.sum(probs[:, :2], axis=1), prob_sum, prob_sum > 0)
+        elif feature_name == "prob_sum":
+            value = prob_sum
+        elif feature_name == "prob_mean":
+            value = np.mean(probs, axis=1)
+        elif feature_name == "prob_std":
+            value = np.std(probs, axis=1)
+        elif feature_name == "prob_p90":
+            value = np.quantile(probs, 0.9, axis=1)
+        elif feature_name == "prob_p75":
+            value = np.quantile(probs, 0.75, axis=1)
+        elif feature_name == "prob_entropy":
+            value = zeros.copy()
+            if n_probs > 1:
+                # A NaN sum fails the "<= 0" guard, so its row gets NaN, not 0.0.
+                rows = ~(prob_sum <= 0.0)
+                shares = probs[rows] / prob_sum[rows, None]
+                entropy = -np.sum(shares * np.log(np.clip(shares, 1e-12, 1.0)), axis=1)
+                value[rows] = entropy / math.log(n_probs)
+        elif feature_name == "prob_effective_candidates":
+            value = zeros.copy()
+            rows = ~(prob_sum <= 0.0)
+            shares = probs[rows] / prob_sum[rows, None]
+            sums = np.sum(shares * np.log(np.clip(shares, 1e-12, 1.0)), axis=1)
+            # math.exp, not np.exp, keeps the per-query results bit for bit.
+            value[rows] = [math.exp(-total) for total in sums.tolist()]
+        elif feature_name in count_thresholds:
+            value = (probs >= count_thresholds[feature_name]).sum(axis=1).astype(np.float64)
+        elif feature_name in top_margins:
+            value = (probs >= (top - top_margins[feature_name])[:, None]).sum(axis=1).astype(np.float64)
+        else:
+            raise KeyError(f"Unsupported logistic gate probability feature: {feature_name}")
+        columns[feature_name] = value
+    return columns
+
+
+def _validate_selected_feature_sources(
+    feature_names: Sequence[str],
+    feature_values: Collection[str],
+) -> None:
+    """Reject selected gate features whose runtime source column is absent."""
+
+    requirements, bucket_features = _feature_source_requirements(tuple(str(name) for name in feature_names))
+    missing: list[tuple[str, str]] = []
+    for feature_name, source_name, needs_query_view in requirements:
+        if source_name is not None and source_name not in feature_values:
+            missing.append((feature_name, source_name))
+        elif needs_query_view and "query_view" not in feature_values:
+            missing.append((feature_name, "query_view"))
+
+    has_bucket_source = "first_name_bucket" in feature_values or (
+        "query_first_token" in feature_values and "query_view" in feature_values
+    )
+    if bucket_features and not has_bucket_source:
+        missing.extend(
+            (feature_name, "first_name_bucket or (query_first_token and query_view)")
+            for feature_name in bucket_features
+        )
+
+    if missing:
+        details = ", ".join(f"{feature!r} requires {source!r}" for feature, source in missing[:5])
+        raise ValueError(f"logistic gate selected feature sources are missing: {details}")
 
 
 def build_logistic_gate_matrix(
@@ -422,27 +747,34 @@ def build_logistic_gate_matrix(
     component_keys: Sequence[object] | None = None,
 ) -> tuple[np.ndarray, LogisticGateQueryRows]:
     """Build per-query logistic gate features from scored candidate rows."""
-
-    resolved_feature_names = _validate_unique_feature_names(feature_names)
-    probability_array = np.asarray(probabilities, dtype=np.float64)
-    row_count = len(probability_array)
     if retrieval_ranks is None and "retrieval_rank" in feature_values:
         retrieval_ranks = np.asarray(feature_values["retrieval_rank"])
-    query_rows = ranked_query_rows(
-        query_indices,
-        probability_array,
-        retrieval_ranks=retrieval_ranks,
-        component_keys=component_keys,
+    scores = np.asarray(probabilities, dtype=np.float64)
+    query_rows = _ranked_gate_rows(
+        query_indices, scores, retrieval_ranks=retrieval_ranks, component_keys=component_keys
     )
+    return _build_logistic_gate_matrix(feature_names, scores, feature_values, query_rows), query_rows.as_query_rows()
+
+
+def _build_logistic_gate_matrix(
+    feature_names: Sequence[str],
+    probability_array: np.ndarray,
+    feature_values: Mapping[str, Any],
+    query_rows: _RankedGateRows,
+) -> np.ndarray:
+    """Build features from an existing ranking, including eligible row subsets."""
+    plan = _gate_feature_plan(tuple(str(feature_name) for feature_name in feature_names))
+    resolved_feature_names = plan.feature_names
+    row_count = len(probability_array)
     query_view = _object_array(feature_values, "query_view", row_count)
     if "first_name_bucket" in feature_values:
         first_name_bucket = _object_array(feature_values, "first_name_bucket", row_count)
     elif "query_first_token" in feature_values and "query_view" in feature_values:
         first_name_bucket = first_name_bucket_array(feature_values["query_first_token"], feature_values["query_view"])
     else:
-        if any(name.startswith("first_name_bucket_") for name in resolved_feature_names):
+        if plan.bucket_features:
             raise ValueError(
-                "logistic gate first_name_bucket_* features require 'first_name_bucket' or both"
+                "logistic gate first_name_bucket_* and gate_bucket_* features require 'first_name_bucket' or both"
                 " 'query_first_token' and 'query_view' in feature_values"
             )
         first_name_bucket = _object_array(feature_values, "first_name_bucket", row_count)
@@ -451,8 +783,8 @@ def build_logistic_gate_matrix(
     query_first_token = _object_array(feature_values, "query_first_token", row_count)
     query_author = _object_array(feature_values, "query_author", row_count)
 
-    matrix = np.empty((len(query_rows.groups), len(resolved_feature_names)), dtype=np.float64)
-    feature_positions = {feature_name: index for index, feature_name in enumerate(resolved_feature_names)}
+    matrix = np.empty((len(query_rows.best_rows), len(resolved_feature_names)), dtype=np.float64)
+    feature_positions = plan.positions
     handled: set[str] = set()
 
     def set_column(name: str, values: np.ndarray) -> None:
@@ -463,71 +795,26 @@ def build_logistic_gate_matrix(
         handled.add(name)
 
     best_rows = query_rows.best_rows
-    group_sizes = np.asarray([len(group) for group in query_rows.ranked_groups], dtype=np.float64)
+    group_count = len(best_rows)
+    group_lengths = query_rows._group_rows.lengths
+    group_starts = query_rows._group_rows.offsets[:-1]
+    length_buckets = _length_buckets(group_lengths)
     set_column("chosen_probability", probability_array[best_rows])
     set_column("second_probability", query_rows.runner_up_scores)
     set_column("score_margin", query_rows.score_margins)
     set_column("has_runner_up", query_rows.has_runner_up.astype(np.float64))
-    set_column("raw_candidate_count", group_sizes)
+    set_column("raw_candidate_count", group_lengths.astype(np.float64))
 
-    probability_feature_names = [name for name in resolved_feature_names if name.startswith("prob_")]
-    if probability_feature_names:
-        for query_pos, ranked in enumerate(query_rows.ranked_groups):
-            probs = probability_array[ranked]
-            n_probs = len(probs)
-            top = float(probs[0]) if n_probs else 0.0
-            second = float(probs[1]) if n_probs > 1 else 0.0
-            third = float(probs[2]) if n_probs > 2 else 0.0
-            prob_sum = float(np.sum(probs))
-            for feature_name in probability_feature_names:
-                if feature_name == "prob_top":
-                    value = top
-                elif feature_name == "prob_second":
-                    value = second
-                elif feature_name == "prob_third":
-                    value = third
-                elif feature_name == "prob_top2_gap":
-                    value = top - second
-                elif feature_name == "prob_second_third_gap":
-                    value = second - third
-                elif feature_name == "prob_top_share":
-                    value = top / prob_sum if prob_sum > 0 else 0.0
-                elif feature_name == "prob_top2_share":
-                    value = float(np.sum(probs[:2])) / prob_sum if prob_sum > 0 else 0.0
-                elif feature_name == "prob_sum":
-                    value = prob_sum
-                elif feature_name == "prob_mean":
-                    value = float(np.mean(probs)) if n_probs else 0.0
-                elif feature_name == "prob_std":
-                    value = float(np.std(probs)) if n_probs else 0.0
-                elif feature_name == "prob_p90":
-                    value = float(np.quantile(probs, 0.9)) if n_probs else 0.0
-                elif feature_name == "prob_p75":
-                    value = float(np.quantile(probs, 0.75)) if n_probs else 0.0
-                elif feature_name == "prob_entropy":
-                    value = _normalized_entropy(probs)
-                elif feature_name == "prob_effective_candidates":
-                    if prob_sum <= 0.0 or not n_probs:
-                        value = 0.0
-                    else:
-                        shares = probs / prob_sum
-                        value = math.exp(-float(np.sum(shares * np.log(np.clip(shares, 1e-12, 1.0)))))
-                elif feature_name == "prob_count_ge_0_25":
-                    value = float((probs >= 0.25).sum())
-                elif feature_name == "prob_count_ge_0_50":
-                    value = float((probs >= 0.50).sum())
-                elif feature_name == "prob_count_ge_0_75":
-                    value = float((probs >= 0.75).sum())
-                elif feature_name == "prob_count_within_0_01":
-                    value = float((probs >= top - 0.01).sum()) if n_probs else 0.0
-                elif feature_name == "prob_count_within_0_05":
-                    value = float((probs >= top - 0.05).sum()) if n_probs else 0.0
-                elif feature_name == "prob_count_within_0_10":
-                    value = float((probs >= top - 0.10).sum()) if n_probs else 0.0
-                else:
-                    raise KeyError(f"Unsupported logistic gate probability feature: {feature_name}")
-                matrix[query_pos, feature_positions[feature_name]] = value
-        handled.update(probability_feature_names)
+    ranked_rows = query_rows._group_rows.ranked
+    if plan.probability_names:
+        if plan.unsupported_probability_name is not None:
+            raise KeyError(f"Unsupported logistic gate probability feature: {plan.unsupported_probability_name}")
+        ranked_probabilities = probability_array[ranked_rows]
+        for positions, index in length_buckets:
+            columns = _probability_feature_columns(ranked_probabilities[index], plan.probability_names)
+            for feature_name, values in columns.items():
+                matrix[positions, feature_positions[feature_name]] = values
+        handled.update(plan.probability_names)
 
     candidate_kind = np.where(query_rows.has_runner_up, "multi_candidate", "single_candidate")
     best_first_name_bucket = first_name_bucket[best_rows].astype(str)
@@ -536,63 +823,70 @@ def build_logistic_gate_matrix(
         [f"{kind}|{bucket}" for kind, bucket in zip(candidate_kind, best_first_name_bucket, strict=True)],
         dtype=object,
     )
-    for feature_name in resolved_feature_names:
-        if feature_name.startswith("candidate_kind_"):
-            set_column(feature_name, (candidate_kind == feature_name.removeprefix("candidate_kind_")).astype(float))
-        elif feature_name.startswith("first_name_bucket_"):
-            set_column(
-                feature_name,
-                (best_first_name_bucket == feature_name.removeprefix("first_name_bucket_")).astype(float),
-            )
-        elif feature_name.startswith("query_view_"):
-            set_column(feature_name, (best_query_view == feature_name.removeprefix("query_view_")).astype(float))
-        elif feature_name.startswith("gate_bucket_"):
-            set_column(feature_name, (gate_bucket == feature_name.removeprefix("gate_bucket_")).astype(float))
-
-    source_ops: dict[str, set[str]] = {}
-    prefix_to_op = {
-        "top_raw_": "top",
-        "delta_top_second_": "delta",
-        "list_mean_": "mean",
-        "list_std_": "std",
-        "list_min_": "min",
-        "list_max_": "max",
+    categorical_values = {
+        "candidate_kind_": candidate_kind,
+        "first_name_bucket_": best_first_name_bucket,
+        "query_view_": best_query_view,
+        "gate_bucket_": gate_bucket,
     }
-    for feature_name in resolved_feature_names:
-        for prefix, op in prefix_to_op.items():
-            if feature_name.startswith(prefix):
-                source_ops.setdefault(feature_name.removeprefix(prefix), set()).add(op)
-                break
+    for feature_name, prefix, value in plan.categorical:
+        set_column(feature_name, (categorical_values[prefix] == value).astype(float))
 
+    has_second = group_lengths > 1
+    second_rows = ranked_rows[group_starts[has_second] + 1]
+    group_rows = query_rows._group_rows.rows
+    group_of_row = np.repeat(np.arange(group_count), group_lengths)
     cache: dict[str, np.ndarray] = {}
-    for source_name, ops in source_ops.items():
+    finite_list_sources: list[tuple[str, frozenset[str], np.ndarray]] = []
+    for source_name, ops in plan.source_ops:
         values = cache.setdefault(source_name, _feature_array(feature_values, source_name, row_count))
         if "top" in ops:
             set_column(f"top_raw_{source_name}", values[best_rows])
         if "delta" in ops:
-            deltas = np.full(len(query_rows.ranked_groups), np.nan, dtype=np.float64)
-            for query_pos, ranked in enumerate(query_rows.ranked_groups):
-                if len(ranked) > 1:
-                    deltas[query_pos] = float(values[ranked[0]] - values[ranked[1]])
+            deltas = np.full(group_count, np.nan, dtype=np.float64)
+            deltas[has_second] = values[best_rows[has_second]] - values[second_rows]
             set_column(f"delta_top_second_{source_name}", deltas)
-        list_ops = ops & {"mean", "std", "min", "max"}
+        list_ops = ops & _LIST_OPS
         if list_ops:
-            aggregates = {op: np.full(len(query_rows.groups), np.nan, dtype=np.float64) for op in list_ops}
-            for query_pos, group in enumerate(query_rows.groups):
-                finite = values[group]
-                finite = finite[np.isfinite(finite)]
-                if len(finite) == 0:
-                    continue
+            grouped_values = values[group_rows]
+            finite = np.isfinite(grouped_values)
+            if finite.all():
+                finite_list_sources.append((source_name, list_ops, grouped_values))
+                continue
+            aggregates = {op: np.full(group_count, np.nan, dtype=np.float64) for op in list_ops}
+            # A query whose values are all missing gets no block, so its aggregates stay NaN.
+            for positions, block in _equal_length_blocks(grouped_values[finite], group_of_row[finite], group_count):
                 if "mean" in list_ops:
-                    aggregates["mean"][query_pos] = float(np.mean(finite))
+                    aggregates["mean"][positions] = np.mean(block, axis=1)
                 if "std" in list_ops:
-                    aggregates["std"][query_pos] = float(np.std(finite, ddof=0))
+                    aggregates["std"][positions] = np.std(block, axis=1, ddof=0)
                 if "min" in list_ops:
-                    aggregates["min"][query_pos] = float(np.min(finite))
+                    aggregates["min"][positions] = np.min(block, axis=1)
                 if "max" in list_ops:
-                    aggregates["max"][query_pos] = float(np.max(finite))
+                    aggregates["max"][positions] = np.max(block, axis=1)
             for op, values_for_op in aggregates.items():
                 set_column(f"list_{op}_{source_name}", values_for_op)
+    if finite_list_sources:
+        # Reduce all sources without missing values at once. Each row of the 2-D block holds one
+        # (source, query) pair in the per-source order. NumPy sums a contiguous row pairwise, as in the
+        # per-source path; a strided row is summed in order and can round differently.
+        stacked = np.stack([grouped_values for _, _, grouped_values in finite_list_sources])
+        source_count = len(finite_list_sources)
+        needed = frozenset().union(*(list_ops for _, list_ops, _ in finite_list_sources))
+        batched = {op: np.full((source_count, group_count), np.nan, dtype=np.float64) for op in needed}
+        for positions, index in length_buckets:
+            block = np.ascontiguousarray(stacked[:, index]).reshape(source_count * len(positions), index.shape[1])
+            if "mean" in needed:
+                batched["mean"][:, positions] = np.mean(block, axis=1).reshape(source_count, -1)
+            if "std" in needed:
+                batched["std"][:, positions] = np.std(block, axis=1, ddof=0).reshape(source_count, -1)
+            if "min" in needed:
+                batched["min"][:, positions] = np.min(block, axis=1).reshape(source_count, -1)
+            if "max" in needed:
+                batched["max"][:, positions] = np.max(block, axis=1).reshape(source_count, -1)
+        for source_position, (source_name, list_ops, _) in enumerate(finite_list_sources):
+            for op in list_ops:
+                set_column(f"list_{op}_{source_name}", batched[op][source_position])
 
     if "top_meta_retrieval_rank" in feature_positions:
         values = cache.setdefault("retrieval_rank", _feature_array(feature_values, "retrieval_rank", row_count))
@@ -615,7 +909,7 @@ def build_logistic_gate_matrix(
     unhandled = [feature_name for feature_name in resolved_feature_names if feature_name not in handled]
     if unhandled:
         raise KeyError(f"Unsupported logistic gate feature: {unhandled[0]}")
-    return matrix, query_rows
+    return matrix
 
 
 def feature_values_from_candidate_frame(rows: Any) -> dict[str, Any]:
@@ -675,14 +969,16 @@ def build_runtime_logistic_gate_matrix(
 ) -> tuple[np.ndarray, LogisticGateQueryRows]:
     """Build artifact-selected gate features for a scored runtime feature matrix."""
 
-    candidate_batch: LinkerCandidateBatch = feature_matrix.candidate_batch
+    candidate_batch = feature_matrix.candidate_batch
     if candidate_batch.row_query_signature_indices is None:
         raise ValueError("candidate_batch.row_query_signature_indices is required for logistic gate decisions")
+    feature_values = feature_values_from_runtime(feature_matrix, row_signals)
+    _validate_selected_feature_sources(gate.feature_names, feature_values)
     return build_logistic_gate_matrix(
         gate.feature_names,
         query_indices=candidate_batch.row_query_signature_indices,
         probabilities=probabilities,
-        feature_values=feature_values_from_runtime(feature_matrix, row_signals),
+        feature_values=feature_values,
         retrieval_ranks=candidate_batch.retrieval_ranks,
         component_keys=candidate_batch.row_component_keys,
     )

@@ -1,0 +1,184 @@
+{
+ "empty_first_name_signature_ids": [
+  "edge-11"
+ ],
+ "missing_name_count_keys": {
+  "arnetminer-4494": [
+   "first",
+   "first_last"
+  ],
+  "edge-11": [
+   "first",
+   "first_last",
+   "last_first_initial"
+  ],
+  "edge-12": [
+   "first",
+   "first_last"
+  ],
+  "edge-13": [
+   "first",
+   "first_last"
+  ],
+  "edge-3": [
+   "first",
+   "first_last"
+  ],
+  "edge-5": [
+   "first",
+   "first_last"
+  ],
+  "edge-6": [
+   "first",
+   "first_last"
+  ],
+  "kisti-37177": [
+   "first",
+   "first_last"
+  ],
+  "kisti-37186": [
+   "first",
+   "first_last"
+  ],
+  "kisti-37196": [
+   "first",
+   "first_last"
+  ],
+  "kisti-37202": [
+   "first",
+   "first_last"
+  ],
+  "kisti-37204": [
+   "first",
+   "first_last"
+  ],
+  "kisti-37225": [
+   "first",
+   "first_last"
+  ],
+  "kisti-37235": [
+   "first",
+   "first_last"
+  ],
+  "kisti-68429": [
+   "first",
+   "first_last"
+  ],
+  "medline-22009068_1297": [
+   "first",
+   "first_last"
+  ],
+  "medline-22009068_778": [
+   "first",
+   "first_last"
+  ],
+  "medline-45743444_1485": [
+   "first",
+   "first_last"
+  ],
+  "medline-45743444_258": [
+   "first",
+   "first_last"
+  ],
+  "medline-45743444_569": [
+   "first",
+   "first_last"
+  ],
+  "pubmed-18313": [
+   "first",
+   "first_last"
+  ],
+  "pubmed-19409": [
+   "first",
+   "first_last"
+  ],
+  "pubmed-19907": [
+   "first",
+   "first_last"
+  ],
+  "pubmed-19910": [
+   "first",
+   "first_last"
+  ],
+  "pubmed-19929": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8140": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8143": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8145": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8149": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8157": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8163": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8166": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8169": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8171": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8172": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8173": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8174": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8180": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8183": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8187": [
+   "first",
+   "first_last"
+  ],
+  "zbmath-8189": [
+   "first",
+   "first_last"
+  ]
+ },
+ "unknown_language_paper_ids": [
+  "arnetminer-578051",
+  "edge-paper-12",
+  "edge-paper-13",
+  "edge-paper-14",
+  "edge-paper-3",
+  "edge-paper-6",
+  "edge-paper-7",
+  "edge-paper-8",
+  "edge-paper-9",
+  "kisti-46514608"
+ ]
+}

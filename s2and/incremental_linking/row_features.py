@@ -16,38 +16,37 @@ logger = logging.getLogger("s2and")
 GENERIC_FAMILY_MIN_COUNT = 3
 GENERIC_FAMILY_MIN_RATIO = 0.6
 
-_REQUIRED_BASE_SIGNALS: frozenset[str] = frozenset(
-    {
-        "retrieval_score",
-        "retrieval_rank",
-        "candidate_component_key",
-        "cluster_size",
-        "named_signature_count",
-        "dominant_first_name",
-        "candidate_year_min",
-        "candidate_year_max",
-        "candidate_year_range_missing",
-        "query_first_token",
-        "query_year",
-        "query_year_missing",
-        "query_has_affiliations",
-        "affiliation_overlap",
-        "coauthor_overlap",
-        "year_compatibility",
-        "specter_exemplar_similarity",
-        "min_distance",
-        "top5_mean_distance",
-        "last_name_count_min_rarity",
-        "last_first_name_count_min_rarity",
-        "candidate_cluster_max_paper_author_count",
-        "paper_author_list_max_jaccard",
-        "paper_author_list_max_containment",
-        "paper_author_list_max_overlap_count",
-        "local_author_window10_jaccard_max",
-        "local_author_window10_overlap_count_max",
-        "best_author_count_log_absdiff",
-    }
+# The Rust row-feature builder reads these signals as strings.
+_STRING_SIGNALS: tuple[str, ...] = ("candidate_component_key", "dominant_first_name", "query_first_token")
+# The Rust row-feature builder reads these signals as float32 columns.
+_FLOAT_SIGNALS: tuple[str, ...] = (
+    "retrieval_score",
+    "retrieval_rank",
+    "cluster_size",
+    "named_signature_count",
+    "candidate_year_min",
+    "candidate_year_max",
+    "candidate_year_range_missing",
+    "query_year",
+    "query_year_missing",
+    "query_has_affiliations",
+    "affiliation_overlap",
+    "coauthor_overlap",
+    "year_compatibility",
+    "specter_exemplar_similarity",
+    "min_distance",
+    "top5_mean_distance",
+    "last_name_count_min_rarity",
+    "last_first_name_count_min_rarity",
+    "candidate_cluster_max_paper_author_count",
+    "paper_author_list_max_jaccard",
+    "paper_author_list_max_containment",
+    "paper_author_list_max_overlap_count",
+    "local_author_window10_jaccard_max",
+    "local_author_window10_overlap_count_max",
+    "best_author_count_log_absdiff",
 )
+_REQUIRED_BASE_SIGNALS: frozenset[str] = frozenset((*_STRING_SIGNALS, *_FLOAT_SIGNALS))
 
 
 def _float_signal(row_signals: Mapping[str, Any], name: str, row_count: int) -> np.ndarray:
@@ -56,8 +55,9 @@ def _float_signal(row_signals: Mapping[str, Any], name: str, row_count: int) -> 
     values = np.asarray(row_signals[name], dtype=np.float32)
     if values.ndim != 1 or len(values) != row_count:
         raise ValueError(f"Signal {name!r} must be 1D with row_count={row_count}, got shape={values.shape}")
-    if np.isnan(values).any():
-        raise ValueError(f"Signal {name!r} contains NaN values")
+    # NaN marks missing evidence and reaches LightGBM as missing.
+    if np.isinf(values).any():
+        raise ValueError(f"Signal {name!r} contains infinite values")
     return values
 
 
@@ -91,39 +91,11 @@ def _rust_payload(candidate_batch: LinkerCandidateBatch, row_signals: Mapping[st
             candidate_batch.row_query_signature_indices,
             dtype=np.uint32,
         ),
-        "candidate_component_key": _rust_string_signal(row_signals, "candidate_component_key", row_count),
-        "dominant_first_name": _rust_string_signal(row_signals, "dominant_first_name", row_count),
-        "query_first_token": _rust_string_signal(row_signals, "query_first_token", row_count),
+        **{signal: _rust_string_signal(row_signals, signal, row_count) for signal in _STRING_SIGNALS},
     }
     if row_signals.get("family_id") is not None:
         payload["family_id"] = _rust_string_signal(row_signals, "family_id", row_count)
-    for signal in (
-        "retrieval_score",
-        "retrieval_rank",
-        "cluster_size",
-        "named_signature_count",
-        "candidate_year_min",
-        "candidate_year_max",
-        "candidate_year_range_missing",
-        "query_year",
-        "query_year_missing",
-        "query_has_affiliations",
-        "affiliation_overlap",
-        "coauthor_overlap",
-        "year_compatibility",
-        "specter_exemplar_similarity",
-        "min_distance",
-        "top5_mean_distance",
-        "last_name_count_min_rarity",
-        "last_first_name_count_min_rarity",
-        "candidate_cluster_max_paper_author_count",
-        "paper_author_list_max_jaccard",
-        "paper_author_list_max_containment",
-        "paper_author_list_max_overlap_count",
-        "local_author_window10_jaccard_max",
-        "local_author_window10_overlap_count_max",
-        "best_author_count_log_absdiff",
-    ):
+    for signal in _FLOAT_SIGNALS:
         payload[signal] = _rust_float_signal(row_signals, signal, row_count)
     for signal in ("mean_distance", "top3_mean_distance"):
         if signal in row_signals:
@@ -140,12 +112,15 @@ def _rust_payload(candidate_batch: LinkerCandidateBatch, row_signals: Mapping[st
 def _coerce_promoted_row_feature_telemetry(result: Mapping[str, Any]) -> dict[str, int]:
     raw_telemetry = result.get("telemetry")
     if not isinstance(raw_telemetry, Mapping):
-        return {}
-    telemetry: dict[str, int] = {}
-    for key in ("generated_family_id_count", "generic_family_override_count"):
-        if key in raw_telemetry:
-            telemetry[key] = int(raw_telemetry[key])
-    return telemetry
+        raise RuntimeError("Rust promoted row-feature result must include telemetry mapping")
+    expected_keys = {"generated_family_id_count", "generic_family_override_count"}
+    actual_keys = {str(key) for key in raw_telemetry}
+    if actual_keys != expected_keys:
+        raise RuntimeError(
+            "Rust promoted row-feature telemetry schema mismatch: "
+            f"expected={sorted(expected_keys)}, got={sorted(actual_keys)}"
+        )
+    return {key: int(raw_telemetry[key]) for key in sorted(expected_keys)}
 
 
 def build_promoted_non_pairwise_row_features_with_telemetry(
@@ -154,38 +129,23 @@ def build_promoted_non_pairwise_row_features_with_telemetry(
 ) -> tuple[dict[str, np.ndarray], dict[str, int]]:
     """Build promoted non-`pw_*` linker features and return Rust row-formula telemetry."""
 
-    try:
-        import s2and_rust
-    except ImportError as exc:  # pragma: no cover - production requires the Rust runtime
-        raise RuntimeError("s2and_rust is required for promoted linker row feature generation") from exc
-    method = getattr(s2and_rust, "promoted_linker_non_pairwise_features", None)
-    if method is None:
-        raise RuntimeError("s2and_rust.promoted_linker_non_pairwise_features is unavailable")
-    result = method(_rust_payload(candidate_batch, row_signals))
+    from s2and.runtime import load_s2and_rust_extension
+
+    s2and_rust = load_s2and_rust_extension()
+    result = s2and_rust.promoted_linker_non_pairwise_features(_rust_payload(candidate_batch, row_signals))
+    if not isinstance(result, Mapping):
+        raise RuntimeError("Rust promoted row-feature result must be a mapping")
     telemetry = _coerce_promoted_row_feature_telemetry(result)
-    if telemetry:
-        logger.info(
-            "Telemetry: promoted_linker_non_pairwise_features generated_family_id_count=%d "
-            "generic_family_override_count=%d",
-            telemetry.get("generated_family_id_count", 0),
-            telemetry.get("generic_family_override_count", 0),
-        )
+    logger.info(
+        "Telemetry: promoted_linker_non_pairwise_features generated_family_id_count=%d "
+        "generic_family_override_count=%d",
+        telemetry["generated_family_id_count"],
+        telemetry["generic_family_override_count"],
+    )
     result_payload = dict(result)
-    for passthrough_column in (
-        "candidate_cluster_max_paper_author_count",
-        "paper_author_list_max_jaccard",
-        "paper_author_list_max_containment",
-        "paper_author_list_max_overlap_count",
-        "local_author_window10_jaccard_max",
-        "local_author_window10_overlap_count_max",
-        "best_author_count_log_absdiff",
-    ):
-        if passthrough_column not in result_payload and passthrough_column in row_signals:
-            result_payload[passthrough_column] = _float_signal(
-                row_signals,
-                passthrough_column,
-                candidate_batch.row_count,
-            )
+    missing_columns = sorted(column for column in PROMOTED_NON_PAIRWISE_FEATURE_COLUMNS if column not in result_payload)
+    if missing_columns:
+        raise RuntimeError(f"Rust promoted row-feature result is missing columns: {missing_columns}")
     features = {
         column: np.asarray(result_payload[column], dtype=np.float32) for column in PROMOTED_NON_PAIRWISE_FEATURE_COLUMNS
     }

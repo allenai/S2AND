@@ -4,9 +4,16 @@ This document covers the fuller install and setup options for S2AND.
 
 ## Requirements
 
-- Python `3.11.x`
+- Python `3.11`, `3.12`, or `3.13`
+- On Linux, glibc 2.28 or newer for the PyArrow wheels used by this checkout.
+  S2AND's native extension still targets glibc 2.17. Installing the complete
+  runtime on an older system or on musl requires a separate PyArrow build.
 - [`uv`](https://docs.astral.sh/uv/getting-started/installation/)
-- Rust, if you want to build the native extension from source: [`rustup`](https://www.rust-lang.org/tools/install)
+- Rust, if you are working from a source checkout or building the native extension from source:
+  [`rustup`](https://www.rust-lang.org/tools/install)
+
+The `s2and` wheel includes `s2and._s2and_rust`. Installing a supported wheel needs no Rust compiler.
+Source installations compile the extension from the same source archive.
 
 If you are building the Rust extension from source, install OS prerequisites first.
 
@@ -31,29 +38,34 @@ cargo --version
 
 ## Package install
 
-Python-only runtime:
+Install the runtime that accompanies your model. The published 1.4 model uses this beta.
 
-```bash
-uv pip install s2and
-```
+~~~bash
+uv pip install "s2and==1.0.0b14"
+~~~
 
-Rust-enabled runtime when wheels are available:
-
-```bash
-uv pip install "s2and[rust]"
-```
+Build the matching checkout for 1.5 development. [Model and runtime compatibility](data.md#choose-the-required-data)
 
 ## Repo checkout
 
-Create and activate a Python 3.11 environment:
+Download the model, the index, and the data from S3 with [the data guide](data.md#download).
+
+Install repo dependencies into the project environment (`.venv`), building
+the Rust extension:
 
 ```bash
-uv venv --python 3.11.13
+uv sync               # prediction and clustering metrics
+uv sync --extra train # training, data splitting, and pairwise metrics
+uv sync --extra plots # training plus evaluation plots
+uv sync --extra dev   # runtime plus training, plots, and the test, lint, and build tools
 ```
 
-Activation examples:
+To choose the interpreter or work in an activated environment instead, create
+it first, activate it, and sync with `--active`:
 
 ```bash
+uv venv --python 3.11
+
 # macOS / Linux
 source .venv/bin/activate
 
@@ -62,39 +74,62 @@ source .venv/bin/activate
 
 # Windows CMD
 .venv\Scripts\activate.bat
-```
 
-Install repo dependencies:
-
-```bash
 uv sync --active --extra dev
 ```
 
-If you do not want to activate the environment first, `uv sync --extra dev` also works and will use the project environment.
+The `dev` extra includes everything the tests need. You can install each of the other extras on its own.
+
+- `train` installs LightGBM, pandas, scikit-learn, and Hyperopt for [training and evaluation](training.md).
+  Use it for fixed-parameter fits, data splits, pair tables, pairwise metrics, and access to the Python `booster_`.
+  The lockfile selects scikit-learn 1.9.1 on Python 3.11 and 1.10.0 on Python 3.12 and 3.13.
+- `plots` includes `train` and adds `matplotlib`, `seaborn`, `shap`, and `pillow` for `s2and.eval.pairwise_eval` and the plotting scripts.
+- `orcid-counts` installs `orjson` for [ORCID prefix counts](../scripts/intake/counts/generate_orcid_name_prefix_counts.py).
+- `author-counts` installs `boto3` and `duckdb` for [Athena author counts](../scripts/intake/counts/generate_author_counts_from_athena.py).
 
 ## Build the Rust extension from source
 
-Install the extension into the active environment:
+`uv sync --extra dev` builds the unified `s2and` package and installs it
+into the project environment, and syncing `uv run` commands rebuild it after
+ordinary Rust edits. The test suite stops before collection if the installed
+extension was built from different native sources than the checkout.
+
+If a rebuild is missed, force a refresh:
 
 ```bash
-uv run --active --no-project maturin develop -m s2and_rust/Cargo.toml
+uv sync --extra dev --reinstall-package s2and
+```
+
+If a forced reinstall still reports a mismatch (for example after edits that
+preserve timestamps, or after switching checkouts that share
+`CARGO_TARGET_DIR`), clear the local crates' cached release artifacts and
+repeat the forced refresh:
+
+```bash
+uv run --no-sync cargo clean -p s2and_rust -p cld2 -p cld2-sys --manifest-path s2and_rust/Cargo.toml --release
 ```
 
 Notes:
 
-- This installs the compiled module into `site-packages`.
 - If you just installed Rust with `rustup` in the current shell, load its environment first if needed.
-- If you prefer a non-editable repo install, you can `uv pip install .` and then run the `maturin develop` step.
+- Keep the Python code and native extension from the same checkout.
+- Editable builds place the extension inside `s2and/`. After switching revisions, force a reinstall.
+
+How rebuild detection and the source digest work is described in
+[native build troubleshooting](development.md#native-build-troubleshooting).
 
 ## Running repo scripts
 
-When running scripts from a repo checkout, prefer:
+Run repository scripts with:
 
 ```bash
-uv run --no-project python path/to/script.py
+uv run python path/to/script.py
 ```
 
-This keeps imports pointed at the installed package and compiled extension in `site-packages`. Avoid setting `PYTHONPATH` to the repo root, which can shadow the compiled module.
+The command rebuilds the extension when its inputs change.
+Use `uv run --no-sync python` only in an environment that you already synchronized.
+
+For expensive model jobs, follow the [bounded model run instructions](development.md#bounded-model-runs).
 
 ## WSL notes
 

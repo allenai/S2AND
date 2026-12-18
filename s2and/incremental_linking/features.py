@@ -134,29 +134,17 @@ def promoted_linker_feature_columns() -> tuple[str, ...]:
     return PROMOTED_LINKER_FEATURE_COLUMNS
 
 
-def _has_column(row_features: Any, column: str) -> bool:
-    if isinstance(row_features, Mapping):
-        return column in row_features
-    columns = getattr(row_features, "columns", None)
-    if columns is not None:
-        return column in columns
-    try:
-        row_features[column]
-    except (KeyError, TypeError):
-        return False
-    return True
-
-
-def _coerce_row_feature_column(row_features: Any, column: str, row_count: int) -> np.ndarray:
-    if not _has_column(row_features, column):
+def _coerce_row_feature_column(row_features: Mapping[str, Any], column: str, row_count: int) -> np.ndarray:
+    if column not in row_features:
         raise KeyError(f"Missing row-level linker feature column: {column}")
     values = np.asarray(row_features[column], dtype=np.float32)
     if values.ndim != 1:
         raise ValueError(f"Feature column {column!r} must be 1D, got shape={values.shape}")
     if len(values) != row_count:
         raise ValueError(f"Feature column {column!r} must have length row_count: {len(values)} != {row_count}")
-    if np.isnan(values).any():
-        raise ValueError(f"Feature column {column!r} contains NaN values")
+    # NaN marks a missing input; LightGBM handles it natively.
+    if np.isinf(values).any():
+        raise ValueError(f"Feature column {column!r} contains infinite values")
     return values
 
 
@@ -172,10 +160,9 @@ def _pairwise_feature_columns_to_matrix(
             "pairwise feature matrix shape must match row_count and aggregate columns: "
             f"{pairwise_matrix.shape} != ({row_count}, {len(pairwise_stats.aggregate_feature_columns)})"
         )
+    # A row whose pairs all lack a feature keeps NaN for that aggregate.
     if np.isinf(pairwise_matrix).any():
         raise ValueError("pairwise feature matrix contains infinite values")
-    if np.isnan(pairwise_matrix).any():
-        raise ValueError("pairwise feature matrix contains NaN values")
     pairwise_columns = {
         feature_column: pairwise_matrix[:, column_index]
         for column_index, feature_column in enumerate(pairwise_stats.aggregate_feature_columns)
@@ -185,7 +172,7 @@ def _pairwise_feature_columns_to_matrix(
 
 def assemble_linker_feature_matrix(
     candidate_batch: LinkerCandidateBatch,
-    row_features: Any,
+    row_features: Mapping[str, Any],
     *,
     pairwise_stats: PairwiseAggregateStats,
     feature_columns: Sequence[str] = PROMOTED_LINKER_FEATURE_COLUMNS,

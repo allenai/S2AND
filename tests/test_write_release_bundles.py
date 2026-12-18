@@ -616,6 +616,7 @@ def test_publish_only_the_bound_extra_main_train(work: Path, tmp_path: Path) -> 
         ("npz_sha256", "differs from the model's extra_main_train.npz_sha256"),
         ("npz_path", "npz_path must be 'extra_main_train.npz'"),
         ("local_path", "contains a local filesystem path"),
+        ("extra_array", "must contain only numeric X and y arrays"),
     ],
 )
 def test_publish_rejects_an_unbound_extra_main_train(work: Path, tmp_path: Path, change: str, message: str) -> None:
@@ -623,6 +624,16 @@ def test_publish_rejects_an_unbound_extra_main_train(work: Path, tmp_path: Path,
     manifest = _extra_main_train(work, **({"source": "D:/private/B.parquet"} if change == "local_path" else {}))
     if change == "npz_path":
         _write(manifest, _read(manifest) | {"npz_path": "../extra-main-train/extra_main_train.npz"})
+    if change == "extra_array":
+        npz_path = manifest.parent / "extra_main_train.npz"
+        with np.load(npz_path, allow_pickle=False) as archive:
+            np.savez_compressed(
+                npz_path,
+                X=archive["X"],
+                y=archive["y"],
+                signature_ids=np.array(["sig-0", "sig-1", "sig-2", "sig-3"]),
+            )
+        _write(manifest, _read(manifest) | {"npz_sha256": sha256_file(npz_path)})
     if change in {"manifest_sha256", "npz_sha256"}:
         _bind_extra_main_train(options, manifest, **{change: "0" * 64})
     elif change != "unbound":

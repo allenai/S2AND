@@ -7,6 +7,8 @@ from collections.abc import Collection, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import RAW_PLANNER_ARROW_BATCH_INDEX_KEYS, ArrowDataset, read_arrow_collection_root
 from s2and.arrow_provenance import PROVENANCE_FILENAME
@@ -176,6 +178,18 @@ def check_extra_main_train(manifest: Path, binding: Any, index_digest: str) -> N
         raise ValueError(f"{EXTRA_MAIN_TRAIN_MANIFEST} binds a different name_counts_index")
     if any(_LOCAL_PATH.match(value) for value in _json_strings(payload)):
         raise ValueError(f"{EXTRA_MAIN_TRAIN_MANIFEST} contains a local filesystem path")
+    try:
+        with np.load(npz, allow_pickle=False) as archive:
+            if set(archive.files) != {"X", "y"}:
+                raise ValueError(f"{EXTRA_MAIN_TRAIN_NPZ} must contain only numeric X and y arrays")
+            for key in ("X", "y"):
+                dtype = archive[key].dtype
+                if not (np.issubdtype(dtype, np.number) or dtype == np.bool_):
+                    raise ValueError(f"{EXTRA_MAIN_TRAIN_NPZ} array {key!r} must be numeric, got {dtype}")
+    except ValueError:
+        raise
+    except Exception as error:
+        raise ValueError(f"Cannot read {EXTRA_MAIN_TRAIN_NPZ} without pickle: {error}") from error
 
 
 def _validate_extra_main_train(root: Path, binding: Any, index_digest: str) -> None:

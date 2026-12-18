@@ -154,9 +154,10 @@ exact-first Gold ORCID pairs plus `L` clean direct judged pairs, replicated exac
 1,500 per origin cell. The seven benchmarks, the accepted augmentation and the `nameless` head stay
 unchanged. This is an owner baseline decision, not a promoted recipe upgrade. Without `B + L`,
 the searched recipe failed the 1.4 acceptance card. `B + L` won Gold author unhappiness at
-deployment and at every matched cluster count on `eps_cal`, and it won the paired blind event
-review on count-matched non-giants. Changing the repeat, the caps or the sources is a recipe
-upgrade that must pass the [promotion gates](#promotion-gates-for-recipe-upgrades).
+deployment and at every matched cluster count on `eps_cal`, won the paired blind event review on
+count-matched non-giants, and won both blind missing-Gold pairs and paired event review at
+deployment (where giants are count-matched). Changing the repeat, the caps or the sources is a
+recipe upgrade that must pass the [promotion gates](#promotion-gates-for-recipe-upgrades).
 
 Allocate pairwise supervision blocks to the first-class `pairwise_fit` role in
 `scripts.intake.assign_block_roles` (separate from `fit_pool`, which remains strictly for linker
@@ -204,11 +205,11 @@ pin_pairwise "$RUN/pending-pairwise-bl-s${MODEL_SEED}-r${EXTRA_REPEAT}" \
   "$CALIBRATED_BL" "$RUN/pin-report-bl-s${MODEL_SEED}-r${EXTRA_REPEAT}.json"
 ~~~
 
-Pass `$CALIBRATED_BL` as `--model-path` / `--pairwise-model-path` in the linker
-commands below instead of overwriting the two-seed screen's `$CALIBRATED` directory.
-The extra bundle directory also holds `B.parquet` and `L.parquet`. These pair lists name
-signatures and blocks and stay private. The release publishes only `extra_main_train.json` and
-`extra_main_train.npz`, which hold numeric features, binary labels and aggregate counts.
+The linker commands below pass `$CALIBRATED_BL` directly so they do not overwrite the two-seed
+screen's `$CALIBRATED` directory. The extra bundle directory also holds `B.parquet` and
+`L.parquet` (raw signature IDs, ORCIDs, and pair provenance), which stay private. The release
+publishes only `extra_main_train.json` and `extra_main_train.npz`, which hold the 33 numeric
+pairwise features (including corpus name-frequency counts), binary labels and aggregate counts.
 
 The baseline refits the searched recipe with `--fixed-parameters`. Running `--search-dir`
 Hyperopt on replicated rows changes the effective `min_child_samples` scaling and may select
@@ -224,13 +225,13 @@ after fitting the linker, with the production route for giants.
 ~~~bash
 TASKS="$RUN/linker-tasks/linker_tasks.json"
 uv run --offline --no-sync python -m scripts.linker.build_linker_inputs \
-  "${LEDGER[@]}" --model-path "$CALIBRATED" --output-dir "$RUN/linker-inputs" --n-jobs "$N"
+  "${LEDGER[@]}" --model-path "$CALIBRATED_BL" --output-dir "$RUN/linker-inputs" --n-jobs "$N"
 uv run --offline --no-sync python -m scripts.linker.build_linker_task_tables \
   "${LEDGER[@]}" --block-inputs "$RUN/linker-inputs/inputs.json" \
   --output-dir "$RUN/linker-tasks" --n-jobs "$N"
 uv run --offline --no-sync python -m scripts.linker.train_linker_and_finalize \
   --linker-task-manifest "$TASKS" --block-role-assignments "$ROLES" \
-  --target-json "$LINKER_TARGET" --pairwise-model-path "$CALIBRATED" \
+  --target-json "$LINKER_TARGET" --pairwise-model-path "$CALIBRATED_BL" \
   --name-counts-index-root "$WORK/name_counts_index" --output-dir "$RUN/finalized" \
   --gate-cutoffs "$T_FULL" "$T_INIT" --n-jobs "$N" --oof-folds 5
 ~~~

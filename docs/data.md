@@ -123,8 +123,9 @@ fields for readers of the public format. The [private calibration grid](eps_cali
 and its results are separate. Read the selected production EPS from the model's `clusterer.json`.
 
 The 1.5 `main` head also trains on [`B + L` supervision](release.md#main-head-production-supervision-b--l-15-baseline).
-Its published files hold only numeric pair features, binary labels and aggregate counts. The pair
-lists that name signatures and blocks stay private. The model's
+Its published files hold only the 33 numeric pair features (including corpus name-frequency
+counts), binary labels and aggregate counts. The private pair lists (`B.parquet` and `L.parquet`,
+carrying raw signature IDs, ORCIDs and pair provenance) are never published. The model's
 `reproducibility/pairwise_training_config.json` binds both files by SHA-256 and records the repeat.
 
 ## Incremental tasks

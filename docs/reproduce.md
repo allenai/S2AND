@@ -39,6 +39,12 @@ parameter search or EPS selection. **Use the published settings** if they differ
    `large_merge_eps large_merge_min_size` to `--pin-large-merge` (omit if absent).
    A zero lower cut with a valid size is enabled. Stop if the release revision cannot reproduce
    the linkage or other clusterer settings. Set `--total-ram-bytes` on the fit if needed.
+3. The 1.5 `main` head also trains on [`B + L` supervision](release.md#main-head-production-supervision-b--l-15-baseline).
+   Pass `--extra-main-train-repeat` from `extra_main_train.repeat` in the training configuration.
+   The published `pairwise/extra_main_train/` holds only its numeric feature matrix and binary labels
+   with aggregate counts. The private pair lists that produced them stay with the release owner,
+   so the rows cannot be re-sampled or re-featurized from public data. The validator checks both
+   files against the model's recorded digests.
 
 ~~~bash
 MODEL_EPS=$(uv run --offline --no-sync python -c 'import json,sys; print(json.load(open(sys.argv[1]))["cluster_model"]["eps"])' "$MODEL/clusterer.json")
@@ -47,6 +53,7 @@ uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --model-plan "$ROOT/pairwise/model_plan.json" --name-counts-index-root "$ROOT/name_counts_index" \
   --fixed-parameters "$RUN/fixed.json" --matrix-work-dir "$RUN/matrix-work" \
   --random-seed 1111 --train-pairs-size 100000 --validation-pairs-size 10000 \
+  --extra-main-train "$ROOT/pairwise/extra_main_train/extra_main_train.json" --extra-main-train-repeat 6 \
   --output-dir "$RUN/pending-pairwise" --n-jobs "$N" --run-full
 uv run --offline --no-sync python -m scripts.pairwise.release_pairwise calibrate-eps \
   --source-bundle "$RUN/pending-pairwise" --model-plan "$ROOT/pairwise/model_plan.json" \
@@ -64,7 +71,7 @@ use it for this comparison, not for the linker or held-out evaluation.
 - In `reproducibility/pairwise_training_config.json` first match `fixed_parameters` and
   `model_random_seeds_by_head`. Report `n_jobs` and `fixed_parameters_model_seed` separately:
   replaying the saved seeds need not repeat the original override. Match all remaining fields,
-  including plan and input digests.
+  including plan and input digests and the `extra_main_train` digests, rows and repeat.
 - In `reproducibility/pairwise_training_summary.json` match `cluster_test_splits` (including block
   digests and test IDs), `main_train_rows`, `main_val_rows`, `nameless_train_rows` and `nameless_val_rows`.
   Report `main_validation_roc_auc` and `nameless_validation_roc_auc` deltas (refit minus published)

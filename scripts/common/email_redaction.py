@@ -23,6 +23,7 @@ import json
 import pickle
 import re
 import tempfile
+import zipfile
 from collections.abc import Callable, Collection, Iterator
 from functools import partial
 from pathlib import Path
@@ -991,6 +992,32 @@ def _scan_pickle(path: Path, rel_path: str, findings: list[dict[str, str]], max_
             return
 
 
+def _scan_npz(path: Path, rel_path: str, findings: list[dict[str, str]], max_findings: int, *, strict: bool) -> None:
+    """Scan member names and text arrays of an NPZ archive; numeric arrays hold no text.
+
+    The archive loads without pickle, so an object array is unreadable and, in strict mode, a finding.
+    """
+    try:
+        with np.load(path, allow_pickle=False) as archive:
+            for name in archive.files:
+                _add_findings(
+                    findings, _scan_tokens(name), rel_path=rel_path, location="npz member", max_findings=max_findings
+                )
+                array = archive[name]
+                if array.dtype.kind in "US":
+                    for value in array.ravel().tolist():
+                        _scan_nested_python_value(
+                            value, rel_path=rel_path, location="npz value", findings=findings, max_findings=max_findings
+                        )
+                elif array.dtype.kind not in "biuf" and strict:
+                    findings.append({"path": _masked(rel_path), "location": "unreadable npz", "match_sha256": ""})
+                if len(findings) >= max_findings:
+                    return
+    except (OSError, ValueError, zipfile.BadZipFile):
+        if strict:
+            findings.append({"path": _masked(rel_path), "location": "unreadable npz", "match_sha256": ""})
+
+
 def _scan_kind(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix in _TEXT_SCAN_SUFFIXES or suffix == ".lgb":  # LightGBM models are text.
@@ -1005,6 +1032,8 @@ def _scan_kind(path: Path) -> str:
         return "binary_index"
     if suffix == ".pkl":
         return "pickle"
+    if suffix == ".npz":
+        return "npz"
     return "unclassified"
 
 
@@ -1024,6 +1053,8 @@ def _scan_file(path: Path, rel_path: str, findings: list[dict[str, str]], max_fi
         _scan_binary_index(path, rel_path, findings, max_findings, strict=strict)
     elif kind == "pickle":
         _scan_pickle(path, rel_path, findings, max_findings, strict=strict)
+    elif kind == "npz":
+        _scan_npz(path, rel_path, findings, max_findings, strict=strict)
     elif kind == "gzip":
         # Decompressed members are scanned as text; a compressed Arrow or Parquet file is rejected in strict mode.
         inner_suffix = Path(path.stem).suffix.lower()
@@ -1070,8 +1101,8 @@ def scan_tree_for_plaintext_emails(
 
     Both email detectors cover file names, JSON and other text (including JSON-escaped at-signs), gzip members,
     Arrow and Parquet columns of any nested string type, and their schema and field metadata,
-    LightGBM text models, the strings and text arrays stored in pickles, and the name blob of name-count
-    indexes (Arrow lookup indexes hold no text). With ``strict``, any file type outside that
+    LightGBM text models, the strings and text arrays stored in pickles and NPZ archives, and the
+    name blob of name-count indexes (Arrow lookup indexes hold no text). With ``strict``, any file type outside that
     inventory, undecodable text, and Arrow column types the walk cannot read are findings, so
     publication cannot ship unread content. Findings carry a short hash of the match, never the address.
     """

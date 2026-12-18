@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -16,15 +17,22 @@ from s2and._sha256 import sha256_file
 from s2and.arrow_inputs import read_arrow_collection_root
 from s2and.arrow_provenance import PROVENANCE_FILENAME
 from s2and.arrow_tables import write_name_counts_index
+from s2and.featurizer import DEFAULT_FEATURE_GROUPS, FeaturizationInfo
 from s2and.incremental_linking.features import promoted_linker_feature_columns
 from s2and.production_bundle import write_pairwise_production_bundle
 from s2and.production_training_contract import load_model_plan, load_packaged_artifact_authority
 from scripts.common.block_roles import load_block_roles
 from scripts.common.plan_datasets import benchmark_source_digests
-from scripts.common.release_root_checks import TRAINING_CONFIG, pairwise_release_files, validate_release_root
+from scripts.common.release_root_checks import (
+    EXTRA_MAIN_TRAIN_DIR,
+    TRAINING_CONFIG,
+    pairwise_release_files,
+    validate_release_root,
+)
 from scripts.common.stage0_invariants import fit_pool_task_content_digest
 from scripts.linker import build_linker_inputs, train_linker_and_finalize
 from scripts.linker.build_linker_task_tables import build_linker_task_tables
+from scripts.pairwise.production_supervision import write_extra_main_train_bundle
 from scripts.release.write_release_bundles import main, write_release_bundles
 from tests.fixture_templates import copy_template
 from tests.helpers import tiny_name_counts_tuple
@@ -231,6 +239,45 @@ def _options(work: Path) -> dict[str, Any]:
     }
 
 
+def _rebind_training_config(options: dict[str, Any], **fields: Any) -> None:
+    model = options["model"]
+    config = model / TRAINING_CONFIG
+    _write(config, _read(config) | fields)
+    manifest = _read(model / "manifest.json")
+    manifest["sha256"][TRAINING_CONFIG] = sha256_file(config)
+    _write(model / "manifest.json", manifest)
+    options["decision"] = synthetic_final_decision(model, options["block_role_assignments"])
+
+
+def _extra_main_train(work: Path, **provenance: Any) -> Path:
+    """Write a numeric main-head supplement beside its private pair lists, as the producer does."""
+    source = work / "extra-main-train"
+    columns = len(FeaturizationInfo(features_to_use=list(DEFAULT_FEATURE_GROUPS)).get_feature_names())
+    manifest = write_extra_main_train_bundle(
+        source,
+        np.linspace(0, 1, 4 * columns, dtype=np.float32).reshape(4, columns),
+        np.array([1, 0, 1, 0], dtype=np.int8),
+        name_counts_manifest_sha256=sha256_file(work / "name_counts_index/manifest.json"),
+        sources={"B_sparse_gold": {"rows": 4}},
+        provenance=provenance,
+    )
+    for name in ("B.parquet", "L.parquet"):
+        pq.write_table(pa.table({"block": ["a ross"], "left_id": ["signature-0-0"]}), source / name)
+    return manifest
+
+
+def _bind_extra_main_train(options: dict[str, Any], manifest: Path, **changes: str) -> None:
+    payload = _read(manifest)
+    binding = {
+        "manifest_sha256": sha256_file(manifest),
+        "npz_sha256": payload["npz_sha256"],
+        "name_counts_manifest_sha256": payload["name_counts_manifest_sha256"],
+        "rows": payload["rows"],
+        "repeat": 6,
+    }
+    _rebind_training_config(options, extra_main_train=binding | changes)
+
+
 def _user_root(bundles: Path, root: Path) -> Path:
     shutil.copytree(bundles / "inference", root)
     shutil.copytree(bundles / "dataset", root, dirs_exist_ok=True)
@@ -404,12 +451,7 @@ def test_publish_rejects_private_or_inconsistent_artifacts(
     elif change == "plaintext":
         _write(work / "pairwise/population_corrections.json", {"note": "someone@example.org"})
     elif change == "mined":
-        config = model / TRAINING_CONFIG
-        _write(config, _read(config) | {"mined_pairs": {}})
-        manifest = _read(model / "manifest.json")
-        manifest["sha256"][TRAINING_CONFIG] = sha256_file(config)
-        _write(model / "manifest.json", manifest)
-        options["decision"] = synthetic_final_decision(model, options["block_role_assignments"])
+        _rebind_training_config(options, mined_pairs={})
     elif change == "smoke":
         _write(model / "SMOKE_MODE_DO_NOT_SHIP.json", {})
     else:  # wrong_index_path
@@ -538,3 +580,54 @@ def test_public_release_validation_rejects_mismatched_fit_pool_without_report(wo
 
     with pytest.raises(ValueError, match="fit_pool_task_content_sha256 does not match"):
         validate_release_root(merged)
+
+
+def test_publish_only_the_bound_extra_main_train(work: Path, tmp_path: Path) -> None:
+    options = _options(work)
+    manifest = _extra_main_train(work)
+    _bind_extra_main_train(options, manifest)
+    bundles = tmp_path / "release"
+    write_release_bundles(work, bundles, **options, extra_main_train=manifest.parent)
+    staged = bundles / "dataset" / EXTRA_MAIN_TRAIN_DIR
+    assert sorted(path.name for path in staged.iterdir()) == ["extra_main_train.json", "extra_main_train.npz"]
+    for path in staged.iterdir():
+        assert path.read_bytes() == (manifest.parent / path.name).read_bytes()
+        assert _read(bundles / "dataset/checksums.json")[f"{EXTRA_MAIN_TRAIN_DIR}/{path.name}"] == sha256_file(path)
+    assert not {"B.parquet", "L.parquet"} & {path.name for path in bundles.rglob("*")}
+    root = _user_root(bundles, tmp_path / "merged")
+    validate_release_root(root)
+    # A synced private pair list fails even when checksums.json lists it.
+    stray = root / EXTRA_MAIN_TRAIN_DIR / "B.parquet"
+    shutil.copy2(manifest.parent / "B.parquet", stray)
+    _write(
+        root / "checksums.json",
+        _read(root / "checksums.json") | {f"{EXTRA_MAIN_TRAIN_DIR}/B.parquet": sha256_file(stray)},
+    )
+    with pytest.raises(ValueError, match="requires exactly extra_main_train.json and extra_main_train.npz"):
+        validate_release_root(root)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("omitted", "pass its --extra-main-train"),
+        ("unbound", "trained without extra_main_train"),
+        ("manifest_sha256", "differs from the model's extra_main_train.manifest_sha256"),
+        ("npz_sha256", "differs from the model's extra_main_train.npz_sha256"),
+        ("npz_path", "npz_path must be 'extra_main_train.npz'"),
+        ("local_path", "contains a local filesystem path"),
+    ],
+)
+def test_publish_rejects_an_unbound_extra_main_train(work: Path, tmp_path: Path, change: str, message: str) -> None:
+    options = _options(work)
+    manifest = _extra_main_train(work, **({"source": "D:/private/B.parquet"} if change == "local_path" else {}))
+    if change == "npz_path":
+        _write(manifest, _read(manifest) | {"npz_path": "../extra-main-train/extra_main_train.npz"})
+    if change in {"manifest_sha256", "npz_sha256"}:
+        _bind_extra_main_train(options, manifest, **{change: "0" * 64})
+    elif change != "unbound":
+        _bind_extra_main_train(options, manifest)
+    bundles = tmp_path / "release"
+    with pytest.raises(ValueError, match=message):
+        write_release_bundles(work, bundles, **options, extra_main_train=None if change == "omitted" else manifest)
+    _nothing_published(bundles)

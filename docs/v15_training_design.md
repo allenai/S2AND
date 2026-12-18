@@ -7,16 +7,23 @@ for reproducing an already reviewed model.
 
 Search both pairwise heads from scratch on the new data. Compare the AUC winners with a
 [fresh refit of the historical large-block control](eps_calibration.md#compare-frozen-fits)
-on two paired seeds. Use the AUC winners at the preselected release seed. Average distances equally, use
-average linkage with the reviewed close-pair and large-merge rules, and fit one G0 linker without
-`c3` negatives. Select a global EPS for the complete model. Shipped 1.4 supplies the comparison
-on rebuilt requests. Neither its assignments nor the old pilot optimum supplies training truth.
+on two paired seeds. Refit the AUC winners at the preselected release seed with
+[`B + L` supervision](release.md#main-head-production-supervision-b--l-15-baseline) added to the
+`main` head at `repeat = 6`, with the default 3/50/1500 `B` caps. The `nameless` training rows are
+unchanged. This is an owner baseline decision: without `B + L` the searched recipe failed the 1.4
+acceptance card, while `B + L` won Gold author unhappiness at deployment and at matched cluster
+counts on `eps_cal` and won the blind event review on count-matched non-giants.
+Average distances equally, use average linkage with the reviewed close-pair and large-merge
+rules, and fit one G0 linker without `c3` negatives. Select a global EPS for the complete model.
+Shipped 1.4 supplies the comparison on rebuilt requests. Neither its assignments nor the old
+pilot optimum supplies training truth.
 
 ## Which labels count
 
 | Source | Use in the baseline release |
 | --- | --- |
 | Corrected S2AND labels and uncertainty masks | Fit on the pinned training folds of AMiner, ArnetMiner, INSPIRE, KISTI, PubMed, Qian and zbMATH. Average their seven validation AUCs equally. Report the classic outer test after freeze. |
+| `B + L` main-head supervision | Training only, `main` head only. `B` samples Gold ORCID pairs from `pairwise_fit` blocks; `L` adds clean direct judged pairs on those blocks. The release publishes only their numeric features and labels. |
 | Accepted augmentation, including MEDLINE fixed pairs | Training only. Check provenance and training membership, including MEDLINE labels and splits. The earlier augmented set had 131,258 distinct training pairs including 1,274 MEDLINE pairs. Recount after gating. |
 | Gold ORCID v2 | Use eligible scored identities in the role below. An absent label supplies no negative. Confirmed name, paper and slot corrections go into the frozen evidence first. |
 | Deposited ORCIDs, reviewed errors and identity audits | Screen conflicts, eligibility and control purity. A deposit alone cannot supply a positive label. The 485 previously reviewed ORCID pairs in Panel 12P implicated 3,700 apparent false joins. Reconcile each confirmed error to its current signature before excluding it. |
@@ -36,7 +43,7 @@ new snapshot. Verify actual block, label, giant and origin coverage before fitti
 
 | Role | Target | What Gold can decide |
 | --- | --- | --- |
-| `pairwise_fit` | Optional (0 in baseline search) | Main-head `B + L` pairwise supervision blocks, kept disjoint from `fit_pool` so linker distances remain out-of-sample. |
+| `pairwise_fit` | Non-giant blocks for the baseline (giant cap 0) | Main-head `B + L` pairwise supervision blocks, kept disjoint from `fit_pool` so linker distances remain out-of-sample. |
 | `fit_pool` | About 110 | Linker training labels including constructed whole-author holdouts. Reserve the pairwise validation fold for separate mining experiments. |
 | `eps_cal` | About 40, aiming for 10–15 giants where available | EPS selection. Each block must have a repeated scored identity. Check concentration before fitting. |
 | `gate_thresh` | 10–15 | Eligibility and control verification for the cutoff study. Sample unlabeled queries too. |
@@ -211,8 +218,9 @@ decided events. A rehearsal on 12 blocks left 28 of its 60 events undecided.
 
 ## Model upgrade experiment
 
-Use this procedure for recipe or assignment-rule changes. Define `C` as the frozen reference
-recipe including the [baseline large-merge rule](release.md#fit-the-linker). Retain historical
+Use this procedure for recipe or assignment-rule changes after 1.5, such as publication-team
+splitting, or changes to the `B + L` repeat, caps or sources. Define `C` as the frozen reference
+recipe including `B + L` at `repeat = 6` and the [baseline large-merge rule](release.md#fit-the-linker). Retain historical
 pilot definitions in earlier reports.
 
 1. Before fitting, register the primary metric, cohorts, seeds, grid, averaging, tolerances and

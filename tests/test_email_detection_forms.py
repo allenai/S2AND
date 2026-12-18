@@ -141,12 +141,16 @@ def test_binary_files_are_scanned_by_layout(tmp_path: Path) -> None:
     # Numeric arrays are skipped; strings, keys and text arrays are read.
     vectors = {"p1": np.frombuffer(noise[:48], dtype=np.float32), "p2": np.zeros(4, dtype=np.float32)}
     (tmp_path / "vectors.pkl").write_bytes(pickle.dumps(vectors, protocol=4))
+    np.savez(tmp_path / "features.npz", X=vectors["p1"].reshape(3, 4), y=np.array([0, 1, 1]))
     assert scan_tree_for_plaintext_emails(tmp_path, strict=True) == []
 
     (tmp_path / "keyed.pkl").write_bytes(pickle.dumps({"someone@example.org": vectors["p2"]}, protocol=4))
     ids = np.array(["p1", "write to x.y@abc.ac.kr"])
     (tmp_path / "ids.pkl").write_bytes(pickle.dumps((np.zeros((2, 4)), ids), protocol=5))
     (tmp_path / "code.pkl").write_bytes(pickle.dumps(Path("x"), protocol=4))
+    np.savez(tmp_path / "ids.npz", ids=ids)
+    np.save(tmp_path / "objects.npy", np.array([Path("x")], dtype=object))
+    (tmp_path / "objects.npy").rename(tmp_path / "objects.npz")
     # Canonical name keys cannot hold an at-sign; the scan still reads the name blob, not the packed records.
     blob = b"john" + b"mail jsmith@uni.edu"
     header = _NAME_COUNTS_INDEX_HEADER_STRUCT.pack(_NAME_COUNTS_INDEX_MAGIC, 1, 32 + len(noise), len(blob))
@@ -157,6 +161,8 @@ def test_binary_files_are_scanned_by_layout(tmp_path: Path) -> None:
         ("keyed.pkl", "pickle value"),
         ("ids.pkl", "pickle value"),
         ("code.pkl", "unreadable pickle"),
+        ("ids.npz", "npz value"),
+        ("objects.npz", "unreadable npz"),
         ("first.bin", "chunk:0"),
         ("other.bin", "unclassified binary index"),
     }

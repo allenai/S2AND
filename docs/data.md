@@ -99,6 +99,9 @@ release-root/
     dev_splits/<source>.json  # dataset: frozen development folds
     excluded/<source>.json    # dataset: optional reserved signatures
     augmented/                # dataset: augmented Arrow tables, fixed pairs, and held-out test_pairs.json
+    extra_main_train/         # dataset: B + L main-head features and labels the model binds
+      extra_main_train.json   # counts, feature names and digests
+      extra_main_train.npz    # numeric feature matrix X and binary labels y
   linker/
     requests/datasets/<block>/  # permission-gated signatures, papers, authors, vectors and lookup indexes
     freeze/assignments.json   # fit_pool role projection
@@ -118,6 +121,11 @@ Permission gating may remove whole blocks or individual signatures. The optional
 The 1.5 fit uses the post-gate population directly. The plan retains the earlier EPS policy
 fields for readers of the public format. The [private calibration grid](eps_calibration.md)
 and its results are separate. Read the selected production EPS from the model's `clusterer.json`.
+
+The 1.5 `main` head also trains on [`B + L` supervision](release.md#main-head-production-supervision-b--l-15-baseline).
+Its published files hold only numeric pair features, binary labels and aggregate counts. The pair
+lists that name signatures and blocks stay private. The model's
+`reproducibility/pairwise_training_config.json` binds both files by SHA-256 and records the repeat.
 
 ## Incremental tasks
 

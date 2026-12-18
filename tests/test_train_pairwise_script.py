@@ -35,12 +35,13 @@ def test_documented_pairwise_refit_uses_the_released_recipe(document: str) -> No
         r"python (?:-m scripts\.pairwise\.train_pairwise|scripts/pairwise/train_pairwise\.py) (.+)", text
     )
     assert commands
+    supervision = []
     variables = {
         "$N": "1",
         "$MODEL_SEED": "101",
         "$FIT_POOL_EPS": "0.44",
         "$MODEL_EPS": "0.51",
-        "$EXTRA_REPEAT": "1",
+        "$EXTRA_REPEAT": "6",
         "$SUPERVISION_SEED": "20261214",
     }
     for command in commands:
@@ -48,6 +49,11 @@ def test_documented_pairwise_refit_uses_the_released_recipe(document: str) -> No
         args = train_pairwise.build_parser().parse_args(flags)
         assert (args.random_seed, args.train_pairs_size, args.validation_pairs_size) == (1111, 100000, 10000)
         assert args.model_seed == (101 if document == "docs/release.md" else None)
+        supervision.append((args.extra_main_train is not None, args.extra_main_train_repeat))
+    # The 1.5 baseline adds B + L to the main head at repeat 6, and the public refit replays it.
+    assert (True, 6) in supervision
+    if document == "docs/reproduce.md":
+        assert set(supervision) == {(True, 6)}
     if document == "docs/release.md":
         sup_commands = re.findall(r"python -m scripts\.pairwise\.production_supervision (.+)", text)
         assert sup_commands

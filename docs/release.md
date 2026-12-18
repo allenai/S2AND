@@ -13,9 +13,10 @@ packaging. Keep 1.4 on a failed release. Never try another seed or adjust EPS to
 | [Rehearse](#development-review) | Run the card on `dev_test` and check for past failures | On viable candidates, up to 300 ordinary changes and the required whole profiles. After a count change past 2%, also up to 120 join and 120 split events |
 | [Decide](#sealed-comparison) | Apply the same card once on `final_test` | Blind comparison of changed linker decisions and the required whole profiles |
 
-This is the baseline 1.5 procedure. For changes to supervision, blend, linkage or assignment
-rules, including wheel-only corrections, complete the [promotion gates](#promotion-gates-for-recipe-upgrades)
-first. Implementations with demonstrated assignment parity keep the same recipe. The
+This is the baseline 1.5 procedure. Its main head trains with
+[`B + L` supervision](#main-head-production-supervision-b--l-15-baseline). For later changes to supervision,
+blend, linkage or assignment rules, including wheel-only corrections, complete the
+[promotion gates](#promotion-gates-for-recipe-upgrades) first. Implementations with demonstrated assignment parity keep the same recipe. The
 [public refit](reproduce.md) repeats the published settings without the private search and reviews.
 
 The commands use Bash from the checkout with the [development environment](install.md#repo-checkout).
@@ -145,11 +146,19 @@ Keep this comparison while using Hyperopt. A one-seed pilot on exposed data with
 gates cannot replace the search. Retire the search and its screen together only after a fixed
 recipe clears the [promotion gates](#promotion-gates-for-recipe-upgrades).
 
-#### Main-head production supervision (`B + L`, upgrade / recipe path)
+#### Main-head production supervision (`B + L`, 1.5 baseline)
 
-When training with production-distribution main-head additions (`B` sparse-view exact-first Gold
-ORCID pairs plus `L` clean direct judged pairs; `Clean7`, `Current Aug`, and `nameless` stay
-unchanged), allocate pairwise supervision blocks to the first-class `pairwise_fit` role in
+The 1.5 baseline trains the `main` head with production-distribution additions: `B` sparse-view
+exact-first Gold ORCID pairs plus `L` clean direct judged pairs, replicated exactly
+`EXTRA_REPEAT=6` times, with the default `B` caps of 3 pairs per identity pair, 50 per ORCID and
+1,500 per origin cell. The seven benchmarks, the accepted augmentation and the `nameless` head stay
+unchanged. This is an owner baseline decision, not a promoted recipe upgrade. Without `B + L`,
+the searched recipe failed the 1.4 acceptance card. `B + L` won Gold author unhappiness at
+deployment and at every matched cluster count on `eps_cal`, and it won the paired blind event
+review on count-matched non-giants. Changing the repeat, the caps or the sources is a recipe
+upgrade that must pass the [promotion gates](#promotion-gates-for-recipe-upgrades).
+
+Allocate pairwise supervision blocks to the first-class `pairwise_fit` role in
 `scripts.intake.assign_block_roles` (separate from `fit_pool`, which remains strictly for linker
 fitting). Pass `{"pairwise_fit": 0}` in `--giant-caps-json` to keep giants out of `pairwise_fit`
 (and cap giants on calibration roles such as `eps_cal` and `gate_thresh` as well when reserving
@@ -160,18 +169,18 @@ in `$ROLES`, the master `IdentityLedger` automatically excludes cross-role ORCID
 out-of-sample.
 
 Retain `$RUN/search/base.json` from the search step above. Build the extra supervision bundle once
-per seed, then loop `train_pairwise` and `pin_pairwise` over `EXTRA_REPEAT` with a fresh output
-directory per seed and repeat (never reusing `$RUN/pending-pairwise` or `$CALIBRATED`). On the
+per fit seed, then run `train_pairwise` and `pin_pairwise` into fresh output directories (never
+reusing `$RUN/pending-pairwise` or `$CALIBRATED`). On the
 first real run, inspect `mismatched_ids_links` and `excluded_source_links` in the emitted
 `L_judged_direct.direct_records` provenance (upstream `case-links.parquet` keeps one link per pair
 under the first source name, so `--allowed-source` filters on that source). Set `CASE_LINKS` to
 the snapshot's `case-links.parquet`, `CASES` to the master judgments `cases.parquet`,
 `JUDGED_SOURCE` to each approved clean direct source (repeat `--allowed-source` for multiple
-sources), `SUPERVISION_SEED` to the per-seed sampling seed, and `EXTRA_REPEAT` to the exact
-row-replication factor (re-test `1`, `3`, `6` on fresh exports rather than substituting LightGBM
-`sample_weight`):
+sources) and `SUPERVISION_SEED` to the per-seed sampling seed. Row replication is exact; do not
+substitute LightGBM `sample_weight`.
 
 ~~~bash
+EXTRA_REPEAT=6
 uv run --offline --no-sync python -m scripts.pairwise.production_supervision \
   --block-role-assignments "$ROLES" --identity-evidence "$EVIDENCE" \
   --case-links-parquet "$CASE_LINKS" --cases-parquet "$CASES" \
@@ -179,6 +188,7 @@ uv run --offline --no-sync python -m scripts.pairwise.production_supervision \
   --name-counts-index-root "$WORK/name_counts_index" \
   --output-dir "$RUN/extra-main-train-s${MODEL_SEED}" \
   --seed "$SUPERVISION_SEED" --n-jobs "$N"
+EXTRA_MAIN_TRAIN="$RUN/extra-main-train-s${MODEL_SEED}/extra_main_train.json"
 
 uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --model-plan "$WORK/pairwise/model_plan.json" --name-counts-index-root "$WORK/name_counts_index" \
@@ -186,7 +196,7 @@ uv run --offline --no-sync python -m scripts.pairwise.train_pairwise \
   --output-dir "$RUN/pending-pairwise-bl-s${MODEL_SEED}-r${EXTRA_REPEAT}" \
   --random-seed 1111 --train-pairs-size 100000 --validation-pairs-size 10000 \
   --fixed-parameters "$RUN/search/base.json" --model-seed "$MODEL_SEED" \
-  --extra-main-train "$RUN/extra-main-train-s${MODEL_SEED}/extra_main_train.json" \
+  --extra-main-train "$EXTRA_MAIN_TRAIN" \
   --extra-main-train-repeat "$EXTRA_REPEAT" --n-jobs "$N" --run-full
 
 CALIBRATED_BL="$RUN/calibrated-bl-s${MODEL_SEED}-r${EXTRA_REPEAT}/$BUNDLE"
@@ -194,12 +204,15 @@ pin_pairwise "$RUN/pending-pairwise-bl-s${MODEL_SEED}-r${EXTRA_REPEAT}" \
   "$CALIBRATED_BL" "$RUN/pin-report-bl-s${MODEL_SEED}-r${EXTRA_REPEAT}.json"
 ~~~
 
-Pass the selected `$CALIBRATED_BL` as `--model-path` / `--pairwise-model-path` in the linker
+Pass `$CALIBRATED_BL` as `--model-path` / `--pairwise-model-path` in the linker
 commands below instead of overwriting the two-seed screen's `$CALIBRATED` directory.
+The extra bundle directory also holds `B.parquet` and `L.parquet`. These pair lists name
+signatures and blocks and stay private. The release publishes only `extra_main_train.json` and
+`extra_main_train.npz`, which hold numeric features, binary labels and aggregate counts.
 
-Fixed-parameter refits (`--fixed-parameters`) isolate supervision and repeat effects cleanly; if
-you instead run `--search-dir` Hyperopt on replicated rows, note that row replication changes
-effective `min_child_samples` scaling and may select different hyperparameters. Keep linker gate
+The baseline refits the searched recipe with `--fixed-parameters`. Running `--search-dir`
+Hyperopt on replicated rows changes the effective `min_child_samples` scaling and may select
+different hyperparameters. Keep linker gate
 calibration on `gate_thresh` using the two-judge `scripts/judging/` cutoff
 procedure, and re-select global `EPS` only after gates are calibrated.
 
@@ -457,7 +470,8 @@ file, retaining the earlier one. `STOP` ends the attempt. Only a clear sealed de
 The first [candidate to retest](v15_next_steps.md#first-upgrade-to-retest)
 is publication-team splitting on fresh development blocks.
 
-The baseline uses the acceptance card above. For an upgrade, register the
+The baseline, including `B + L` at `EXTRA_REPEAT=6`, uses the acceptance card above. For an
+upgrade after 1.5, register the
 [three-seed comparison](v15_training_design.md#model-upgrade-experiment) with the owner
 before fitting. Apply the [upgrade criteria](v15_training_design.md#upgrade-criteria) at each
 model's calibrated cut and check matched counts in both directions. Protect namesakes and
@@ -479,13 +493,17 @@ The workflow runs project CI, builds the distributions, and tests the installed 
 If a fix supersedes the candidate, cancel its pending approval run and dispatch the workflow
 on the corrected `main` commit. Use the replacement wheel for acceptance. [Release workflow](../.github/workflows/release-rust.yml)
 
-Write both bundles with the reviewed model, private task manifest, full roles and final decision.
-The decision stays private. Only the model and the published data projection enter the bundles.
+Write both bundles with the reviewed model, private task manifest, full roles, final decision
+and the model's `B + L` supervision manifest. The decision stays private. Only the model and the
+published data projection enter the bundles. The writer requires `--extra-main-train` when the
+model's training configuration binds one, checks both digests against it, and stages only
+`pairwise/extra_main_train/extra_main_train.json` and its NPZ, never `B.parquet` or `L.parquet`.
 
 ~~~bash
 uv run --offline --no-sync python -m scripts.release.write_release_bundles \
   --data-root "$WORK" --output-root "$RUN/bundles" --model "$REVIEWED" \
-  --linker-tasks "$TASKS" --block-role-assignments "$ROLES" --decision "$FINAL/decision.json"
+  --linker-tasks "$TASKS" --block-role-assignments "$ROLES" --decision "$FINAL/decision.json" \
+  --extra-main-train "$EXTRA_MAIN_TRAIN"
 ~~~
 
 ### Accept the local copy

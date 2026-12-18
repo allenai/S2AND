@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+import re
+from collections.abc import Collection, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,13 @@ from scripts.common.unknown_signatures import resolve_unknown_signature_sidecar
 
 INDEX_FILES = {"manifest.json", "first.bin", "last.bin", "first_last.bin", "last_first_initial.bin"}
 TRAINING_CONFIG = PAIRWISE_REPRODUCIBILITY_MANIFEST_FILES["pairwise_training_config"]
+# Main-head supplement: numeric features, binary labels and aggregate counts only.
+# Its private pair lists (B.parquet, L.parquet) are never published.
+EXTRA_MAIN_TRAIN_DIR = "pairwise/extra_main_train"
+EXTRA_MAIN_TRAIN_MANIFEST = "extra_main_train.json"
+EXTRA_MAIN_TRAIN_NPZ = "extra_main_train.npz"
+# Drive, UNC, rooted and home-relative paths.
+_LOCAL_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/]|~[\\/])")
 
 
 def release_name(name: str) -> str:
@@ -125,6 +133,66 @@ def pairwise_release_files(root: Path, plan: ModelPlan) -> set[Path]:
     return files
 
 
+def _json_strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for key, nested in value.items():
+            yield str(key)
+            yield from _json_strings(nested)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _json_strings(item)
+
+
+def check_extra_main_train(manifest: Path, binding: Any, index_digest: str) -> None:
+    """Check an extra_main_train pair against the model's training-config binding.
+
+    The trainer validated the format before recording its digests, so matching digests
+    prove the published pair is the one the model was fitted on.
+
+    Args:
+        manifest: The ``extra_main_train.json`` to check; its NPZ sits beside it.
+        binding: ``extra_main_train`` from the model's pairwise training configuration.
+        index_digest: SHA-256 of the release's shared ``name_counts_index/manifest.json``.
+    """
+    if not isinstance(binding, Mapping):
+        raise ValueError("Model training configuration has a malformed extra_main_train binding")
+    if not manifest.is_file():
+        raise ValueError(f"Missing {EXTRA_MAIN_TRAIN_MANIFEST}: {manifest}")
+    if sha256_file(manifest) != binding.get("manifest_sha256"):
+        raise ValueError(f"{EXTRA_MAIN_TRAIN_MANIFEST} differs from the model's extra_main_train.manifest_sha256")
+    payload = read_json_object(manifest)
+    if payload.get("npz_path") != EXTRA_MAIN_TRAIN_NPZ:
+        raise ValueError(f"{EXTRA_MAIN_TRAIN_MANIFEST} npz_path must be {EXTRA_MAIN_TRAIN_NPZ!r}")
+    npz = manifest.parent / EXTRA_MAIN_TRAIN_NPZ
+    if (
+        not npz.is_file()
+        or sha256_file(npz) != binding.get("npz_sha256")
+        or payload.get("npz_sha256") != binding.get("npz_sha256")
+    ):
+        raise ValueError(f"{EXTRA_MAIN_TRAIN_NPZ} is missing or differs from the model's extra_main_train.npz_sha256")
+    if payload.get("name_counts_manifest_sha256") != index_digest:
+        raise ValueError(f"{EXTRA_MAIN_TRAIN_MANIFEST} binds a different name_counts_index")
+    if any(_LOCAL_PATH.match(value) for value in _json_strings(payload)):
+        raise ValueError(f"{EXTRA_MAIN_TRAIN_MANIFEST} contains a local filesystem path")
+
+
+def _validate_extra_main_train(root: Path, binding: Any, index_digest: str) -> None:
+    directory = root / EXTRA_MAIN_TRAIN_DIR
+    if binding is None:
+        if directory.exists():
+            raise ValueError(f"{EXTRA_MAIN_TRAIN_DIR}/ requires a model trained with extra_main_train")
+        return
+    names = {path.name for path in directory.iterdir()} if directory.is_dir() else set()
+    if names != {EXTRA_MAIN_TRAIN_MANIFEST, EXTRA_MAIN_TRAIN_NPZ}:
+        raise ValueError(
+            f"A model trained with extra_main_train requires exactly {EXTRA_MAIN_TRAIN_MANIFEST} and "
+            f"{EXTRA_MAIN_TRAIN_NPZ} in {EXTRA_MAIN_TRAIN_DIR}/"
+        )
+    check_extra_main_train(directory / EXTRA_MAIN_TRAIN_MANIFEST, binding, index_digest)
+
+
 def _open_arrow(directory: Path) -> str:
     try:
         with ArrowDataset.open(directory, require_specter=True, require_name_counts_index=True) as dataset:
@@ -178,6 +246,7 @@ def _validate_model(
         raise ValueError("Model training configuration binds a different model plan")
     if config.get("source_dataset_names") != list(plan.datasets):
         raise ValueError("Model training configuration binds a different model plan dataset order")
+    _validate_extra_main_train(model.parent, config.get("extra_main_train"), index_digest)
     authority = load_packaged_artifact_authority(name_counts_index_root=model.parent / "name_counts_index")
     clusterer = load_production_model(model, n_jobs=1, expected_artifact_hashes=authority.hashes)
     if clusterer.feature_contract.get("name_counts_manifest_sha256") != index_digest:
@@ -214,9 +283,9 @@ def validate_release_root(release_root: Path) -> dict[str, Any]:
     """Check a merged 1.5+ release root, including the shared index.
 
     The check opens every Arrow dataset against the shared index, verifies the plan's file
-    digests, binds the model to the plan, the index, and the published fit pool, verifies
-    ``checksums.json``, and rejects files that no manifest lists. Validate releases before 1.5
-    with the s2and revision that published them.
+    digests, binds the model to the plan, the index, the published fit pool, and any
+    ``extra_main_train`` supplement, verifies ``checksums.json``, and rejects files that no
+    manifest lists. Validate releases before 1.5 with the s2and revision that published them.
     """
     root = release_root.resolve()
     benchmarks, version, index = _arrow_layout(root)
@@ -239,5 +308,7 @@ def validate_release_root(release_root: Path) -> dict[str, Any]:
             raise ValueError("A complete release model requires linker/ artifacts")
         binding, content_digest = _validate_linker(root, index.manifest_sha256)
         _validate_model(model, plan, index.manifest_sha256, binding, content_digest)
+    else:
+        _validate_extra_main_train(root, None, index.manifest_sha256)
     _validate_files(root, model)
     return {"release_root": str(root), "dataset_manifest_count": len(benchmarks)}

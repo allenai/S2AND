@@ -7,8 +7,9 @@ For the examples below, set `$Root` to the merged root and `$RunRoot` to a separ
 ## Release bundles
 
 Run `write_release_bundles.py` once with the gated work root, reviewed complete model,
-private fitting task manifest, full role assignments and `--decision` from the
-[sealed comparison](../../docs/release.md#sealed-comparison). For a complete 1.5 release,
+private fitting task manifest, full role assignments, `--decision` from the
+[sealed comparison](../../docs/release.md#sealed-comparison) and `--extra-main-train` for the
+[`B + L` baseline](../../docs/release.md#main-head-production-supervision-b--l-15-baseline). For a complete 1.5 release,
 the writer requires `CLEAR` for `final_test` with the same model manifest and role file
 and a [supported linker comparison](../../docs/judged_bank.md#decisive-support).
 For a positive change in weighted author unhappiness, the decision must include explicit
@@ -22,13 +23,19 @@ The writer projects the matching `fit_pool` requests, roles, table, and ordered 
 It preserves the model plan and Arrow manifests, removes source paths from conversion
 provenance, and writes `dataset/checksums.json`.
 Only declared files are staged. Private notes and scratch files beside them stay in the work root.
+When the model's training configuration binds `extra_main_train`, the writer requires
+`--extra-main-train` (the JSON or its directory) and refuses it otherwise. It checks the manifest
+and NPZ digests against that binding, the safe `npz_path`, the shared index digest and the absence
+of local paths, then stages only `pairwise/extra_main_train/extra_main_train.json` and
+`extra_main_train.npz`. The private `B.parquet` and `L.parquet` beside them are never staged.
 The writer checks the request permission digests and contract columns, and scans every staged file for plaintext email.
 It rejects diagnostic models, models with provisional cutoffs, and models trained with mined pairs.
 The published fit pool must match the model's `fit_pool_task_content_sha256`.
 
 The writer validates the merged layout in a staging directory before renaming the result.
 The validation opens every Arrow dataset against the shared index and verifies the plan's file
-digests, the model's bindings, and `checksums.json`, and rejects files that no manifest lists.
+digests, the model's bindings including `extra_main_train`, and `checksums.json`, and rejects
+files that no manifest lists.
 Files are hardlinked on the same volume and copied across volumes. The data license defaults to
 `LICENSE-DATA`. See the [dataset inventory](../../docs/data.md#folder-layout).
 

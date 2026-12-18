@@ -37,8 +37,13 @@ from scripts.common.identity_ledger import INTAKE_SOURCE_RECORD  # noqa: E402
 from scripts.common.plan_datasets import permission_digests  # noqa: E402
 from scripts.common.release_evidence import require_clear  # noqa: E402
 from scripts.common.release_root_checks import (  # noqa: E402
+    EXTRA_MAIN_TRAIN_DIR,
+    EXTRA_MAIN_TRAIN_MANIFEST,
+    EXTRA_MAIN_TRAIN_NPZ,
     INDEX_FILES,
+    TRAINING_CONFIG,
     arrow_release_files,
+    check_extra_main_train,
     pairwise_release_files,
     public_fit_pool_block,
     release_name,
@@ -84,6 +89,22 @@ def _place_model(source: Path, target: Path) -> None:
     for name in hashes:
         _place(source / name, target / name)
     _place(manifest, target / "manifest.json")
+
+
+def _place_extra_main_train(source: Path | None, dataset: Path, model: Path, index_digest: str) -> None:
+    """Stage the model's bound main-head supplement, never the private pair lists beside it."""
+    binding = read_json_object(model / TRAINING_CONFIG).get("extra_main_train")
+    if binding is None:
+        if source is not None:
+            raise ValueError("--extra-main-train was given, but the model was trained without extra_main_train")
+        return
+    if source is None:
+        raise ValueError("The model was trained with extra_main_train; pass its --extra-main-train")
+    manifest = source / EXTRA_MAIN_TRAIN_MANIFEST if source.is_dir() else source
+    check_extra_main_train(manifest, binding, index_digest)
+    target = dataset / EXTRA_MAIN_TRAIN_DIR
+    _place(manifest, target / EXTRA_MAIN_TRAIN_MANIFEST)
+    _place(manifest.parent / EXTRA_MAIN_TRAIN_NPZ, target / EXTRA_MAIN_TRAIN_NPZ)
 
 
 def _require_contract_columns(manifest: Path) -> None:
@@ -184,6 +205,7 @@ def write_release_bundles(
     linker_tasks: Path | None = None,
     block_role_assignments: Path | None = None,
     decision: Path | None = None,
+    extra_main_train: Path | None = None,
 ) -> dict[str, Any]:
     """Stage immutable release inputs, verify the merged view, and publish atomically.
 
@@ -194,6 +216,8 @@ def write_release_bundles(
         linker_tasks: Private manifest whose fit pool is projected into the release.
         block_role_assignments: Full frozen assignments used to build the tasks.
         decision: Private final approval for a complete 1.5 model, never included in either bundle.
+        extra_main_train: ``extra_main_train.json`` (or its directory) that the model's training
+            configuration binds. Only it and its NPZ are published, never the private pair lists.
     """
     if linker_tasks is not None and (model is None or block_role_assignments is None):
         raise ValueError("--linker-tasks requires --model and --block-role-assignments")
@@ -203,6 +227,8 @@ def write_release_bundles(
         raise ValueError("Publishing a complete model requires --linker-tasks and --block-role-assignments")
     if decision is not None and model is None:
         raise ValueError("--decision requires --model")
+    if extra_main_train is not None and model is None:
+        raise ValueError("--extra-main-train requires --model")
     data = data_root.resolve()
     if output_root.exists() or output_root.is_symlink():
         raise FileExistsError(output_root)
@@ -237,6 +263,7 @@ def write_release_bundles(
         _place_pairwise(data, dataset, plan)
         if model is not None:
             _place_model(model, inference / f"production_model_v{version}")
+            _place_extra_main_train(extra_main_train, dataset, model, sha256_file(index / "manifest.json"))
         if linker_tasks is not None:
             assert block_role_assignments is not None
             _place_linker(data, dataset, linker_tasks, block_role_assignments)
@@ -280,6 +307,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--model", type=Path, help="Complete production model directory.")
     parser.add_argument("--linker-tasks", type=Path, help="Private linker_tasks.json to project to its fit pool.")
     parser.add_argument("--block-role-assignments", type=Path, help="Full frozen assignments used to build the tasks.")
+    parser.add_argument(
+        "--extra-main-train",
+        type=Path,
+        help="extra_main_train.json (or its directory) bound by the model; required when the model binds one.",
+    )
     args = parser.parse_args(argv)
     try:
         result = write_release_bundles(**vars(args))

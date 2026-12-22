@@ -1,24 +1,29 @@
-# Refit the 1.5 model from public data
+# Refit the model from public data (`1.5.1` / `1.6`)
 
-Use the source revision that accompanies the 1.5 release and install its development environment.
-Only the two published bundles are needed. In Bash, set `ROOT` to a new path and create a separate
-output directory `RUN` outside `ROOT`. Set `N` to the approved thread allocation.
-This reproduces the published fit and held-out metrics. The private search trials,
-calibration requests, judgments and release decisions stay with the release owner.
+Use the source revision that accompanies the release (`1.5.1` if feature contract 4 is unchanged;
+`1.6` on a contract change) and install its development environment. Note that interim `1.5`
+(`s2and==1.0.0b15`) published `inference/` only and has no `s2and/1.5/dataset/` bundle; full
+public refitting applies to `1.5.1` / `1.6` once both bundles publish.
+Only the two published bundles are needed. In Bash, set `RELEASE_VERSION` (for example `1.5.1`),
+set `ROOT` to a new path, and create a separate output directory `RUN` outside `ROOT`. Set `N` to
+the approved thread allocation. This reproduces the published fit and held-out metrics. The private
+search trials, calibration requests, judgments and release decisions stay with the release owner.
 See the [release runbook](release.md) for those stages.
 
 ## Download and verify
 
-When 1.5 is published, sync both S3 prefixes into the same new directory. Stop on any failure.
-Require the complete model and linker tasks: the validator also accepts a dataset-only release.
+Once `RELEASE_VERSION` (`1.5.1` or `1.6`) is published, sync both S3 prefixes into the same new
+directory. Stop on any failure. Require the complete model and linker tasks: the validator also
+accepts a dataset-only release.
 
 ~~~bash
-MODEL="$ROOT/production_model_v1.5"
+RELEASE_VERSION=1.5.1
+MODEL="$ROOT/production_model_v${RELEASE_VERSION}"
 (
   set -eu
   mkdir "$ROOT"
-  aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.5/inference/ "$ROOT/"
-  aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.5/dataset/ "$ROOT/"
+  aws s3 sync --no-sign-request "s3://ai2-s2-research-public/s2and/${RELEASE_VERSION}/inference/" "$ROOT/"
+  aws s3 sync --no-sign-request "s3://ai2-s2-research-public/s2and/${RELEASE_VERSION}/dataset/" "$ROOT/"
   test -d "$MODEL"
   test -f "$ROOT/linker/tasks/manifest.json"
   uv run --offline --no-sync python -m scripts.release.verification.validate_local_arrow_release --release-root "$ROOT"

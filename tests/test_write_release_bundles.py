@@ -521,6 +521,14 @@ def test_publish_requires_final_approval_for_the_same_candidate(work: Path, tmp_
     with pytest.raises(ValueError):
         write_release_bundles(work, bundles, **(options | {"decision": None}))
     _nothing_published(bundles)
+    # Successor release versions (e.g. 1.5.1, 1.6) must also enforce final CLEAR approval.
+    plan_path = work / "pairwise/model_plan.json"
+    original_plan = _read(plan_path)
+    _write(plan_path, {**original_plan, "release_version": "1.5.1"})
+    with pytest.raises(ValueError):
+        write_release_bundles(work, bundles, **(options | {"decision": None}))
+    _nothing_published(bundles)
+    _write(plan_path, original_plan)
     record = _read(options["decision"])
     _write(options["decision"], {**record, "model_manifest_sha256": "b" * 64})
     with pytest.raises(ValueError):

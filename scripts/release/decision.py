@@ -45,7 +45,7 @@ def decide(
         or card["arms"]["candidate"]["model_manifest_sha256"] == SHIPPED_MANIFEST_SHA256
         or (not final and card["blind_draw_sha256"] != draw_sha)
     ):
-        raise ValueError("Use the card and draw for the same candidate and shipped 1.4 replays")
+        raise ValueError("Use the card and draw for the same candidate and shipped 1.5 replays")
     if final and archive is not None:
         raise ValueError("Historical evidence belongs only to development")
 

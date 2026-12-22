@@ -21,10 +21,11 @@ Release preparation uses the internal intake and correction sources.
 | `1.3.1` | `s2and/1.3.1/inference/` | `s2and/1.3.1/dataset/` | `s2and/1.3/source/` | Changes only the model's linkage settings. The dataset changes only `pairwise/model_plan.json`. |
 | `1.3.2` | `s2and/1.3.2/inference/` | `s2and/1.3.1/dataset/` | `s2and/1.3/source/` | Binds the `1.3.1` model to an index rebuilt with the `1.0.0b11` Georgian and Armenian name rules. Requires `s2and` `1.0.0b11` or later. |
 | `1.4` | `s2and/1.4/inference/` | `s2and/1.4/dataset/` | none | Retrained model (EPS `0.38`) on corrected labels and November giant-block ORCID data, a refreshed name-count index and ORCID counts. Every published paper is in the 2026-11-17 Semantic Scholar Academic Graph (S2AG) snapshot; abstracts appear only where sharing is permitted, and emails are hashed. Use `s2and` `1.0.0b14`; earlier wheels lack the `1.4` ORCID counts. |
-| `1.5` (planned) | `s2and/1.5/inference/` | `s2and/1.5/dataset/` | none | Publishes the complete model and Minimal dataset with permission-gated fitting inputs. |
+| `1.5` (interim) | `s2and/1.5/inference/` | none | none | Interim feature-contract-4 inference bundle (`EPS 0.425`, `t_full 0.883`, `t_init 0.835`) trained with `B + L` supervision, reusing the `1.4` `name_counts_index` and packaged `orcid_prefix_counts_v1_4`. Load with `s2and` `1.0.0b15`. No `1.5` `dataset/` bundle is published; full public refit data ships in `1.5.1` (`1.6` on a contract change). |
+| `1.5.1` (planned; `1.6` if contract changes) | `s2and/1.5.1/inference/` | `s2and/1.5.1/dataset/` | none | Full refreshed release with rebuilt name-count index, refreshed ORCID prefix counts, and the Minimal dataset including `pairwise/extra_main_train/`. |
 
 Models `1.4` and earlier use feature contract 1. Load `1.4` with the `1.0.0b14` wheel.
-Unreleased builds wrote contracts 2 and 3. The current checkout reads only contract 4.
+Unreleased builds wrote contracts 2 and 3. `1.0.0b15` and the current checkout read only contract 4.
 It keeps missing features as NaN and computes the pairwise SPECTER feature for English
 and undetected title languages when both vectors are usable.
 
@@ -37,13 +38,22 @@ See [the inference contract](production_inference.md#complete-model-bundles).
 
 ## Download
 
-Use the commands in the [public refit guide](reproduce.md#download-and-verify) when 1.5 is
-published. For the currently published 1.4 release, use the matching runtime and these prefixes.
+For inference on the current contract-4 runtime (`s2and==1.0.0b15`), sync the interim `1.5`
+inference bundle:
+
+~~~bash
+aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.5/inference/ s2and/data/
+~~~
+
+For the published `1.4` model **and** `dataset/` bundle (contract 1), use `s2and==1.0.0b14`:
 
 ~~~bash
 aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.4/inference/ s2and/data/
 aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.4/dataset/ s2and/data/
 ~~~
+
+Use the commands in the [public refit guide](reproduce.md#download-and-verify) once `1.5.1`
+(or `1.6`) publishes both `inference/` and `dataset/`.
 
 Git ignores everything in `s2and/data/` except its small tracked files.
 Code that reads the name-count index from the default location finds it there without configuration.
@@ -68,8 +78,9 @@ The model and the index bind their files through these manifests:
 
 | Manifest | SHA-256 |
 | --- | --- |
+| `production_model_v1.5/manifest.json` | `be6d25f4d4a73c4e5c24ba9a6767619b89172cd81f1e3f58b8a83cc781bfdbb2` |
 | `production_model_v1.4/manifest.json` | `7b8fc77341a0061eac3b4b24805d55e84a47b1f47cb0e7bef0738bcc9461db2b` |
-| `name_counts_index/manifest.json` | `d3ff6450a6b58a10a9c403871564f87cf1cb785aaced6118159b2551b802704c` |
+| `name_counts_index/manifest.json` (`1.4` and interim `1.5`) | `d3ff6450a6b58a10a9c403871564f87cf1cb785aaced6118159b2551b802704c` |
 
 The production count authority is A: one contribution per source author-table row.
 The Athena export preserves all raw first/last groups, including null names.

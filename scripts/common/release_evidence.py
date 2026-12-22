@@ -28,7 +28,7 @@ def owner_disposition(record: Row, card_sha256: str) -> str:
 
 
 def require_clear(path: Path | None, role: str, model_sha: str | None, bindings: dict[str, str]) -> Row:
-    """Check stage, model and ledger. Only the separate 1.4 replay has no candidate model."""
+    """Check stage, model and ledger. Only the separate shipped-reference replay has no candidate model."""
     if path is None:
         raise ValueError(f"A clear {role} decision is required")
     decision = read_json_object(path)
@@ -89,7 +89,7 @@ def paired_replays(
         or right["model_manifest_sha256"] != SHIPPED_MANIFEST_SHA256
         or left["model_manifest_sha256"] == SHIPPED_MANIFEST_SHA256
     ):
-        raise ValueError("The sealed comparison requires the candidate and the shipped 1.4 reference")
+        raise ValueError("The sealed comparison requires the candidate and the shipped 1.5 reference")
     fields = ("since", "until", "requests_per_block", "arrivals_sha256", "batching_threshold")
     if any(left[key] != right[key] for key in fields):
         raise ValueError("The incremental request windows and batching thresholds must match")

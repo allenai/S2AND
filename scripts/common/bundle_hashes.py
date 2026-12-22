@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-# The 1.4 reference is bound to the published inference bundle, including its linkage settings.
-SHIPPED_MANIFEST_SHA256 = "7b8fc77341a0061eac3b4b24805d55e84a47b1f47cb0e7bef0738bcc9461db2b"
+# The shipped 1.5 reference is bound to the published inference bundle, including its linkage settings.
+SHIPPED_MANIFEST_SHA256 = "be6d25f4d4a73c4e5c24ba9a6767619b89172cd81f1e3f58b8a83cc781bfdbb2"
+# Historical 1.4 inference manifest, retained only for extracting the archived C control parameters.
+V14_MANIFEST_SHA256 = "7b8fc77341a0061eac3b4b24805d55e84a47b1f47cb0e7bef0738bcc9461db2b"
 
 
 def hash_directory(path: Path) -> tuple[int, int, str]:

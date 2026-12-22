@@ -1,4 +1,4 @@
-"""Predict on one masked request in the candidate environment or the isolated 1.4 wheel."""
+"""Predict on one masked request in the candidate environment or the isolated 1.5 wheel."""
 
 from __future__ import annotations
 
@@ -85,13 +85,13 @@ def predict(
 
 
 if __name__ == "__main__":
-    # The checkout can report the same package version. Also require the original feature contract.
-    if not sys.flags.isolated or __version__ != "1.0.0b14" or PAIRWISE_FEATURE_CONTRACT_VERSION != 1:
-        raise RuntimeError("Use an isolated interpreter with the published s2and==1.0.0b14 wheel")
+    # The checkout can report the same package version. Require an isolated published 1.0.0b15 wheel.
+    if not sys.flags.isolated or __version__ != "1.0.0b15" or PAIRWISE_FEATURE_CONTRACT_VERSION != 4:
+        raise RuntimeError("Use an isolated interpreter with the published s2and==1.0.0b15 wheel")
     request = json.loads(sys.stdin.buffer.read())
     model_path = Path(request.pop("model"))
     if sha256_file(model_path / "manifest.json") != SHIPPED_MANIFEST_SHA256 or not request["full"]:
-        raise ValueError("Expected the shipped 1.4 model and a complete evaluation request")
+        raise ValueError("Expected the shipped 1.5 model and a complete evaluation request")
     model = load_production_model(model_path, n_jobs=request.pop("n_jobs"))
     model.suppress_orcid = True
     with ArrowDataset.open(Path(request.pop("arrow")), require_specter=True, require_name_counts_index=True) as dataset:

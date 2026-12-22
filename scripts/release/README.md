@@ -1,15 +1,15 @@
 # Release tooling
 
-Follow the [1.5 release runbook](../../docs/release.md) for the order and commands.
+Follow the [release runbook](../../docs/release.md) for the order and commands.
 Use the [public refit guide](../../docs/reproduce.md) after merging the bundles.
-For the examples below, set `$Root` to the merged root and `$RunRoot` to a separate directory for release outputs.
+For the examples below, set `$Root` to the merged root, `$RunRoot` to a separate directory for release outputs, and `$Bundle` to `production_model_v<RELEASE_VERSION>` (for example `production_model_v1.5.1`).
 
 ## Release bundles
 
 Run `write_release_bundles.py` once with the gated work root, reviewed complete model,
 private fitting task manifest, full role assignments, `--decision` from the
 [sealed comparison](../../docs/release.md#sealed-comparison) and `--extra-main-train` for the
-[`B + L` baseline](../../docs/release.md#main-head-production-supervision-b--l-15-baseline). For a complete 1.5 release,
+[`B + L` baseline](../../docs/release.md#main-head-production-supervision-b--l-15-baseline). For every complete model release,
 the writer requires `CLEAR` for `final_test` with the same model manifest and role file
 and a [supported linker comparison](../../docs/judged_bank.md#decisive-support).
 For a positive change in weighted author unhappiness, the decision must include explicit
@@ -136,7 +136,7 @@ Run a bounded profile first:
 
 ```powershell
 uv run --with psutil python scripts/release/verification/profile_promoted_incremental_arrow.py `
-  --model-path "$Root/production_model_v1.5" `
+  --model-path "$Root/$Bundle" `
   --arrow-root path/to/reviewed_arrow_collection_root `
   --dataset REVIEWED_DATASET `
   --query-limit 400 `
@@ -156,21 +156,23 @@ Keep command logs beside the report.
 ## Installed release smoke
 
 Before upload, use the [local acceptance copy](../../docs/release.md#accept-the-local-copy), not a
-public download. Start a fresh Windows PowerShell session at the clean checkout of the accepted `main` commit.
-Use the release workflow run awaiting approval. Replace `REVIEWED_DATASET` with a benchmark from
-`accepted-root/manifest.json` and the three placeholders with distinct `signature_id` values from
-that benchmark's `signatures.arrow`: two seeds, then the query. The smoke uses an 8 GiB budget.
+public download. Start a fresh Windows PowerShell session at the clean checkout of the accepted
+`main` or `release/*` commit. Use the release workflow run awaiting `pypi` approval. Replace
+`REVIEWED_DATASET` with a benchmark from `accepted-root/manifest.json` and the three placeholders
+with distinct `signature_id` values from that benchmark's `signatures.arrow`: two seeds, then the
+query. The smoke uses an 8 GiB budget.
 
 ~~~powershell
 $ErrorActionPreference = 'Stop'
 $Repo = (Resolve-Path .).Path
 $RunRoot = (Resolve-Path (Read-Host 'Absolute path to RUN')).Path
 $Root = (Resolve-Path (Join-Path $RunRoot 'accepted-root')).Path
+$Bundle = Read-Host 'Model bundle dir (e.g. production_model_v1.5.1)'
 $RunId = Read-Host 'Release workflow run ID'
 $ExpectedSHA = git rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Check the source checkout' }
 $RunInfo = gh run view $RunId --json headBranch,headSha | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0 -or $RunInfo.headBranch -ne 'main' -or
+if ($LASTEXITCODE -ne 0 -or ($RunInfo.headBranch -ne 'main' -and $RunInfo.headBranch -notlike 'release/*') -or
     $RunInfo.headSha -ne $ExpectedSHA) { throw 'Check the release run and checkout' }
 
 $Attempt = Join-Path $RunRoot "smoke-$RunId-$([guid]::NewGuid())"
@@ -196,7 +198,7 @@ Push-Location $Attempt
 try {
   & $SmokePython -I "$Repo\scripts\release\verification\smoke_installed_incremental_arrow.py" `
     release-candidate `
-    --model-dir "$Root/production_model_v1.5" `
+    --model-dir "$Root/$Bundle" `
     --data-root $Root `
     --dataset REVIEWED_DATASET `
     --signature-ids REVIEWED_SEED_1 REVIEWED_SEED_2 REVIEWED_QUERY

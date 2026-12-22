@@ -215,7 +215,7 @@ def write_release_bundles(
         model: Complete production model directory.
         linker_tasks: Private manifest whose fit pool is projected into the release.
         block_role_assignments: Full frozen assignments used to build the tasks.
-        decision: Private final approval for a complete 1.5 model, never included in either bundle.
+        decision: Private final approval for a complete model, never included in either bundle.
         extra_main_train: ``extra_main_train.json`` (or its directory) that the model's training
             configuration binds. Only it and its NPZ are published, never the private pair lists.
     """
@@ -241,14 +241,13 @@ def write_release_bundles(
             raise ValueError("Cannot publish a model marked SMOKE_MODE_DO_NOT_SHIP")
         if (model / PROVISIONAL_CUTOFFS_MARKER).exists():
             raise ValueError("Cannot publish a model marked PROVISIONAL_CUTOFFS_DO_NOT_SHIP")
-        if version == "1.5" or decision is not None:
-            assert block_role_assignments is not None
-            require_clear(
-                decision,
-                "final_test",
-                sha256_file(model / "manifest.json"),
-                {ROLE_SHA256_FIELD: assignment_digest(block_role_assignments)},
-            )
+        assert block_role_assignments is not None
+        require_clear(
+            decision,
+            "final_test",
+            sha256_file(model / "manifest.json"),
+            {ROLE_SHA256_FIELD: assignment_digest(block_role_assignments)},
+        )
     with tempfile.TemporaryDirectory(dir=final.parent, prefix=f".{final.name}.staging-") as temporary:
         staging = Path(temporary) / "release"
         dataset, inference = staging / "dataset", staging / "inference"
@@ -303,7 +302,7 @@ def main(argv: list[str] | None = None) -> None:
         "--data-root", type=Path, required=True, help="Work root with benchmarks, pairwise, and name_counts_index."
     )
     parser.add_argument("--output-root", type=Path, required=True, help="New directory for the two release bundles.")
-    parser.add_argument("--decision", type=Path, help="Private final decision for the 1.5 candidate.")
+    parser.add_argument("--decision", type=Path, help="Private final decision for the candidate model.")
     parser.add_argument("--model", type=Path, help="Complete production model directory.")
     parser.add_argument("--linker-tasks", type=Path, help="Private linker_tasks.json to project to its fit pool.")
     parser.add_argument("--block-role-assignments", type=Path, help="Full frozen assignments used to build the tasks.")

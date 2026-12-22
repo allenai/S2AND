@@ -1,8 +1,11 @@
-# S2AND 1.5 release runbook
+# S2AND release runbook (1.5.1 / 1.6)
 
-**Choose EPS by author unhappiness. Check the resulting model against shipped 1.4 on the same rebuilt requests.**
+**Choose EPS by author unhappiness. Check the resulting model against the shipped 1.5 baseline on the same rebuilt requests.**
 Only a clear development decision opens the sealed evaluation. Only a clear final decision allows
-packaging. Keep 1.4 on a failed release. Never try another seed or adjust EPS to clear a check.
+packaging. Keep 1.5 on a failed release. Never try another seed or adjust EPS to clear a check.
+Use model/data version `1.5.1` when feature contract 4 is unchanged, or `1.6` if the feature
+contract changes. The published `s2and/1.5/inference/` prefix is immutable (interim `1.0.0b15`
+inference-only beta) and must never be overwritten.
 
 | Step | Decision | Fresh judgments |
 | --- | --- | --- |
@@ -53,11 +56,15 @@ The remaining Stage 1 decisions and both release reviews still apply.
    Prepare the [control pools](judged_bank.md#build-a-package) using only the appropriate role.
    Keep the final data, controls and baseline outputs sealed until authorized.
 
-Set `V14` to the original `production_model_v1.4` directory beside its `name_counts_index`.
+Set `V15` to the shipped `production_model_v1.5` directory beside its `name_counts_index`
+(`d3ff6450…`). Set `V14` to the archived `production_model_v1.4` directory only if recovering
+the historical `C` control parameters in Stage 2.
+Set `RELEASE_VERSION` to the new immutable target (`1.5.1` when feature contract 4 is unchanged;
+`1.6` on a contract change) and freeze it in `model_plan.json` before training.
 Set `N` and `RAM_BYTES` to the approved resources. Use `MODEL_SEED` for the release seed and
 `SCREEN_SEED` for the second fit seed. Set `FIT_POOL_EPS` to the training
 cut above 0.32, `T_FULL` and `T_INIT` to the provisional gates, and `LINKER_TARGET` to the
-reviewed G0 target, `$V14/reproducibility/incremental_linker_training_target.json`.
+reviewed G0 target, `$V15/reproducibility/incremental_linker_training_target.json`.
 Define `GRID` as a Bash array of deployable cuts.
 For each evaluation role, put its incremental archives in `$INCREMENTAL_ROOT/<role>/` and its
 timestamped Parquet in `$ARRIVAL_ROOT/<role>.parquet`. Set `SINCE`, `UNTIL` and `REQUESTS_PER_BLOCK`
@@ -93,7 +100,8 @@ EVIDENCE="$LINKER/evidence/manifest.json"
 LEDGER=(--block-role-assignments "$ROLES" --identity-evidence "$EVIDENCE")
 LIMIT=15000
 RESOURCES=(--n-jobs "$N" --total-ram-bytes "$RAM_BYTES" --batching-threshold "$LIMIT")
-BUNDLE=production_model_v1.5
+RELEASE_VERSION=1.5.1  # Use 1.6 if feature_contract_version changes.
+BUNDLE="production_model_v${RELEASE_VERSION}"
 ~~~
 
 ## Stage 2 Train, review, and stamp
@@ -253,15 +261,16 @@ Reload the reviewed model and verify its cut, cutoffs, head hashes and frozen re
 
 ### Replay both arms
 
-Use the original 1.4 inference bundle at `V14` and an isolated interpreter for the published wheel.
-An editable checkout can report the same version with a different feature contract. On Windows
+Use the shipped 1.5 inference bundle at `V15` (`be6d25f4…dbb2`, paired with its `d3ff6450…`
+`name_counts_index`) and an isolated interpreter for the published `1.0.0b15` wheel.
+An editable checkout can report the same version or contract with newer local edits. On Windows
 use `Scripts/python.exe` under the venv. The constraints file pins the wheel's dependencies to the
 verified reference set. Use a local wheelhouse for an offline installation.
 
 ~~~bash
-uv venv --python 3.12 "$RUN/v14"
-V14_PYTHON="$RUN/v14/bin/python"
-uv pip install --python "$V14_PYTHON" -c scripts/release/v14_reference_constraints.txt "s2and==1.0.0b14"
+uv venv --python 3.12 "$RUN/v15"
+V15_PYTHON="$RUN/v15/bin/python"
+uv pip install --python "$V15_PYTHON" -c scripts/release/v15_reference_constraints.txt "s2and==1.0.0b15"
 REVIEWED="$RUN/reviewed/$BUNDLE"
 
 replay_release_role() {
@@ -274,7 +283,7 @@ replay_release_role() {
   uv run --offline --no-sync python -m scripts.linker.replay "${request[@]}" "$@" \
     --model-path "$REVIEWED" --output-dir "$dir/candidate"
   uv run --offline --no-sync python -m scripts.linker.replay "${request[@]}" "$@" \
-    --model-path "$V14" --shipped-python "$V14_PYTHON" --output-dir "$dir/incumbent"
+    --model-path "$V15" --shipped-python "$V15_PYTHON" --output-dir "$dir/incumbent"
   ARMS=(--candidate "$dir/candidate/replay.json" --incumbent "$dir/incumbent/replay.json")
 }
 ~~~
@@ -363,7 +372,7 @@ uv run --offline --no-sync python -m scripts.release.decision \
 
 ### Acceptance card
 
-All changes are candidate minus 1.4. Use every request, including unlabeled mentions in cluster counts
+All changes are candidate minus shipped 1.5. Use every request, including unlabeled mentions in cluster counts
 and event audits. Report pooled results and three block sizes, ≤1,000, 1,001–15,000 and >15,000.
 Missing bands hold the decision. The central measure is [log-weighted author unhappiness](eps_calibration.md#select-one-global-eps).
 Claim improvement only when the paired 95% upper bound is below zero
@@ -484,21 +493,46 @@ checks before opening the separate promotion holdout.
 Keep the registered rules for experiments already underway or concluded.
 
 A failure ends the upgrade attempt. A passing recipe still needs its own
-[sealed comparison with shipped 1.4](#sealed-comparison) on the rebuilt requests.
+[sealed comparison with shipped 1.5](#sealed-comparison) on the rebuilt requests.
 
 ## Stage 3 Publish and smoke
 
-Use the candidate wheel from the `main` workflow run you intend to approve. A push to `main` that
-changes `VERSION` starts the workflow. A manual run on another branch can rehearse any version.
-The workflow runs project CI, builds the distributions, and tests the installed packages.
-If a fix supersedes the candidate, cancel its pending approval run and dispatch the workflow
-on the corrected `main` commit. Use the replacement wheel for acceptance. [Release workflow](../.github/workflows/release-rust.yml)
+Follow this exact order so the tested artifacts and the published PyPI release come from the same
+workflow run:
+
+1. Obtain `CLEAR` on `dev_test` and sealed `final_test` before cutting the release package.
+2. Prepare the release commit with a fresh `VERSION` (`scripts/dev/sync_version.py`):
+   - **Final release (`X.Y.Z`):** merge the reviewed PR to `main` (the push touching `VERSION`
+     starts [release-rust.yml](../.github/workflows/release-rust.yml) and pauses at the protected
+     `pypi` environment).
+   - **Beta or hotfix pre-release (`X.Y.ZbN`):** cut/update a `release/*` branch and trigger
+     `workflow_dispatch` on [release-rust.yml](../.github/workflows/release-rust.yml) (it verifies
+     that `VERSION` is an unpublished pre-release, builds and tests all distributions, and pauses
+     at the protected `pypi` environment).
+   - **Rehearsal build (never publishes):** trigger `workflow_dispatch` on any other branch to
+     download and test the Actions wheel artifacts locally without touching PyPI.
+3. Download the tested candidate wheel from the paused `main` or `release/*` run, build the two S3
+   bundles, run local acceptance and the installed-wheel smoke on that exact wheel, upload and
+   independently verify both S3 prefixes (for any release shipping a model/dataset), and **only
+   then** approve the protected `pypi` deployment. Never publish a wheel to PyPI using a local
+   token before acceptance and S3 verification finish.
+4. If a fix supersedes the candidate, cancel its pending `pypi` approval run and dispatch the
+   workflow on the corrected commit. Use the replacement wheel for acceptance.
+
+**Runtime hotfix lane:** Runtime bug fixes for the currently deployed feature contract ship off the
+deployed `release/*` branch with a fresh pre-release `VERSION` (e.g., `1.0.0b16` — `sync_version.py`
+does not accept `.postN` and PyPI rejects duplicate versions). Never rush a feature-contract bump
+just to ship a runtime fix. Note that rolling back from `1.0.0b15` (contract 4) to unmodified PyPI
+`1.0.0b14` (contract 1) requires swapping back to model `1.4` and reintroduces the 0-row
+`specter.arrow` crash unless a patched contract-1 wheel from `release/1.0.0b14` is published first.
 
 Write both bundles with the reviewed model, private task manifest, full roles, final decision
 and the model's `B + L` supervision manifest. The decision stays private. Only the model and the
-published data projection enter the bundles. The writer requires `--extra-main-train` when the
-model's training configuration binds one, checks both digests against it, and stages only
-`pairwise/extra_main_train/extra_main_train.json` and its NPZ, never `B.parquet` or `L.parquet`.
+published data projection enter the bundles. `write_release_bundles.py` requires a `CLEAR`
+`final_test` decision for every complete model regardless of release version, requires
+`--extra-main-train` when the model's training configuration binds one, checks both digests against
+it, and stages only `pairwise/extra_main_train/extra_main_train.json` and its NPZ, never
+`B.parquet` or `L.parquet`.
 
 ~~~bash
 uv run --offline --no-sync python -m scripts.release.write_release_bundles \
@@ -515,7 +549,7 @@ identical `LICENSE.txt` files overlap.
 
 ~~~bash
 LOCAL_ROOT="$RUN/accepted-root"
-LOCAL_MODEL="$LOCAL_ROOT/production_model_v1.5"
+LOCAL_MODEL="$LOCAL_ROOT/$BUNDLE"
 (
   set -eu
   mkdir "$LOCAL_ROOT"
@@ -538,14 +572,14 @@ Listing is not a lock. Check both are empty before either write. Never upload th
 ~~~bash
 (
   set -eu
-  : "${RUN:?}" "${LOCAL_ROOT:?}" "${LOCAL_MODEL:?}"
+  : "${RUN:?}" "${LOCAL_ROOT:?}" "${LOCAL_MODEL:?}" "${RELEASE_VERSION:?}" "${BUNDLE:?}"
   BUCKET=ai2-s2-research-public
-  PREFIX="s3://$BUCKET/s2and/1.5"
+  PREFIX="s3://$BUCKET/s2and/$RELEASE_VERSION"
   cmp "$RUN/bundles/dataset/manifest.json" "$LOCAL_ROOT/manifest.json"
   cmp "$RUN/bundles/dataset/checksums.json" "$LOCAL_ROOT/checksums.json"
-  cmp "$RUN/bundles/inference/production_model_v1.5/manifest.json" "$LOCAL_MODEL/manifest.json"
+  cmp "$RUN/bundles/inference/$BUNDLE/manifest.json" "$LOCAL_MODEL/manifest.json"
   for part in inference dataset; do
-    count=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "s2and/1.5/$part/" \
+    count=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "s2and/$RELEASE_VERSION/$part/" \
       --no-paginate --max-keys 1 --query KeyCount --output text)
     test "$count" = 0
   done
@@ -562,7 +596,7 @@ compare against the independent local acceptance record:
 (
   set -eu
   test "$ROOT" != "$LOCAL_ROOT"
-  test "$MODEL" = "$ROOT/production_model_v1.5"
+  test "$MODEL" = "$ROOT/$BUNDLE"
   cmp "$LOCAL_ROOT/manifest.json" "$ROOT/manifest.json"
   cmp "$LOCAL_ROOT/checksums.json" "$ROOT/checksums.json"
   cmp "$LOCAL_MODEL/manifest.json" "$MODEL/manifest.json"
@@ -570,7 +604,8 @@ compare against the independent local acceptance record:
 ~~~
 
 After all three comparisons pass, keep the prefixes immutable. Approve the protected PyPI environment
-only for the accepted `main` run and SHA. Record package, model and data versions, exact Git ref,
+only for the accepted `main` or `release/*` run and SHA, then verify the published PyPI files and
+SHA-256 digests match the tested artifacts. Record package, model and data versions, exact Git ref,
 manifest hashes, decision, pooled held-out pair metrics, benchmark B-cubed F1 and population counts
 in the [release notes](release_notes.md). Tag the reviewed commit after publication.
 
@@ -585,9 +620,10 @@ prefixes with pagination enabled. Use a fresh inventory directory for each attem
 ~~~bash
 (
   set -eu
+  : "${RUN:?}" "${RELEASE_VERSION:?}"
   mkdir "$RUN/recovery-inventory"
   for part in inference dataset; do
-    aws s3api list-objects-v2 --bucket ai2-s2-research-public --prefix "s2and/1.5/$part/" \
+    aws s3api list-objects-v2 --bucket ai2-s2-research-public --prefix "s2and/$RELEASE_VERSION/$part/" \
       --query 'Contents[].Key' --output json > "$RUN/recovery-inventory/$part.json"
   done
 )
@@ -600,12 +636,12 @@ ownership. For **one owner-approved missing key**, set `part` and `relative` fro
 ~~~bash
 (
   set -eu
-  : "${RUN:?}" "${part:?}" "${relative:?}"
+  : "${RUN:?}" "${RELEASE_VERSION:?}" "${part:?}" "${relative:?}"
   case "$part" in inference|dataset) ;; *) exit 1 ;; esac
   source_file="$RUN/bundles/$part/$relative"
   test -f "$source_file"
   test "$(wc -c < "$source_file")" -lt 5000000000
-  aws s3api put-object --bucket ai2-s2-research-public --key "s2and/1.5/$part/$relative" \
+  aws s3api put-object --bucket ai2-s2-research-public --key "s2and/$RELEASE_VERSION/$part/$relative" \
     --body "$source_file" --if-none-match '*'
 )
 ~~~
@@ -630,22 +666,6 @@ inspect the artifacts from its exact checkout:
 
 - **200:** Compare `urls` filenames and `digests.sha256` with every tested wheel and source archive.
   Exact match: reconcile with the owner without republishing. Partial or conflicting set: stop for a
-  new package version and repeat acceptance. A workflow rerun or beta upload cannot repair it.
+  new package version and repeat acceptance. A workflow rerun or manual upload cannot repair it.
 - **Confirmed 404:** Only the owner may resume protected publication of the same tested files.
 - **Unknown status or missing evidence:** Stop and preserve evidence.
-
-### Publish a beta before merge
-
-For a manual beta upload, set `RUN_ID` to the successful branch run and check out its commit.
-Download that run's distributions into a fresh directory and upload the unpublished beta
-with the release owner's PyPI credentials.
-
-~~~bash
-BETA=$(tr -d '[:space:]' < VERSION)
-DIST="$RUN/beta-$RUN_ID"
-[[ $BETA =~ ^[0-9]+\.[0-9]+\.[0-9]+b[0-9]+$ ]] &&
-  mkdir "$DIST" &&
-  gh run download "$RUN_ID" --pattern 'dist-s2and-*' --dir "$DIST" &&
-  test "$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/s2and/$BETA/json")" = 404 &&
-  uv publish "$DIST"/dist-s2and-*/s2and-"$BETA"-*.whl "$DIST"/dist-s2and-source/s2and-"$BETA".tar.gz
-~~~

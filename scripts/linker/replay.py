@@ -250,7 +250,7 @@ def replay(args: argparse.Namespace, ledger: IdentityLedger) -> dict[str, Any]:
     shipped_index = None
     if args.shipped_python:
         if args.role == "gate_thresh" or model_sha != SHIPPED_MANIFEST_SHA256:
-            raise ValueError("Use the shipped 1.4 bundle only as the frozen evaluation reference")
+            raise ValueError("Use the shipped 1.5 bundle only as the frozen evaluation reference")
         shipped_index = args.model_path.resolve().parent / "name_counts_index"
     if args.role == "gate_thresh":
         if args.calibration is None:
@@ -432,7 +432,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--batching-threshold", type=int, default=15_000)
     parser.add_argument("--total-ram-bytes", type=int)
     parser.add_argument(
-        "--shipped-python", type=Path, help="Interpreter with the original 1.0.0b14 wheel. Use only for 1.4."
+        "--shipped-python", type=Path, help="Interpreter with the published 1.0.0b15 wheel. Use only for 1.5."
     )
     parser.add_argument("--n-jobs", type=int, default=1)
     args = parser.parse_args(argv)

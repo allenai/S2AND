@@ -15,7 +15,7 @@ from s2and.incremental_linking.contracts import canonical_json_digest
 from s2and.production_bundle_contract import PAIRWISE_REPRODUCIBILITY_MANIFEST_FILES
 from scripts.common.arrow_roots import read_json_object
 from scripts.common.block_roles import load_block_roles
-from scripts.common.bundle_hashes import SHIPPED_MANIFEST_SHA256
+from scripts.common.bundle_hashes import V14_MANIFEST_SHA256
 from scripts.common.distance_policy import DISTANCE_POLICY_VERSION
 from scripts.common.identity_ledger import IdentityLedger, load_identity_ledger
 from scripts.eps import sweep_eps_on_linking_gold as sweep
@@ -44,7 +44,7 @@ def _without_seeds(parameters: dict[str, dict[str, Any]]) -> dict[str, dict[str,
 def control_parameters(v14_model: Path) -> dict[str, dict[str, Any]]:
     """Recover the historical C recipe for fresh development fits, without copying any fitted model or cut."""
     manifest = v14_model / "manifest.json"
-    if sha256_file(manifest) != SHIPPED_MANIFEST_SHA256:
+    if sha256_file(manifest) != V14_MANIFEST_SHA256:
         raise ValueError("Extract the development control from the shipped 1.4 bundle")
     relative = PAIRWISE_REPRODUCIBILITY_MANIFEST_FILES["pairwise_training_config"]
     config = v14_model / relative

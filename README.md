@@ -3,8 +3,10 @@
 S2AND provides author-name-disambiguation datasets and the reference model from [S2AND: A Benchmark and Evaluation System for Author Name Disambiguation](https://api.semanticscholar.org/CorpusID:232233421).
 The model predicts author clusters from paper and author records.
 
-This checkout prepares model and data release `1.5` using feature contract 4.
-The published `1.4` model and data use the `1.0.0b14` wheel. See [data and models](docs/data.md).
+This checkout targets feature contract 4 (`s2and==1.0.0b15` + interim inference-only model `1.5`;
+full data and model release `1.5.1`, or `1.6` if the contract changes, is in preparation).
+The published `1.4` model **and** `dataset` bundle use feature contract 1 and the `1.0.0b14` wheel.
+See [data and models](docs/data.md).
 
 Use [the release process](docs/release.md) for current preparation, fit, evaluation, and publication steps.
 
@@ -14,7 +16,7 @@ Use [the release process](docs/release.md) for current preparation, fit, evaluat
 | --- | --- | --- |
 | Run the production model | Your records and vectors, plus the inference bundle | [Production inference](docs/production_inference.md) |
 | Use corrected research data | The inference bundle and the `dataset` bundle | [Data and models](docs/data.md) |
-| Refit the 1.5 model | The `1.5` inference and dataset bundles | [Public refit](docs/reproduce.md) |
+| Refit the production model | The `1.5.1` / `1.6` inference and dataset bundles | [Public refit](docs/reproduce.md) |
 | Correct data or release another model | Private corrected masters and request exports | [Release runbook](docs/release.md) |
 | Evaluate with the Python API | Manifest-backed dataset and labels | [Training and evaluation](docs/training.md) |
 | Use current name normalization and small alias artifacts | Source checkout; optional count-index download | [Canonical names](docs/canonical_names.md#access-the-current-rules-and-artifacts) |
@@ -48,8 +50,11 @@ Sync the bundles into `s2and/data/`, the default data folder.
 The commands use the AWS CLI and need no AWS account.
 
 ```bash
+# Current contract-4 inference bundle (use with s2and==1.0.0b15 or this checkout):
+aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.5/inference/ s2and/data/
+
+# Published 1.4 model and dataset (contract 1; use with s2and==1.0.0b14):
 aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.4/inference/ s2and/data/
-# Training, evaluation, and the quick start examples also need:
 aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2and/1.4/dataset/ s2and/data/
 ```
 

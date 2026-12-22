@@ -1,14 +1,29 @@
 # Release Notes
 
-## 1.0.0b15 runtime beta
+## 1.0.0b15 runtime beta and interim model 1.5 (2026-12-22)
 
 This beta loads models with feature contract 4. Keep `s2and==1.0.0b14` for the published
-1.3.x and 1.4 models, which use contract 1. Model and data bundles ship separately.
+1.3.x and 1.4 models, which use contract 1.
 
+- **Interim `1.5` inference bundle:** Published at `s3://ai2-s2-research-public/s2and/1.5/inference/`
+  (`production_model_v1.5/manifest.json` SHA-256
+  `be6d25f4d4a73c4e5c24ba9a6767619b89172cd81f1e3f58b8a83cc781bfdbb2`; EPS `0.425`, incremental
+  gate cutoffs `t_full = 0.883`, `t_init = 0.835`). Reuses the `1.4` `name_counts_index`
+  (`d3ff6450…`) and packaged `orcid_prefix_counts_v1_4`. No `s2and/1.5/dataset/` bundle is
+  published for this interim beta; the full public dataset and refreshed count artifacts ship in
+  the successor release (`1.5.1` if feature contract 4 is unchanged, `1.6` otherwise).
+- **Known behavior and accepted trades vs `1.4`:** On 195 development blocks, pooled log-weighted
+  author unhappiness improves by `−1.26 pts [−1.71, −0.63]` (false joins `−22.4%`, snowball
+  clusters `−45%`, major homonym merges `5 new vs 40 resolved`, B³ F1 `−0.11`). Accepted interim
+  trades: full-name incremental link rate is lower (`76.4% → 64.2%`, Gold recall `97.3% → 92.3%`,
+  more new/duplicate incoming profiles until full re-clustering), severe career breaks rise
+  (`34 new vs 11 repaired` across 3,444 sizeable Gold authors), and unlabeled HEP
+  mega-collaboration profiles require post-deploy spot-checking. Paired natural-arrival
+  incremental replay and sealed `final_test` clearance are deferred to `1.5.1` / `1.6`.
 - Empty Arrow string columns with zero-length offset buffers now produce an empty lookup
   index. This fixes the crash when a block has no SPECTER embeddings.
 
-## Changes for model and data release 1.5 (in development)
+## Changes for successor release 1.5.1 / 1.6 (in development)
 
 - Native prediction now installs without scikit-learn, Python LightGBM, pandas, or setuptools.
   Install the `train` extra for fitting, dataset splits, and pairwise metrics, or `plots` for

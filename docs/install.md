@@ -38,13 +38,17 @@ cargo --version
 
 ## Package install
 
-Install the runtime that accompanies your model. The published 1.4 model uses this beta.
+Install the runtime that accompanies your model:
 
 ~~~bash
+# Feature contract 4 — interim 1.5 inference bundle
+uv pip install "s2and==1.0.0b15"
+
+# Feature contract 1 — published 1.4 model and dataset
 uv pip install "s2and==1.0.0b14"
 ~~~
 
-Build the matching checkout for 1.5 development. [Model and runtime compatibility](data.md#choose-the-required-data)
+Build the matching checkout for `1.5.1` / `1.6` development. [Model and runtime compatibility](data.md#choose-the-required-data)
 
 ## Repo checkout
 

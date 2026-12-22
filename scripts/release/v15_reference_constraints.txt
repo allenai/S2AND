@@ -1,0 +1,15 @@
+# Exact versions for the shipped 1.5 reference interpreter: s2and==1.0.0b15 on Python 3.11-3.13.
+# Pass it as a constraints file when building the isolated venv used by
+#   python -m scripts.linker.replay --shipped-python ...
+# so the incumbent replay resolves the same dependency set on every machine:
+#   uv venv --python 3.12 "$RUN/v15"
+#   uv pip install --python "$RUN/v15/bin/python" -c scripts/release/v15_reference_constraints.txt "s2and==1.0.0b15"
+# A constraints file pins only packages the resolver selects, so colorama (Windows-only, via tqdm)
+# is harmless on Linux.
+colorama==0.4.6
+fastcluster==1.3.0
+numpy==2.2.6
+psutil==7.2.2
+pyarrow==26.0.1
+s2and==1.0.0b15
+tqdm==4.69.0

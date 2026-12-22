@@ -1,0 +1,49 @@
+# Exact versions for the shipped 1.4 reference interpreter: s2and==1.0.0b14 on Python 3.12.
+# Pass it as a constraints file when building the isolated venv used by
+#   python -m scripts.linker.replay --shipped-python ...
+# so the incumbent replay resolves the same dependency set on every machine:
+#   uv venv --python 3.12 "$RUN/v14"
+#   uv pip install --python "$RUN/v14/bin/python" -c scripts/release/v14_reference_constraints.txt "s2and==1.0.0b14"
+# A constraints file pins only packages the resolver selects, so colorama (Windows-only, via tqdm)
+# is harmless on Linux. The genieclust 1.1.6 pin covers x86_64 Linux, AMD64 Windows and macOS;
+# other platforms need genieclust 1.2 and quitefastmst and cannot use this file.
+# Regenerate only from a venv whose replay was verified against the shipped 1.4 outputs:
+#   uv pip freeze --python <venv python>
+cloudpickle==3.1.3
+colorama==0.4.6
+contourpy==1.4.0
+cycler==0.12.1
+cython==3.3.2
+fastcluster==1.3.0
+fonttools==4.69.1
+genieclust==1.1.6
+hyperopt==0.3.0
+jellyfish==1.3.0
+joblib==1.6.0
+kiwisolver==1.5.1
+lightgbm==4.7.0
+matplotlib==3.11.2
+narwhals==2.31.0
+networkx==3.7
+numpy==2.2.6
+packaging==26.4
+pandas==2.3.3
+pillow==12.3.0
+psutil==7.2.2
+pyarrow==20.0.0
+pycld2==0.42
+pyparsing==3.3.4
+python-dateutil==4.0.0
+pytz==2026.6
+s2and==1.0.0b14
+scikit-learn==1.9.0
+scipy==1.18.1
+seaborn==0.13.2
+setuptools==81.0.0
+shap==0.54.1
+slicer==0.0.8
+strsimpy==0.2.1
+text-unidecode==1.3
+threadpoolctl==3.8.0
+tqdm==4.70.2
+tzdata==2026.6

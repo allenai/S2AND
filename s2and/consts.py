@@ -1,9 +1,10 @@
+import functools
 import json
 import logging
+import operator
 import os
 import threading
 from collections.abc import Iterator, MutableMapping
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -22,8 +23,6 @@ _PACKAGE_DATA_DIR = os.path.join(_PACKAGE_DIR, "data")
 CONFIG_LOCATION_ENV = "S2AND_PATH_CONFIG"
 CONFIG_LOCATION = os.path.join(_PACKAGE_DATA_DIR, "path_config.json")
 _MAIN_DATA_DIR_PLACEHOLDER = "absolute path of wherever you downloaded the data to"
-_NAME_COUNTS_FALLBACK_URL = "https://s3-us-west-2.amazonaws.com/ai2-s2-research-public/s2and-release/name_counts.pickle"
-_FASTTEXT_FALLBACK_URL = "https://s3-us-west-2.amazonaws.com/ai2-s2-research-public/s2and-release/lid.176.bin"
 _CONFIG: dict[str, Any] | None = None
 _CONFIG_LOCK = threading.Lock()
 
@@ -66,7 +65,7 @@ def _load_config() -> dict[str, Any]:
     resolved_main_data_dir = os.path.abspath(str(main_data_dir))
     if not os.path.exists(resolved_main_data_dir):
         raise FileNotFoundError(
-            "The `main_data_dir` specified in path_config.json doesn't exist: " f"{resolved_main_data_dir!r}."
+            f"The `main_data_dir` specified in path_config.json doesn't exist: {resolved_main_data_dir!r}."
         )
     config["main_data_dir"] = resolved_main_data_dir
     return config
@@ -102,16 +101,12 @@ class _LazyConfig(MutableMapping[str, Any]):
 
 
 class _LazyDataPath(os.PathLike[str]):
-    def __init__(self, filename: str, *, fallback_url: str | None = None):
+    def __init__(self, filename: str):
         self._filename = filename
-        self._fallback_url = fallback_url
 
     def _resolve(self) -> str:
         main_data_dir = str(CONFIG["main_data_dir"])
-        candidate = os.path.join(main_data_dir, self._filename)
-        if self._fallback_url and not os.path.exists(candidate):
-            return self._fallback_url
-        return candidate
+        return os.path.join(main_data_dir, self._filename)
 
     def __fspath__(self) -> str:
         return self._resolve()
@@ -120,30 +115,85 @@ class _LazyDataPath(os.PathLike[str]):
         return self._resolve()
 
     def __repr__(self) -> str:
-        return f"_LazyDataPath(filename={self._filename!r}, fallback_url={self._fallback_url!r})"
+        return f"_LazyDataPath(filename={self._filename!r})"
 
 
 # Lazily-loaded path config to avoid import-time file I/O.
 CONFIG: MutableMapping[str, Any] = _LazyConfig()
 
 # Lazily-resolved artifact paths
-NAME_COUNTS_PATH = _LazyDataPath("name_counts.pickle", fallback_url=_NAME_COUNTS_FALLBACK_URL)
-FASTTEXT_PATH = _LazyDataPath("lid.176.bin", fallback_url=_FASTTEXT_FALLBACK_URL)
+NAME_COUNTS_INDEX_PATH = _LazyDataPath("name_counts_index")
 
-# feature caching related consts
-CACHE_ROOT = Path(os.getenv("S2AND_CACHE", str(Path.home() / ".s2and"))).resolve()
-"""
-Incrementation history
-1 - initial version
-2 - changed to SPECTERv2, subblocking etc
-3 - name-count semantics contract and inference compatibility gating
-"""
-FEATURIZER_VERSION = 3
+# Independently consumed Arrow and name-count data format.
+PUBLIC_DATA_FORMAT_VERSION = 1
 
-# important constant values
 NUMPY_NAN = np.nan
-DEFAULT_CHUNK_SIZE = 100
 LARGE_DISTANCE = 1e4
+# The pair model sees at most this many years between two papers (Rust features.rs year_diff too).
+YEAR_DIFF_CAP = 50
 LARGE_INTEGER = 10 * LARGE_DISTANCE
 CLUSTER_SEEDS_LOOKUP = {"require": 0, "disallow": LARGE_DISTANCE}
-SPECTER_DIM = 768
+# Average linkage dilutes a hard pair below EPS once two clusters exceed about
+# this value / (EPS + close-pair bonus) pairs. That needs a block of about two
+# million signatures, or about 700 thousand with a bonus of 8. No condensed
+# matrix can hold either.
+HARD_LINKAGE_DISTANCE = 1e12
+
+# Native scoring has fast plans only for trees with at most this many leaves
+# (`MAX_LOCKSTEP_LEAVES` in s2and_rust/src/lightgbm_booster/fast.rs). Larger trees
+# fall back to slow traversal, so no trained LightGBM model may use them.
+MAX_FAST_PLAN_LEAVES = 256
+# QuickScorer (`MAX_QUICKSCORER_LEAVES` in s2and_rust/src/lightgbm_booster/fast.rs)
+# handles trees up to this many leaves at ~2x lower per-tree cost than lockstep.
+MAX_QUICKSCORER_LEAVES = 32
+
+
+_I64_MAX = 2**63 - 1
+
+
+def normalize_paper_year(year: int | None) -> int | None:
+    """Return ``year`` when it is a known publication year, else None.
+
+    Missing dates, years at or below zero and the corpus placeholder stamps (``PLACEHOLDER_YEARS``)
+    are unknown. The rule is the extension's (``features::normalize_paper_year``), the one pair
+    features use. The input object is returned unchanged, so a float or NumPy year stays one.
+    """
+    if year is None:
+        return None
+    try:
+        integral = operator.index(year)
+    except TypeError:
+        if not (isinstance(year, float) and year.is_integer()):
+            # A non-integral real can never be a placeholder stamp; strings raise as before.
+            return year if year > 0 else None
+        integral = int(year)
+    return year if _is_known_year(integral) else None
+
+
+@functools.lru_cache(maxsize=65536)
+def _is_known_year(integral: int) -> bool:
+    # The extension decides; papers carry few distinct years, so per-signature callers pay a
+    # dictionary lookup instead of a call into the extension. 64-bit years: larger magnitudes
+    # decide like the nearest one.
+    return _native_years().normalize_paper_year(min(max(integral, -_I64_MAX), _I64_MAX)) is not None
+
+
+@functools.cache
+def _native_years():  # noqa: ANN202 - the extension module has no stubs
+    # Cached: per-year callers (year-gap split, splits) must not re-check the extension each call.
+    from s2and.runtime import load_s2and_rust_extension
+
+    return load_s2and_rust_extension()
+
+
+@functools.cache
+def _placeholder_years() -> frozenset[int]:
+    return frozenset(_native_years().PLACEHOLDER_YEARS)
+
+
+def __getattr__(name: str):  # noqa: ANN202
+    # The corpus placeholder years live in the extension; reading them loads it, so importing
+    # this module alone does not.
+    if name == "PLACEHOLDER_YEARS":
+        return _placeholder_years()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

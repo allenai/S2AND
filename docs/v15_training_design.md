@@ -46,7 +46,7 @@ new snapshot. Verify actual block, label, giant and origin coverage before fitti
 | `pairwise_fit` | Non-giant blocks for the baseline (giant cap 0) | Main-head `B + L` pairwise supervision blocks, kept disjoint from `fit_pool` so linker distances remain out-of-sample. |
 | `fit_pool` | About 110 | Linker training labels including constructed whole-author holdouts. Reserve the pairwise validation fold for separate mining experiments. |
 | `eps_cal` | About 40, aiming for 10–15 giants where available | EPS selection. Each block must have a repeated scored identity. Check concentration before fitting. |
-| `gate_thresh` | 10–15 | Eligibility and control verification for the cutoff study. Sample unlabeled queries too. |
+| `gate_thresh` | 25–30 (with `max_per_block` weighted cap in `draw.py`) | Eligibility and control verification for the cutoff study. Sample unlabeled queries too. |
 | `dev_test` | About 40 fresh plus pins, at least 30 giants total | Paired scorecard, diagnostics and historical refit comparison. Pin legacy 1.4 giants and all 27 Batch 1–6 blocks. |
 | `final_test` | About 200 fresh, including about 60 giants | One sealed scorecard and independent blind linker comparison. |
 

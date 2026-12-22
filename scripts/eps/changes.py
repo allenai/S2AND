@@ -14,6 +14,7 @@ from scripts.common.block_roles import BANDS, size_band
 PAIR_LIMIT = 5000
 MIN_FRAGMENT = 20
 GOLD_JOIN_LIMIT = 100
+GOLD_SPLIT_LIMIT = 1000
 # Largest whole profiles per direction that always need an individual review.
 MANDATORY_TOP_PROFILES = 10
 # Draw key of the event review for the candidate's joins and for its splits.
@@ -105,8 +106,9 @@ def census(
             if labels:
                 scored.add(profile, labels, labels.keys(), include_flagged=True)
             harm = scored.different if joins else scored.same
-            # A join of distinct Gold authors needs the same review below the size threshold.
-            if not profile.flagged and not (joins and harm >= GOLD_JOIN_LIMIT):
+            # A join of distinct Gold authors or a large Gold career split needs review below the size threshold.
+            gold_limit = GOLD_JOIN_LIMIT if joins else GOLD_SPLIT_LIMIT
+            if not profile.flagged and harm < gold_limit:
                 continue
             pieces = [apart[block][part[0]] for part in profile.fragments]
             sizes = list(map(len, profile.fragments))
@@ -161,14 +163,15 @@ def census(
 def mandatory_profiles(cases: Sequence[Mapping[str, Any]], *, joins: bool) -> list[int]:
     """Return positions of the profiles a release needs reviewed one by one, in card order.
 
-    These are the MANDATORY_TOP_PROFILES largest by new pairs and, for joins, every profile that
-    joins at least GOLD_JOIN_LIMIT pairs of mentions with different Gold ORCIDs. The event review
+    These are the MANDATORY_TOP_PROFILES largest by new pairs plus every join profile that joins at
+    least GOLD_JOIN_LIMIT pairs of mentions with different Gold ORCIDs and every split profile that
+    splits at least GOLD_SPLIT_LIMIT pairs of mentions with the same Gold ORCID. The event review
     and the census cover the rest.
     """
     ranked = sorted(range(len(cases)), key=lambda i: (-cases[i]["new_pairs"], cases[i]["block"], cases[i]["profile"]))
     chosen = set(ranked[:MANDATORY_TOP_PROFILES])
-    if joins:
-        chosen.update(i for i, case in enumerate(cases) if case["gold_harm_pairs"] >= GOLD_JOIN_LIMIT)
+    gold_limit = GOLD_JOIN_LIMIT if joins else GOLD_SPLIT_LIMIT
+    chosen.update(i for i, case in enumerate(cases) if case["gold_harm_pairs"] >= gold_limit)
     return sorted(chosen)
 
 

@@ -110,10 +110,21 @@ def _write_arrow_request(root: Path) -> dict[str, str]:
             ),
         }
     )
+    # Include a zero-row specter batch whose string offsets buffer is 0 bytes (as written by the
+    # Java Arrow writer when no paper in a block has SPECTER2 embeddings; regression for PR #86).
+    specter_keys = pa.Array.from_buffers(pa.string(), 0, [None, pa.py_buffer(b""), pa.py_buffer(b"")])
+    specter_embeddings = pa.FixedSizeListArray.from_arrays(pa.array([], type=pa.float32()), 1)
+    specter_path = root / "specter.arrow"
+    with (
+        pa.OSFile(str(specter_path), "wb") as sink,
+        pa.ipc.new_file(sink, pa.schema([("paper_id", pa.string()), ("embedding", specter_embeddings.type)])) as writer,
+    ):
+        writer.write_batch(pa.record_batch([specter_keys, specter_embeddings], names=["paper_id", "embedding"]))
     paths = {
         "signatures": _write_ipc(root / "signatures.arrow", signatures),
         "papers": _write_ipc(root / "papers.arrow", papers),
         "paper_authors": _write_ipc(root / "paper_authors.arrow", paper_authors),
+        "specter": str(specter_path),
     }
     paths, _ = write_raw_arrow_batch_lookup_indexes(paths, root)
     manifest = build_arrow_artifact_manifest(paths, root)

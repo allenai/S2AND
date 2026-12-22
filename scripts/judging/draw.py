@@ -241,6 +241,51 @@ def _allocate(sizes: dict[str, int], budget: int, floor: int) -> dict[str, int]:
 def _sample(rows: Iterator[Row], report: Row, design: Row) -> None:
     gate = report["study"] == "cutoff"
     limit = design["per_band" if gate else "per_view"]
+    max_per_block = design.get("max_per_block") if gate else None
+    if max_per_block is not None:
+        by_block_pools: dict[str, dict[str, list[tuple[int, Row]]]] = defaultdict(lambda: defaultdict(list))
+        by_block_counts: dict[str, Counter[str]] = defaultdict(Counter)
+        for row in rows:
+            cell = row["stratum"]
+            block = row["block"]
+            priority = _priority(design["seed"], block, row["query_signature_id"])
+            by_block_counts[cell][block] += 1
+            pool = by_block_pools[cell][block]
+            heapq.heappush(pool, (-int(priority, 16), row))
+            if len(pool) > max_per_block:
+                heapq.heappop(pool)
+        for view in VIEWS:
+            keys = range(len(design["score_edges"]) + 1)
+            for key in keys:
+                cell = f"{view}/{key}"
+                block_counts = by_block_counts[cell]
+                capped = {block: min(n, max_per_block) for block, n in block_counts.items()}
+                quotas = _allocate(capped, min(limit, sum(capped.values())), 0) if capped else {}
+                total_eligible = sum(block_counts.values())
+                total_drawn = sum(quotas.values())
+                report["cells"][cell] = {
+                    "eligible": total_eligible,
+                    "drawn": total_drawn,
+                    "max_per_block": max_per_block,
+                    "blocks": sum(1 for take in quotas.values() if take > 0),
+                    "inclusion_probability": total_drawn / total_eligible if total_eligible else None,
+                    "by_block": {
+                        block: {
+                            "eligible": block_counts[block],
+                            "drawn": take,
+                            "inclusion_probability": take / block_counts[block],
+                        }
+                        for block, take in sorted(quotas.items())
+                        if take > 0
+                    },
+                }
+                for block, take in sorted(quotas.items()):
+                    if not take:
+                        continue
+                    p = take / block_counts[block]
+                    for _, row in sorted(by_block_pools[cell][block], reverse=True)[:take]:
+                        report["decisions"].append({**row, "inclusion_probability": p})
+        return
     pools: dict[str, list[tuple[int, Row]]] = defaultdict(list)
     counts: Counter[str] = Counter()
     for row in rows:
@@ -294,6 +339,9 @@ def draw(args: argparse.Namespace, ledger: IdentityLedger) -> Row:
         edges = design["score_edges"]
         if not edges or sorted(set(edges)) != edges or not all(0 < x < 1 for x in edges) or design["min_blocks"] < 2:
             raise ValueError("Expected ordered interior score edges and attainable multi-block support")
+        max_per_block = design.get("max_per_block")
+        if max_per_block is not None and (type(max_per_block) is not int or max_per_block < 1):
+            raise ValueError("max_per_block must be a positive integer when provided")
     report.update(
         {
             "role": "gate_thresh" if gate else args.role,

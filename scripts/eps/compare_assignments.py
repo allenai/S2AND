@@ -29,6 +29,7 @@ from scripts.common.identity_ledger import IdentityLedger, load_identity_ledger
 from scripts.common.release_evidence import paired_replays
 from scripts.eps.changes import (
     GOLD_JOIN_LIMIT,
+    GOLD_SPLIT_LIMIT,
     MANDATORY_TOP_PROFILES,
     MIN_FRAGMENT,
     PAIR_LIMIT,
@@ -63,6 +64,12 @@ BARS = {
 }
 # A cluster count has no cost of its own. Past this change, judges review the events behind it.
 COUNT_REVIEW_PCT = 2
+# Symmetric severe career-break diagnostic (informational; exact integer percentage-point check).
+SEVERE_BREAK_MIN_MENTIONS = 20
+SEVERE_BREAK_MIN_DROP_PCT = 30
+# Advisory owner-review thresholds for incremental link-rate / Gold-recall drops (in percentage points).
+INCREMENTAL_LINK_RATE_DROP_PTS = 5.0
+INCREMENTAL_GOLD_RECALL_DROP_PTS = 2.0
 
 
 def read_assignments(path: Path | Mapping[str, Path]) -> Assignments:
@@ -186,6 +193,108 @@ def _section(
     return section
 
 
+def _severe_career_breaks(
+    candidate: Assignments, incumbent: Assignments, gold: Mapping[str, Mapping[str, str]]
+) -> dict[str, Any]:
+    """Count sizeable Gold authors whose main-cluster share drops or recovers by at least 30 points."""
+    sizeable = 0
+    created = 0
+    repaired = 0
+    created_ge50 = 0
+    repaired_ge50 = 0
+    worst: list[dict[str, Any]] = []
+    for block in sorted(candidate):
+        labels = {sid: orcid for sid, orcid in gold.get(block, {}).items() if sid in candidate[block]}
+        by_orcid: dict[str, list[str]] = {}
+        for sid, orcid in labels.items():
+            by_orcid.setdefault(orcid, []).append(sid)
+        cand_map, inc_map = candidate[block], incumbent[block]
+        for orcid in sorted(by_orcid):
+            sids = by_orcid[orcid]
+            n = len(sids)
+            if n < SEVERE_BREAK_MIN_MENTIONS:
+                continue
+            sizeable += 1
+            cand_max = max(Counter(cand_map[s] for s in sids).values())
+            inc_max = max(Counter(inc_map[s] for s in sids).values())
+            if (inc_max - cand_max) * 100 >= SEVERE_BREAK_MIN_DROP_PCT * n:
+                created += 1
+                if n >= 50:
+                    created_ge50 += 1
+                worst.append(
+                    {
+                        "block": block,
+                        "mentions": n,
+                        "incumbent_share": inc_max / n,
+                        "candidate_share": cand_max / n,
+                        "share_drop_pts": 100 * (inc_max - cand_max) / n,
+                    }
+                )
+            elif (cand_max - inc_max) * 100 >= SEVERE_BREAK_MIN_DROP_PCT * n:
+                repaired += 1
+                if n >= 50:
+                    repaired_ge50 += 1
+    worst.sort(key=lambda row: (-row["mentions"], -row["share_drop_pts"], row["block"]))
+    return {
+        "min_mentions": SEVERE_BREAK_MIN_MENTIONS,
+        "min_share_drop_pts": SEVERE_BREAK_MIN_DROP_PCT,
+        "sizeable_authors": sizeable,
+        "created": created,
+        "repaired": repaired,
+        "created_ge50": created_ge50,
+        "repaired_ge50": repaired_ge50,
+        "top_created": worst[:10],
+    }
+
+
+def _incremental_comparison(candidate: Mapping[str, Any], incumbent: Mapping[str, Any]) -> dict[str, Any]:
+    """Compare aggregate incremental link-rate, new-profile and Gold-recall metrics across views."""
+    views: dict[str, Any] = {}
+    for view in ("overall", "full", "initial_only"):
+        cand = candidate.get(view)
+        inc = incumbent.get(view)
+        if not cand or not inc:
+            continue
+        c_rate, i_rate = cand.get("link_rate"), inc.get("link_rate")
+        c_rec, i_rec = cand.get("gold_recall"), inc.get("gold_recall")
+        c_new, i_new = int(cand.get("new_profile", 0)), int(inc.get("new_profile", 0))
+        views[view] = {
+            "queries": int(cand.get("queries", 0)),
+            "candidate_link_rate": c_rate,
+            "incumbent_link_rate": i_rate,
+            "delta_link_rate_pts": None if c_rate is None or i_rate is None else 100 * (c_rate - i_rate),
+            "candidate_new_profiles": c_new,
+            "incumbent_new_profiles": i_new,
+            "new_profile_change_pct": 100 * (c_new - i_new) / i_new if i_new else None,
+            "gold_linkable": int(cand.get("gold_linkable", 0)),
+            "candidate_gold_recall": c_rec,
+            "incumbent_gold_recall": i_rec,
+            "delta_gold_recall_pts": None if c_rec is None or i_rec is None else 100 * (c_rec - i_rec),
+            "candidate_gold_false_links": int(cand.get("gold_false_links", 0)),
+            "incumbent_gold_false_links": int(inc.get("gold_false_links", 0)),
+        }
+    warnings: list[str] = []
+    full = views.get("full")
+    if full:
+        delta_lr = full["delta_link_rate_pts"]
+        if delta_lr is not None and delta_lr < -INCREMENTAL_LINK_RATE_DROP_PTS:
+            new_pct = full["new_profile_change_pct"]
+            new_note = f"; new profiles {new_pct:+.1f}%" if new_pct is not None else ""
+            warnings.append(
+                f"Incremental full-name link rate changed by {delta_lr:+.2f} pts "
+                f"({full['incumbent_link_rate']:.1%} -> {full['candidate_link_rate']:.1%}{new_note}). "
+                "Review fragmentation explicitly with the release owner."
+            )
+        delta_rec = full["delta_gold_recall_pts"]
+        if delta_rec is not None and delta_rec < -INCREMENTAL_GOLD_RECALL_DROP_PTS:
+            warnings.append(
+                f"Incremental full-name Gold recall changed by {delta_rec:+.2f} pts "
+                f"({full['incumbent_gold_recall']:.1%} -> {full['candidate_gold_recall']:.1%}). "
+                "Review incremental missed links explicitly with the release owner."
+            )
+    return {"views": views, "warnings": warnings}
+
+
 def _count_moved(section: Mapping[str, Any]) -> bool:
     """Tell whether the cluster count moved past the review limit."""
     # Integer arithmetic avoids a floating point trigger on exactly ±2%.
@@ -289,16 +398,19 @@ def compare(
             )
     for direction, events in (("joins", joins), ("splits", splits)):
         if cases := events["reviews"]:
-            chosen = mandatory_profiles(cases, joins=direction == "joins")
-            spikes = f" and each with at least {GOLD_JOIN_LIMIT} different-Gold pairs" if direction == "joins" else ""
+            is_join = direction == "joins"
+            chosen = mandatory_profiles(cases, joins=is_join)
+            gold_limit = GOLD_JOIN_LIMIT if is_join else GOLD_SPLIT_LIMIT
+            kind = "different-Gold" if is_join else "same-Gold"
             audits.append(
                 f"Review {len(chosen)} of {len(cases)} flagged whole profiles for {direction}, including all "
-                f"fragments: the {MANDATORY_TOP_PROFILES} largest{spikes}."
+                f"fragments: the {MANDATORY_TOP_PROFILES} largest and each with at least {gold_limit} {kind} pairs."
             )
             if small := sum(not case["events"] for case in cases):
+                verb = "joins" if is_join else "splits"
                 audits.append(
                     f"{small} of the flagged {direction} are below the size threshold. "
-                    f"Each joins at least {GOLD_JOIN_LIMIT} pairs of mentions with different Gold ORCIDs."
+                    f"Each {verb} at least {gold_limit} pairs of mentions with {kind} ORCIDs."
                 )
             if shareable_titles is not None and (limited := sum(0 in case["shareable_titles"] for case in cases)):
                 audits.append(f"{limited} flagged {direction} profiles have fragments without a permitted title.")
@@ -323,6 +435,7 @@ def compare(
         "snowball_splits": splits["snowballs"],
         "join_profiles": joins["reviews"],
         "split_profiles": splits["reviews"],
+        "severe_career_breaks": _severe_career_breaks(candidate, incumbent, gold),
         "card_failures": failures,
         # The net count hides the two flows behind it, so a change in either direction reviews both.
         "count_reviews": ["join", "split"] if count_moved else [],
@@ -425,6 +538,40 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"{_pts(section['b3_with_singletons']['delta_pts']['b3_f1'])} | "
             f"{section['new_join_pairs']} | {section['new_split_pairs']} |"
         )
+    if breaks := report.get("severe_career_breaks"):
+        lines += [
+            "",
+            f"Severe career breaks (>={breaks['min_mentions']} Gold mentions, >={breaks['min_share_drop_pts']} pts "
+            f"main-cluster share drop; {breaks['sizeable_authors']} sizeable authors): "
+            f"{breaks['created']} created vs {breaks['repaired']} repaired "
+            f"(>=50 mentions: {breaks['created_ge50']} created vs {breaks['repaired_ge50']} repaired).",
+        ]
+    if inc := report.get("incremental"):
+        if inc.get("views"):
+            lines += [
+                "",
+                "Incremental linking (natural arrivals)",
+                "",
+                "| View | Queries | Link rate (inc -> cand) | Δ Link rate | New profiles (inc -> cand) | "
+                "Gold recall (inc -> cand) | Gold false links (inc -> cand) |",
+                "|---|---:|---:|---:|---:|---:|---:|",
+            ]
+            for view, row in inc["views"].items():
+                lr = (
+                    f"{row['incumbent_link_rate']:.1%} -> {row['candidate_link_rate']:.1%}"
+                    if row["candidate_link_rate"] is not None and row["incumbent_link_rate"] is not None
+                    else "n/a"
+                )
+                rec = (
+                    f"{row['incumbent_gold_recall']:.1%} -> {row['candidate_gold_recall']:.1%}"
+                    if row["candidate_gold_recall"] is not None and row["incumbent_gold_recall"] is not None
+                    else "n/a"
+                )
+                lines.append(
+                    f"| {view} | {row['queries']} | {lr} | {_pts(row['delta_link_rate_pts'])} | "
+                    f"{row['incumbent_new_profiles']} -> {row['candidate_new_profiles']} | "
+                    f"{rec} | {row['incumbent_gold_false_links']} -> {row['candidate_gold_false_links']} |"
+                )
     for name in ("joins", "splits"):
         if not report[f"top_{name}"]:
             continue
@@ -544,6 +691,10 @@ def read_pair(
         )
         if "timing" in first or "timing" in second:
             provenance["inference"] = _inference_budget(first, second)
+        if "incremental_summary" in first and "incremental_summary" in second:
+            provenance["incremental"] = _incremental_comparison(
+                first["incremental_summary"], second["incremental_summary"]
+            )
     new, old = read_assignments(left), read_assignments(right)
     require_same_signatures(new, old)
     return new, old, provenance
@@ -632,6 +783,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.shareable_papers:
         report["shareable_papers_sha256"] = sha256_file(args.shareable_papers)
     report.update(provenance)
+    if inc := report.get("incremental"):
+        report["flags"].extend(inc.get("warnings", []))
     if "inference" in report and not report["inference"]["passed"]:
         failure = "End-to-end inference exceeded the 10% upgrade budget"
         report["flags"].append(failure)

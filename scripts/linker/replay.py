@@ -162,6 +162,71 @@ def _publication_split(
     )
 
 
+def _incremental_view_counts(
+    rows: list[dict[str, Any]],
+    seeds: dict[str, str],
+    scored_gold: dict[str, str],
+) -> dict[str, dict[str, int]]:
+    """Summarize link rate, new profiles, and Gold link precision/recall per query view."""
+    seed_orcids = {scored_gold[s] for s in seeds if s in scored_gold}
+    counts: dict[str, dict[str, int]] = {}
+    for view in ("overall", "full", "initial_only"):
+        counts[view] = {
+            "queries": 0,
+            "linked": 0,
+            "new_profile": 0,
+            "gold_queries": 0,
+            "gold_linkable": 0,
+            "gold_correct_links": 0,
+            "gold_false_links": 0,
+            "gold_missed_links": 0,
+        }
+    for row in rows:
+        q_view = row["query_view"]
+        action = row["final_action"]
+        sid = row["query_signature_id"]
+        q_orcid = scored_gold.get(sid)
+        linkable = q_orcid is not None and q_orcid in seed_orcids
+        target_sids = row.get("target_signature_ids") or []
+        target_orcids = {scored_gold[s] for s in target_sids if s in scored_gold} if action == "link" else set()
+        for bucket in ("overall", q_view):
+            if bucket not in counts:
+                continue
+            entry = counts[bucket]
+            entry["queries"] += 1
+            if action == "link":
+                entry["linked"] += 1
+            else:
+                entry["new_profile"] += 1
+            if q_orcid is not None:
+                entry["gold_queries"] += 1
+                if linkable:
+                    entry["gold_linkable"] += 1
+                if action == "link":
+                    if q_orcid in target_orcids:
+                        entry["gold_correct_links"] += 1
+                    elif target_orcids:
+                        entry["gold_false_links"] += 1
+                elif linkable:
+                    entry["gold_missed_links"] += 1
+    return counts
+
+
+def _finalize_incremental_summary(counts: dict[str, dict[str, int]]) -> dict[str, dict[str, Any]]:
+    summary: dict[str, dict[str, Any]] = {}
+    for view, entry in counts.items():
+        queries = entry["queries"]
+        linkable = entry["gold_linkable"]
+        judged_links = entry["gold_correct_links"] + entry["gold_false_links"]
+        summary[view] = {
+            **entry,
+            "link_rate": entry["linked"] / queries if queries else None,
+            "gold_recall": entry["gold_correct_links"] / linkable if linkable else None,
+            "gold_precision": entry["gold_correct_links"] / judged_links if judged_links else None,
+        }
+    return summary
+
+
 def _replay_block(
     args: argparse.Namespace,
     model: Any,
@@ -173,6 +238,7 @@ def _replay_block(
     seeds: dict[str, str],
     queries: list[str],
     full: list[str] | None,
+    scored_gold: dict[str, str],
 ) -> dict[str, Any]:
     if (not queries and full is None) or (queries and not seeds):
         raise ValueError(f"Expected seeds and queries for incremental replay of {block!r}")
@@ -202,7 +268,9 @@ def _replay_block(
     else:
         _predict.predict(model, arrow, output, **request)
     (path,) = output.glob("block-*.parquet")
-    rows = pq.read_table(path, columns=["query_signature_id", "query_view", "exclusion_reason"]).to_pylist()
+    rows = pq.read_table(
+        path, columns=["query_signature_id", "query_view", "exclusion_reason", "final_action", "target_signature_ids"]
+    ).to_pylist()
     if sorted(r["query_signature_id"] for r in rows) != sorted(queries):
         raise ValueError(f"Missing or duplicate incremental decisions for {block!r}")
     record = {
@@ -213,6 +281,7 @@ def _replay_block(
         "seed_sha256": canonical_json_digest(list(seeds.items())),
         "views": dict(Counter(r["query_view"] for r in rows)),
         "outcomes": dict(Counter(r["exclusion_reason"] or "ordinary" for r in rows)),
+        "incremental_counts": _incremental_view_counts(rows, seeds, scored_gold),
     }
     if full is not None:
         record.update(
@@ -249,9 +318,11 @@ def replay(args: argparse.Namespace, ledger: IdentityLedger) -> dict[str, Any]:
         raise ValueError("Cannot evaluate a smoke model")
     shipped_index = None
     if args.shipped_python:
-        if args.role == "gate_thresh" or model_sha != SHIPPED_MANIFEST_SHA256:
+        if args.role in {"gate_thresh", "eps_cal"} or model_sha != SHIPPED_MANIFEST_SHA256:
             raise ValueError("Use the shipped 1.5 bundle only as the frozen evaluation reference")
         shipped_index = args.model_path.resolve().parent / "name_counts_index"
+    if args.role == "eps_cal" and args.recent_years is None:
+        raise ValueError("eps_cal incremental screening supports simulated --recent-years replays only")
     if args.role == "gate_thresh":
         if args.calibration is None:
             raise ValueError("Gate requests require the full preliminary or reviewed EPS selection")
@@ -360,7 +431,7 @@ def replay(args: argparse.Namespace, ledger: IdentityLedger) -> dict[str, Any]:
             hidden = write_orcid_free_dataset(dirs[block], root / "masked" / name, name_counts_index=shipped_index)
             with ArrowDataset.open(hidden, require_specter=True, require_name_counts_index=True) as arrow:
                 full = None
-                if args.role != "gate_thresh":
+                if args.role not in {"gate_thresh", "eps_cal"}:
                     request = read_blocks(arrow)
                     if len(request) != 1 or normalize_block_key(next(iter(request))) != block:
                         raise ValueError(f"Unexpected full request for {block!r}")
@@ -396,13 +467,41 @@ def replay(args: argparse.Namespace, ledger: IdentityLedger) -> dict[str, Any]:
                 with tempfile.TemporaryDirectory(dir=root) as temporary:
                     staging = Path(temporary)
                     record = _replay_block(
-                        args, model, arrow, hidden, staging, block=block, seeds=seeds, queries=queries, full=full
+                        args,
+                        model,
+                        arrow,
+                        hidden,
+                        staging,
+                        block=block,
+                        seeds=seeds,
+                        queries=queries,
+                        full=full,
+                        scored_gold=view.scored(),
                     )
                     record.update(binding=local, counts=stats)
                     write_fresh_json(staging / "receipt.json", record, private=True)
                     rename_with_retry(staging, target)
         records[block] = {**record, "path": (Path(name) / record["path"]).as_posix()}
-    report = {**binding, "blocks": records}
+    pooled_counts: dict[str, dict[str, int]] = {
+        view: {
+            "queries": 0,
+            "linked": 0,
+            "new_profile": 0,
+            "gold_queries": 0,
+            "gold_linkable": 0,
+            "gold_correct_links": 0,
+            "gold_false_links": 0,
+            "gold_missed_links": 0,
+        }
+        for view in ("overall", "full", "initial_only")
+    }
+    for record in records.values():
+        block_counts = record.get("incremental_counts")
+        if block_counts:
+            for view, entry in pooled_counts.items():
+                for key in entry:
+                    entry[key] += int(block_counts[view][key])
+    report = {**binding, "incremental_summary": _finalize_incremental_summary(pooled_counts), "blocks": records}
     write_fresh_json(root / "replay.json", report, private=True)
     return report
 
@@ -412,7 +511,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("identity-evidence", "block-role-assignments", "model-path", "output-dir"):
         parser.add_argument(f"--{arg}", required=True, type=Path)
-    parser.add_argument("--role", choices=["gate_thresh", "dev_test", "final_test"], required=True)
+    parser.add_argument("--role", choices=["gate_thresh", "eps_cal", "dev_test", "final_test"], required=True)
     parser.add_argument("--development", type=Path, help="Clear development decision required for both final replays.")
     parser.add_argument(
         "--timing-runs",
@@ -440,7 +539,11 @@ def main(argv: list[str] | None = None) -> None:
     report = replay(args, ledger)
     print(
         json.dumps(
-            {"blocks": len(report["blocks"]), "queries": sum(len(b["queries"]) for b in report["blocks"].values())}
+            {
+                "blocks": len(report["blocks"]),
+                "queries": sum(len(b["queries"]) for b in report["blocks"].values()),
+                "incremental_summary": report["incremental_summary"],
+            }
         )
     )
 

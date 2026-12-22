@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from argparse import Namespace
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from random import Random
@@ -146,6 +147,39 @@ def test_band_sample_records_inclusion_probability() -> None:
     draw._sample(iter(choices), report, design)
     assert [r["inclusion_probability"] for r in report["decisions"]] == [0.4, 0.4]
     assert draw._allocate({"a": 80, "b": 4, "c": 1}, 15, 4) == {"a": 10, "b": 4, "c": 1}
+
+
+def test_band_sample_weighted_per_block_cap_prevents_single_block_dominance() -> None:
+    design = {"seed": 42, "per_band": 6, "max_per_block": 3, "score_edges": [0.5], "max_shown": 1}
+    report: dict[str, Any] = {"study": "cutoff", "cells": {}, "decisions": []}
+    choices = (
+        [
+            {**draw._decision("s joshi", f"j{i}", "full", {"choice": ["one"]}, design), "stratum": "full/0"}
+            for i in range(100)
+        ]
+        + [
+            {**draw._decision("b small", f"b{i}", "full", {"choice": ["one"]}, design), "stratum": "full/0"}
+            for i in range(4)
+        ]
+        + [
+            {**draw._decision("c tiny", f"c{i}", "full", {"choice": ["one"]}, design), "stratum": "full/0"}
+            for i in range(2)
+        ]
+    )
+    draw._sample(iter(choices), report, design)
+    by_block = Counter(r["block"] for r in report["decisions"])
+    assert sum(by_block.values()) == 6
+    assert all(count <= 3 for count in by_block.values())
+    # Exact Horvitz-Thompson expansion inside every represented block.
+    assert sum(1 / r["inclusion_probability"] for r in report["decisions"] if r["block"] == "s joshi") == pytest.approx(
+        100.0
+    )
+    assert sum(1 / r["inclusion_probability"] for r in report["decisions"] if r["block"] == "b small") == pytest.approx(
+        4.0
+    )
+    assert sum(1 / r["inclusion_probability"] for r in report["decisions"] if r["block"] == "c tiny") == pytest.approx(
+        2.0
+    )
 
 
 @pytest.mark.parametrize("packet_inputs", ["dev_test"], indirect=True)

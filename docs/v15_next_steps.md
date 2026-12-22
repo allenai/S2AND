@@ -48,12 +48,12 @@ See the [release runbook](release.md) for commands, the [training design](v15_tr
 All pre-export recipe checks and release-process fixes are complete on `canonical-v2-migration` (PR #80 — do **not** merge PR #80 until the full Track B release `1.5.1` / `1.6` is ready to publish from `main`, or keep `release/*` for interim beta/hotfix publications through the protected `pypi` environment):
 
 - **Locked baseline & release-process fixes:** `B + L` (`main`-only, `repeat = 6`, `3/50/1500` caps, `nameless` untouched), `G0` linker, one-pass Platt gate cutoffs, exact argmin global `EPS`, current stop words — documented in `docs/release.md` and `docs/v15_training_design.md`, with public numeric `extra_main_train` bundle staging, unconditional final `CLEAR` enforcement for every complete model version (`write_release_bundles.py`), `1.5` incumbent reference (`v15_reference_constraints.txt`), protected `pypi` publishing on `main` and `release/*` (manual local `uv publish` removed), and PR CI enabled on all target branches (including `release/*` and `canonical-v2-migration`).
-- **Pre-Track-B tooling polish (implement before running Track B `dev_test` / `gate_thresh`):**
-  - Add a split-side Gold-harm rule to `scripts/eps/changes.py::mandatory_profiles` and a symmetric severe career-break counter (with denominator) to `scripts/eps/compare_assignments.py`.
-  - Add full-name / initial-only incremental link-rate, new-profile, and Gold-recall reporting at `eps_cal` calibration and on `dev_test` / `final_test` cards with an owner review trigger.
-  - Add weighted per-block capping in `scripts/judging/draw.py` (preserving exact inclusion probabilities) to prevent single-block dominance (41.5% of `b15` `gate_thresh` labels came from one block) and reconcile `docs/v15_training_design.md` (`10–15` → `25–30` blocks).
-  - Add a 0-byte-offsets empty-`specter` fixture (non-PyArrow writer encoding) to the installed-wheel smoke.
-  - *(Optional preregistered challenger, separate from the locked baseline):* test a single two-input gate arm `logit(p) + log1p(candidate_size)` (with a size cap or per-size precision check, block-held-out validation under the same 4:1 cost).
+- **Pre-Track-B tooling polish (complete on PR #80):**
+  - Split-side Gold-harm rule (`GOLD_SPLIT_LIMIT = 1000`) in `scripts/eps/changes.py::mandatory_profiles` and symmetric severe career-break counter (`>=20` mentions, `>=30 pp` drop, with denominator) in `scripts/eps/compare_assignments.py`.
+  - Full-name / initial-only incremental link-rate, new-profile, and Gold-recall reporting in `scripts/linker/replay.py` (including `--role eps_cal --recent-years` calibration screen) and `scripts/eps/compare_assignments.py` (with an owner review trigger on `>5 pp` link-rate or `>2 pp` Gold-recall drops).
+  - Weighted per-block capping (`max_per_block`, exact inclusion probabilities) in `scripts/judging/draw.py` and `25–30` block target in `docs/v15_training_design.md`.
+  - 0-byte-offsets empty-`specter` fixture (Java Arrow writer encoding, PR `#86`) in `scripts/release/verification/smoke_installed_incremental_arrow.py`.
+  - *(Optional preregistered challenger for Track B, separate from the locked baseline):* test a single two-input gate arm `logit(p) + log1p(candidate_size)` (with a size cap or per-size precision check, block-held-out validation under the same 4:1 cost).
 
 ---
 

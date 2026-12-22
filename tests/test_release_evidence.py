@@ -16,7 +16,8 @@ from scripts.common.block_roles import ROLE_SHA256_FIELD, load_block_roles
 from scripts.common.bundle_hashes import SHIPPED_MANIFEST_SHA256
 from scripts.common.identity_ledger import EVIDENCE_SHA256_FIELD, load_identity_ledger
 from scripts.common.release_evidence import require_clear
-from scripts.eps.changes import mandatory_profiles
+from scripts.eps.changes import GOLD_SPLIT_LIMIT, mandatory_profiles
+from scripts.eps.compare_assignments import _incremental_comparison, _severe_career_breaks
 from scripts.intake.assign_block_roles import BlockSpec, _holdout_exclusions, freeze_identity_roles
 from scripts.judging.archive import Example, bank_examples, lookup, pilot_examples, study_sources
 from scripts.release.decision import decide
@@ -253,6 +254,13 @@ def test_mandatory_profile_reviews_are_gold_spikes_and_the_largest(write: WriteR
     assert mandatory_profiles(joins, joins=True) == [*range(10), 11]
     assert mandatory_profiles(splits, joins=False) == list(range(10))
     assert mandatory_profiles(list(reversed(splits)), joins=False) == list(range(2, 12))
+    # Split-side Gold spike rule: >= GOLD_SPLIT_LIMIT same-Gold pairs is mandatory even below top-10 size.
+    splits_with_gold = [
+        *splits,
+        _profile("s_below", 150, gold_harm_pairs=GOLD_SPLIT_LIMIT - 1),
+        _profile("s_spike", 100, gold_harm_pairs=GOLD_SPLIT_LIMIT),
+    ]
+    assert mandatory_profiles(splits_with_gold, joins=False) == [*range(10), 13]
 
     draw = write("sample", {**_comparison("dev_test"), "study": "clustering"})
     key = sha256_file(draw)
@@ -288,6 +296,91 @@ def test_mandatory_profile_reviews_are_gold_spikes_and_the_largest(write: WriteR
     assert held["status"] == "HOLD" and held["reviewed_profiles"] == 22
     with pytest.raises(ValueError, match="Unknown review case"):
         evaluate(**{"split_profiles/12": "supported"})
+
+
+def test_severe_career_breaks_uses_exact_30_pt_boundary_symmetrically() -> None:
+    block = "a muller"
+    # Author A (20 mentions): incumbent main share 14/20 (70%) -> candidate 8/20 (40%), exact 30-pt drop (created).
+    # Author B (20 mentions): incumbent 14/20 -> candidate 9/20 (25-pt drop, below threshold).
+    # Author C (50 mentions): incumbent 20/50 (40%) -> candidate 35/50 (70%), exact 30-pt recovery (repaired, >=50).
+    # Author D (19 mentions): below 20-mention floor, ignored even on a 50-pt drop.
+    gold = {
+        block: {
+            **{f"a{i}": "oA" for i in range(20)},
+            **{f"b{i}": "oB" for i in range(20)},
+            **{f"c{i}": "oC" for i in range(50)},
+            **{f"d{i}": "oD" for i in range(19)},
+        }
+    }
+    incumbent = {
+        block: {
+            **{f"a{i}": "c1" if i < 14 else f"a_tail_{i}" for i in range(20)},
+            **{f"b{i}": "c2" if i < 14 else f"b_tail_{i}" for i in range(20)},
+            **{f"c{i}": "c3" if i < 20 else f"c_tail_{i}" for i in range(50)},
+            **{f"d{i}": "c4" for i in range(19)},
+        }
+    }
+    candidate = {
+        block: {
+            **{f"a{i}": "c1" if i < 8 else f"a_split_{i}" for i in range(20)},
+            **{f"b{i}": "c2" if i < 9 else f"b_split_{i}" for i in range(20)},
+            **{f"c{i}": "c3" if i < 35 else f"c_tail_{i}" for i in range(50)},
+            **{f"d{i}": f"d_split_{i}" for i in range(19)},
+        }
+    }
+    summary = _severe_career_breaks(candidate, incumbent, gold)
+    assert summary["sizeable_authors"] == 3
+    assert (summary["created"], summary["repaired"]) == (1, 1)
+    assert (summary["created_ge50"], summary["repaired_ge50"]) == (0, 1)
+    assert len(summary["top_created"]) == 1 and summary["top_created"][0]["mentions"] == 20
+
+
+def test_incremental_comparison_flags_large_full_name_link_rate_or_recall_drops() -> None:
+    inc = {
+        "overall": {
+            "queries": 100,
+            "linked": 76,
+            "new_profile": 24,
+            "link_rate": 0.76,
+            "gold_linkable": 50,
+            "gold_recall": 0.96,
+            "gold_false_links": 1,
+        },
+        "full": {
+            "queries": 80,
+            "linked": 64,
+            "new_profile": 16,
+            "link_rate": 0.80,
+            "gold_linkable": 40,
+            "gold_recall": 0.95,
+            "gold_false_links": 1,
+        },
+    }
+    cand = {
+        "overall": {
+            "queries": 100,
+            "linked": 64,
+            "new_profile": 36,
+            "link_rate": 0.64,
+            "gold_linkable": 50,
+            "gold_recall": 0.90,
+            "gold_false_links": 1,
+        },
+        "full": {
+            "queries": 80,
+            "linked": 52,
+            "new_profile": 28,
+            "link_rate": 0.65,
+            "gold_linkable": 40,
+            "gold_recall": 0.90,
+            "gold_false_links": 1,
+        },
+    }
+    comp = _incremental_comparison(cand, inc)
+    assert comp["views"]["full"]["delta_link_rate_pts"] == pytest.approx(-15.0)
+    assert comp["views"]["full"]["new_profile_change_pct"] == pytest.approx(75.0)
+    assert comp["views"]["full"]["delta_gold_recall_pts"] == pytest.approx(-5.0)
+    assert len(comp["warnings"]) == 2
 
 
 def test_development_surfaces_sparse_and_excluded_ordinary_changes_without_veto(write: WriteRecord) -> None:

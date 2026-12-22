@@ -407,12 +407,14 @@ disposition before advancing.
 For joins, split each candidate profile by incumbent membership. For splits, reverse the arms.
 Flag every pair of fragments adding **more than 5,000** pairs with a smaller piece of **at least 20**.
 Also review any candidate join that puts **at least 100** pairs of mentions with different Gold
-ORCIDs in one profile, whatever its size. Such a case lists no events.
+ORCIDs in one profile, and any candidate split that separates **at least 1,000** pairs of mentions
+with the same Gold ORCID, whatever its size. Such a case lists no events.
 When no pair qualifies, flag a profile with more than 5,000 total new pairs and at least 20 signatures
 outside its largest piece. This includes `260 + 10 + 10` and exempts `1,000 + 3 + 3`. The display
-limit never changes the audit list. The card lists every flagged profile, but only two kinds
-need a case review: every join with at least 100 different-Gold pairs and the 10 largest flagged
-profiles in each direction by new pairs, ties broken by block and profile ID. On the 195
+limit never changes the audit list. The card lists every flagged profile, and requires a case review
+for every join with at least 100 different-Gold pairs, every split with at least 1,000 same-Gold
+pairs, and the 10 largest flagged profiles in each direction by new pairs, ties broken by block and
+profile ID. On the 195
 development blocks of the 1.5 trial this kept 55 of 877 profiles. On development the event
 review samples pieces of the rest when the count moves. Inspect each reviewed profile from both assignment
 tables, including unlabeled pieces and fragments absent from the event list. In a

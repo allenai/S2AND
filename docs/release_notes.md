@@ -1,6 +1,14 @@
 # Release Notes
 
-## Unreleased (data release 1.5)
+## 1.0.0b15 runtime beta
+
+This beta loads models with feature contract 4. Keep `s2and==1.0.0b14` for the published
+1.3.x and 1.4 models, which use contract 1. Model and data bundles ship separately.
+
+- Empty Arrow string columns with zero-length offset buffers now produce an empty lookup
+  index. This fixes the crash when a block has no SPECTER embeddings.
+
+## Changes for model and data release 1.5 (in development)
 
 - Native prediction now installs without scikit-learn, Python LightGBM, pandas, or setuptools.
   Install the `train` extra for fitting, dataset splits, and pairwise metrics, or `plots` for

@@ -2,7 +2,8 @@ name: release artifacts (build, test, publish)
 
 on:
   # A merge to main that changes VERSION releases it; the pypi environment's reviewers still
-  # approve the upload. A manual run on another branch builds and tests the distributions.
+  # approve the upload. A manual run on release/* builds, tests, and waits for pypi approval
+  # (pre-releases only). A manual run on any other branch builds and tests without publishing.
   push:
     branches: [main]
     paths: [VERSION]
@@ -18,11 +19,15 @@ jobs:
       - uses: actions/checkout@v5
 
       # PyPI adds new files to an existing release, so reusing a version would mix two builds.
-      - name: Check version availability on main
+      - name: Check version availability for publishable refs
         id: decide
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/'))
         run: |
           version="$(tr -d '[:space:]' < VERSION)"
+          if [ "$GITHUB_REF" != "refs/heads/main" ] && ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(a|b|rc)[0-9]+$'; then
+            echo "::error::Final releases must publish from main; ${GITHUB_REF} may publish pre-releases only (got ${version})"
+            exit 1
+          fi
           status="$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/s2and/${version}/json")"
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$status" = "200" ]; then
             echo "::notice::PyPI already has s2and ${version}; nothing to release"
@@ -271,7 +276,11 @@ jobs:
   publish-s2and:
     name: publish s2and to PyPI
     needs: [source-distributions, wheels-windows, wheels-macos, wheels-linux]
-    if: success() && github.ref == 'refs/heads/main'
+    if: >-
+      success() && (
+        github.ref == 'refs/heads/main' ||
+        (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/'))
+      )
     runs-on: ubuntu-latest
     environment:
       name: pypi

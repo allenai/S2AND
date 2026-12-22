@@ -296,3 +296,33 @@ def test_source_changed_while_publishing_preserves_previous_index_and_cleans_tem
         write_arrow_batch_lookup_index(path, index_path, key_column="signature_id")
     assert index_path.read_bytes() == previous
     assert not list(tmp_path.glob(f".{index_path.name}.*"))
+
+
+@pytest.mark.parametrize("string_type", ["string", "large_string"])
+def test_zero_row_string_batch_with_empty_offsets_buffer(tmp_path: Path, string_type: str) -> None:
+    import numpy as np
+    import pyarrow as pa
+
+    pa_type = pa.string() if string_type == "string" else pa.large_string()
+    empty_keys = pa.Array.from_buffers(pa_type, 0, [None, pa.py_buffer(b""), pa.py_buffer(b"")])
+    assert len(empty_keys) == 0
+    assert empty_keys.buffers()[1].size == 0
+
+    hashes = feature_block_arrow_module._fnv64_arrow_utf8(empty_keys)  # noqa: SLF001
+    assert hashes.shape == (0,)
+    assert hashes.dtype == np.uint64
+
+    arrow_path = tmp_path / f"specter_{string_type}.arrow"
+    batch = pa.RecordBatch.from_arrays([empty_keys], names=["paper_id"])
+    with pa.OSFile(str(arrow_path), "wb") as sink:
+        with pa.ipc.new_file(sink, batch.schema) as writer:
+            writer.write_batch(batch)
+
+    index_path = tmp_path / f"specter_{string_type}.bin"
+    _, metrics = write_arrow_batch_lookup_index(
+        arrow_path, index_path, key_column="paper_id", table_name="specter"
+    )
+    assert metrics["record_count"] == 0
+    assert read_arrow_batch_lookup_index_batch_indices(
+        arrow_path, index_path, key_column="paper_id", values=["12345"]
+    ) == set()

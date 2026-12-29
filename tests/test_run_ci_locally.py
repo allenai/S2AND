@@ -16,6 +16,7 @@ from scripts.release.verification.verify_production_model_distributions import (
     LICENSE_PATHS,
     verify_production_model_distributions,
 )
+from tests.shell_helpers import run_bash
 
 pytestmark = pytest.mark.tooling
 
@@ -61,6 +62,44 @@ def test_local_ci_lint_and_typecheck_and_test_jobs(monkeypatch: pytest.MonkeyPat
     assert ["sync-deps", "True"] in calls
     assert ["check-rust"] in calls
     assert ["typecheck"] in calls
+
+
+@pytest.mark.parametrize("current", [True, False])
+def test_version_hook_checks_before_sync(tmp_path: Path, current: bool) -> None:
+    """Only a version mismatch should trigger target discovery and a project sync."""
+    hook = (sync_version.ROOT / ".githooks" / "pre-commit").read_text(encoding="utf-8")
+    commands = r"""
+git() {
+    case "$1" in
+        rev-parse) pwd ;;
+        diff) echo VERSION ;;
+        add) printf '%s\n' "${@:2}" > staged ;;
+        *) return 97 ;;
+    esac
+}
+uv() {
+    echo "$*" >> calls
+    case "$*" in
+        *--check) return "$CHECK_STATUS" ;;
+        *--print-targets) printf 'VERSION\r\npyproject.toml\r\n' ;;
+    esac
+}
+"""
+    result = run_bash(commands + hook, cwd=tmp_path, env={"CHECK_STATUS": "0" if current else "1"})
+    assert result.returncode == 0, result.stderr
+    script = "run --no-project python scripts/dev/sync_version.py"
+    expected = [f"{script} --check"]
+    if current:
+        assert not (tmp_path / "staged").exists()
+    else:
+        expected += [
+            f"{script} --print-targets",
+            script,
+            "sync --extra dev",
+            "run --active --no-project ruff format scripts/dev/sync_version.py",
+        ]
+        assert (tmp_path / "staged").read_text().splitlines() == ["VERSION", "pyproject.toml"]
+    assert (tmp_path / "calls").read_text().splitlines() == expected
 
 
 def test_sync_version_rewrites_python_and_cargo(tmp_path: Path) -> None:

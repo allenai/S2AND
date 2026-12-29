@@ -218,7 +218,7 @@ Version bump workflow:
 # 1) edit VERSION to the new semantic version
 
 # 2) sync manifests and both lockfiles
-uv run python scripts/dev/sync_version.py
+uv run --no-project python scripts/dev/sync_version.py
 
 # 3) rebuild the environment for the new version
 uv sync --extra dev
@@ -226,7 +226,8 @@ uv sync --extra dev
 
 Notes:
 
-- The pre-commit hook only runs when `VERSION` is staged; it runs steps 2 and 3
+- When `VERSION` is staged, the pre-commit hook checks the versions without
+  syncing the project environment. If they differ, it runs steps 2 and 3
   and stages the updated files.
 - `scripts/dev/sync_version.py` rewrites the version in `pyproject.toml` and
   `s2and_rust/Cargo.toml` and updates the package entries in `s2and_rust/Cargo.lock`

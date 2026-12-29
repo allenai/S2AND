@@ -24,7 +24,6 @@ from typing import Any, cast
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import roc_auc_score
 from tqdm import tqdm
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -529,6 +528,8 @@ def _fit_pairwise_model(
     validation_groups: np.ndarray,
     fixed: Mapping[str, Any] | None,
 ) -> tuple[PairwiseModeler, float, dict[str, Any]]:
+    from sklearn.metrics import roc_auc_score
+
     head = "nameless" if feature_prefix else "main"
     role = f"{head} pairwise head"
     if fixed is None:

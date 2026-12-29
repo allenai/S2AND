@@ -15,7 +15,7 @@ def test_clean_interpreter_import_boundaries() -> None:
     2. arrow_string_array must not import pandas;
     3. inference datasets and clustering metrics must work without the training or plotting extras;
     4. importing s2and.production_model and reloading s2and.eval must preserve caller matplotlib.rcParams;
-    5. reproduction CLI scripts must import without optional extras (orjson, boto3, duckdb, ijson).
+    5. reproduction CLI scripts must import without fitting libraries or optional extras.
     """
     script = textwrap.dedent(
         """
@@ -84,10 +84,12 @@ def test_clean_interpreter_import_boundaries() -> None:
         changed = {key for key in before if before[key] != after[key]}
         assert not changed, f"Import changed Matplotlib configuration: {changed}"
 
-        # 5. Reproduction scripts import without optional extras
+        # 5. Reading CLI arguments must not initialize the estimators.
+        assert "lightgbm" not in sys.modules and "sklearn" not in sys.modules
+
         class NoExtras(importlib.abc.MetaPathFinder):
             def find_spec(self, fullname, path=None, target=None):
-                if fullname.split(".")[0] in {"orjson", "boto3", "duckdb", "ijson"}:
+                if fullname.split(".")[0] in {"orjson", "boto3", "duckdb", "ijson", "lightgbm", "sklearn"}:
                     raise ModuleNotFoundError(f"optional extra imported: {fullname}", name=fullname)
 
         sys.meta_path.insert(0, NoExtras())
@@ -98,10 +100,23 @@ def test_clean_interpreter_import_boundaries() -> None:
             "scripts.eps.apply_reviewed_eps",
         ):
             importlib.import_module(module_name)
+        assert "lightgbm" not in sys.modules and "sklearn" not in sys.modules
         """
     )
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_reviewed_eps_help_without_site_packages() -> None:
+    """Inspect the release arguments without installing the production or training stack."""
+    result = subprocess.run(
+        [sys.executable, "-S", "scripts/eps/apply_reviewed_eps.py", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--cutoff-study" in result.stdout
 
 
 def test_prediction_imports_skip_scipy() -> None:

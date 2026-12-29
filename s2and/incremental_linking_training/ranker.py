@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
-from lightgbm import Booster, LGBMClassifier
 
 from s2and.consts import MAX_FAST_PLAN_LEAVES
 from s2and.incremental_linking.features import PROMOTED_NON_PAIRWISE_FEATURE_COLUMNS
@@ -25,6 +24,9 @@ from .gate import (
     _classic_gate_first_name_bucket,
     _rank_candidate_frame,
 )
+
+if TYPE_CHECKING:
+    from lightgbm import Booster, LGBMClassifier
 
 DEFAULT_CLASSIC_N_JOBS = 20
 
@@ -269,6 +271,8 @@ def _build_classic_classifier(
     n_jobs: int = DEFAULT_CLASSIC_N_JOBS,
     random_state: int = 13,
 ) -> LGBMClassifier:
+    from lightgbm import LGBMClassifier
+
     classifier_params = {key: value for key, value in params.items() if key not in _IGNORED_CLASSIFIER_PARAMS}
     num_leaves = classifier_params.get("num_leaves", 31)
     # Larger trees lose the native fast scoring plan, which makes every linker request slow.

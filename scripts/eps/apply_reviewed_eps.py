@@ -15,14 +15,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from s2and._sha256 import sha256_file  # noqa: E402
-from s2and.incremental_linking_training.gate import cutoff_gate_config  # noqa: E402
-from s2and.production_bundle import _staged_production_bundle, _write_json  # noqa: E402
-from s2and.production_bundle_contract import COMPLETE_MANIFEST_FILES, LARGE_MERGE_FIELDS  # noqa: E402
-from s2and.production_model import load_production_model  # noqa: E402
-from scripts.common.arrow_roots import read_json_object  # noqa: E402
-from scripts.common.stage0_invariants import PROVISIONAL_CUTOFFS_MARKER  # noqa: E402
-
 
 def apply_reviewed_eps(
     source: Path,
@@ -37,6 +29,13 @@ def apply_reviewed_eps(
     calibration: Path | None = None,
 ) -> dict[str, Any]:
     """Write a reviewed model and return a summary of what changed."""
+    from s2and._sha256 import sha256_file
+    from s2and.production_bundle import _staged_production_bundle, _write_json
+    from s2and.production_bundle_contract import COMPLETE_MANIFEST_FILES, LARGE_MERGE_FIELDS
+    from s2and.production_model import load_production_model
+    from scripts.common.arrow_roots import read_json_object
+    from scripts.common.stage0_invariants import PROVISIONAL_CUTOFFS_MARKER
+
     source, output = source.resolve(), output.resolve()
     if sum(value is not None for value in (eps, cutoff_study, calibration)) != 1:
         raise ValueError("Choose exactly one of linkage review, judged cutoffs, or the EPS re-selected with them")
@@ -86,7 +85,11 @@ def apply_reviewed_eps(
     load_production_model(source)
     manifest = read_json_object(source / "manifest.json")
     config = read_json_object(source / "clusterer.json")
-    gate_config = cutoff_gate_config(*gate_cutoffs) if gate_cutoffs is not None else None
+    gate_config = None
+    if gate_cutoffs is not None:
+        from s2and.incremental_linking_training.gate import cutoff_gate_config
+
+        gate_config = cutoff_gate_config(*gate_cutoffs)
     previous_eps = float(config["cluster_model"]["eps"])
     output.parent.mkdir(parents=True, exist_ok=True)
     with _staged_production_bundle(output) as staging:

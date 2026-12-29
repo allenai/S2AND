@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import psutil
 import pytest
@@ -33,16 +34,34 @@ def arguments(output: Path, code: str, *, seconds: float | None = 20) -> list[st
     ]
 
 
-def wait_file(path: Path, process: subprocess.Popen[str], timeout: float = 30) -> None:
-    """Fail with command evidence instead of an indefinite wait."""
+def read_marker(path: Path, process: subprocess.Popen[str], timeout: float = 30) -> str:
+    """Wait for an atomic publication to become readable, including on Windows."""
     deadline = time.monotonic() + timeout
-    while not path.exists():
-        if process.poll() is not None:
-            stdout, stderr = process.communicate()
-            pytest.fail(f"The supervisor exits before {path}: {process.returncode}\n{stdout}\n{stderr}")
-        if time.monotonic() >= deadline:
-            pytest.fail(f"The test command does not create {path}")
-        time.sleep(0.015)
+    while True:
+        try:
+            return path.read_text(encoding="utf-8")
+        except (FileNotFoundError, PermissionError) as error:
+            if process.poll() is not None:
+                stdout, stderr = process.communicate()
+                pytest.fail(f"The supervisor exited before reading {path}: {process.returncode}\n{stdout}\n{stderr}")
+            if time.monotonic() >= deadline:
+                pytest.fail(f"Could not read {path}: {error}")
+            time.sleep(0.015)
+
+
+def test_read_marker_waits_for_readable_file() -> None:
+    process = Mock(spec=subprocess.Popen)
+    process.poll.return_value = None
+    with patch.object(Path, "read_text", side_effect=[FileNotFoundError(), PermissionError(), "[1, 2]"]):
+        assert read_marker(Path("family.json"), process) == "[1, 2]"
+
+
+def test_read_marker_bounds_permission_failures() -> None:
+    process = Mock(spec=subprocess.Popen)
+    process.poll.return_value = None
+    with patch.object(Path, "read_text", side_effect=PermissionError("locked")):
+        with pytest.raises(pytest.fail.Exception, match="family.json.*locked"):
+            read_marker(Path("family.json"), process, timeout=0)
 
 
 def start(args: list[str], cwd: Path) -> subprocess.Popen[str]:
@@ -162,10 +181,8 @@ def test_windows_job_kills_descendants_when_supervisor_dies(tmp_path: Path) -> N
     process = start(arguments(output, child), tmp_path)
     family: list[psutil.Process] = []
     try:
-        wait_file(marker, process)
-        family = [psutil.Process(pid) for pid in json.loads(marker.read_text(encoding="utf-8"))]
-        wait_file(output / "run.json", process)
-        initial = json.loads((output / "run.json").read_text(encoding="utf-8"))
+        family = [psutil.Process(pid) for pid in json.loads(read_marker(marker, process))]
+        initial = json.loads(read_marker(output / "run.json", process))
         assert initial["containment"] == "windows_kill_on_close_job"
         assert initial["command_pid"] == family[0].pid
 

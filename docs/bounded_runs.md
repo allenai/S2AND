@@ -28,6 +28,28 @@ Cache pristine arrays before use.
 Bind the cache to fixed inputs, models, counts, source, native code, and resource settings.
 Measure cold and warm runs to estimate the full runtime.
 
+## Choose a thread budget for each stage
+
+Pair scoring, calibration and linker training can use different amounts of parallelism.
+Use existing comparable runs first. If a stage still needs sizing, compare two thread
+counts on the same bounded sample. Keep the seed, input order, build and cache state
+fixed. Use separate output directories. Set the runner's `--threads` and the training
+command's `--n-jobs` to the same allocation.
+
+Compare `elapsed_seconds` and `peak_tree_rss_bytes` in each `result.json` and verify
+the outputs before choosing the smaller allocation. For example, a stage taking
+10 minutes on 12 reserved cores holds 120 core-minutes. Finishing in 9 minutes on
+20 reserved cores holds 180. If both meet the deadline, the smaller reservation
+leaves eight cores free. These figures measure reserved capacity only. To compare
+CPU work, measure process-tree CPU time separately. A pool size alone does not
+show how many threads were busy.
+
+Before running two independent stages together, check that their combined peak
+memory fits with headroom for the OS and other jobs. A shorter thread pool can
+still need the same distance matrices. Check disk space on the cache volume too.
+The runner's `--min-free-gib` checks the output and expected-output volumes at
+launch. It does not reserve space or monitor a separate cache volume.
+
 ## Check the checkout
 
 Run these Git checks in order before an expensive launch.
@@ -71,6 +93,13 @@ Preserve partial outputs and worker logs after failure.
 
 Use `supervisor_pid` in `run.json` to identify the actual supervisor.
 Outer `uv` and environment launcher process IDs can differ.
+After a timeout or a disconnected session, check `result.json` first. If it is
+missing, match the recorded command, start time and process IDs to the live job
+and check the scheduler for a pending retry. Reattach to an active run. A quiet
+log or a missing result alone does not establish that the job stopped.
+Once the previous attempt is inactive, use a fresh output directory for a retry.
+For [EPS calibration](eps_calibration.md), reuse compatible committed distances
+via `--distance-cache-dir` and keep a single writer per cache.
 Use one timed query per progress check.
 When a run exceeds its limit, stop only its owned process tree.
 The runner samples resources every 0.1 seconds, so it can miss short memory peaks.

@@ -409,13 +409,17 @@ def _block_labels_for_eps_grid(
         )
         cluster_model.set_params(**block_params)
         block_distances = load_distances(block_key)
-        # Corrections need the original scores, before linkage can overwrite them.
+        # For caller-owned distances, free linkage's full-size scratch copy
+        # before allocating pair codes. In-place linkage needs the codes first.
+        tree = cluster_model.linkage_matrix(block_distances) if preserve_input else None
         block_codes = (
             None
             if corrections is None
             else corrections.codes_for(block_signatures, np.asarray(block_distances), resolve_n_jobs(self.n_jobs))
         )
-        linkage_matrix = np.ascontiguousarray(cluster_model.linkage_matrix(block_distances), dtype=np.float64)
+        if tree is None:
+            tree = cluster_model.linkage_matrix(block_distances)
+        linkage_matrix = np.ascontiguousarray(tree, dtype=np.float64)
         del block_distances
         by_eps = {}
         for eps in cuts:

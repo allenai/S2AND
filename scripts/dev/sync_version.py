@@ -3,9 +3,9 @@
 Sync versions from VERSION into package manifests and lockfiles.
 
 Usage:
-  uv run python scripts/dev/sync_version.py
-  uv run python scripts/dev/sync_version.py --check
-  uv run python scripts/dev/sync_version.py --print-targets
+  uv run --no-project python scripts/dev/sync_version.py
+  uv run --no-project python scripts/dev/sync_version.py --check
+  uv run --no-project python scripts/dev/sync_version.py --print-targets
 """
 
 from __future__ import annotations

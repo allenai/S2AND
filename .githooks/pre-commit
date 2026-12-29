@@ -9,7 +9,13 @@ if ! git diff --cached --name-only --diff-filter=ACM | grep -qx "VERSION"; then
   exit 0
 fi
 
-VERSION_TARGETS="$(uv run python scripts/dev/sync_version.py --print-targets)"
+# The version script uses only the standard library. Avoid building the native
+# extension until the manifests and lockfiles describe the new version.
+if uv run --no-project python scripts/dev/sync_version.py --check; then
+  exit 0
+fi
+
+VERSION_TARGETS="$(uv run --no-project python scripts/dev/sync_version.py --print-targets)"
 VERSION_FILES=()
 while IFS= read -r version_file; do
   version_file="${version_file%$'\r'}"
@@ -18,12 +24,8 @@ while IFS= read -r version_file; do
   fi
 done <<< "$VERSION_TARGETS"
 
-if uv run python scripts/dev/sync_version.py --check; then
-  exit 0
-fi
-
 echo "sync_version out of date; syncing manifests and lockfiles..."
-uv run python scripts/dev/sync_version.py
+uv run --no-project python scripts/dev/sync_version.py
 uv sync --extra dev
 
 # Keep sync script formatted to avoid CI failures.

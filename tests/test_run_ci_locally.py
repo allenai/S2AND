@@ -64,15 +64,27 @@ def test_local_ci_lint_and_typecheck_and_test_jobs(monkeypatch: pytest.MonkeyPat
     assert ["typecheck"] in calls
 
 
-@pytest.mark.parametrize("current", [True, False])
-def test_version_hook_checks_before_sync(tmp_path: Path, current: bool) -> None:
-    """Only a version mismatch should trigger target discovery and a project sync."""
+@pytest.mark.parametrize(
+    ("staged", "check_status", "write_status", "sync_status", "expected_status"),
+    [
+        ("README.md", 1, 0, 0, 0),
+        ("VERSION", 0, 0, 0, 0),
+        ("VERSION", 1, 0, 0, 0),
+        ("VERSION", 1, 9, 0, 9),
+        ("VERSION", 1, 0, 8, 8),
+    ],
+    ids=["unrelated-change", "already-synchronized", "update-and-stage", "manifest-failure", "sync-failure"],
+)
+def test_version_hook_checks_before_sync(
+    tmp_path: Path, staged: str, check_status: int, write_status: int, sync_status: int, expected_status: int
+) -> None:
+    """Only a successful update should trigger formatting and staging."""
     hook = (sync_version.ROOT / ".githooks" / "pre-commit").read_text(encoding="utf-8")
     commands = r"""
 git() {
     case "$1" in
         rev-parse) pwd ;;
-        diff) echo VERSION ;;
+        diff) echo "$STAGED_FILES" ;;
         add) printf '%s\n' "${@:2}" > staged ;;
         *) return 97 ;;
     esac
@@ -80,26 +92,43 @@ git() {
 uv() {
     echo "$*" >> calls
     case "$*" in
-        *--check) return "$CHECK_STATUS" ;;
-        *--print-targets) printf 'VERSION\r\npyproject.toml\r\n' ;;
+        'run --no-project python scripts/dev/sync_version.py --check') return "$CHECK_STATUS" ;;
+        'run --no-project python scripts/dev/sync_version.py --print-targets')
+            printf 'VERSION\r\nfolder with spaces/manifest.toml\r\nuv.lock\r\n' ;;
+        'run --no-project python scripts/dev/sync_version.py') return "$WRITE_STATUS" ;;
+        'sync --extra dev') return "$SYNC_STATUS" ;;
+        'run --active --no-project ruff format scripts/dev/sync_version.py') return 0 ;;
+        *) return 98 ;;
     esac
 }
 """
-    result = run_bash(commands + hook, cwd=tmp_path, env={"CHECK_STATUS": "0" if current else "1"})
-    assert result.returncode == 0, result.stderr
+    env = {
+        "STAGED_FILES": staged,
+        "CHECK_STATUS": str(check_status),
+        "WRITE_STATUS": str(write_status),
+        "SYNC_STATUS": str(sync_status),
+    }
+    result = run_bash(commands + hook, cwd=tmp_path, env=env)
+    assert result.returncode == expected_status, result.stdout + result.stderr
+    staged_files = tmp_path / "staged"
+    calls = tmp_path / "calls"
+    if staged != "VERSION":
+        assert not calls.exists()
+        assert not staged_files.exists()
+        return
+
     script = "run --no-project python scripts/dev/sync_version.py"
     expected = [f"{script} --check"]
-    if current:
-        assert not (tmp_path / "staged").exists()
+    if check_status:
+        expected.extend([f"{script} --print-targets", script])
+        if not write_status:
+            expected.append("sync --extra dev")
+    if check_status and not expected_status:
+        expected.append("run --active --no-project ruff format scripts/dev/sync_version.py")
+        assert staged_files.read_text().splitlines() == ["VERSION", "folder with spaces/manifest.toml", "uv.lock"]
     else:
-        expected += [
-            f"{script} --print-targets",
-            script,
-            "sync --extra dev",
-            "run --active --no-project ruff format scripts/dev/sync_version.py",
-        ]
-        assert (tmp_path / "staged").read_text().splitlines() == ["VERSION", "pyproject.toml"]
-    assert (tmp_path / "calls").read_text().splitlines() == expected
+        assert not staged_files.exists()
+    assert calls.read_text().splitlines() == expected
 
 
 def test_sync_version_rewrites_python_and_cargo(tmp_path: Path) -> None:

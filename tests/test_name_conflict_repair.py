@@ -625,6 +625,7 @@ def test_predict_eps_grid_cuts_as_predict_does_and_repairs(tmp_path: Path) -> No
 
     # At 0.5 the repair joins the two clusters that the odd mention keeps apart.
     assert len(grid()[0.5]) == 2
+    np.testing.assert_array_equal(dists["a smith"], condensed_from_square(_square()))
     # A caller's precomputed matrix can carry impossible pairs unrelated to names.
     clusters, _ = model.predict(blocks, dataset, dists=dists)
     assert len(clusters) == 3

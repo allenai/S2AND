@@ -167,7 +167,8 @@ def test_eps_sweep_clusters_cached_distances_as_fastcluster_does(monkeypatch: py
     )
     monkeypatch.setattr(sweep_eps_on_linking_gold, "_build_arrow_featurizer", lambda *_args: featurizer)
     monkeypatch.setattr(sweep_eps_on_linking_gold, "_cache_metadata", lambda *_args: {})
-    monkeypatch.setattr(sweep_eps_on_linking_gold, "_block_distances", lambda *_args: condensed)
+    # As with independent cache reads, each block owns its distance vector.
+    monkeypatch.setattr(sweep_eps_on_linking_gold, "_block_distances", lambda *_args: condensed.copy())
 
     blocks = sweep_eps_on_linking_gold._cluster_cached_blocks(  # noqa: SLF001
         args=cast(Any, SimpleNamespace(dataset="d")),

@@ -368,11 +368,13 @@ def _block_labels_for_eps_grid(
     eps_grid: Sequence[float],
     *,
     small_block_signatures: frozenset[str] | None,
+    preserve_input: bool = True,
 ) -> Iterator[tuple[str, dict[float, np.ndarray]]]:
     """Yield original production labels before the public grid makes IDs unique across blocks.
 
     Attachment ranks candidates by component key on ties. Renumbering even an
     identical bulk partition can therefore change the final assignment.
+    Only loaders returning a fresh, disposable array may disable preserve_input.
     """
     if self.cluster_model.input_as_observation_matrix or _prediction_cluster_model_params(self, None) is not None:
         raise ValueError("predict_eps_grid needs a FastCluster over condensed distances and no prediction params")
@@ -398,23 +400,26 @@ def _block_labels_for_eps_grid(
             yield block_key, {eps: np.zeros(len(block_signatures), dtype=np.int64) for eps in cuts}
             continue
         cluster_model = clone_cluster_model(self.cluster_model)
-        # predict clusters reused matrices with preserve_input=True; so does this.
         block_params = _cluster_model_params_for_block(
             self.cluster_model,
-            {"preserve_input": True},
+            {"preserve_input": preserve_input},
             block_signatures,
             dataset,
             empty_first_ids=empty_first_ids,
         )
         cluster_model.set_params(**block_params)
         block_distances = load_distances(block_key)
-        linkage_matrix = np.ascontiguousarray(cluster_model.linkage_matrix(block_distances), dtype=np.float64)
-        # The matrix is preserved, so one copy of its codes serves the corrections at every EPS.
+        # For caller-owned distances, free linkage's full-size scratch copy
+        # before allocating pair codes. In-place linkage needs the codes first.
+        tree = cluster_model.linkage_matrix(block_distances) if preserve_input else None
         block_codes = (
             None
             if corrections is None
             else corrections.codes_for(block_signatures, np.asarray(block_distances), resolve_n_jobs(self.n_jobs))
         )
+        if tree is None:
+            tree = cluster_model.linkage_matrix(block_distances)
+        linkage_matrix = np.ascontiguousarray(tree, dtype=np.float64)
         del block_distances
         by_eps = {}
         for eps in cuts:
@@ -443,6 +448,7 @@ def _block_labels_for_eps_grid(
                     block_key=block_key,
                 )
             by_eps[eps] = np.asarray(labels)
+        del block_codes
         yield block_key, by_eps
 
 

@@ -329,8 +329,16 @@ def _cluster_cached_blocks(
                 small = arrow_small_block_signatures(
                     lease, {"request": [sid for members in selected_subblocks.values() for sid in members]}
                 )
+        # Each load unpickles a fresh vector or finishes committing it before
+        # returning. Linkage can use that private buffer as its workspace.
         for key, cuts in _block_labels_for_eps_grid(
-            clusterer, clustered, _eps_grid_dataset(featurizer), distances, eps_values, small_block_signatures=small
+            clusterer,
+            clustered,
+            _eps_grid_dataset(featurizer),
+            distances,
+            eps_values,
+            small_block_signatures=small,
+            preserve_input=False,
         ):
             blocks[key] = CachedBlockClusters(clustered[key], {eps: values.tolist() for eps, values in cuts.items()})
     return blocks

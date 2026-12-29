@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -625,6 +626,7 @@ def test_predict_eps_grid_cuts_as_predict_does_and_repairs(tmp_path: Path) -> No
 
     # At 0.5 the repair joins the two clusters that the odd mention keeps apart.
     assert len(grid()[0.5]) == 2
+    np.testing.assert_array_equal(dists["a smith"], condensed_from_square(_square()))
     # A caller's precomputed matrix can carry impossible pairs unrelated to names.
     clusters, _ = model.predict(blocks, dataset, dists=dists)
     assert len(clusters) == 3
@@ -636,6 +638,30 @@ def test_predict_eps_grid_cuts_as_predict_does_and_repairs(tmp_path: Path) -> No
         expected, _ = model.predict(blocks, dataset, dists=dists)
         assert unrepaired[eps] == {frozenset(group) for group in expected.values()}
     assert len(unrepaired[0.5]) == 3
+
+
+def test_public_grid_keeps_pair_codes_out_of_the_linkage_peak(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The caller's distances and linkage scratch already occupy two full matrices."""
+    codes: weakref.ReferenceType[np.ndarray] | None = None
+    linkage = FastCluster.linkage_matrix
+
+    def track_codes(*args: Any, **kwargs: Any) -> np.ndarray | None:
+        nonlocal codes
+        result = quantize_distances(*args, **kwargs)
+        if result is not None:
+            codes = weakref.ref(result)
+        return result
+
+    def check_peak(model: FastCluster, distances: np.ndarray) -> np.ndarray:
+        assert codes is None or codes() is None
+        return linkage(model, distances)
+
+    monkeypatch.setattr(block_corrections, "quantize_distances", track_codes)
+    monkeypatch.setattr(FastCluster, "linkage_matrix", check_peak)
+    _, labels = _model().predict_eps_grid_from_rust_featurizer(
+        {"b": SIGNATURES}, _facts_featurizer(), {"b": condensed_from_square(_square())}, [0.5]
+    )
+    assert len(set(labels[0.5])) == 2
 
 
 def test_repair_does_not_merge_across_pairs_that_the_name_rules_do_not_explain() -> None:

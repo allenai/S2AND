@@ -5,6 +5,9 @@ from __future__ import annotations
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_clean_interpreter_import_boundaries() -> None:
@@ -103,7 +106,9 @@ def test_clean_interpreter_import_boundaries() -> None:
         assert "lightgbm" not in sys.modules and "sklearn" not in sys.modules
         """
     )
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=60
+    )
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -111,6 +116,7 @@ def test_reviewed_eps_help_without_site_packages() -> None:
     """Inspect the release arguments without installing the production or training stack."""
     result = subprocess.run(
         [sys.executable, "-S", "scripts/eps/apply_reviewed_eps.py", "--help"],
+        cwd=PROJECT_ROOT,
         capture_output=True,
         text=True,
         timeout=30,
@@ -138,5 +144,7 @@ def test_prediction_imports_skip_scipy() -> None:
         assert not loaded, f"Prediction imported SciPy: {loaded[:5]}"
         """
     )
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=60
+    )
     assert result.returncode == 0, result.stdout + result.stderr
